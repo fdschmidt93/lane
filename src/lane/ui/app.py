@@ -14,22 +14,26 @@ import time
 import traceback
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 from rich.console import Group
 from rich.protocol import is_renderable
 from rich.segment import Segment
 from rich.text import Text
 from rich.theme import Theme
+from textual._ansi_sequences import ANSI_SEQUENCES_KEYS
 from textual.actions import SkipAction
 from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.events import Key
 from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
 
 from lane.client import Client
+from lane.core import desktop
 from lane.core import packages
 from lane.core.box import argv
 from lane.core.live import LANE
@@ -47,7 +51,8 @@ LEVELS = {"minimal": "ansi_blue", "low": "ansi_blue", "medium": "ansi_cyan", "hi
 PAGE, MOST = 120, 400  # blocks loaded at a time, and at most to be seen at once; the others load on the way
 SEEN = 0.5  # what you begin to write this many seconds after a question came up answers it
 YOURS = {"answer", "btw", "close", "history", "trust", "cap", "login", "logout", "mcp", "model", "new", "settings", "quit", "detach", "reload"}  # an agent cannot run these with ui.do
-EMPTY = "message, /command, @file, @agent message, !bash or >python"
+SIGNS = {"down": "↑↓", "ctrl+minus": "ctrl+-", "left": "←", "escape": "esc", "shift+down": "shift+↑↓", "question_mark": "?"}  # how keys are written; one stands for both directions
+EMPTY = "message, /command, @file, ? keys"
 
 ESCAPE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[ -/]*[0-~])")  # colours and other orders to a terminal
 
@@ -213,22 +218,27 @@ class Dock(Aside, can_focus=True):
         return next((r for r in self.rows if r["id"] == self.at), None)
 
     def part(self, name, do):
-        """What a plugin shows here: (name, line, rows), or None."""
+        """What a plugin shows here: (name, line, rows, what stands beside its name), or None."""
         if not (out := do()):
             return None
-        if not (isinstance(out, tuple) and len(out) == 2):
-            raise TypeError(f"expected (line, rows) or None, got {str(out)[:80]}")
+        if not (isinstance(out, tuple) and len(out) in (2, 3)):
+            raise TypeError(f"expected (line, rows) or (line, rows, more) or None, got {str(out)[:80]}")
         rows = [{**r, "id": (name, r.get("id", n)), "text": drawable(r["text"], self.app), "keys": {k: (str(what), do) for k, (what, do) in (r.get("keys") or {}).items()}}
                 for n, r in enumerate(out[1])]
-        line = drawable(out[0], self.app)
+        line = None if out[0] is None else drawable(out[0], self.app)
         if isinstance(line, Widget) or not all(isinstance(r["text"], Text) for r in rows):
             raise TypeError("the line is no widget, and the text of a row a str or a Text")
-        return str(name), line, rows
+        return str(name), line, rows, str(out[2] if out[2:] else "")
+
+    @property
+    def room(self):
+        """How wide the line of a plugin can be: its name stands before it."""
+        return self.app.size.width - 4 - max(len(d["name"]) for d in api.docks)
 
     def fill(self, parts):
         self.parts = parts
-        self.rows = [r for _, _, rows in self.parts for r in rows]
-        self.display = bool(parts)
+        self.rows = [r for _, _, rows, _ in self.parts for r in rows]
+        self.display = self.open or any(line is not None for _, line, *_ in parts)
         if self.open and self.app.app_focus and not self.has_focus:  # you went elsewhere while the terminal was in the background
             self.shut()
         if self.fresh and self.rows:
@@ -239,18 +249,18 @@ class Dock(Aside, can_focus=True):
         else:  # it has gone, and its neighbour is not what you meant
             self.at = None
         if self.open and not self.rows:
-            self.app.type(stay=True)
+            self.app.type()
         self.draw()
 
     def draw(self):
         if not self.open:
-            self.lines = [None] * len(self.parts)
-            self.update(Group(*(line for _, line, _ in self.parts)))
+            seen = [(name, line) for name, line, *_ in self.parts if line is not None]
+            self.lines, wide = [None] * len(seen), max((len(name) for name, _ in seen), default=0)
+            self.update(Group(*(Text(f"{name:{wide}}  ", "dim", no_wrap=True, overflow="ellipsis").append_text(line) if isinstance(line, Text) else line for name, line in seen)))
             return
         out, row = [], self.row
-        for name, _, rows in self.parts:
-            if len(self.parts) > 1:
-                out.append((None, Text(name, "dim")))
+        for name, _, rows, more in self.parts:
+            out.append((None, Text(name, "bold dim", no_wrap=True, overflow="ellipsis").append(f"   {more}" if more else "", "not bold")))
             for r in rows:
                 t = Text(no_wrap=True, overflow="ellipsis").append("▌" if r is row else " ", "bold cyan").append_text(r["text"])
                 if r is row:
@@ -280,7 +290,7 @@ class Dock(Aside, can_focus=True):
         if not self.rows:  # agents that have just started
             self.app.draw_panels()
         if self.rows:
-            self.view, self.fresh = view, True
+            self.view, self.fresh, self.display = view, True, True
             self.screen.set_focus(self)
             if self.open:
                 self.app.draw_panels()
@@ -307,12 +317,12 @@ class Dock(Aside, can_focus=True):
         elif do:
             self.app.call(do, what="dock")
         if not stay:  # after it, so that what you type next is for the agent it goes to
-            self.app.type(stay=True)
+            self.app.type()
 
     def move(self, step):
         i = self.near + step if self.at is not None else self.near - (step < 0)
         if i < 0:
-            self.app.type(stay=True)  # the message box is above
+            self.app.type()  # the message box is above
         elif self.rows:
             self.near = min(i, len(self.rows) - 1)
             self.at = self.rows[self.near]["id"]
@@ -333,7 +343,7 @@ class Dock(Aside, can_focus=True):
             self.at, self.near = rows[0]["id"], self.rows.index(rows[0])
             self.draw()
         elif k == "escape":
-            self.app.type(stay=True)
+            self.app.type()
         elif k == "enter":
             self.run(row.get("do"), stay=row.get("stay") or not row)
         elif k in keys or event.character in keys:
@@ -341,7 +351,7 @@ class Dock(Aside, can_focus=True):
         elif "+" in k or k.startswith("page") or re.fullmatch(r"f\d+", k):
             return  # as everywhere
         elif event.is_printable:  # you are writing
-            self.app.type(stay=True)
+            self.app.type()
             self.app.insert(event.character)
         event.stop(), event.prevent_default()  # other keys are for the conversation, which you are not in
 
@@ -360,7 +370,8 @@ class Dock(Aside, can_focus=True):
         if event.style.meta.get("@click"):
             return
         at = event.get_content_offset(self)
-        self.part_ = self.parts[at.y][0] if not self.open and at is not None and at.y < len(self.parts) else None
+        seen = [name for name, line, *_ in self.parts if line is not None]
+        self.part_ = seen[at.y] if not self.open and at is not None and at.y < len(seen) else None
         n = self.lines[at.y] if self.open and at is not None and at.y < len(self.lines) else None
         row = next((r for r in self.rows if n and r["id"] == n), None)
         if row:
@@ -398,15 +409,21 @@ class Turn(Vertical):
         await self.fill()
 
 
+KILLS = {"ctrl+u": False, "ctrl+w": False, "ctrl+backspace": False, "alt+backspace": False, "ctrl+k": True, "alt+delete": True}  # True: what is after the cursor
+
+
 class Prompt(TextArea):
     """Enter sends, ctrl+j or shift+enter starts a new line, up and down go through earlier messages at the edges."""
 
     def __init__(self):
         super().__init__(id="prompt", soft_wrap=True, tab_behavior="focus", show_line_numbers=False, highlight_cursor_line=False, compact=True, placeholder=EMPTY)
+        self.path = self.above = None  # the agents above this one, and what stands in the line above the message: that or keys
+        self.what = EMPTY  # what stands in it while it is empty; draw_panels() adds what is below
         self.cursor_blink = False
         self.past, self.at, self.draft, self.again = [], 0, "", ""
         self.began = None  # when you began to write what is there
         self.given = ""  # what did not come from typing opens no list
+        self.keys, self.killed = ("", ""), ""  # the last two keys, and what ctrl+y brings back
 
     @property
     def row(self):
@@ -444,10 +461,18 @@ class Prompt(TextArea):
     async def _on_key(self, event):
         if self.app.late(self, event):
             return
+        self.keys = self.keys[1], event.key
         if self.special(event.key):
             event.prevent_default(), event.stop()
         else:
             await super()._on_key(event)
+
+    def _delete_via_keyboard(self, start, end):
+        done, (before, k) = super()._delete_via_keyboard(start, end), self.keys
+        if done and k in KILLS:  # several in a row belong together, as in a shell
+            old = self.killed if before in KILLS else ""
+            self.killed = old + done.replaced_text if KILLS[k] else done.replaced_text + old
+        return done
 
     def special(self, k):
         """Do what a key means here. False if it is a key like any other."""
@@ -461,18 +486,28 @@ class Prompt(TextArea):
             self.submit(later=k == "alt+enter")
         elif k in ("ctrl+j", "shift+enter"):
             self.insert("\n")
+        elif k == "tab" and not self.text:
+            self.app.call(self.app.go_in)
         elif k == "tab":
             self.app.menu.look(tab=True)
+        elif k == "up" and self.row == 0 and self.at == len(self.past) and self.app.waiting:
+            self.app.unqueue()
         elif k == "up" and self.row == 0 and self.past:
             self.look_back(-1)
         elif k == "down" and last and self.at < len(self.past):
             self.look_back(1)
         elif k == "down" and last and dock.rows:
             dock.enter()
+        elif k == "question_mark" and not self.text:
+            self.app.run_command("/help")
+        elif k == "shift+up" and self.row == 0:
+            self.app.call(self.app.go_message, -1)
         elif k == "ctrl+d" and not self.text:
             self.app.leave()
-        elif k == "ctrl+x" and self.selected_text:
-            self.action_cut()
+        elif k == "ctrl+x":
+            self.selected_text and self.action_cut()
+        elif k == "ctrl+y":
+            self.insert(self.killed)
         elif k in ("alt+left", "alt+b"):
             self.action_cursor_word_left()
         elif k in ("alt+right", "alt+f"):
@@ -621,6 +656,8 @@ class LaneApp(App):
 
     def __init__(self, socket, plugins=True, session="main", beat=None, kept=None, hung=False, choose=None):
         super().__init__(ansi_color=True)
+        # as terminals without kitty's protocol send them
+        ANSI_SEQUENCES_KEYS.update({"\x1b\r": (SimpleNamespace(value="alt+enter"),), "\x1f": (SimpleNamespace(value="ctrl+minus"),)})
         api._App.now = self
         self.socket, self.plugins_on, self.current, self.beat = socket, plugins, session, beat
         self.sessions, self.blocks, self.values, self.settings = {}, {}, {}, {}
@@ -662,12 +699,13 @@ class LaneApp(App):
         self.menu = Menu(box)
         yield self.menu
         yield box
-        yield Dock()
         yield Vertical(id="status")
+        yield Dock()
 
     async def on_mount(self):
         self.log_view.anchor()
         self.query_one(Prompt).focus()
+        self.watch(self.base, "focused", self.show_keys, init=False)
         self.client = await Client.open(self.socket, "ui", answers=True)
         self.run_worker(self.listen(), exit_on_error=True)
         self.set_interval(0.08, self.flush)
@@ -743,9 +781,10 @@ class LaneApp(App):
             if s["name"] == self.current and s["status"] != was:
                 self.busy_since = s.get("since") if s["status"] == "working" else None
             if s["status"] == "failed" and was not in (None, "failed"):
-                self.ring()
+                self.ring(f"{s['name']} failed", s.get("error") or "")
             if not s.get("parent") and s["status"] == "idle" and not s.get("waiting") and (was == "working" or old.get("waiting")):
-                self.ring()  # all of its work is done
+                last = next((b["md"] for b in reversed(self.blocks[s["name"]].values()) if b["kind"] == "text" and b.get("md")), "")
+                self.ring(f"{s['name']} has finished", last)  # all of its work is done
             self.stale = True
         elif op == "settings":
             self.take_settings(m["settings"])
@@ -782,9 +821,11 @@ class LaneApp(App):
             self.unsigned, self.stale = m["unsigned"], True
         elif op == "notify" and not m.get("unsigned"):  # that stands below the message box
             self.notify(m["text"], title=m["title"], severity="warning" if m.get("urgent") else "information", markup=False)
+            if m.get("session"):  # from an agent, not from lane
+                self.ring(m["title"], m["text"], m.get("urgent"))
         elif op == "ask":
             self.asking[m["id"]] = m
-            self.ring()
+            self.ring(f"{m['session']} asks", m["question"])
             self.asked_now()
         elif op == "asked":
             self.asking.pop(m["id"], None)
@@ -857,13 +898,13 @@ class LaneApp(App):
             return
         if b.get("state") == "withdrawn" and b["id"] in self.wanted:
             self.wanted.discard(b["id"])
-            text, box = self.blocks.get(session, {}).get(b["id"], b).get("text", "") + "\n", self.base.query_one(Prompt)
+            text, box = self.blocks.get(session, {}).get(b["id"], b).get("text", ""), self.base.query_one(Prompt)
             if session == self.current:
                 box.move_cursor(box.document.end)
-                self.insert("\n" * bool(box.cursor_location[1]) + text)
+                self.insert("\n" * bool(box.text) + text)
             else:  # you went on to another agent
                 own, began = self.drafts.get(session, ("", None))
-                self.drafts[session] = own + "\n" * (own[-1:] not in ("", "\n")) + text, began
+                self.drafts[session] = own + "\n" * bool(own) + text, began
         mine = self.blocks.setdefault(session, {})
         old = mine.get(b["id"])
         if old is not None:
@@ -891,12 +932,13 @@ class LaneApp(App):
                 self.pane.leave()
             self.current = name
             self.send("shows")
-            self.type(stay=True)  # not at the end: what follows takes a while, and you may have gone on to the list
+            self.type()  # not at the end: what follows takes a while, and you may have gone on to the list
             path = [name]
             while (up := self.sessions.get(path[0], {}).get("parent")) in self.sessions and up not in path:
                 path.insert(0, up)
-            box.border_title = " › ".join(f"[@click=app.command('/agents {n}')]{n}[/]" for n in path) if path[1:] else None
-            box.placeholder = f"message to {name}; ← goes to {path[-2]}" if path[1:] else EMPTY
+            box.path = " › ".join(f"[@click=app.command('/agents {n}')]{n}[/]" for n in path) if path[1:] else None
+            self.show_keys()
+            box.what = f"message to {name}; ← goes to {path[-2]}" if path[1:] else EMPTY
             if self.load_plugins():
                 fresh()
             await view.remove_children("Turn, .shown")
@@ -920,10 +962,16 @@ class LaneApp(App):
 
     def top(self):
         """(block, line of it) at the top of the window. If you see the block you are in, it is that one, and the line may be above it."""
-        view, at = self.log_view, self.here()
-        line = lambda w: view.scroll_offset.y - w.parent.virtual_region.y - w.virtual_region.y  # noqa: E731 - w.region is where it was before the last scrolling
-        w = at if at and -view.size.height < line(at) < at.region.height else next((w for w in self.items() if line(w) < w.region.height), None)
-        return (w.data["id"], line(w)) if w else (None, 0)
+        at = self.here()
+        w = at if at and self.sees(at) else next((w for w in self.items() if self.line(w) < w.region.height), None)
+        return (w.data["id"], self.line(w)) if w else (None, 0)
+
+    def line(self, w):
+        """Which line of a block is at the top of the window. w.region is where it was before the last scrolling."""
+        return self.log_view.scroll_offset.y - w.parent.virtual_region.y - w.virtual_region.y
+
+    def sees(self, w):
+        return -self.log_view.size.height < self.line(w) < w.region.height
 
     def asked_above(self):
         """Keep the first line of your message at the top while you see only what came after it."""
@@ -1035,8 +1083,9 @@ class LaneApp(App):
 
     def mark(self):
         w = self.base.query_one("#earlier")
-        w.display = bool(self.start)
-        w.update(f"↑ {self.start} earlier blocks")
+        new = not self.blocks.get(self.current) and not (self.session or {}).get("parent")
+        w.display = bool(self.start or new)
+        w.update(f"↑ {self.start} earlier blocks" if self.start else "\n  New here? /skill guide shows you around.")
 
     # -- drawing --------------------------------------------------------------------------------------------
     def look(self, b):
@@ -1154,6 +1203,9 @@ class LaneApp(App):
         box = self.base.query_one(Dock)
         docks = [self.safely(box.part, name, do, what=f"dock({name!r})") for name, do in {d["name"]: d["do"] for d in api.docks}.items()]
         box.fill([x for x in docks if x])
+        below, prompt = " and ".join(name for name, _, rows, _ in box.parts if rows), self.base.query_one(Prompt)
+        self.show_keys()
+        prompt.placeholder = prompt.what + (f", ↓ {below}" if below else "") + (", tab conversation" if self.blocks.get(self.current) else "") + (", ctrl+end latest" if self.reading else "")
 
     async def place(self, box, parts, focused):
         """Put panels into their box; widgets that are already there stay, and one that comes from another box keeps the keys."""
@@ -1162,7 +1214,7 @@ class LaneApp(App):
             at = self.focused
             await arrange(box, [p if isinstance(p, Widget) else Aside(p, markup=False) if box.id == "status" else Cell(p) for p in parts], box.children)
             if at and not at.is_attached and not isinstance(self.focused, Tile) and not isinstance(self.screen, ModalScreen):
-                self.type(stay=True)
+                self.type()
         if moved:
             self.call_after_refresh(focused.focus)
 
@@ -1323,19 +1375,39 @@ class LaneApp(App):
         self.call(k["do"], what=f"key({name!r})")
         return True
 
+    def show_keys(self):
+        """In the line above the message box: what keys do where you are. While you write it is the place of the agents above this one."""
+        w, box = self.base.focused, self.base.query_one(Prompt)
+        if isinstance(w, Block):
+            found = {k["key"]: k for k in api.keys if k["short"]}
+            last = [found.pop(k) for k in ("question_mark", "escape") if k in found]  # these stay when there is little room
+            hints = [(SIGNS.get(k["key"], k["key"]), what) for k in [*found.values(), *last] if (what := self.safely(k["short"], what=f"key({k['key']!r})") if callable(k["short"]) else k["short"])]
+        elif w is None or isinstance(w, (Prompt, Dock)):  # the list below says it itself
+            hints = []
+        else:
+            hints = [*(w.hints() if hasattr(w, "hints") else []), *([("tab", "next")] if len(self.pane.places()) > 1 else []), ("esc", "back")]
+        wide = lambda gap: sum(len(k) + len(str(what)) + 1 + gap for k, what in hints) - gap > self.size.width - 4  # noqa: E731
+        gap = 2 if wide(3) else 3
+        while len(hints) > 2 and wide(gap):
+            del hints[-3]
+        if box.above != (above := hints or box.path):  # only then, as it draws the box again
+            box.above = above
+            line = Content(" " * gap).join(Content.assemble((k, "bold"), " ", (str(what), "dim")) for k, what in hints)
+            box.border_title = Content.assemble(" ", line, " ") if hints else box.path
+
     def on_key(self, event):
         if isinstance(self.screen, ModalScreen):
             return
         if self.focused is None or isinstance(self.focused, (Block, Dock)):
             done = self.press(event.key)
             if not done and event.is_printable:  # you are writing
-                self.type(stay=True)
+                self.type()
                 self.insert(event.character)
                 done = True
         elif self.typing:  # the message box keeps what you type, so this was on its way when the key before it brought you there
             done = (event.is_printable or event.key == "enter") and self.late(self, event)
         else:  # a widget in a panel, which did not take this key
-            done = {"escape": lambda: self.type(stay=True), "tab": lambda: self.pane.step(1), "shift+tab": lambda: self.pane.step(-1)}.get(event.key)
+            done = {"escape": lambda: self.type(), "tab": lambda: self.pane.step(1), "shift+tab": lambda: self.pane.step(-1)}.get(event.key)
             done = done() or True if done else self.press(event.key, typing=True)
         if done:
             event.stop(), event.prevent_default()
@@ -1476,12 +1548,14 @@ class LaneApp(App):
 
     async def go(self, step):
         all_, at = self.items(), self.here()
+        if at and not self.sees(at) and (w := self.widget(self.top()[0])):  # you have scrolled away from it
+            return self.goto(w)
         if all_ and at is all_[0 if step < 0 else -1] and await self.more(step):
             all_ = self.items()
         if all_:
             i = all_.index(at) + step if at in all_ else len(all_) - 1
             if i >= len(all_):
-                return self.type()
+                return await self.go_out()
             self.goto(all_[max(0, i)])
 
     def goto(self, w):
@@ -1489,16 +1563,24 @@ class LaneApp(App):
         w.focus(scroll_visible=False)  # it would scroll once more, at some later time
         w.scroll_visible(animate=False, top=w.size.height > self.log_view.size.height)
 
-    async def go_turn(self, step):
-        blocks, at = list(self.blocks[self.current].values()), self.here()
-        i = next((i for i, b in enumerate(blocks) if at and b is at.data), len(blocks))
-        yours = [b for b in (blocks[:i] if step < 0 else blocks[i + 1 :]) if b["kind"] == "user"]
-        if yours:
-            await self.visit(yours[-1 if step < 0 else 0], top=True)
+    async def go_message(self, step):
+        """To the next message, yours or the last answer to it."""
+        blocks, stops = list(self.blocks[self.current].values()), []
+        for n, b in enumerate(blocks):
+            if b["kind"] == "user":
+                stops.append((n, b))
+            elif b["kind"] == "text" and b.get("md"):
+                stops[-1:] = [*(s for s in stops[-1:] if s[1]["kind"] == "user"), (n, b)]
+        here = self.here()
+        at, line = (here.data["id"], 0) if here and self.sees(here) else self.top() if here or self.reading else (None, 0)  # from where you are, or what you read
+        i = next((i for i, b in enumerate(blocks) if b["id"] == at), len(blocks)) + (step < 0 < line)  # up to the beginning of what you see the rest of
+        there = [b for n, b in stops if (n < i if step < 0 else n > i)]
+        if there:
+            await self.visit(there[-1 if step < 0 else 0], top=True)
         elif step < 0:
             await self.go_first()
         else:
-            self.type()
+            await self.go_out()
 
     async def go_first(self):
         if self.blocks[self.current]:
@@ -1510,22 +1592,39 @@ class LaneApp(App):
         if self.items():
             self.goto(self.items()[-1])
 
-    def begin(self, text, stay=False):
+    async def go_out(self):
+        """Down, past the last message."""
+        await self.to_end()
+        self.type()
+
+    def begin(self, text):
         """Begin a message or command for the user to go on with."""
-        self.type(stay)
+        self.type()
         self.base.query_one(Prompt).put(text)
 
-    def type(self, stay=False):
-        """To the message box and the end of the conversation; stay: without moving the conversation."""
+    def type(self):
+        """To the message box. The conversation stays where you read it; at its end it goes on with what comes."""
+        view = self.log_view
+        end = self.here() and view.scroll_offset.y >= view.max_scroll_y and not self.below
         self.base.set_focus(self.base.query_one(Prompt))  # at once: focus() would let the keys that wait go to the old place
-        if not stay:
-            self.call(self.to_end, what="interface")
+        if end:
+            view.anchor()
+
+    async def go_in(self):
+        """From the message box into the conversation, to what you see of it, or if there is none into the pane."""
+        if self.reading and (w := self.widget(self.top()[0])):
+            w.focus(scroll_visible=False)
+        elif self.blocks.get(self.current):
+            await self.go_last()
+        else:
+            self.pane.step(1)
 
     def fold(self, w=None):
         w = w or self.here()
         if w:
             w.folded = self.folds[w.data["id"]] = not w.folded
             w.draw()
+            self.show_keys()
             self.call_after_refresh(lambda: self.goto(w) if w.size.height > self.log_view.size.height else w.scroll_visible(animate=False))
 
     async def fold_turn(self, t=None, to=None):
@@ -1537,10 +1636,15 @@ class LaneApp(App):
             if at is not None and t.children:
                 self.goto(t.children[0])
 
+    @property
+    def all_folded(self):
+        turns = self.log_view.query(Turn)
+        return bool(turns) and all(t.folded for t in turns)
+
     async def fold_all(self, to=None):
         async with self.building:
             turns, here, reading, (at, line) = list(self.log_view.query(Turn)), self.here(), self.reading, self.top()
-            to = not all(t.folded for t in turns) if to is None else to
+            to = not self.all_folded if to is None else to
             for n, b in enumerate(self.blocks[self.current].values()):  # also those that are not loaded
                 if not n or b["kind"] == "user":
                     self.folds["turn", b["id"]] = to
@@ -1564,6 +1668,7 @@ class LaneApp(App):
             at = at or (here.data["id"] if here else self.top()[0] if self.reading else ids[-1])
             start, stop = ids.index(at) - PAGE, ids.index(at) + PAGE
         await self.load(start, stop)
+        self.show_keys()
 
     def fold_kind(self, kind):
         """Open the last block of a kind, then all of them, then none; "thinking" is a kind here, too."""
@@ -1614,21 +1719,23 @@ class LaneApp(App):
         if any(b["kind"] == "user" and b.get("state") == "queued" for b in self.blocks.get(self.current, {}).values()):
             self.send("now")
 
+    @property
+    def waiting(self):
+        """Your messages that the agent has not seen yet."""
+        return [b["id"] for b in self.blocks.get(self.current, {}).values() if b["kind"] == "user" and b.get("state") in ("queued", "later")]
+
     def unqueue(self):
         """Take back what the agent has not seen yet, to change it."""
-        mine = [b["id"] for b in self.blocks.get(self.current, {}).values() if b["kind"] == "user" and b.get("state") in ("queued", "later")]
-        if mine:
-            self.wanted.update(mine)
-            self.send("unqueue")
-        else:
-            self.notify("no message is waiting", timeout=2)
+        self.wanted.update(self.waiting)
+        self.send("unqueue")
 
     def leave(self):
         """Leave the interface; agents that work go on. What you have not sent stays in the terminal."""
         text = "\n".join(self.writing())
         self.exit(message=f"you were writing:\n{safe(text)}" if text else None)
 
-    action_quit = leave  # Textual's ctrl+q
+    def action_quit(self):
+        """Textual's ctrl+q would leave without a word."""
 
     @staticmethod
     def text_of(b):
@@ -1644,9 +1751,9 @@ class LaneApp(App):
             self.copy_to_clipboard(text)
             self.notify("copied")
 
-    def copy_answer(self):
-        """The last answer, as it was written."""
-        b = next((b for b in reversed(self.blocks.get(self.current, {}).values()) if b["kind"] == "text" and b.get("md")), None)
+    def copy_answer(self, name):
+        """The last answer of an agent, as it was written."""
+        b = next((b for b in reversed(self.blocks.get(name, {}).values()) if b["kind"] == "text" and b.get("md")), None)
         if b:
             self.copy_to_clipboard(b["md"])
             self.notify("copied the last answer")
@@ -1735,7 +1842,7 @@ class LaneApp(App):
             box = self.base.query_one(Prompt)
             box.move_cursor(box.replace(text, *box.selection, maintain_selection_offset=False).end_location)
             box.given = box.text
-            self.type(stay=True)
+            self.type()
 
     def on_paste(self, event):
         if not self.typing and not isinstance(self.screen, ModalScreen):  # nobody else took it
@@ -1815,7 +1922,7 @@ class LaneApp(App):
 
     def read(self, renderable):
         """Show something long on a screen of its own, which Escape closes."""
-        self.push_screen(Reader(Page(drawable(renderable, self, "help"), markup=False)))
+        self.push_screen(Reader(Page(drawable(renderable, self, "what you read"), markup=False)))
 
     def show(self, renderable, title=""):
         """Show something in the conversation that only you see."""
@@ -1886,10 +1993,16 @@ class LaneApp(App):
             a["do"](answer) if "do" in a else self.send("answer", id=a["id"], answer=answer)
             self.asked_now()
 
-    def ring(self):
-        """Something needs you: if the terminal is not in front, it says so once."""
-        if not self.app_focus:
-            self.bell()
+    def ring(self, title, text, urgent=False):
+        """Something for you: if the terminal is not in front, the desktop says so."""
+        if self.app_focus:
+            return
+        title, text = f"{title} · {self.root.name}", " ".join(text.split())
+        if cmd := desktop.command(title, text, urgent):
+            with contextlib.suppress(OSError):
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            self.to_terminal(desktop.signal(title, text))
 
     def action_command(self, line):
         """What a link() runs."""

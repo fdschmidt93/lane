@@ -453,7 +453,7 @@ async def test_what_cannot_work_in_an_interface_plugin_is_told(ui):  # noqa: F81
     assert "Invalid CSS property 'colour'" in failures(fake)[1] and " at :" not in failures(fake)[1]
     fake.block(kind="user", text="hi")
     await until(lambda: "hi" in seen(app))
-    await pilot.press("ctrl+y", "escape", "exclamation_mark", "f5")
+    await pilot.press("ctrl+y", "tab", "exclamation_mark", "f5")
     await until(lambda: [m["text"] for m in fake.of("user")] == ["one", "two", "three"])
 
 
@@ -481,7 +481,7 @@ async def test_the_dock_in_the_documentation(ui):  # noqa: F811
     await until(lambda: any(d["name"] == "builds" for d in api.docks), 9)
     fake.send("ui.set", session="main", name="builds", value=["one", "two"])
     await until(lambda: "2 builds" in seen(app))
-    await pilot.press("down", "down", "delete")
+    await pilot.press("down", "down", "down", "delete")
     await until(lambda: [m["text"] for m in fake.of("user")] == ["killed two"])
 
 

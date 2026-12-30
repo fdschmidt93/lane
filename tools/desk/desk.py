@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -31,7 +32,7 @@ from lane.bench.run import SCRIPTED, Scripted, relay  # noqa: E402
 
 DESK, RUN, DISPLAY = ROOT / ".lane/desk", Path(f"/tmp/lane-desk-{os.getuid()}"), ":79"
 HOMES, WORK, SHOTS = DESK / "homes", DESK / "work", DESK / "shots"
-ENV = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8", "DISPLAY": DISPLAY, "XDG_RUNTIME_DIR": str(RUN), "LIBGL_ALWAYS_SOFTWARE": "1", "KITTY_CACHE_DIRECTORY": str(RUN)}
+ENV = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8", "DISPLAY": DISPLAY, "XDG_RUNTIME_DIR": str(RUN), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={RUN}/bus", "LIBGL_ALWAYS_SOFTWARE": "1", "KITTY_CACHE_DIRECTORY": str(RUN)}
 QUIET = {"env": ENV, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 
 
@@ -73,6 +74,10 @@ def up(*args):
     running = [subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1600x900x24", "-nolisten", "tcp"], **QUIET)]
     time.sleep(1)
     running.append(subprocess.Popen(["i3", "-c", str(RUN / "i3.conf")], **QUIET))
+    if shutil.which("dunst"):  # notifications, on a bus of its own: none reaches the user
+        (RUN / "bus").unlink(missing_ok=True)
+        running.append(subprocess.Popen(["dbus-daemon", "--session", "--nofork", f"--address=unix:path={RUN}/bus"], **QUIET))
+        running.append(subprocess.Popen(["sh", "-c", f"until [ -S {RUN}/bus ]; do sleep 0.1; done; exec dunst -config /dev/null"], **QUIET))
     try:
         with tempfile.TemporaryDirectory() as made_up, relay(HOMES, [a.model or SCRIPTED], a.cap, home=None if a.model else Told().home(made_up)) as (socket, models):
             (RUN / "desk.json").write_text(json.dumps({"socket": socket, "model": models[0], "cap": a.cap}))

@@ -557,7 +557,7 @@ async def test_tiles_come_go_and_change_their_kind(ui):  # noqa: F811
     await until(lambda: "3 of 9" in seen(app) and "4 rows" in seen(app))
     fake.block(kind="say", md="no jobs", id="p1", pane="jobs")
     await until(lambda: "no jobs" in seen(app) and "4 rows" not in seen(app))
-    await pilot.press("ctrl+down", "tab", "tab", "delete")
+    await pilot.press("ctrl+down", "tab", "delete")
     await settle(pilot)
     assert app.typing and len(app.pane.tiles) == 1
     gone = ({"p1", "p2"} - set(app.pane.tiles)).pop()
@@ -569,23 +569,43 @@ async def test_tiles_come_go_and_change_their_kind(ui):  # noqa: F811
     assert not app.query_one("#right").display and not app.told
 
 
-async def test_a_closed_tile_stays_closed_until_something_is_new(ui):  # noqa: F811
+async def test_a_closed_tile_goes_at_once_and_show_brings_it_back(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(**table(JOBS, id="p1", pane="jobs.csv"))
     await until(lambda: "4 rows" in seen(app))
-    app.pane.close(app.pane.tiles["p1"])
-    await until(lambda: not app.pane.tiles)
-    fake.block(**table(JOBS, id="p1", pane="jobs.csv"))  # a job sends the same again
+    await pilot.press("ctrl+down", "delete")
+    await until(lambda: "4 rows" not in seen(app))
+    assert [m["id"] for m in fake.of("unshow")] == ["p1"]
+    fake.block(**{**table(JOBS, id="p1", pane="jobs.csv"), "closed": True})  # nothing in it is new
     fake.block(kind="say", md="**3** of 9", id="p2", pane="progress")
     await until(lambda: "3 of 9" in seen(app))
     assert "4 rows" not in seen(app)
-    app.pane.again("jobs.csv")  # /show jobs.csv
+    app.run_command("/show jobs.csv")
     await until(lambda: "4 rows" in seen(app))
-    app.pane.close(app.pane.tiles["p1"])
-    fake.block(**table([*JOBS, ["new", 1]], id="p1", pane="jobs.csv"))
-    await until(lambda: "5 rows" in seen(app))
-    fake.block(**table(JOBS, id="p1", pane="jobs.csv"))  # as when it was closed, but it has been open since
-    await until(lambda: "4 rows" in seen(app))
+
+
+async def test_what_is_closed_stays_closed_until_something_is_new(start):  # noqa: F811
+    """Also in the next lane; and what a job has printed does not come back there at all, as the job has ended."""
+    steps = [{"python": "show([{'n': 1}], 'shut'); show([{'n': 1}], 'open'); j = bg(bash, 'echo hi; sleep 60')"}, "ok"]
+    more = [{"python": "show([{'n': 1}], 'shut'); show([{'n': 2}], 'open')"}, "ok", {"python": "show([{'n': 2}], 'shut')"}, "ok"]
+    sup = await start({"main": steps})
+    s = sup.new()
+    sup.steer(s, "go")
+    await until(lambda: s.status == "idle" and s.jobs, 15)
+    sup.reach(s, "show", path=s.jobs[0]["path"], name="job")
+    panes = lambda s: {b["pane"] for b in s.blocks.values() if "pane" in b and not b.get("closed")}  # noqa: E731
+    await until(lambda: panes(s) == {"shut", "open", "job"}, 15)
+    sup.close_pane(s, "main-pane-shut")
+    assert panes(s) == {"open", "job"}
+    await sup.close()
+    sup = await start({"main": more})
+    s = sup.sessions[sup.reopen()]
+    assert panes(s) == {"open"}
+    sup.steer(s, "again")
+    await until(lambda: s.blocks["main-pane-open"]["rows"] == [[2]] and s.status == "idle", 15)
+    assert panes(s) == {"open"}
+    sup.steer(s, "and now")
+    await until(lambda: panes(s) == {"open", "shut"}, 15)
 
 
 def test_a_long_table_says_whether_its_rows_are_new(tmp_path):
@@ -601,12 +621,12 @@ async def test_a_table_of_the_conversation(ui):  # noqa: F811
     await until(lambda: "488 more rows" in seen(app))
     line = next(x for x in seen(app).splitlines() if "job 11" in x)
     assert re.search(r"job 11 +11\s*$", line) and "job 12 " not in seen(app)
-    await pilot.press("escape", "enter", "end")
+    await pilot.press("tab", "enter", "end")
     await settle(pilot)
     assert "job 499" in seen(app)
     await pilot.press("escape")
     await settle(pilot)
-    assert app.typing and not app.pane.tiles and "488 more rows" in seen(app)
+    assert app.here().data["kind"] == "table" and not app.pane.tiles and "488 more rows" in seen(app)  # back where you opened it
 
 
 async def test_all_rows_come_in_a_file(ui):  # noqa: F811
@@ -708,7 +728,7 @@ async def test_a_large_table_gives_way(ui):  # noqa: F811
     fake.block(kind="user", text="the question", id="u1", state="done")
     fake.block(**table([[f"job {i}", i] for i in range(50)], title="jobs.csv", id="t1"))
     await until(lambda: "more rows" in seen(app))
-    await pilot.press("escape", "enter")
+    await pilot.press("tab", "enter")
     await settle(pilot)
     assert "the question" not in seen(app)
     await app.visit(app.blocks[app.current]["u1"], top=True)
@@ -802,7 +822,7 @@ async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
         await until(lambda n=n: f"step {n - 1}" in str(app.pane.tiles["p1"].inside.content.markup))
         await settle(pilot)
         assert app.focused is tile and "train-2" in seen(app)
-    await pilot.press("tab")
+    await pilot.press("tab", "tab")  # over the message box
     await settle(pilot)
     assert "step 1002" in seen(app)
     await pilot.press("tab")
@@ -893,8 +913,6 @@ async def test_a_new_column_keeps_the_order(ui):  # noqa: F811
 
 async def test_the_keys_stay_where_they_are(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
-    await pilot.press("ctrl+down")
-    assert app.typing and "nothing is shown here" in str([n.message for n in app._notifications])
     fake.block(kind="text", md="the conversation", state="done")
     for id in ("p1", "p2"):
         fake.block(**table(JOBS, id=id, pane=id))
@@ -906,7 +924,7 @@ async def test_the_keys_stay_where_they_are(ui):  # noqa: F811
     await until(lambda: "it is broken" in seen(app))
     await settle(pilot)
     assert app.focused.b["id"] == "p2"
-    await pilot.press("enter", "ctrl+down", "escape")  # from the message box into the conversation, which was covered
+    await pilot.press("enter", "ctrl+down", "tab")  # from the message box into the conversation, which was covered
     await settle(pilot)
     assert "the conversation" in seen(app)
 

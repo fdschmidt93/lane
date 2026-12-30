@@ -152,7 +152,12 @@ class Client:
         self.sup.reach(self.session(m), "python", text=m["text"], quiet=m.get("quiet", False))
 
     def do_show(self, m):
-        self.sup.reach(self.session(m), "show", path=m["path"], name=m.get("name"))
+        s = self.session(m)
+        self.sup.close_pane(s, f"{s.name}-pane-{m.get('name') or m['path']}", closed=False)
+        self.sup.reach(s, "show", path=m["path"], name=m.get("name"))
+
+    def do_unshow(self, m):
+        self.sup.close_pane(self.session(m), m["id"])
 
     def do_bash(self, m):
         self.sup.reach(self.session(m), "bash", text=m["text"], quiet=m.get("quiet", False))

@@ -8,7 +8,9 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
 from lane.core import config
+from lane.ui import api
 from lane.ui.api import app, command
+from lane.ui.app import SIGNS
 from lane.ui.choices import Choices, safe
 from lane.ui.defaults import level_rows, model_rows
 from lane.ui.find import places
@@ -187,6 +189,59 @@ class Rows(ModalScreen):
         self.query_one("#about").update(Text(about.get("help", "")).append(f"  {about.get('more', '')}", "dim"))
         self.query_one("#head").update(self.head)
         self.query_one("#keys").update(Text("   ").join(Text.assemble((k, "bold"), " ", (what, "dim")) for k, what in keys))
+
+
+# -- /help -----------------------------------------------------------------------------------------------------
+BOX = {
+    "enter": "send it; once more, and the agent reads it at once: it stops thinking, and what runs moves to the background", "ctrl+j": "a new line, or shift+enter",
+    "tab": "complete commands, names and paths; in an empty box: into the conversation, and on into the pane", "@": "a file; at the beginning the agent you write to",
+    "!command": "run it yourself, in the agent's shell", ">python": "run it yourself, in the agent's interpreter; > and a space is a quote", "↑": "take back what the agent has not read yet, else the earlier message you sent",
+    "↓": "the later one, and below the last line the list of agents and jobs", "ctrl+y": "bring back what ctrl+u, ctrl+w or ctrl+k deleted",
+    "ctrl+c": "copy what is selected, or clear the message; if it is empty, twice to leave"}
+PANEL = {"↑↓": "choose an agent or a job", "enter": "go to the agent; show what the job prints", "@": "write to it", "delete": "stop it, on a Mac fn+delete",
+         "ctrl+x": "copy the last answer, or the output of the job", "tab": "the next one that needs you", "1 2 3": "answer its question"}
+PANE = {"enter": "large, or small again", "↑↓": "scroll, or choose a row", "letters": "search in a table", "←→": "choose a column", "shift+↑↓": "sort the table by the column",
+        "ctrl+x": "copy it", "tab": "the next one, or the message box", "delete": "close it, on a Mac fn+delete"}
+PAST = {"ctrl+r": "the message before; or type to search", "enter": "take it into your message", "ctrl+g": "go there", "ctrl+f": "fork: a new conversation from there",
+        "ctrl+b": "rewind: this conversation goes on from there; it asks first", "tab": "find in all conversations", "ctrl+↑ ctrl+↓": "only your messages", "shift+↑↓": "scroll the text"}
+
+
+class Help(Rows):
+    """All keys and commands, also those of plugins and of the agent."""
+
+    BINDINGS = [Binding("home", "step(-1000)", priority=True), Binding("end", "step(1000)", priority=True)]
+
+    async def load(self):
+        keys = {k["key"]: k for k in api.keys}.values()
+        self.rows = [{"group": group, "id": (group, name), "name": name, "value": what, "help": what} for group, some in (
+            ("In the message box", BOX.items()),
+            ("Everywhere", [("← in an empty message" if k["key"] == "left" else SIGNS.get(k["key"], k["key"]), k["help"]) for k in keys if ("+" in k["key"] or k["typing"]) and "shift+" not in k["key"][:6] or k["key"] == "shift+tab"]),
+            ("In the conversation (tab)", [({"down": "↓", "up": "↑"}.get(k["key"]) or SIGNS.get(k["key"], k["key"]), k["help"]) for k in keys if "+" not in k["key"] and not k["typing"] or k["key"] in ("shift+up", "shift+down")]),
+            ("In the list below the message (↓)", PANEL.items()),
+            ("In the pane beside the conversation (ctrl+↓)", PANE.items()),
+            ("In the history (ctrl+r)", PAST.items()),
+            ("Commands", [("/" + name, what) for name, what in sorted({c["name"]: c["help"] for c in api.commands}.items())]),
+            ("Commands of the agent", [("/" + name, what) for name, what in (app.state.get(f"commands:{app.current}") or {}).items()]),
+        ) for name, what in some]
+        self.draw()
+
+    @property
+    def keys(self):
+        chosen = self.hits()[1]
+        return (*([("enter", "write it")] if chosen and self.writes(chosen) else []), ("esc", "close"))
+
+    def writes(self, row):
+        return row["name"][0] == "/" and len(row["name"]) > 1 and not app.base.query_one("#prompt").text
+
+    async def enter(self, row):
+        if self.writes(row):
+            self.dismiss()
+            app.insert(row["name"] + " ")
+
+
+@command("help", "keys and commands")
+def help_(args):
+    app.push_screen(Help())
 
 
 # -- /settings -------------------------------------------------------------------------------------------------

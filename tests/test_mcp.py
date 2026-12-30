@@ -1523,7 +1523,7 @@ async def test_the_browser_is_on_another_computer(screen, web, where):
         await see("needs sign-in", line="site ")
         await pilot.press("escape")
         await until(lambda: "? MCP site  needs sign-in" in seen(app))
-        await pilot.press(*"draft", "down", "enter")
+        await pilot.press(*"draft", "down", "tab", "enter")  # what needs you is one tab away
         await until(lambda: "open it in your browser" in seen(app), 15)
         await see("address it ends at:")
         address, app._clipboard = app.clipboard, ""

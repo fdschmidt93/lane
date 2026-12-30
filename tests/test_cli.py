@@ -137,11 +137,10 @@ def test_choose_a_conversation(place):
     t.type("first")
     t.until("open it")
     t.type("\r")
-    t.until("main")
-    time.sleep(1)
+    t.until("esc back")  # at the message that was found
     assert json.loads((place[0] / ".lane/s/open.json").read_text())["open"] == ["main"]
-    t.type("i")  # from the message that was found to the prompt
-    time.sleep(0.5)
+    t.type("\x1b")  # to the prompt
+    t.until("message, /command")
     t.type("/quit\r")
     t.end()
     t = Term(["-r"], *place)

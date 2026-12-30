@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+from .core import procs
+
 LARGEST = 2**26  # bytes of a message that the supervisor takes
 
 
@@ -25,14 +27,14 @@ def running():
         except (OSError, ValueError, LookupError, TypeError):  # just being written, or not ours
             continue
         with contextlib.suppress(OSError):
-            if b"_serve\0" + os.fsencode(d["root"]) + b"\0" in Path(f"/proc/{d['pid']}/cmdline").read_bytes():
+            if (born := procs.born(d["pid"])) and d.get("born", born) == born:
                 out.append(d)
                 continue
         for dead in (f, f.with_suffix(".sock")):
             with contextlib.suppress(OSError):
                 dead.unlink()
     for f in here.glob("*-*.sock"):  # those of `lane run`, which have no entry
-        if not f.with_suffix(".json").exists() and not os.path.exists(f"/proc/{f.name.split('-')[0]}"):
+        if not f.with_suffix(".json").exists() and not procs.born(f.name.split("-")[0]):
             f.unlink(missing_ok=True)
     return out
 

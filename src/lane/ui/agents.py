@@ -15,7 +15,7 @@ from rich.text import Text
 from lane.ui.api import app, command, dock, key, link, on, panel, render
 from lane.ui.app import LEVELS
 from lane.ui.code import Marked, coloured, highlight, settled
-from lane.ui.defaults import ENDED, MARKS, count, first, headline, parsed, spent, span, waits
+from lane.ui.defaults import ENDED, MARKS, count, first, headline, parsed, spent, span, tokens, used, waits
 
 COLOUR = {"working": "yellow", "idle": "cyan", "failed": "red", "paused": "magenta", "stopped": "red", "frozen": "red", "waiting": "dim", "starting": "dim"}
 KINDS = {"asks": "yellow", "failed": "red", "paused": "magenta", "working": "", "idle": "", "waiting": "", "stopped": "", "done": ""}  # and the colour of their number
@@ -172,9 +172,7 @@ def details(s, mates=()):
     """Three lines about the selected agent."""
     asked, failed, blocks = asks(s), s["status"] == "failed", app.blocks.get(s["name"], {}).values()
     calls = sum(b["kind"] == "tool" for b in blocks)
-    facts = [(s.get("model") or "no model").split("/", 1)[-1] + (f" • {s['thinking']}" if len(s.get("levels") or []) > 1 else "")]
-    facts.append(f"{count(s.get('context') or 0)}" + (f" of {count(s['window'])}" if s.get("window") else ""))
-    facts += [f"${spent(s):.2f}", f"{calls} call{'s' * (calls != 1)}"] + ([f"ended {span(time.time() - s['done_at'])} ago"] if s["status"] in ENDED and s.get("done_at") else [])
+    facts = [tokens(used(s)), f"{calls} call{'s' * (calls != 1)}"] + ([f"ended {span(time.time() - s['done_at'])} ago"] if s["status"] in ENDED and s.get("done_at") else [])
     if s.get("parent"):
         task = telling(whole(s), tuple(whole(x) for x in mates if x is not s))
     else:
@@ -330,7 +328,7 @@ def fits(depth):
     return max(8, min(30, app.size.width - 2 * depth - 14))
 
 
-def row(s, depth, wide, models, at_work, mates=(), first_=False):
+def row(s, depth, wide, models, at_work, mates=()):
     here, name = s["name"] == app.current, cut(s["name"], fits(depth))
     text = Text("  " * depth).append_text(mark(s)).append(name, "underline" if here else "").append(" " * (wide - 2 * depth - len(name)))
     now = doing(s)
@@ -343,9 +341,10 @@ def row(s, depth, wide, models, at_work, mates=(), first_=False):
     for i, o in enumerate((asked or {}).get("options", [])[:9]):
         keys[str(i + 1)] = first(o, max(4, min(16, (app.size.width - 48) // len(asked["options"][:9]) - 4))), lambda a=asked, i=i: app.answers(a, time.time()) and app.answer(a, str(i + 1))
     keys["@"] = "write", lambda: mention(s["name"])
+    keys["ctrl+x"] = "copy answer", lambda: app.copy_answer(s["name"])
     if s.get("parent") and s["status"] not in ENDED:
         keys["delete"] = "stop" + (f" with its {at_work} agent{'s' * (at_work > 1)}" if at_work else ""), f"/stop {s['name']}"
-    return {"id": s["name"], "text": text, "do": f"/agents {s['name']}", "keys": keys, "here": here, "first": first_, "more": lambda: details(s, mates), "needs": needs(s)}
+    return {"id": s["name"], "text": text, "do": f"/agents {s['name']}", "keys": keys, "here": here, "more": lambda: details(s, mates), "needs": needs(s)}
 
 
 def alike(team):
@@ -379,7 +378,7 @@ def mention(*names):
     """Put names in front of what you are writing."""
     draft = app.base.query_one("#prompt").text
     there = re.sub("[:,]", " ", re.match(r"\s*(@\S+\s*)*", draft)[0]).split()
-    app.begin("".join(f"@{n} " for n in names if f"@{n}" not in there) + draft, stay=True)
+    app.begin("".join(f"@{n} " for n in names if f"@{n}" not in there) + draft)
 
 
 def started(rows):
@@ -477,17 +476,15 @@ def look(box):
 def agents_line():
     """All agents in one line; when you go there, one row for each team and each that works, with what it does now."""
     rows, box = tree(), app.base.query_one("#dock")
-    if len(rows) < 2:
+    if not rows:
         return None
     for s, _ in rows:
         if s["status"] == "working":
             touch(s["name"])  # its time moves on
-    line = closed(rows, app.size.width - 2)
-    failed = [s for s, _ in rows if s["status"] == "failed" and fresh(s)]
-    land = next((a["session"] for a in app.asking.values() if a.get("session") in app.sessions), None) or max(failed, key=lambda s: s.get("done_at") or 0, default={}).get("name")
+    line, all_ = closed(rows, box.room) if len(rows) > 1 else None, tokens(used(*app.sessions.values())) if len(rows) > 1 else ""
     look(box)
     if not (box.open or box.fresh):  # the rows are made when somebody looks
-        return line, [{"id": s["name"], "text": ""} for s, _ in rows]
+        return line, [{"id": s["name"], "text": ""} for s, _ in rows], all_
     work, teams = under(rows), started(rows)
     tag, only = box.view.get("tag"), box.view.get("team")
     if tag or only:
@@ -501,7 +498,7 @@ def agents_line():
     mates = {s["name"]: t for k, t in teams.items() for s in t}
     wide = 0 if app.size.width < 60 else min(34, max((len("#" + x[0]["tags"][0] if key else x["name"]) + 2 * d for key, x, d in shown), default=0))
     models = max((model(x[0] if key else x).cell_len for key, x, _ in shown if not key or alike(x)), default=0)
-    return line, [head(key, x, d, wide, models) if key else row(x, d, wide, models, work[x["name"]], () if tag or only else mates.get(x["name"], ()), x["name"] == land) for key, x, d in shown]
+    return line, [head(key, x, d, wide, models) if key else row(x, d, wide, models, work[x["name"]], () if tag or only else mates.get(x["name"], ())) for key, x, d in shown], all_
 
 
 @dock("jobs")
@@ -525,14 +522,15 @@ def jobs_line():
         rows.append({
             "id": (s["name"], j["name"]), "text": text.append(f"  {time_:>3}  ", "dim").append_text(now), "stay": True,
             "do": lambda j=j: beside(j), "more": lambda j=j, last=last: details_of(j, last),
-            "keys": {} if j.get("ended") else {"delete": ("stop", lambda s=s, j=j: app.send("python", session=s["name"], text=f"me.jobs[{j['name']!r}].stop(quiet=False)", quiet=True))},
+            "keys": {"ctrl+x": ("copy", lambda j=j: copy_output(j))} | ({} if j.get("ended") else {"delete": ("stop", lambda s=s, j=j: app.send("python", session=s["name"], text=f"me.jobs[{j['name']!r}].stop(quiet=False)", quiet=True))}),
         })
+    room = app.base.query_one("#dock").room
     short = [t for _, t in sorted(short, key=lambda x: not x[0])]  # what has failed comes first
-    some = max(1, min(len(short), app.size.width // 45))
+    some = max(1, min(len(short), room // 45))
     rest = f"{len(short) - some} more" if len(short) > some else ""
     line = Text(no_wrap=True, overflow="ellipsis")
     for t in short[:some]:
-        t.truncate((app.size.width - len(rest) - 2) // some - 3, overflow="ellipsis", pad=some > 1)
+        t.truncate((room - len(rest)) // some - 3, overflow="ellipsis", pad=some > 1)
         line.append_text(t).append("   ")
     return line.append(rest, "dim"), rows
 
@@ -568,6 +566,12 @@ def details_of(j, last):
             code = Text().append(f"  quiet {span(silent)}", "yellow").append_text(code)
         return [code, *(Text("  ").append_text(coloured(x, "dim")) for x in last[:-1])]
     return [Text("  its output has been deleted", "dim")]
+
+
+def copy_output(j):
+    with open(j["path"], errors="replace") as f:
+        app.copy_to_clipboard(settled(f.read()))
+    app.notify("copied")
 
 
 def beside(j):
@@ -730,7 +734,7 @@ key("ctrl+pageup", "previous agent")(lambda: step(-1))
 key("left", "back to the agent that started this one", typing=True)(lambda: up())
 
 
-@key("enter", "fold or unfold the block; on an agent or a table, open it")
+@key("enter", "fold or unfold the block; on an agent or a table, open it", short=lambda: "open" if app.here() and (app.here().folded or app.here().data["kind"] in ("agent", "table")) else "fold")
 def enter():
     b = app.here() and app.here().data
     if b and b["kind"] == "table":

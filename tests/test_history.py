@@ -531,7 +531,7 @@ async def test_the_cost_of_what_was_cut_stays(start):  # noqa: F811
     await sup.close()
     sup = await start()
     s = sup.new(resume=True)
-    assert (s.earlier, s.context, texts(s)) == (2, 10, ["re: one"])
+    assert (s.earlier["cost"], s.earlier["input"], s.context, texts(s)) == (2, 18, 10, ["re: one"])
 
 
 async def test_names_in_other_scripts(start):  # noqa: F811
@@ -642,10 +642,17 @@ async def test_the_screen(start):  # noqa: F811
         assert chosen(app) == "one apple"  # the one before it
         await pilot.press("escape", "ctrl+r", *"aple")
         assert chosen(app) == "re: one apple" and len(app.screen.hits) == 2
-        await until(lambda: "this conversation, 2 of 6" in drawn(app) and "go back to there" in drawn(app))
+        await until(lambda: "this conversation, 2 of 6" in drawn(app) and "rewind to there" in drawn(app))
         await pilot.press("backspace", "backspace", "backspace", "backspace", *"pears two")
         assert chosen(app) == "re: two pears"
         await pilot.press("up", "ctrl+b")
+        await until(lambda: type(app.screen).__name__ == "Pick")
+        await pilot.press("down", "enter")  # no
+        await until(lambda: isinstance(app.screen, hs.History))
+        assert chosen(app) == "two pears" and "three plums" in " ".join(texts(s))
+        await pilot.press("ctrl+b")
+        await until(lambda: type(app.screen).__name__ == "Pick")
+        await pilot.press("enter")
         await until(lambda: app.query_one(Prompt).text == "two pears" and "three plums" not in screen(app))
         assert "re: one apple" in screen(app) and app.query_one(Prompt).past[-1] == "a draft" and app.typing
         await pilot.press("enter")
@@ -672,12 +679,12 @@ async def test_a_change_of_mind(start):  # noqa: F811
             await say(app, pilot, q)
             await until(lambda q=q: f"re: {q}" in screen(app) and app.session["status"] == "idle")
         for more, left in (("", ""), (" x", "two x")):
-            await pilot.press("ctrl+r", "ctrl+b")
+            await pilot.press("ctrl+r", "ctrl+b", "enter")
             await until(lambda: box.text == "two" and texts(s, "user") == ["one"] and "re: two" not in screen(app))
             await pilot.press(*more)
             app.run_command("/history re two")
             await until(lambda: isinstance(app.screen, hs.History) and app.screen.row and app.screen.row["cut"])
-            await pilot.press("ctrl+b")
+            await pilot.press("ctrl+b", "enter")
             await until(lambda: "re: two" in screen(app))
             assert box.text == left
         assert box.past == ["one", "two"]  # it is not kept again and again

@@ -6,7 +6,6 @@ from test_supervisor import start, texts, until  # noqa: F401
 from test_ui import Run, say, screen
 
 from lane.ui.app import Prompt
-from lane.ui.dialogs import Reader
 
 
 async def test_help_is_a_screen_of_its_own(start):  # noqa: F811
@@ -14,10 +13,10 @@ async def test_help_is_a_screen_of_its_own(start):  # noqa: F811
     sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "/help")
-        await until(lambda: isinstance(app.screen, Reader))
+        await until(lambda: type(app.screen).__name__ == "Help")
         await pilot.press("escape")
-        await until(lambda: not isinstance(app.screen, Reader))
-        assert not screen(app).strip()
+        await until(lambda: type(app.screen).__name__ != "Help")
+        assert "In the message box" not in screen(app)
 
 
 async def test_the_chosen_command_is_seen_in_a_short_window(ui):  # noqa: F811
@@ -34,7 +33,7 @@ async def test_what_you_write_in_the_conversation_goes_to_the_message_box(start)
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
         await until(lambda: "one" in texts(s) and s.status == "idle")
-        await pilot.press("escape")
+        await pilot.press("tab")
         await until(lambda: app.here() and not app.typing)
         await pilot.press("slash", "h", "e")
         assert app.query_one(Prompt).text == "/he"
@@ -62,7 +61,7 @@ async def test_files_stay_when_the_conversation_goes_back(start):  # noqa: F811
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
         await until(lambda: "done" in texts(s) and s.status == "idle")
-        await pilot.press("ctrl+r", "ctrl+b")
+        await pilot.press("ctrl+r", "ctrl+b", "enter")
         await until(lambda: any("1 file changed since then stays as now: a.txt" in n.message for n in app._notifications))
 
 

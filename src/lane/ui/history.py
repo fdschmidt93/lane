@@ -207,7 +207,11 @@ class History(ModalScreen):
 
     def action_do(self, key):
         if do := next((do for k, do, _ in self.keys() if k == key and do), None):
-            self.dismiss((do, {**self.row, "whole": self.at in self.titles}, self.words.lower().split()))
+            app.call(self.leave, do, {**self.row, "whole": self.at in self.titles}, what="history")
+
+    async def leave(self, do, row):
+        if do != "back" or await app.pick("Rewind? The conversation goes on from there. What came later leaves it, but stays in the history.", [(True, "rewind"), (False, "no")]):
+            self.dismiss((do, row, self.words.lower().split()))
 
     def keys(self):
         """[(key, what act() does, how it is called)] for the chosen row. Enter takes a message, and opens a conversation."""
@@ -218,7 +222,7 @@ class History(ModalScreen):
         there = [] if r["cut"] and r["open"] else [("go", "go there")] if r["open"] else [("open", "open it")]
         take = r["at"] not in self.titles and app.sessions  # with lane -r there is no message yet to take it into
         first = [("enter", "take", "take it"), *(("ctrl+g", *x) for x in there)] if take else [("enter", *x) for x in there]
-        return [*first, ("ctrl+f", "fork", "fork from there"), *[("ctrl+b", "back", "go back to there")] * r["open"], *out]
+        return [*first, ("ctrl+f", "fork", "fork from there"), *[("ctrl+b", "back", "rewind to there")] * r["open"], *out]
 
     # -- drawing
     def draw(self):

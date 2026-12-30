@@ -9,7 +9,6 @@ from test_supervisor import start, until  # noqa: F401
 from lane.core import config
 from lane.ui import api
 from lane.ui.app import Block, LaneApp, Prompt, plain
-from lane.ui.dialogs import Reader
 
 QUESTION = "what is it"
 
@@ -57,22 +56,22 @@ async def test_turn_fold_and_navigate(start):  # noqa: F811
         assert QUESTION in text and "**" not in text and "*'end'" not in text
         await say(app, pilot, "again")
         await until(lambda: "second answer" in screen(app) and app.session["status"] == "idle")
-        await pilot.press("escape")
+        await pilot.press("tab")
         assert isinstance(app.focused, Block)
         await pilot.press("k", "k", "k")
         tool = app.focused
         assert tool.data["kind"] == "tool"
-        await pilot.press("space")
+        await pilot.press("enter")
         await until(lambda: "*'end'" in screen(app))
-        await pilot.press("space")
+        await pilot.press("enter")
         await until(lambda: "*'end'" not in screen(app))
-        await pilot.press("left_square_bracket")
+        await pilot.press("shift+up")
         assert app.focused.data["kind"] == "user" and app.focused.data["text"] == QUESTION
         await pilot.press("z")
         await until(lambda: [w.data["kind"] for w in app.items()][:2] == ["user", "text"] and tool not in app.items())
         await pilot.press("z")
         await until(lambda: any(w.data["kind"] == "tool" for w in app.items()))
-        await pilot.press("i")
+        await pilot.press("escape")
         assert app.typing
 
 
@@ -160,7 +159,7 @@ async def test_questions_pickers_and_by_hand(start):  # noqa: F811
         await pilot.press("slash", *"hel", "tab")
         assert app.query_one(Prompt).text == "/help "
         await pilot.press("enter")
-        await until(lambda: isinstance(app.screen, Reader))
+        await until(lambda: type(app.screen).__name__ == "Help")
 
 
 async def test_agents_and_stop(start):  # noqa: F811
@@ -191,7 +190,7 @@ async def test_long_conversation_stays_quick(start):  # noqa: F811
     async with Run(sup) as (app, pilot):
         await until(lambda: "answer 399" in screen(app))
         opened = time.time() - t
-        await pilot.press("escape")
+        await pilot.press("tab")
         t = time.time()
         for _ in range(10):
             await pilot.press("k")
@@ -203,7 +202,7 @@ async def test_long_conversation_stays_quick(start):  # noqa: F811
         assert "answer 7\n" in app.focused.data["md"]
         ids, n = list(app.blocks["main"]), app.start
         assert 100 < len(app.items()) < 500 and [w.data["id"] for w in app.items()] == ids[n : n + len(app.items())]
-        app.type()
+        await app.go_out()
         for i in range(500):
             sup.block(s, {"kind": "text", "md": f"more {i}"})
         await until(lambda: any(w.data.get("md") == "more 499" for w in app.items()))

@@ -299,17 +299,27 @@ def test_stop_at_once_and_time_limit(serve, model):
     assert v.done(id)["blocks"][-1]["md"] == "still here"
 
 
-def test_the_time_limit_is_that_of_one_message(serve, model):
-    model.script["*"] = [{"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs", {"bash": "sleep 3; echo hi", "wait": 10}, "said hi"]
-    v = Visitor(serve(timeout=6))
+def test_the_time_limit_is_that_of_one_message(serve, model, tmp_path):
+    """Not of the chat: jobs may run on for long, and timers wake the agent hours later."""
+    v, web, there = Visitor(serve()), serve.web, tmp_path / "project"
+    model.script["*"] = [{"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs", {"bash": "until test -e go; do sleep 0.05; done", "wait": 60}, "said hi"]
     id = v.post("/chats", text="x")["id"]
     v.done(id, "waiting")
-    time.sleep(max(0, serve.web.chats[id].began + 4 - time.time()))
+    web.chats[id].began -= 100  # it has waited that long
     v.post(f"/chats/{id}", text="say hi")
+    web.timeout = 50
+    time.sleep(2.2)  # it looks each second
+    (there / "go").touch()
     v.done(id, "waiting")
     assert v.get(f"/chats/{id}")["blocks"][-1]["md"] == "said hi"
-    model.script["*"] = [{"python": "from lane.api import loop, wake\nloop.timer(7, lambda: wake('look'), repeat=True)"}, "later", {"bash": "sleep 2", "wait": 10}, "looked"]
+    web.timeout = None
+    timer = "import os\nfrom lane.api import loop, wake\nloop.timer(0.2, lambda: os.path.exists('later') and wake('look'), repeat=True)"
+    model.script["*"] = [{"python": timer}, "I wait", {"bash": "rm later; sleep 2.2", "wait": 60}, "looked"]
     id = v.post("/chats", text="y")["id"]
+    v.done(id)
+    web.chats[id].began -= 100
+    web.timeout = 50
+    (there / "later").touch()
     end = time.time() + 30
     while "looked" not in (said := [b.get("md") or b.get("text", "") for b in v.get(f"/chats/{id}")["blocks"]]):
         assert time.time() < end and not any("too long" in x for x in said)

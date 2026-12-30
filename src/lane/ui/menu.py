@@ -1,4 +1,4 @@
-"""The list above the message box: commands after /, files and agents after @, and with Tab whatever fits the word.
+"""The list above the message box: commands after /, files after @, and with Tab whatever fits the word.
 
 Nothing waits for what comes after it. What you type is drawn at once, and soon() notes that there is something to look for. look()
 then searches for what is in the box by now, a short time at once, and hands over the rows that it has. Choices draws those you see.
@@ -159,14 +159,10 @@ class Menu(Choices):
         code = before[:1] == ">" and before[1:2] != " "
         if self.asked is None and (not lead or code):
             return "", []
-        rows = []
         if not lead and (words := next((c["words"] for c in reversed(commands) if "/" + c["name"] == first), None)) and " " in before:
             words = words(before[: self.start].split()[1:])
             return first[1:], [(x, x, words[x]) for x in best(word, [*words])]
-        if lead and app.to_agents(before[: self.start]):
-            known = app.known()
-            rows = [(lead + n, lead + n, known[n]) for n in best(word, [*known]) if n != app.current]
-        return "files", rows + [(quoted(p, before[:1] == "!"), p, "") for p in self.paths("~/" if word == "~" else word)]
+        return "files", [(quoted(p, before[:1] == "!"), p, "") for p in self.paths("~/" if word == "~" else word)]
 
     def paths(self, want, data=False):
         """Files that fit, written as you began: from the project, ~/ or /. With data one that has just this name is the first."""
@@ -247,10 +243,12 @@ class Menu(Choices):
     @property
     def runs(self):
         """Whether Enter runs the chosen command. One that only resembles what you typed is just completed: /start is not /restart.
-        So is one that needs more words: a skill your task, an MCP server the name of a prompt, and most prompts their arguments."""
+        So is one that needs more words, a skill your task, an MCP server the name of a prompt, and most prompts their arguments, unless you typed all of it."""
         name, word, words = self.row[1], self.word.lstrip("/"), self.app.words()
         if self.kind not in ("commands", "words") or name[1:] in words and self.kind == "commands":
             return self.kind == "show"
+        if self.kind == "words" and word == name:  # typed in full
+            return True
         takes = words[self.box.text.split()[0][1:]][name]["takes"] if self.kind == "words" else ""
         return takes[:1] in ("", "[") and bool(re.search(rf"(?<![^\W_]){re.escape(word.lower())}", name.lower()))
 

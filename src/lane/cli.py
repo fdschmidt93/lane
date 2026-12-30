@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from lane.client import find, run_dir, running  # noqa: F401
-from lane.core import config
+from lane.core import config, procs
 from lane.core.box import KINDS, open_own
 
 RESET = "\x1b[?1049l\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1015l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[0m"
@@ -91,7 +91,7 @@ async def serve(root, opts):
     if opts["resume"] is not None:
         sup.reopen() if opts["resume"] else sup.new()
     entry = sup.socket.with_suffix(".json")
-    about = json.dumps({"root": str(root), "pid": os.getpid(), "socket": str(sup.socket)})
+    about = json.dumps({"root": str(root), "pid": os.getpid(), "born": procs.born(os.getpid()), "socket": str(sup.socket)})
     entry.write_text(about)
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -139,8 +139,7 @@ def interface(socket, plain=False, session="main", choose=None):
                 seen, paused = time.monotonic(), data.endswith(b"p")
             if not select.select([], [0], [], 0)[1]:  # the terminal takes nothing, so the interface waits for it
                 seen = time.monotonic()
-            state = _state(ui.pid)
-            if state == "T":  # stopped by you, with ctrl+z: so do we, else the shell waits for us, or for `uv run`, and nobody has the keyboard
+            if procs.look(ui.pid)[0] == "T":  # stopped by you, with ctrl+z: so do we, else the shell waits for us, or for `uv run`, and nobody has the keyboard
                 os.killpg(0, signal.SIGSTOP)
                 seen = time.monotonic()
             if not paused and time.monotonic() - seen > HUNG:
@@ -159,13 +158,6 @@ def interface(socket, plain=False, session="main", choose=None):
         elif ui.returncode != 75:
             return 130 if ui.returncode == -signal.SIGINT else ui.returncode
         plain = failed or asked
-
-
-def _state(pid):
-    try:
-        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
-    except (OSError, IndexError):
-        return ""
 
 
 # -- lane run -----------------------------------------------------------------------------------------------------

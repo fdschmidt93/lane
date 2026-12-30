@@ -17,6 +17,8 @@ lane runs on Linux. With [uv](https://docs.astral.sh/uv/) (`curl -LsSf https://a
     lane ls, lane attach, lane stop
     lane models gpt            # models with this in their name; without a word, those you have a key for
 
+New here? Start lane in a project of yours and type `/skill guide`: the agent shows you around, and how to get the most out of it ([what it goes by](src/lane/skills/guide/SKILL.md)).
+
 Leaving with `/detach` or closing the terminal keeps agents running; `/quit` ends them. Without a model you can still work
 by hand: `!command` runs in the agent's shell, `>code` in its interpreter; `> ` with a space begins a quote.
 
@@ -41,20 +43,28 @@ To build agents into a Python program, a web page or GitHub: [docs/embedding.md]
 
 ## Keys
 
-`Enter` sends, `Ctrl+J` starts a new line, `Esc` stops the agent, or moves into the conversation when it is idle. While the agent works, it reads your
+`Enter` sends, `Ctrl+J` starts a new line, `Esc` stops the agent. While the agent works, it reads your
 message with its next step. Press `Enter` again and it reads it now: it stops thinking, and what runs goes on in the background. With `Alt+Enter`
-it reads it when it has finished, and `Alt+↑` takes back what it has not read. In the conversation:
-`j` `k` blocks, `[` `]` turns, `Space` folds a block, `z` a turn, `Z` all turns, `y` copies, `o` opens in your editor,
-`i` returns to the prompt. `Ctrl+O` opens the last tool call, then all, then none, `Ctrl+T` does so with the thinking; `Alt+O` and `Alt+T` hide
-those that are not open, or show a line of each. `Ctrl+B` sends a running call to the
-background, `Ctrl+G` opens the prompt in your editor. `/help` shows everything, also what plugins added.
+it reads it when it has finished, and `↑` takes back what it has not read. `Ctrl+Y` brings back what `Ctrl+U`, `Ctrl+W` or `Ctrl+K` deleted.
+
+`Tab` goes from the empty message box into the conversation, from there into the pane beside it, and back to the message box. In the conversation:
+`↑` `↓` go from block to block, `Shift+↑` `Shift+↓` from message to message, yours and the last answer to each; `Shift+↑` also goes there from the message box,
+whatever is in it. `Enter` opens a block, `Z` shows only the messages and answers, `y` copies, `q` quotes, `Esc` returns to the message box and leaves the conversation where you read it, `Ctrl+End` goes to its end.
+`Ctrl+X` copies what you are in: a block, the last answer of an agent in the list, the output of a job, a table.
+`Ctrl+O` opens the last tool call, then all, then none, `Ctrl+T` does so with the thinking. `Ctrl+B` sends a running call to the
+background, `Ctrl+G` opens the prompt in your editor. `↓` goes to the agents and jobs below the message, always to the agent
+you are in, whose tokens stand there, `Ctrl+↓` into a pane from everywhere. The line above the message shows the keys of where you are; `?` or `/help` has all, also those of plugins, and typing searches them.
 
 `Ctrl+R` (or `/history`) opens the history with your last message chosen: `Ctrl+R` again goes to the one
 before, or, when you search, to the next match, as in a shell. `Ctrl+↑` and `Ctrl+↓` step through your messages, `↑` `↓` `PgUp` `PgDn` through all, and typing searches them, also with letters left out. `Shift+↑` and `Shift+↓` scroll the
-message beside the list. `Enter` takes the message into the one you are writing, an answer as a quote, and you stay where you were. `Ctrl+G` goes there. `Ctrl+B` goes back to there: the conversation goes on before a message of yours, which comes
+message beside the list. `Enter` takes the message into the one you are writing, an answer as a quote, and you stay where you were. `Ctrl+G` goes there. `Ctrl+B` rewinds to there, and asks first: the conversation goes on before a message of yours, which comes
 back into the message box, or after an answer. What came later is cut from the conversation, but stays in the history. `Ctrl+F` forks:
 another agent goes on from there, and this one stays as it is.
 `Tab` shows all conversations of the project, also those that are not open: one row for each until you search, and `Enter` opens it. `lane -r` starts with this list.
+
+While you look at another window, a notification of your desktop says when the agent has finished, failed or asks something. Over ssh your
+terminal has to show it (kitty, foot, iTerm2, Ghostty and WezTerm do), and tmux needs `set -g focus-events on` and `set -g allow-passthrough on`; for `Shift+Enter` in tmux also
+`set -g extended-keys always` and `set -g extended-keys-format csi-u`.
 
 `/btw question` asks something on the side: another agent, `btw`, knows this conversation and answers, while the one here goes on with its work.
 The answer shows in the line of agents; `/agents btw` opens it, to ask on or to work there as in any conversation, and `/close btw` ends it.
@@ -75,7 +85,7 @@ project has pandas or polars, Parquet as tables, others as text; so does `gs://�
 with values: `show(rows, "jobs")` for a DataFrame or a list of dicts, where the same name replaces it. Without a name it goes into the
 conversation. `>df` shows you a variable, and `display(df, display_id="results")` works as in a notebook.
 
-`Ctrl+↓` goes into the pane and back, `Tab` to the next tile. In a table letters search, `←` `→` choose a column, `Shift+↑`
+`Ctrl+↓` goes into the pane and back, `Tab` to the next tile, and after the last one to the message box. In a table letters search, `←` `→` choose a column, `Shift+↑`
 `Shift+↓` sort by it, `Enter` makes it large and shows all of a row, where `PgDn` reads on in a long one, `Ctrl+X` copies what you see as
 CSV, `Delete` closes the tile until something in it changes or you type its `/show` again. `Enter` on a table in the conversation opens it in the same way. Of long tables you see the
 first 10,000 rows and 200 columns, and the agent that shows one reads the first 50 rows.

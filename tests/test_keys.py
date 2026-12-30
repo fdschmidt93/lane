@@ -65,8 +65,8 @@ async def test_messages_for_later_and_taking_them_back(start):  # noqa: F811
         await until(lambda: any(b.get("tool") == "bash" for b in s.blocks.values()))
         await pilot.press(*"wrong")
         await pilot.press("enter")
-        await until(lambda: "alt+up" in screen(app))
-        await pilot.press("alt+up")
+        await until(lambda: "↑: take it back" in screen(app))
+        await pilot.press("up")
         await until(lambda: box.text.strip() == "wrong")
         box.text = "and then this"
         await pilot.press("alt+enter")
@@ -86,6 +86,8 @@ async def test_leaving_clearing_copying_and_words(start):  # noqa: F811
         await until(lambda: "the **answer**" in texts(s))
         await pilot.pause(0.2)
         await pilot.press("ctrl+x")
+        assert not app.clipboard  # in the message box it only cuts
+        await pilot.press("tab", "ctrl+x", "escape")
         assert app.clipboard == "the **answer**"
         box.text = "two words"
         box.move_cursor(box.document.end)
@@ -147,7 +149,7 @@ async def test_fast_typing_out_of_the_conversation(start):  # noqa: F811
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
         await until(lambda: "done" in texts(s) and s.status == "idle")
-        await pilot.press("escape")
+        await pilot.press("tab")
         assert not app.typing
         for c in "what next?":  # faster than the first letter moves the focus
             app.post_message(Key("space" if c == " " else c, c))

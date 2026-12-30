@@ -60,8 +60,9 @@ def render(kind, fold=None):
     return lambda fn: _put(renderers, ("kind",), kind=kind, fold=fold, do=fn)
 
 
-def key(name, help="", typing=False):
-    """@key("ctrl+t", "what it does") def f(): … typing=True: also while the cursor is in the prompt (default for ctrl/alt/F keys)."""
+def key(name, help="", typing=False, short=""):
+    """@key("ctrl+t", "what it does") def f(): … typing=True: also while the cursor is in the prompt (default for ctrl/alt/F keys). short: a word
+    or two for the line above the message box, which shows the keys while you are in the conversation; or a function that returns it."""
     from textual._keyboard_protocol import FUNCTIONAL_KEYS
     from textual.keys import Keys, _character_to_key
 
@@ -73,7 +74,7 @@ def key(name, help="", typing=False):
     if name not in usual:  # there "?" is question_mark, but ctrl+@ is ctrl+@
         name = "+".join([*sorted(held), _character_to_key(last) if len(last) == 1 else NAMES.get(last, last)])
     typing = typing or name.startswith(("ctrl+", "alt+", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"))
-    return lambda fn: _put(keys, ("key",), key=name, help=help or (fn.__doc__ or "").strip(), typing=typing, do=fn)
+    return lambda fn: _put(keys, ("key",), key=name, help=help or (fn.__doc__ or "").strip(), typing=typing, short=short, do=fn)
 
 
 def panel(name, where="right"):
@@ -85,6 +86,7 @@ def panel(name, where="right"):
 
 def dock(name):
     """@dock("name") def f(): return (line, rows), or None to hide it. The line stands below the message box; the rows open when you go there.
+    With a third text, (line, rows, more), that stands beside the name above the rows; without a line, None, there are only the rows.
 
     A row is {"id", "text": Text, "do": "/command" or a function, "keys": {"delete": ("stop", "/command" or a function)}}. If you like also
     "here" or "first": True, it is selected when the list opens ("first" wins); "stay": True, the list stays open after Enter;

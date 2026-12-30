@@ -238,7 +238,8 @@ def resume():
     for p in (state.dir / "pane").glob("*.json"):
         with suppress(OSError, ValueError, TypeError, KeyError):
             b = json.loads(p.read_text())
-            _follow(b["follows"], state.root / os.path.expanduser(b["follows"]), {"id": b["id"], "pane": b["pane"]}, b.get("of"))
+            if not b.get("closed"):
+                _follow(b["follows"], state.root / os.path.expanduser(b["follows"]), {"id": b["id"], "pane": b["pane"]}, b.get("of"))
 
 
 def _stamp(file):
@@ -366,7 +367,7 @@ def ask(question, options=None):
 
 
 def notify(text, title=None, urgent=False):
-    """Tell the user now: a message in the interface and a desktop notification."""
+    """Tell the user now: a message in the interface, and a desktop notification if they look at something else."""
     state.send("notify", text=str(text), title=title or f"lane: {state.id}", urgent=urgent)
 
 

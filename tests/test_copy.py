@@ -170,7 +170,7 @@ async def test_copying_nothing_leaves_the_clipboard(ui):  # noqa: F811
     fake.block(kind="text", state="running")
     await until(lambda: app.items())
     app._clipboard = "before"
-    await pilot.press("escape", "k", "y")
+    await pilot.press("tab", "k", "y")
     assert app.clipboard == "before" and not list(app._notifications)
 
 
@@ -178,9 +178,9 @@ async def test_a_quote_is_not_run_as_python(ui):  # noqa: F811
     fake, app, pilot = await ui()
     fake.block(kind="text", md="import os; os.remove('x')", state="done")
     await until(lambda: app.items())
-    await pilot.press("escape", "q", *"why", "enter")
+    await pilot.press("tab", "q", *"why", "enter")
     await until(lambda: fake.of("user"))
-    await pilot.press("escape", "q", "enter")  # nothing written below it
+    await pilot.press("tab", "q", "enter")  # nothing written below it
     await until(lambda: len(fake.of("user")) == 2)
     await pilot.press(*">1+1", "enter")
     await until(lambda: fake.of("python"))
@@ -191,7 +191,7 @@ async def test_returns_and_colours_in_output(ui):  # noqa: F811
     fake, app, pilot = await ui()
     fake.block(kind="tool", tool="bash", args={"script": "cat dos.txt"}, output="\x1b[31mone\x1b[0m\r\ntwo\r\n10%\r99%\r\n", state="done")
     await until(lambda: app.items())
-    await pilot.press("escape", "space")
+    await pilot.press("tab", "enter")
     await settle(pilot)
     assert [x.strip(" █") for x in seen(app).splitlines() if x.strip()[2:]][1:4] == ["one", "two", "99%"]
     await pilot.press("y")
@@ -281,7 +281,7 @@ async def test_wide_gaps_stay_where_the_window_breaks_a_line(ui, width):  # noqa
     assert app.clipboard == CODE
 
 
-async def test_the_pane_and_the_help_can_be_copied(ui):  # noqa: F811
+async def test_the_pane_and_a_long_text_can_be_copied(ui):  # noqa: F811
     fake, app, pilot = await ui((140, 40))
     fake.block(id="p", kind="file", pane="log", path="train.log", code="first line\nCUDA out of memory\nlast line", line=1, state="done")
     await until(lambda: "CUDA" in seen(app))
@@ -289,7 +289,7 @@ async def test_the_pane_and_the_help_can_be_copied(ui):  # noqa: F811
     x, y = find(app, "CUDA")
     await pull(app, pilot, (x, y), (x + 17, y))
     assert app.clipboard == "CUDA out of memory"
-    app.run_command("/help")
+    app.read("first\na new line\nlast")  # as a plugin does it
     await until(lambda: "a new line" in seen(app))
     await settle(pilot)
     x, y = find(app, "a new line")
@@ -304,7 +304,7 @@ async def test_a_quote_is_of_the_block_when_nothing_is_selected(ui, how):  # noq
     assert app.clipboard == "alpha"
     await pilot.click(offset=(box.region.x + 5, box.region.y + 1))
     if how == "q":
-        await pilot.press("escape", "q")
+        await pilot.press("tab", "q")
     else:
         await pilot.click(offset=at(app, "charlie"), button=3)
     assert box.text == "> charlie one two three\n\n"

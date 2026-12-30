@@ -1,4 +1,4 @@
-"""The list above the message box: commands after /, files and agents after @, Tab for whatever fits."""
+"""The list above the message box: commands after /, files after @, Tab for whatever fits."""
 import os
 import random
 import subprocess
@@ -13,7 +13,6 @@ from test_ui import Run, screen
 
 from lane.ui import api
 from lane.ui.app import Prompt
-from lane.ui.dialogs import Reader
 from lane.ui.find import Names, marks
 from lane.ui.menu import files, quoted
 
@@ -103,7 +102,7 @@ async def test_commands(start):  # noqa: F811
         await pilot.press("tab")
         assert box.text == "/model " and not menu.open
         await pilot.press("ctrl+u", "slash", *"hel", "enter")  # enter runs it, as in pi
-        await until(lambda: isinstance(app.screen, Reader))
+        await until(lambda: type(app.screen).__name__ == "Help")
         assert box.text == ""
         await pilot.press("escape")
         await pilot.press("up")  # what comes back from the history opens no list, so up goes on

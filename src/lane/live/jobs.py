@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from concurrent.futures import CancelledError
 from pathlib import Path
 
+from lane.core import procs
 from lane.core.box import open_own
 from lane.core.loop import Guard, Stop, name_of, force
 
@@ -485,7 +486,7 @@ class Shell(Job):
                 )
                 self.pid = self.proc.pid
             with open_own(state.dir / "jobs.jsonl", "a") as f:
-                rec = {"name": self.name, "pid": self.pid, "path": str(self.path), "code": str(self.codefile), "script": script, "lane": _lane()}
+                rec = {"name": self.name, "pid": self.pid, "path": str(self.path), "code": str(self.codefile), "script": script, "lane": _lane(), "born": procs.born(self.pid)}
                 if limit is not None:
                     rec["until"] = time.time() + limit, f"stopped after {_span(timeout)}"
                 f.write(json.dumps(rec) + "\n")
@@ -676,11 +677,9 @@ class Shell(Job):
     def _signal(self, sig):
         """To all of its session: `timeout` and `set -m` make process groups of their own."""
         groups = {self.pid}
-        for d in Path("/proc").glob("[0-9]*"):
-            with contextlib.suppress(OSError, IndexError):
-                group, session = (d / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[2:4]
-                if int(session) == self.pid:
-                    groups.add(int(group))
+        for pid in procs.of_session({self.pid}):
+            with contextlib.suppress(OSError):
+                groups.add(os.getpgid(pid))
         for g in groups:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(g, sig)
@@ -694,7 +693,7 @@ class Adopted(Shell):
 
     def __init__(self, rec):
         Job.__init__(self, rec["name"], rec["path"], backgrounded=True)
-        self.pid, self.codefile, self.script = rec["pid"], Path(rec["code"]), rec["script"]
+        self.rec, self.pid, self.codefile, self.script = rec, rec["pid"], Path(rec["code"]), rec["script"]
         out = self.path.with_suffix(".out")
         self.outfile, self.errfile = out if out.exists() else self.path, self.path.with_suffix(".err")
         if not self._over():
@@ -702,7 +701,7 @@ class Adopted(Shell):
         threading.Thread(target=self._watch, daemon=True).start()
 
     def _over(self):
-        return not _ours(self.pid)
+        return not _ours(self.rec)
 
     def _reap(self):
         if self.outfile != self.path:
@@ -713,13 +712,6 @@ class Adopted(Shell):
             self._ended(int(self.codefile.read_text().split()[0]))
         except (OSError, ValueError, IndexError):  # it was killed, ended with `exec` or had an EXIT trap of its own
             self._ended(-1, "an exit code that is not known")
-
-
-def _alive(pid):
-    try:
-        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
-    except (OSError, IndexError):
-        return False
 
 
 def adopt():
@@ -733,7 +725,7 @@ def adopt():
         untold = Path(rec["path"]).with_suffix(".vars")  # it is there until a process of lane has seen the end
         if not untold.exists():
             continue
-        if _ours(rec["pid"]):
+        if _ours(rec):
             out.append(Adopted(rec))
         elif rec.get("lane") == _lane():
             Adopted(rec)
@@ -747,10 +739,11 @@ def _lane():
     return state.run.partition(".")[0]
 
 
-def _ours(pid):
+def _ours(rec):
     """Does the command still run, or is this another program by now?"""
+    pid = rec["pid"]
     try:
-        return _alive(pid) and os.getsid(pid) == pid and f"LANE_JOB={state.dir}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        return procs.born(pid) is not None and os.getsid(pid) == pid and procs.ours(pid, pid, f"LANE_JOB={state.dir}", rec.get("born"))
     except OSError:
         return False
 
@@ -797,8 +790,9 @@ class Code(Job):
             return [t for t in threading.enumerate() if getattr(getattr(t, "lane_sink", None), "job", None) is self]
 
         def left():  # its processes that are still there; they are found only as long as a thread of it runs
-            below.update(p for t in (self.thread, *threads()) for p in _below(f"/proc/self/task/{t.native_id}"))
-            return [*filter(_alive, below)]
+            alone = not any(j is not self and j.running and isinstance(j, Code) for j in [*jobs.values()])
+            below.update(p for t in (self.thread, *threads()) for p in procs.below(t.native_id, alone))
+            return [p for p in below if procs.born(p)]
 
         left()
         for part, sig in ((6, signal.SIGINT), (6, signal.SIGINT), (6, signal.SIGTERM), (2, signal.SIGKILL)):
@@ -861,16 +855,6 @@ class Thread(Code):
         if isinstance(self.value, Output):
             _note(self.value)
         return self.value
-
-
-def _below(task):
-    """The processes that a thread has started, and theirs; not those with a session of their own, such as our jobs."""
-    with contextlib.suppress(OSError):
-        for pid in map(int, Path(f"{task}/children").read_text().split()):
-            if os.getsid(pid) == os.getsid(0):
-                yield pid
-                for t in Path(f"/proc/{pid}/task").iterdir():
-                    yield from _below(t)
 
 
 def _stdin(input, folder):

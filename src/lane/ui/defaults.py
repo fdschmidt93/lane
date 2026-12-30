@@ -9,11 +9,10 @@ import time
 from rich.console import Group
 from rich.padding import Padding
 from rich.syntax import Syntax
-from rich.table import Table
 from rich.text import Text
 
 from lane.core.config import LEVELS
-from lane.ui.api import app, command, commands, key, keys, panel, render, renderers
+from lane.ui.api import app, command, key, panel, render, renderers
 from lane.ui.code import Marked, Output, coloured, highlight, settled
 from lane.ui.curves import Curves
 from lane.ui.images import Picture
@@ -53,7 +52,7 @@ def user(b):
     out = Text(f"{b['sender']}: ", "cyan") if b.get("sender") else Text()
     text = b.get("text", "")
     out.append(text if len(text) <= LONG else f"{text[:LONG]}\n[… {len(text) - LONG} more characters]", "bold")
-    note = {"queued": "arrives with its next step; enter again: now, alt+up: take it back", "later": "waits until it has finished; alt+up: take it back"}.get(b.get("state"))
+    note = {"queued": "arrives with its next step; enter again: now, ↑: take it back", "later": "waits until it has finished; ↑: take it back"}.get(b.get("state"))
     if note:
         out.append(f"\n  {note}", "dim")
     if b.get("state") == "withdrawn":
@@ -274,9 +273,18 @@ def span(n):
     return f"{n}s" if n < 60 else f"{n // 60}m" if n < 3600 else f"{n // 3600}h"
 
 
+def used(*sessions):
+    """Tokens of each kind and dollars, also from before lane was started again."""
+    return {k: sum((x.get(k) or 0) for s in sessions for x in (s["usage"], s["earlier"])) for k in ("input", "cached", "written", "output", "cost")}
+
+
 def spent(s):
-    """What a conversation has cost, also before lane was started again."""
-    return (s["usage"].get("cost") or 0) + (s.get("earlier") or 0)
+    return used(s)["cost"]
+
+
+def tokens(u):
+    """`input 12k   cached 210k   output 8k   $0.01`"""
+    return "   ".join([f"{k} {count(u[k])}" for k in ("input", "cached", "written", "output") if u[k] or k not in ("cached", "written")] + [f"${u['cost']:.2f}"])
 
 
 def waits(s):
@@ -295,18 +303,23 @@ def status():
     out = Text(no_wrap=True, overflow="ellipsis")
     if not s:
         return out
-    since = f" {time.time() - app.busy_since:.0f}s" if s["status"] == "working" and app.busy_since else ""
+    works = s["status"] == "working"
+    since = f" {time.time() - app.busy_since:.0f}s" if works and app.busy_since else ""
     if any(a.get("session") == s["name"] for a in app.asking.values()):
         out.append(f"? {s['name']} asks you", "yellow")
     else:
         what = waits(s) if s["status"] == "idle" and s.get("waiting") else s["status"]
         out.append(f"{MARKS.get(s['status'], '●')} {s['name']} {what}{since}", {"working": "yellow", "failed": "red"}.get(s["status"], "green"))
+        if works and app.typing:  # elsewhere it brings you back to the message
+            out.append("  esc stops", "dim")
     if s.get("model"):
         out.append(f"  {s['model'].split('/', 1)[-1]}" + thinks(s), "dim")
     else:
         out.append("  no model: /model, /login", "yellow")
     if s.get("context"):
         out.append(f"  {count(s['context'])}" + (f"/{count(s['window'])}" if s.get("window") else ""), "dim")
+    if s.get("hit") is not None and used(s)["cached"]:
+        out.append(f"  cache {s['hit']:.0%}", "dim")
     if every := sum(map(spent, app.sessions.values())):
         out.append("  " + (f"${spent(s):.2f} of " if s.get("parent") else "") + f"${every:.2f}", "dim")
     if s.get("timers"):
@@ -330,7 +343,7 @@ def look(args):
 
 
 # -- keys ---------------------------------------------------------------------------------------------------
-@key("escape", "stop the agent, or a question; when it is idle, move into the conversation", typing=True)
+@key("escape", "stop the agent, or a question; elsewhere back to the message box", typing=True, short="back")
 def escape():
     asked = app.question(app.current)
     if asked and not app.answers(asked, time.time()):  # it came just now, so you meant something else
@@ -341,8 +354,6 @@ def escape():
         app.reply(asked, None)
     elif asked or app.session and app.session["status"] == "working" or any(b["kind"] == "notice" and b.get("state") == "running" for b in app.blocks.get(app.current, {}).values()):
         app.send("stop")
-    else:
-        return app.go_last()
 
 
 def scroll(n):
@@ -351,13 +362,23 @@ def scroll(n):
         app.log_view.scroll_relative(y=n * page, animate=False, immediate=True)  # the next key may come before it is drawn
 
 
-key("j", "next block")(lambda: app.go(1))
-key("k", "previous block")(lambda: app.go(-1))
+key("enter", "fold or unfold the block", short="fold")(lambda: app.fold())
+key("shift+down", "next message, yours or the answer", short="message")(lambda: app.go_message(1))
+key("shift+up", "previous message, yours or the answer; also from the message box, while the agent works")(lambda: app.go_message(-1))
+key("tab", "into the pane, or back to the message box", short=lambda: "pane" if app.pane.places() else "")(lambda: app.pane.step(1))
+key("Z", "hide all steps: only your messages and the last answer to each; again: everything", short=lambda: "everything" if app.all_folded else "answers")(lambda: app.fold_all())
+key("y", "copy the block", short="copy")(lambda: app.copy())
+key("q", "quote the selected text, or the block, in your message", short="quote")(lambda: app.quote())
+key("z", "the same for this turn")(lambda: app.fold_turn())
+key("ctrl+o", "calls, with their code and output: open the last one, all, or none", short="calls")(lambda: app.fold_kind("tool"))
+key("ctrl+t", "thinking: open the last one, all, or none", short="thinking")(lambda: app.fold_kind("thinking"))
+key("o", "open the block in your editor", short="editor")(lambda: app.open_block())
 key("down", "next block")(lambda: app.go(1))
 key("up", "previous block")(lambda: app.go(-1))
-key("right_square_bracket", "next turn")(lambda: app.go_turn(1))
-key("left_square_bracket", "previous turn")(lambda: app.go_turn(-1))
-key("alt+up", "take back messages the agent has not seen yet")(lambda: app.unqueue())
+key("j", "next block")(lambda: app.go(1))
+key("k", "previous block")(lambda: app.go(-1))
+key("J", "next message, yours or the answer")(lambda: app.go_message(1))
+key("K", "previous message, yours or the answer")(lambda: app.go_message(-1))
 key("alt+enter", "in the message box: send it for when the agent has finished")(lambda: None)
 key("pageup", "scroll up", typing=True)(lambda: scroll(-1))
 key("pagedown", "scroll down", typing=True)(lambda: scroll(1))
@@ -365,62 +386,21 @@ key("ctrl+home", "beginning of the conversation")(lambda: app.go_first())
 key("ctrl+end", "end of the conversation")(lambda: app.to_end())
 key("g", "first block")(lambda: app.go_first())
 key("G", "last block")(lambda: app.go_last())
-key("space", "fold or unfold the block")(lambda: app.fold())
-key("enter", "fold or unfold the block")(lambda: app.fold())
-key("tab", "fold or unfold the block")(lambda: app.fold())
-key("z", "fold or unfold the turn")(lambda: app.fold_turn())
-key("Z", "fold or unfold all turns")(lambda: app.fold_all())
-key("i", "back to the prompt")(lambda: app.type())
-key("y", "copy the block")(lambda: app.copy())
-key("q", "quote the selected text, or the block, in your message")(lambda: app.quote())
+key("space", "fold or unfold the block, also an agent or a table, which enter opens")(lambda: app.fold())
 key("alt+q", "quote the selected text in your message", typing=True)(lambda: app.quote())
-key("o", "open the block in your editor")(lambda: app.open_block())
-key("ctrl+o", "calls: open the last one, all, or none")(lambda: app.fold_kind("tool"))
-key("ctrl+t", "thinking: open the last one, all, or none")(lambda: app.fold_kind("thinking"))
-key("alt+o", "calls: hide those that are not open, or show a line of each", typing=True)(lambda: app.hide_kind("tool"))
-key("alt+t", "thinking: hide what is not open, or show a line of each", typing=True)(lambda: app.hide_kind("thinking"))
 key("shift+tab", "think more: the next thinking level", typing=True)(lambda: level_step())
 key("ctrl+l", "choose a model")(lambda: app.run_command("/model"))
 key("ctrl+p", "next model")(lambda: model_step(1))
-key("ctrl+shift+p", "previous model")(lambda: model_step(-1))
-key("alt+p", "previous model")(lambda: model_step(-1))
 key("ctrl+g", "write the message in your editor")(lambda: app.edit_prompt())
-key("ctrl+x", "copy the last answer")(lambda: app.copy_answer())
+key("ctrl+x", "copy what you are in: the block, the agent's last answer, the table; in the message box cut what is selected")(lambda: app.copy())
 key("ctrl+z", "suspend lane; `fg` brings it back")(lambda: app.action_suspend_process())
-key("ctrl+down", "into the pane beside the conversation, and back", typing=True)(lambda: app.pane.enter())
-key("ctrl+underscore", "undo in the message box")(lambda: app.base.query_one("#prompt").action_undo())
+key("ctrl+down", "into the pane beside the conversation, or without one into the list below the message box; and back", typing=True)(lambda: app.pane.enter())
+key("ctrl+minus", "undo in the message box")(lambda: app.base.query_one("#prompt").action_undo())
 key("ctrl+b", "move the running call to the background")(lambda: app.send("background"))
-key("question_mark", "help")(lambda: app.run_command("/help"))
+key("question_mark", "all keys and commands", short="keys")(lambda: app.run_command("/help"))
 
 
 # -- commands ------------------------------------------------------------------------------------------------------
-@command("hotkeys", "keys and commands")
-@command("help", "keys and commands")
-def help_(args):
-    page = []
-
-    def part(title, rows):
-        t = Table.grid(padding=(0, 2))
-        t.add_column(width=22)
-        t.add_column()
-        for name, what in rows:
-            t.add_row(Text(name, "bold"), Text(what))
-        page.extend([*[Text("")] * bool(page), Text(title, "bold yellow"), t])
-
-    part("In the message box", (("enter", "sends it; once more, and the agent reads it at once: it stops thinking, and what runs moves to the background"), ("ctrl+j", "a new line"), ("tab", "completes commands, names and paths"),
-         ("@", "a file; at the beginning the agent you write to"), ("!command  >python", "run it yourself, in the agent's shell or interpreter; > and a space is a quote"),
-         ("↑", "the earlier message you sent"), ("↓", "the later one, and below the last line the list of the agents"), ("ctrl+x", "cuts what is selected"),
-         ("ctrl+c", "copies what is selected, or clears the message; if it is empty, twice to leave")))
-    names = {"left": "← in an empty message", "left_square_bracket": "[", "right_square_bracket": "]", "question_mark": "?"}
-    latest = {k["key"]: k for k in keys}.values()
-    part("Everywhere", [(names.get(k["key"], k["key"]), k["help"]) for k in latest if "+" in k["key"] or k["typing"]])
-    part("In the conversation (esc)", [(names.get(k["key"], k["key"]), k["help"]) for k in latest if "+" not in k["key"] and not k["typing"]])
-    part("Commands", [("/" + c["name"], c["help"]) for c in sorted({c["name"]: c for c in commands}.values(), key=lambda c: c["name"])])
-    if theirs := app.state.get(f"commands:{app.current}"):
-        part("Commands of the agent", [("/" + name, what) for name, what in theirs.items()])
-    app.read(Group(*page))
-
-
 async def model_rows():
     """[(name, label)] of all models, those with a key first."""
     models = (await app.ask("models"))["models"]

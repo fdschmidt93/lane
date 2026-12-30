@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 
+from lane.core import procs
 from lane.core.box import open_own
 
 from . import hooks, state
@@ -235,7 +236,7 @@ def _opened(event, args):
                 read(file)
         elif _skip(file) or at.f_code.co_filename.endswith(("/tokenize.py", "_bootstrap_external>")):
             pass  # an import or a traceback, which shows the file to nobody
-        elif (w := writing.get(file)) and w[0] and w[1] == by and not os.stat(file).st_size and file in _open():
+        elif (w := writing.get(file)) and w[0] and w[1] == by and not os.stat(file).st_size and file in procs.open_files():
             with open(file, "wb") as f:
                 f.write(w[0])
             raise FileEmptied(f"open({_name(file)!r}, 'w') in this line had emptied the file before it was read; now it has its text again. "
@@ -265,21 +266,12 @@ def _follow():
         _closed()
 
 
-def _open():
-    """The files that this process has open."""
-    out = set()
-    for n in os.listdir("/proc/self/fd"):
-        with contextlib.suppress(OSError):  # another thread has closed it just now
-            out.add(os.readlink(f"/proc/self/fd/{n}"))
-    return out
-
-
 def _closed(ended=False, failed=False):
     """Note what was written to the files that are closed by now. Until the cell has ended, one that is empty or as before may be
     about to be written."""
     with quiet():
         rows = [(file, was, _stamp(file)) for file, was in list(writing.items())]
-        still = _open()  # after the stamps: what had changed by then and is not open now is complete
+        still = procs.open_files()  # after the stamps: what had changed by then and is not open now is complete
         for file, was, stamp in rows:
             if file in still or not ended and (stamp in (None, was[2]) or not stamp[1]):
                 continue

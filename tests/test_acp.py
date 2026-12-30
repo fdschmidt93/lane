@@ -40,7 +40,7 @@ class FakeLane:
 
     def __init__(self, root):
         self.q, self.n, self.log = asyncio.Queue(), 0, open(Path(root) / "ops.jsonl", "a", buffering=1)
-        self.session = {"name": "main", "status": "idle", "parent": None, "task": "", "model": "zai/glm", "thinking": "high", "levels": LEVELS["zai/glm"], "context": 0, "window": 1000, "usage": {}}
+        self.session = {"name": "main", "status": "idle", "parent": None, "task": "", "model": "zai/glm", "thinking": "high", "levels": LEVELS["zai/glm"], "context": 0, "window": 1000, "usage": {}, "earlier": {"cost": 0}}
         self.sub = {**self.session, "name": "sub", "parent": "main", "task": "look around"}
         self.put(
             "state", root=str(root), sessions=[self.session, self.sub], asks=[], ui={"main:commands:main": {"deploy": "ship it", "quiet": "says nothing"}},
@@ -452,7 +452,13 @@ async def test_real_load_shows_what_there_is_now(real, model):
 
     async def load():
         e.updates.clear()
-        await e.conn.load_session(cwd=e.root, session_id=e.name, mcp_servers=[])
+        for _ in range(100):  # the editor may ask before it has heard that a terminal has just opened this conversation
+            try:
+                await e.conn.load_session(cwd=e.root, session_id=e.name, mcp_servers=[])
+                break
+            except acp.RequestError as x:
+                assert "already open" in str(x)
+                await asyncio.sleep(0.05)
         return e.text("user_message_chunk"), "jobs" in [u.title for u in e.of("tool_call")]
 
     await c.ask("back", session=e.name, block=two)

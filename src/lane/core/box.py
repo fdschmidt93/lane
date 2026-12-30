@@ -16,6 +16,8 @@ import sys
 from importlib.util import find_spec
 from pathlib import Path
 
+from . import procs
+
 HERE = Path(__file__).resolve().parent.parent
 KINDS = ("off", "on", "closed", "readonly")
 HOME = "/tmp/home"  # in the closed box
@@ -67,7 +69,7 @@ def open_own(path, mode, folder=None):
     how = {"r": os.O_RDONLY, "w": os.O_WRONLY | os.O_CREAT, "a": os.O_RDWR | os.O_CREAT | os.O_APPEND, "x": os.O_WRONLY | os.O_CREAT | os.O_EXCL}[mode[0]]
     fd = os.open(path, how | os.O_NOFOLLOW | os.O_NONBLOCK, 0o666)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode) or folder and not within(Path(os.path.realpath(f"/proc/self/fd/{fd}")), folder):
+        if not stat.S_ISREG(os.fstat(fd).st_mode) or folder and not within(Path(os.path.realpath(procs.path_of(fd))), folder):
             raise OSError(f"{path} leads to another place")
         if mode[0] == "w":
             os.ftruncate(fd, 0)  # only now that it is surely ours
@@ -86,6 +88,8 @@ def check(sup):
         raise RuntimeError(f"the sandbox is {', '.join(KINDS[:-1])} or {KINDS[-1]}, not {sup.settings['sandbox']!r}")
     if not sup.boxed:
         return
+    if sys.platform != "linux":
+        raise RuntimeError("the sandbox needs Linux; nothing was started")
     if not shutil.which("bwrap"):
         raise RuntimeError("the sandbox needs bwrap (install the package bubblewrap); nothing was started")
     try:

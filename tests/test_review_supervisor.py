@@ -875,7 +875,7 @@ def test_lane_is_found_again_after_its_runtime_folder_was_removed(place):
 def test_entries_of_dead_lanes(place):
     d = cli.run_dir()
     d.mkdir(parents=True)
-    (d / "1-1.json").write_text(json.dumps({"root": "/x", "pid": 1, "socket": str(d / "1-1.sock")}))
+    (d / "1-1.json").write_text(json.dumps({"root": "/x", "pid": 1, "born": "of another", "socket": str(d / "1-1.sock")}))
     (d / "1-1.sock").touch()
     (d / "2-2.json").write_text("")  # another lane is just writing it
     (d / "4194305-x.sock").touch()  # of a `lane run`; no process can have this number

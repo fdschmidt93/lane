@@ -61,6 +61,8 @@ A renderer returns text, anything from Rich (Text, Markdown, Syntax, Table, Grou
 
 A widget can be composed of others, all of Textual's work: `Horizontal`, `Vertical`, `Grid` for tiles side by side,
 `TabbedContent`, `DataTable`, `Tree`, `Sparkline`, `ProgressBar`. The user goes into a panel with ctrl+down, on with tab, and back with escape.
+While it is there, the line above the message shows the keys: those of `def hints(self): return [("enter", "open")]` of your widget, and those of a
+`@key("w", "wrap long lines", short="wrap")` in the conversation.
 
     from textual.containers import Horizontal
     from textual.widgets import Sparkline, Static
@@ -92,7 +94,7 @@ A widget can be composed of others, all of Textual's work: `Horizontal`, `Vertic
 `app` has: `state` (values of the agent on screen), `session` (status, model, usage…), `sessions`, `blocks`,
 `send(op, …)`, `await ask(op, …)`, `submit(text)`, `write(agent, text)`, `question(agent)`, `answer(question, text)`,
 `run_command("/…")`, `notify(text)`, `wake(text)`, `show(renderable, title)`,
-`await pick(title, [(value, label)])`, `await prompt(title)`, `go(±1)`, `go_turn(±1)`, `fold()`, `fold_all()`,
+`await pick(title, [(value, label)])`, `await prompt(title)`, `go(±1)`, `go_message(±1)`, `fold()`, `fold_all()`,
 `fold_kind(kind)`, `await visit(block)`, `editor(*args)`, `call(function)`.
 
 For a screen with a list, as `/settings` and `/mcp` are, make a class from `Rows` in `lane.ui.settings`: it has the rows, the narrowing and

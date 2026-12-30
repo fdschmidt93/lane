@@ -250,6 +250,11 @@ class Tile(Vertical, can_focus=True):
     def table(self):
         return self.body if isinstance(self.body, Rows) else None
 
+    def hints(self):
+        """What keys do here, for the line above the message box."""
+        search = [("type", "search"), ("←→", "column"), ("shift+↑↓", "sort")] if self.table else []
+        return [("enter", "small" if self.has_class("large") else "large"), *search, ("ctrl+x", "copy"), ("delete", "close")]
+
     def name_it(self):
         name, more, t = self.b.get("pane") or self.b.get("title") or "", Text(), self.table
         if t:
@@ -259,6 +264,8 @@ class Tile(Vertical, can_focus=True):
                 more.append(f"  {t.query_}▏", "not bold yellow")
         if self.size and name == self.b.get("follows"):
             name = cut(name, max(20, self.size.width - more.cell_len), end=True)
+        if not self.has_focus and self is next(iter(self.app.pane.tiles.values()), None):
+            more.append("  ctrl+↓", "not bold dim")
         self.head.update(Text(name, "bold", no_wrap=True, overflow="ellipsis").append_text(more))
         r = t and self.has_class("large") and t.rows and t.rows[t.at]
         self.full.display = bool(r)
@@ -303,7 +310,7 @@ class Tile(Vertical, can_focus=True):
             elif self.has_class("large"):
                 pane.enlarge(self)
             else:
-                self.app.type(stay=True)
+                self.app.type()
         elif k == "ctrl+x":
             self.app.copy_to_clipboard(self.text())
             self.app.notify("copied")
@@ -340,22 +347,19 @@ class Pane:
     """The tiles of the agent on screen, below the panels of plugins."""
 
     def __init__(self, app):
-        self.app, self.tiles, self.opened, self.closed = app, {}, {}, {}
+        self.app, self.tiles, self.opened = app, {}, {}
 
     def follow(self):
         """The tiles as they should be now."""
         here = self.app.blocks.get(self.app.current, {})
         self.opened = {id: b for id, b in self.opened.items() if id in here}
-        now = {**self.opened, **self.app.pinned.get(self.app.current, {})}
-        same = lambda b, new: new == b or b.get("follows") and new.get("follows") == b["follows"]  # noqa: E731  (a log that grows is the same)
-        self.closed = {id: b for id, b in self.closed.items() if same(b, now.get(id, b))}  # what you have closed comes back when it changes
-        now = {id: b for id, b in now.items() if id not in self.closed}
+        now = {**self.opened, **{id: b for id, b in self.app.pinned.get(self.app.current, {}).items() if not b.get("closed")}}
         for id in [x for x in self.tiles if x not in now]:
             t = self.tiles.pop(id)
             if t.has_class("large"):
                 self.enlarge(t, False)
             if t.has_focus:
-                self.app.type(stay=True)
+                self.app.type()
         for id, b in now.items():
             self.app.safely(self.lay, id, b, what=f"pane {b.get('pane') or id}")
         return [self.tiles[id] for id in now if id in self.tiles]
@@ -394,24 +398,31 @@ class Pane:
         return [w for box in boxes for w in box.query("*") if w.can_focus and w.is_on_screen]
 
     def enter(self):
-        """Into the pane, to the tile that changed last; from there back to the message."""
-        places = self.places()
-        if self.app.focused in places:
-            self.app.type(stay=True)
+        """Into the pane, to the tile that changed last, or without one into the list below the message; from there back to the message."""
+        places, dock = self.places(), self.app.base.query_one("#dock")
+        if self.app.focused in (places or [dock]):
+            self.app.type()
         elif places:
             max(places, key=lambda w: getattr(w, "at", 0)).focus()
+        elif dock.rows:
+            dock.enter()
         else:
-            self.app.notify("nothing is shown here; /show FILE")
+            self.app.notify("there is no pane, agent or job to go to; /show FILE opens a pane")
 
     def step(self, n):
-        if places := self.places():
-            at = places.index(self.app.focused) if self.app.focused in places else -1
-            places[(at + n) % len(places)].focus()
+        """To the next place: from the conversation into the pane, through all that is in it, and to the message box; -1: back."""
+        places = self.places()
+        at = places.index(self.app.focused) + n if self.app.focused in places else 0
+        if at < 0:
+            self.app.call(self.app.go_in)
+        elif at < len(places):
+            places[at].focus()
+        else:
+            self.app.type()
 
     def open(self, b):
         """A table of the conversation, large; leaving it closes it."""
-        self.opened[b["id"]] = b
-        self.closed.pop(b["id"], None)
+        self.opened[b["id"]], self.from_ = b, self.app.top()
         self.app.draw_panels()
         tile = self.tiles[b["id"]]
         self.enlarge(tile, True)
@@ -427,17 +438,30 @@ class Pane:
 
     def again(self, name):
         """You ask for it yourself: it comes also if you have closed it and nothing in it is new."""
-        here = self.app.pinned.get(self.app.current, {})
-        self.closed = {id: b for id, b in self.closed.items() if id not in here or b.get("pane") != name}
+        for b in self.app.pinned.get(self.app.current, {}).values():
+            if b["pane"] == name:
+                b["closed"] = False
         self.app.draw_panels()
         if tile := next((t for t in self.tiles.values() if t.b.get("pane") == name), None):
             self.app.call_after_refresh(tile.scroll_visible, animate=False)
 
     def close(self, tile):
-        if not self.opened.pop(tile.b["id"], None):
-            self.closed[tile.b["id"]] = tile.b
+        """It stays closed, also in the next lane, until something in it is new."""
+        if self.opened.pop(id := tile.b["id"], None):  # back to where it stands in the conversation
+            self.enlarge(tile, False)
+            self.app.draw_panels()
+            return self.app.call_after_refresh(self.back, id)
+        tile.b["closed"] = True
+        self.app.send("unshow", id=id)
         self.app.draw_panels()
-        self.app.type(stay=True)
+        self.app.type()
+
+    def back(self, id):
+        self.app.back_to(*self.from_)
+        if w := self.app.widget(id):
+            w.focus(scroll_visible=False)
+        else:
+            self.app.type()
 
     def enlarge(self, tile, on=None):
         on = not tile.has_class("large") if on is None else on
@@ -445,4 +469,5 @@ class Pane:
             t.set_class(on and t is tile, "large")
         self.app.base.set_class(on, "large")
         tile.name_it()
+        self.app.show_keys()
         self.share()

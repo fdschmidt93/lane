@@ -221,7 +221,7 @@ def unsigned():
     for x in app.unsigned:
         if not signing(x["name"]):
             do = f"/login {x['provider']}" if x["provider"] else f"/mcp login {x['name']}"
-            rows.append({"id": f"mcp {x['name']}", "text": Text().append("? ", "yellow").append("MCP ", "dim").append(x["name"]).append("  needs sign-in", "dim"), "do": do, "stay": not x["provider"]})
+            rows.append({"id": f"mcp {x['name']}", "text": Text().append("? ", "yellow").append("MCP ", "dim").append(x["name"]).append("  needs sign-in", "dim"), "do": do, "stay": not x["provider"], "needs": "sign-in"})
     if not rows:
         return None
     if len(rows) == 1 or wait or pages:

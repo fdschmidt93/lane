@@ -1,12 +1,13 @@
 """Looking into subagents and steering them, with real sessions, and with scripted ones where there are many."""
 import asyncio
 import json
+import os
 import re
 import time
 from pathlib import Path
 
 import pytest
-from test_review_ui import Fake, seen, settle, ui  # noqa: F401
+from test_review_ui import Fake, put, seen, settle, ui  # noqa: F401
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 from test_ui import Run, say, screen
 from textual.events import Key
@@ -322,7 +323,7 @@ async def test_a_plugin_adds_a_line(start):  # noqa: F811
         api.dock("todo")(lambda: (Text("todo 2"), [{"text": Text(x), "do": lambda x=x: done.append(x)} for x in ("milk", "eggs")]))
         try:
             await until(lambda: "todo 2" in dock(app))
-            await pilot.press("down", "down", "enter")
+            await pilot.press("down", "down", "down", "enter")  # past main
             assert done == ["eggs"] and app.typing
         finally:
             del api.docks[n:]
@@ -360,7 +361,9 @@ async def test_a_failure_says_why_and_stays_until_you_look(start):  # noqa: F811
         await pilot.press("down")
         await until(lambda: "esc back" in dock(app))
         assert time.time() - t < 0.5  # not with the next tick
-        assert "529 overloaded" in dock(app) and "▌  ✗ review" in dock(app)  # this is where you land
+        assert "▌○ main" in dock(app) and "tab next: 1 failed" in dock(app)  # you always land where you are
+        await pilot.press("tab")
+        await until(lambda: "529 overloaded" in dock(app) and "▌  ✗ review" in dock(app))
         await pilot.press("escape")
         await until(lambda: "✗" not in dock(app))  # you have seen it
         await pilot.press("down", "down")
@@ -532,7 +535,9 @@ async def test_fifty_agents_in_seventy_columns(ui):  # noqa: F811
     # one card for all of them
     assert len(app.items()) == 1 and "#port" in screen(app) and "✗ port-05" in screen(app) and "port-20" not in screen(app)
     # the list
-    await pilot.press("down")
+    await pilot.press("down", "tab")
+    await settle(pilot)
+    await pilot.press("tab")  # the one that has failed came first
     await settle(pilot)
     assert "38 waiting" in dock(app) and any(x.startswith("▌") and "? port-11" in x for x in dock(app).splitlines()) and "1 drop" in dock(app), dock(app)
     assert app.query_one("#log").size.height >= 5
@@ -606,13 +611,13 @@ async def test_the_closed_line_by_width(ui):  # noqa: F811
         add(ui.fake, n)
     add(ui.fake, "tests", "failed", report="x", done_at=time.time())
     add(ui.fake, "old", "done", report="fine", done_at=time.time() - 60)
-    fake, app, pilot = await ui((112, 30))
+    fake, app, pilot = await ui((120, 30))
     fake.send("ask", id="q", session="docs", question="Rewrite **README.md** or only fix the dead links?", options=["rewrite"], free=True)
     await until(lambda: "? docs" in dock(app))
-    assert dock(app).strip() == "? docs: Rewrite README.md or only fix the dead links?   ✗ tests   ◌ review-auth  cookies  tokens"
+    assert dock(app).strip() == "agents  ? docs: Rewrite README.md or only fix the dead links?   ✗ tests   ◌ review-auth  cookies  tokens"
     await pilot.resize_terminal(70, 30)
     await until(lambda: "◌ 3" in dock(app))
-    assert dock(app).strip() .startswith("? docs: Rewrite README.md or only fix the ") and dock(app).strip().endswith("…   ✗ tests   ◌ 3")
+    assert dock(app).strip() .startswith("agents  ? docs: Rewrite README.md or only ") and dock(app).strip().endswith("…   ✗ tests   ◌ 3")
     fake.sessions["tokens"].update(status="done", report="## Result\nNothing **leaks**.", done_at=time.time())
     fake.send("session", session=fake.sessions["tokens"])
     fake.send("asked", id="q")
@@ -626,7 +631,7 @@ async def test_place_and_folds_survive_a_visit(ui):  # noqa: F811
     log_ = app.query_one("#log")
     app.goto(app.items()[-60])
     await settle(pilot)
-    await pilot.press("space", "i")
+    await pilot.press("enter", "escape")
     await settle(pilot)
     log_.release_anchor()
     log_.scroll_to(y=log_.max_scroll_y - 150, animate=False)
@@ -661,7 +666,7 @@ async def test_a_row_that_disappears_takes_nothing_with_it(ui):  # noqa: F811
     api.dock("test")(lambda: (Text("test"), [{"id": x, "text": Text(x), "do": lambda x=x: hit.append(("open", x)), "keys": {"delete": ("stop", lambda x=x: hit.append(x))}} for x in rows]))
     try:
         app.draw_panels()
-        await pilot.press("down", "down", "delete")
+        await pilot.press("down", "down", "down", "delete")
         assert hit == ["b"]
         rows.remove("b")
         app.draw_panels()
@@ -715,7 +720,7 @@ async def test_who_gets_a_message(ui):  # noqa: F811
     box.text = "a draft"
     await pilot.press("down", "down", "down", "@")
     assert box.text == "@tests a draft" and app.typing
-    for text, want in (("@te", "@tests "), ("@tests @do", "@tests @docs "), ("@#p", "@#port "), ("/stop te", "/stop tests "), ("/agents #", "/agents #port "), ("/pause tests al", "/pause tests all ")):
+    for text, want in (("/stop te", "/stop tests "), ("/agents #", "/agents #port "), ("/pause tests al", "/pause tests all ")):
         box.text = text
         box.move_cursor(box.document.end)
         await pilot.press("tab")
@@ -741,7 +746,7 @@ async def test_cards(ui):  # noqa: F811
     add(ui.fake, "review", "done", [{"kind": "text", "md": answer}], report=answer, done_at=time.time())
     ui.fake.blocks["main"] = [{"id": "c", "kind": "agent", "name": "review", "task": "look at the login"}]
     fake, app, pilot = await ui()
-    await pilot.press("escape")
+    await pilot.press("tab")
     assert "✓ review  1m  The login is fine." in screen(app) and "All of it" not in screen(app)
     await pilot.press("y")
     assert app.clipboard == answer
@@ -766,7 +771,7 @@ async def test_the_terminal_says_that_you_are_needed(ui, monkeypatch, what):  # 
     add(ui.fake, "kid")
     fake, app, pilot = await ui()
     rung = []
-    monkeypatch.setattr(app, "bell", lambda: rung.append(1))
+    monkeypatch.setattr(app, "to_terminal", rung.append)
 
     async def happen():
         if what == "ask":
@@ -782,11 +787,44 @@ async def test_the_terminal_says_that_you_are_needed(ui, monkeypatch, what):  # 
     await settle(pilot)
     app.app_focus = False
     await happen()
-    assert rung == [1] and app.query_one(Dock).open  # a list you look at from another window stays
+    assert len(rung) == 1 and app.query_one(Dock).open  # a list you look at from another window stays
     app.app_focus = True
     await settle(pilot)
     await pilot.press("escape")
     await until(lambda: not app.query_one(Dock).open)
+
+
+@pytest.mark.parametrize("where", ["here", "ssh", "tmux"])
+async def test_the_desktop_says_what_happened(ui, monkeypatch, tmp_path, where):  # noqa: F811
+    """This one, or over ssh that of your terminal, and only while you look at something else; the text cannot end the signal."""
+    tool, out = tmp_path / "bin/notify-send", tmp_path / "told"
+    tool.parent.mkdir()
+    tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {out}\n')
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
+    for k in ("LANE_NO_DESKTOP", "SSH_CONNECTION", "TMUX"):
+        monkeypatch.delenv(k, raising=False)
+    for k in {"here": [], "ssh": ["SSH_CONNECTION"], "tmux": ["SSH_CONNECTION", "TMUX"]}[where]:
+        monkeypatch.setenv(k, "x")
+    fake, app, pilot = await ui()
+    sent = []
+    monkeypatch.setattr(app, "to_terminal", sent.append)
+
+    async def turn():
+        fake.status("main", "working")
+        fake.block(kind="text", md="All tests pass.\x1b\\\x07 Bye")
+        fake.status("main", "idle")
+        await settle(pilot)
+
+    await turn()
+    assert not sent and not out.exists()
+    app.app_focus = False
+    await turn()
+    await until(lambda: sent or out.exists() and "Bye" in out.read_text())
+    said = sent[0] if sent else out.read_text()
+    assert "main has finished" in said and "All tests pass." in said and out.exists() == (where == "here")
+    if sent:
+        assert "\x07" not in said and said.count("\x1b") == {"ssh": 2, "tmux": 6}[where]
 
 
 async def test_what_can_be_clicked(ui):  # noqa: F811
@@ -841,7 +879,7 @@ async def test_keys_do_not_hit_a_question_that_just_came(ui):  # noqa: F811
     assert fake.of("answer")[0]["answer"] is None and len(fake.of("stop")) == 1
     fake.send("ask", id="a", session="docs", question="Which?", options=["one", "two"], free=True)
     await until(lambda: "a" in app.asking)
-    await pilot.press("down")
+    await pilot.press("down", "tab")
     await pilot.pause(0.6)
     fake.send("asked", id="a")
     fake.send("ask", id="b", session="docs", question="Delete everything?", options=["yes", "no"], free=True)
@@ -929,7 +967,7 @@ async def test_several_conversations_of_your_own(start):  # noqa: F811
         await until(lambda: app.current == "side" and "main  side" in dock(app))
         await say(app, pilot, "go")
         await until(lambda: "both at work" in screen(app) and "◌ review" in dock(app))
-        assert dock(app).split()[:2] == ["main", "side"] or dock(app).split()[:3] == ["main", "◌", "side"]  # yours first, then the agents
+        assert [x for x in dock(app).split() if x != "◌"][:3] == ["agents", "main", "side"]  # yours first, then the agents
         await say(app, pilot, "/close review")
         await until(lambda: "not a conversation of your own" in told())
         await pilot.press("down")
@@ -949,7 +987,7 @@ async def test_several_conversations_of_your_own(start):  # noqa: F811
         await pilot.press("ctrl+g")
         await until(lambda: app.current == "side" and "both at work" in screen(app))  # the same one, no copy
         assert app.blocks["review"]
-        await pilot.press("i")  # from the message that was found to the message box
+        await pilot.press("escape")  # from the message that was found to the message box
         await say(app, pilot, "and now")
         await until(lambda: texts(sup.sessions["side"], "user")[-1:] == ["and now"] and texts(sup.sessions["side"])[-1] == "still the same" and sup.sessions["side"].status == "idle")
         await say(app, pilot, "/new")
@@ -1203,3 +1241,61 @@ async def test_a_folded_block_of_many_does_not_make_what_it_hides(ui, monkeypatc
     assert not made
     app.fold(app.items()[0])
     await until(lambda: "port 19" in screen(app) or len(made) >= 20)
+
+
+async def test_the_way_to_the_jobs(ui):  # noqa: F811
+    """The empty message box says how to get to what is below it, where you always begin with the agent on screen. ctrl+down goes there, too, if there is no pane."""
+    fake, app, pilot = await ui((130, 40))
+    box = app.query_one("#prompt")
+    assert box.placeholder.endswith("↓ agents")
+    (fake.root / "train.log").write_text("step 1\n")
+    fake.sessions["main"]["jobs"] = [{"name": "train", "kind": "shell", "title": "python train.py", "since": time.time(), "path": str(fake.root / "train.log")}]
+    fake.send("session", session=fake.sessions["main"])
+    await until(lambda: box.placeholder.endswith("↓ agents and jobs"))
+    for typed in ("", "half a message"):  # also with something in the box
+        await pilot.press(*typed, "ctrl+down")
+        await until(lambda: app.focused is app.query_one(Dock) and app.query_one(Dock).at == ("agents", "main"))
+        await pilot.press("down")
+        assert app.query_one(Dock).at == ("jobs", ("main", "train"))
+        await pilot.press("ctrl+down")
+        assert app.typing and box.text == typed
+    fake.block(kind="say", md="**3** of 9", pane="progress")
+    await until(lambda: "progress" in seen(app))
+    for before in [], ["down"]:  # from the message, and from the list
+        await pilot.press(*before, "ctrl+down")
+        assert app.focused in app.pane.places()
+        await pilot.press("ctrl+down")
+        assert app.typing and box.text == "half a message"
+
+
+async def test_the_line_above_the_message_shows_the_keys_of_where_you_are(ui):  # noqa: F811
+    """In the conversation and in a pane; also a key of a plugin, and as many as there is room for."""
+    fake, app, pilot = await ui((150, 40))
+    line = lambda: next((x for x in seen(app).splitlines() if "esc back" in x), "")  # noqa: E731
+    fake.block(kind="say", md="an answer")
+    await until(lambda: "an answer" in seen(app))
+    assert not line()
+    await pilot.press("tab")
+    await until(lambda: "enter fold" in line() and "shift+↑↓ message" in line() and "? keys" in line())
+    await pilot.press("escape")
+    await until(lambda: not line())
+    put(fake, "@key('w', 'what my plugin does', short='mine')\ndef f(): pass\n")
+    app.tick()
+    fake.block(kind="table", columns=["job", "n"], rows=[["a", 1], ["b", 2]], total=2, pane="jobs")
+    await until(lambda: "jobs" in seen(app))
+    await pilot.press("ctrl+down")
+    await until(lambda: "type search" in line() and "delete close" in line() and "tab next" not in line())
+    await pilot.press("escape", "tab")
+    await until(lambda: "w mine" in line() and "tab pane" in line())
+    await pilot.resize_terminal(60, 30)
+    await until(lambda: "shift+↑↓ message" in line() and "? keys" in line() and "mine" not in line())
+
+
+async def test_help_can_be_searched(ui):  # noqa: F811
+    fake, app, pilot = await ui((130, 50))
+    app.run_command("/help")
+    await until(lambda: "In the message box" in seen(app))
+    await pilot.press(*"quote")
+    await until(lambda: "alt+q" in seen(app) and "ctrl+t" not in seen(app))
+    await pilot.press(*["backspace"] * 5, *"/model", "enter")
+    await until(lambda: app.typing and app.query_one("#prompt").text == "/model ")

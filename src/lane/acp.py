@@ -674,7 +674,7 @@ class LaneAgent:
             await self.update(o, sc.ConfigOptionUpdate(config_options=config))
         s = self.sessions[o.name]
         cost = (s.get("usage") or {}).get("cost")
-        cost = cost if cost is None else cost + (s.get("earlier") or 0)
+        cost = cost if cost is None else cost + s["earlier"]["cost"]
         meter = (s.get("context") or 0, s.get("window") or 0, cost)
         if meter[1] and meter != o.meter:
             o.meter = meter

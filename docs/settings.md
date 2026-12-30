@@ -59,7 +59,7 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 | Setting | Value | Default | |
 |---|---|---|---|
 | `theme` | a text | `"textual-dark"` | The colours of the interface. |
-| `hideThinkingBlock` | true or false | `false` | Unless you open it with ctrl+t; else each thought is one line. alt+t changes it for now. |
+| `hideThinkingBlock` | true or false | `false` | Unless you open it with ctrl+t; else each thought is one line. |
 | `copyOnSelect` | true or false | `true` | Text that you select with the mouse is in the clipboard at once. |
 | `externalEditor`\* | a text | $VISUAL, $EDITOR or vi | The command that ctrl+g and o start. |
 

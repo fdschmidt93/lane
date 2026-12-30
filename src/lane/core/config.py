@@ -134,7 +134,7 @@ GROUPS = {
     ],
     "display": [
         Setting("theme", "theme", "textual-dark", "Theme", "The colours of the interface."),
-        Setting("hideThinkingBlock", "yes/no", False, "Hide the thinking", "Unless you open it with ctrl+t; else each thought is one line. alt+t changes it for now."),
+        Setting("hideThinkingBlock", "yes/no", False, "Hide the thinking", "Unless you open it with ctrl+t; else each thought is one line."),
         Setting("copyOnSelect", "yes/no", True, "Copy what you select", "Text that you select with the mouse is in the clipboard at once."),
         Setting("externalEditor", "text", None, "Editor", "The command that ctrl+g and o start.", "$VISUAL, $EDITOR or vi", user_only=True),
     ],

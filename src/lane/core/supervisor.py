@@ -27,7 +27,7 @@ import types
 import unicodedata
 from pathlib import Path
 
-from . import box, config, mcp_config, past, version
+from . import box, config, desktop, mcp_config, past, procs, version
 from ..client import LARGEST
 from .box import open_own
 from .connection import Client
@@ -120,8 +120,9 @@ class Session:
         self.sup, self.name, self.root, self.parent, self.task, self.conf = sup, name, Path(root), parent, task, conf
         self.dir = sup.home / "s" / name
         self.status, self.report, self.python = "waiting", None, ""
-        self.usage = {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0}
-        self.context, self.model, self.thinking = 0, None, None
+        self.usage, self.earlier = ({"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0} for _ in range(2))  # with this lane, and before it was started
+        self.context, self.hit = 0, None  # tokens of the last request with its answer, and which part of the request came from the cache
+        self.model = self.thinking = None
         self.used = None  # (model, level) of the last request of its conversation
         self.jobs, self.jobs_ended, self.timers, self.waiting_for = [], [], 0, 0  # those that have ended since its last message
         self.blocks, self.calls, self.proc, self.writer = {}, {}, None, None
@@ -129,7 +130,6 @@ class Session:
         self.pong, self.busy, self.done_at, self.starts, self.closing, self.reported = 0, False, None, [], None, not task
         self.since, self.pausing, self.by_user = time.time(), False, False
         self.began, self.ended = None, None  # its work, for the clock you see
-        self.earlier = 0.0  # what the conversation had cost before this lane
         self.halt = False  # a turn that starts is stopped at once: a paused agent goes on only when it gets a message, also in a new process
         self.launching = None  # the task that runs the process
         self.unfit, self.data = 0, None  # how often its answer did not fit returns=; the last that did, as JSON
@@ -153,6 +153,12 @@ class Session:
         self.settings = None  # those its process was started with
         self.asked, self.cut = {}, set()  # what it was asked to do and has not done yet, see request(); blocks that are no longer in it
 
+    def last(self, usage):
+        """What its last request used."""
+        read = {k: usage.get(k) or 0 for k in ("input", "cached", "written")}
+        if any(read.values()):
+            self.context, self.hit = sum(read.values()) + (usage.get("output") or 0), read["cached"] / sum(read.values())
+
     def public(self):
         from lane.providers import cost, level, levels, rereads
 
@@ -170,7 +176,7 @@ class Session:
         return {
             "name": self.name, "status": self.status, "parent": self.parent, "task": (self.task or "")[:200], "root": str(self.root),
             "model": name, "thinking": level(m, self.thinking) if m else self.thinking, "levels": fit, "change": change, "usage": self.usage, "earlier": self.earlier,
-            "context": self.context, "window": (m or {}).get("contextWindow"), "input": (m or {}).get("input") or ["text"], "python": self.python, "jobs": self.jobs, "ended": self.jobs_ended, "timers": self.timers, "waiting": self.waiting_for, "since": self.since,
+            "context": self.context, "hit": self.hit, "window": (m or {}).get("contextWindow"), "input": (m or {}).get("input") or ["text"], "python": self.python, "jobs": self.jobs, "ended": self.jobs_ended, "timers": self.timers, "waiting": self.waiting_for, "since": self.since,
             "tags": self.conf.get("tags") or [], "report": (self.report or "")[:300], "began": self.began, "done_at": self.ended,
             **({"error": self.report or "", "trouble": self.trouble} if self.status == "failed" else {}),
         }
@@ -482,11 +488,14 @@ class Supervisor:
         s.blocks, every = past.blocks(self._rows(name, "blocks.jsonl")) if resume else ({}, {})
         for f in sorted((s.dir / "pane").glob("*.json")) if resume else ():
             s.blocks |= self._read(s, f"pane/{f.name}", "id")
+        for b in [b for b in s.blocks.values() if "pane" in b and Path(b.get("follows") or "").parent == s.dir / "out"]:  # of a job, which has ended with lane
+            self._pin(s, {**b, "state": "gone"})
         for i, b in every.items():
             if isinstance(u := b.get("usage"), dict) and i.startswith(f"{name}-"):  # a copy did not pay for what it copied
-                s.earlier += u.get("cost") or 0
+                for k in s.earlier:
+                    s.earlier[k] += u.get(k) or 0
                 if i in s.blocks:
-                    s.context = sum(u.get(k) or 0 for k in ("input", "cached", "written", "output"))
+                    s.last(u)
         self.sessions[name] = s
         if s.away and not parent and (s.dir / "cells.jsonl").exists() and next(reversed(s.blocks.values()), {}).get("text") != ANEW:
             self.block(s, {"kind": "notice", "text": ANEW})
@@ -842,6 +851,8 @@ class Supervisor:
 
     async def _forked(self, s, cmd, env, fds):
         """Its process, if another agent with the same Python is running: then they share memory, see mother.py. Else None."""
+        if sys.platform == "darwin":  # its libraries do not take it well to be forked
+            return None
         files = [HERE / "api.py", *HERE.glob("core/*.py"), *HERE.glob("live/*.py")]  # what session.prepare() loads
         for p in (s.root, *s.root.parents):
             if any(x.startswith(f"{p}/.venv/") or x == str(p) for x in cmd):  # .pth: Python reads them only when it starts
@@ -960,18 +971,18 @@ class Supervisor:
 
     def _end_jobs(self, s):
         """End what the session's shell commands left behind, but not what was detached on purpose (setsid)."""
-        leaders = set()
+        leaders = {}
         with contextlib.suppress(OSError), self.file(s.dir / "jobs.jsonl", "r") as f:
             for line in f:
-                with contextlib.suppress(ValueError, TypeError, KeyError):
-                    leaders.add(json.loads(line)["pid"])
+                with contextlib.suppress(ValueError, TypeError, KeyError, AttributeError):
+                    rec = json.loads(line)
+                    leaders[rec["pid"]] = rec.get("born")
         if not leaders:
             return
-        mark = f"LANE_JOB={s.dir}".encode()
-        for p in filter(str.isdigit, os.listdir("/proc")):
+        for p, leader in procs.of_session(leaders).items():
             with contextlib.suppress(OSError):
-                if os.getsid(int(p)) in leaders and mark in Path(f"/proc/{p}/environ").read_bytes().split(b"\0"):
-                    os.kill(int(p), signal.SIGKILL)
+                if procs.ours(p, leader, f"LANE_JOB={s.dir}", leaders[leader]):
+                    os.kill(p, signal.SIGKILL)
 
     @staticmethod
     def _killpg(proc):
@@ -1288,7 +1299,15 @@ class Supervisor:
                 f.write(json.dumps(s.blocks[b["id"]], ensure_ascii=False) + "\n")
         self.tell_clients("block", session=s.name, block=b)
 
+    def close_pane(self, s, id, closed=True):
+        """The user has closed it, or wants it back."""
+        if (b := s.blocks.get(id)) and "pane" in b and b.get("closed", False) != closed:
+            self.block(s, {**b, "closed": closed})
+
     def _pin(self, s, b):
+        old = dict(s.blocks.get(b["id"]) or {})
+        if old.pop("closed", False) and "closed" not in b and (b == old or b.get("follows") and b["follows"] == old.get("follows")):
+            b["closed"] = True  # nothing in it is new; a log that grows is the same
         f = s.dir / "pane" / f"{hashlib.sha256(b['id'].encode()).hexdigest()[:16]}.json"
         with contextlib.suppress(OSError):
             if b.get("state") == "gone":
@@ -1308,9 +1327,9 @@ class Supervisor:
 
     def on_notify(self, s, m):
         self.tell_clients("notify", session=s.name, text=m["text"], title=m["title"], urgent=m.get("urgent", False))
-        if shutil.which("notify-send") and not os.environ.get("LANE_NO_DESKTOP") and not self.top(s).host:
-            urgency = "critical" if m.get("urgent") else "normal"
-            self.spawn_task(self._quiet_run("notify-send", "-a", "lane", "-u", urgency, "--", m["title"][:200], m["text"][:1000]))
+        if not self.top(s).host and not any(c.shows for c in self.clients):  # a terminal that shows lane tells you itself
+            if cmd := desktop.command(m["title"], m["text"], m.get("urgent")):
+                self.spawn_task(self._quiet_run(*cmd))
 
     async def _quiet_run(self, *cmd):
         with contextlib.suppress(OSError, TimeoutError):
@@ -1749,7 +1768,7 @@ class Supervisor:
         s.usage["cost"] += u.get("cost") or 0
         self.spent += u.get("cost") or 0
         if body is not None:
-            s.context = sum(u.get(k) or 0 for k in ("input", "cached", "written", "output")) or s.context
+            s.last(u)
         self.tell_clients("session", session=s.public())
 
     # -- MCP -----------------------------------------------------------------------------------------------------------------
