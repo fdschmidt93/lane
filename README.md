@@ -1,0 +1,160 @@
+# lane
+
+A small agent harness that its agents can change while it runs.
+
+Every agent lives in its own IPython session and has one tool: a cell in it. Its functions, hooks, timers, monitors, prompts, compaction and the interface are
+ordinary Python that it can redefine from a cell or by editing a file. The change is live at once, keeps data, and stays
+in that session. A small fixed supervisor keeps what an agent must not break: the stop button, your
+keys, the spending cap, the log.
+
+lane runs on Linux. With [uv](https://docs.astral.sh/uv/) (`curl -LsSf https://astral.sh/uv/install.sh | sh`):
+
+    uv tool install git+https://github.com/fdschmidt93/lane      # later: uv tool upgrade lane
+    lane                       # in your project; then /login and /model
+    lane "fix the failing test"
+    lane -c                    # go on with the conversations that were open last
+    lane -r                    # choose one from the history
+    lane ls, lane attach, lane stop
+    lane models gpt            # models with this in their name; without a word, those you have a key for
+
+Leaving with `/detach` or closing the terminal keeps agents running; `/quit` ends them. Without a model you can still work
+by hand: `!command` runs in the agent's shell, `>code` in its interpreter; `> ` with a space begins a quote.
+
+A project has one lane, which each terminal in it joins: a project is a git repository, else the folder where lane was started, with all folders below it.
+
+## Without the interface
+
+    lane run "which tests are slow, and why?"          # prints the answer and ends
+    git diff | lane run "review this" > review.md      # stdin is material for the task
+    lane run -c "now fix the first problem"            # continues the last run
+    lane run --schema s.json --timeout 10m --cap 1 "…" # JSON that fits the schema
+
+Many at once, for a batch or a benchmark, are much lighter from one Python program than with a `lane run` for each:
+[docs/embedding.md](docs/embedding.md#many-at-once).
+
+    lane serve                                         # chats over HTTP, with a page to try them
+
+In a terminal you see each step on stderr; `-v` shows them elsewhere too, `--json` gives them to programs. Exit codes: 1 failed,
+2 wrong use, 3 no model or key, 4 cap or timeout. `lane --help` shows all options.
+
+To build agents into a Python program, a web page or GitHub: [docs/embedding.md](docs/embedding.md).
+
+## Keys
+
+`Enter` sends, `Ctrl+J` starts a new line, `Esc` stops the agent, or moves into the conversation when it is idle. There:
+`j` `k` blocks, `[` `]` turns, `Space` folds a block, `z` a turn, `Z` all turns, `y` copies, `o` opens in your editor,
+`i` returns to the prompt. `Ctrl+O` opens the last tool call, then all, then none, `Ctrl+T` does so with the thinking; `Alt+O` and `Alt+T` hide
+those that are not open, or show a line of each. `Ctrl+B` sends a running call to the
+background, `Ctrl+G` opens the prompt in your editor. `/help` shows everything, also what plugins added.
+
+`Ctrl+R` (or `/history`) opens the history with your last message chosen: `Ctrl+R` again goes to the one
+before, or, when you search, to the next match, as in a shell. `Ctrl+↑` and `Ctrl+↓` step through your messages, `↑` `↓` `PgUp` `PgDn` through all, and typing searches them, also with letters left out. `Shift+↑` and `Shift+↓` scroll the
+message beside the list. `Enter` takes the message into the one you are writing, an answer as a quote, and you stay where you were. `Ctrl+G` goes there. `Ctrl+B` goes back to there: the conversation goes on before a message of yours, which comes
+back into the message box, or after an answer. What came later is cut from the conversation, but stays in the history. `Ctrl+F` forks:
+another agent goes on from there, and this one stays as it is.
+`Tab` shows all conversations of the project, also those that are not open: one row for each until you search, and `Enter` opens it. `lane -r` starts with this list.
+
+`/btw question` asks something on the side: another agent, `btw`, knows this conversation and answers, while the one here goes on with its work.
+The answer shows in the line of agents; `/agents btw` opens it, to ask on or to work there as in any conversation, and `/close btw` ends it.
+It has what was said, not the variables; `Ctrl+F` in the history takes these along.
+
+`/` lists the commands and skills as you type: `Tab` completes one, `Enter` runs it. `@` searches files the same way, by any
+letters of their path (`@uiapp` finds `ui/app.py`): a bare `@` lists the last changed first, with letters the best and shortest
+match comes first. What git ignores is left out, unless you go into its folder, as with `@results/`. `Tab` puts the path into
+your message, relative to the project, and `Shift+Tab` the absolute one. The `@` goes away, so the agent gets exactly what
+you see, and nothing is read for it. `@~/`, `@../` and `@/` search elsewhere, and `Tab` on a folder goes into it. An `@` inside
+a word, as in an address, opens nothing, and `Esc` keeps what you typed. Without an `@`, `Tab` completes a path anywhere in a
+message.
+
+## Tables and the pane
+
+`/show` lists your tables and logs as you type, the last changed first, also those that git ignores; `Tab` completes one and `Enter` shows it. `/show results.json` puts a file into the pane beside the conversation, where it follows the file: JSON, JSONL, CSV, TSV and, if the
+project has pandas or polars, Parquet as tables, others as text; so does `gs://…` for a file as it is now, with your `gcloud`. Agents do the same with `show("results.json", "results")`, and
+with values: `show(rows, "jobs")` for a DataFrame or a list of dicts, where the same name replaces it. Without a name it goes into the
+conversation. `>df` shows you a variable, and `display(df, display_id="results")` works as in a notebook.
+
+`Ctrl+↓` goes into the pane and back, `Tab` to the next tile. In a table letters search, `←` `→` choose a column, `Shift+↑`
+`Shift+↓` sort by it, `Enter` makes it large and shows all of a row, where `PgDn` reads on in a long one, `Ctrl+X` copies what you see as
+CSV, `Delete` closes the tile until something in it changes or you type its `/show` again. `Enter` on a table in the conversation opens it in the same way. Of long tables you see the
+first 10,000 rows and 200 columns, and the agent that shows one reads the first 50 rows.
+
+## Agents
+
+The line below the message box says which agents need you, have news or work. `↓` opens it as a list: `Enter` goes to an agent,
+`←` in an empty message comes back, `@` writes to it, `Delete` stops it, and a digit answers its question. What else you type goes into your
+message. An agent on screen is a conversation like your own; `Esc` pauses it and a message makes it go on.
+
+Agents with the same tag, `agent("…", tags="review")`, share one line, `#review  2 working, 5 done`, with rows for those that work or need
+you; `Enter` shows them all. While more than 12 of them work, only those that need you have a row: they ask, are paused, or have failed and you have not seen it yet.
+`Tab` goes from one agent that needs you to the next, in all teams.
+
+At the beginning of a message `@tests use python 3.12` writes to an agent from anywhere, `@tests @docs …` to several, and in the conversation you are in `@all …` to
+all that have not finished and `@#review …` to those with the tag `review`.
+`/new [name]` opens another conversation of your own beside this one, `/close` ends it and its agents, and the history (`Ctrl+R`, `Tab`) opens it
+again; `Ctrl+PgUp` and `Ctrl+PgDn` go from one to the next. `/agents`, `/pause` and `/stop` take the same names and tags. An agent that asks stands first in the line. Inside it the
+question is above the message box: write a number or your own answer; `Esc` pauses the agent and takes the question back.
+
+## Models
+
+About 1300 models of 35 providers are known. Keys come from `/login`, `models.json` or the usual environment variables;
+agents do not get them, but without a sandbox one that looks for them can find them. Own servers and overrides go in
+`~/.config/lane/models.json`, which has pi's format and counts as soon as it is saved. A vLLM, Ollama or LM Studio server on this computer is
+found by itself; elsewhere its address is enough: `{"providers": {"vm": {"baseUrl": "http://HOST:8000/v1", "apiKey": "none"}}}`.
+APIs: OpenAI chat completions and responses, Anthropic messages, Google generative AI; others through a small plugin.
+
+`--cap 5` or `/cap 5` stops model calls that could take this run over $5.
+
+## Your project's Python
+
+If the project has a `.venv`, sessions run on it through `uv run --no-sync` with IPython added on the side, so nothing in
+the project changes and your packages are importable. That needs `uv` in PATH, and Python 3.10 or newer in the project. Without one, a plain environment is used.
+
+## What an agent can do in a cell
+
+    edit("src/a.py", "retries = 3", "retries = 5")            # exact text; `write` writes a file or one part of it
+    fleet = [agent(f"review {f}") for f in files]             # all start at once and report back
+    [f for f in bash("git ls-files").lines if "test" in f]    # waits; the output is an ordinary str
+    bg(bash, "npm run dev", name="dev").on_line("ERROR", wake)      # beside it; wakes the agent when it happens
+    loop.timer(600, lambda: wake("Is the deploy through?"))   # wakes it in ten minutes
+    print(me), me.messages, loop.log                          # how it stands, what was said, what happened
+
+These functions are in a file of the session, `.lane/s/<agent>/kit.py`, which the agent has read and may change. A Python file
+in its `lib/`, in `.lane/lib/` for all sessions of the project, or in `~/.config/lane/lib/` for all projects, is a library; it counts as
+soon as it is saved. So does a hook in `.lane/s/<agent>/plugins/`:
+
+    from lane.api import Block, hook
+
+    @hook("shell")
+    def guard(script):
+        if "git push" in script: raise Block("ask first")
+
+
+## Extending
+
+- Session plugins (tools, hooks, commands): `~/.config/lane/plugins/*.py`, `.lane/plugins/*.py`, `.lane/s/<agent>/plugins/*.py`
+- Skills: `.agents/skills/NAME/SKILL.md`, here or in your home folder. `/skill NAME words` sends its text with your words (`Tab` completes the name), with the signatures of its own library if it has a folder `lib/`; `/skill words` the list of all, from which the agent reads what it needs; `/skill` shows it to you. Agents do not hear of skills otherwise
+- `/skill compose your task`: for longer work; the agent builds small functions and uses them again, and tests and long jobs run in the background ([the skill](src/lane/skills/compose/SKILL.md)).
+- `/skill delegate your task`: agents build, others check, and only what stands comes back; also a survey of a whole project, area by area ([the skill](src/lane/skills/delegate/SKILL.md)).
+- Long conversations: the agent notes down goal, decisions, open work and a map of the places that matter; that and a digest of what was said take the place of the old part. `/compact` does it now, `/compact words` says what to mind. `me.history` keeps everything. The hooks `compact.ask` and `compact.notes` change what it asks itself and what is always put in
+- Interface plugins (rendering, keys, panels, colours): `ui/` beside those, `/skill ui a monitor for my kubectl jobs` has the agent write one, [the skill](src/lane/skills/ui/SKILL.md) says how
+- Plugins, skills and libraries of others: `lane add github.com/someone/lane-kubectl` shows what it brings and asks; the same again updates it, `lane add ./folder` uses a folder where it is, `lane remove NAME`. Such a repository has some of the folders `plugins/`, `ui/`, `providers/`, `skills/` and `lib/`
+- Coming from pi: [docs/from-pi.md](docs/from-pi.md); ported examples are in `examples/`; libraries for inference, evals and a cluster in [examples/ml](examples/ml/README.md)
+- MCP: `lane mcp add NAME -- command` or `--url URL`, then `lane mcp list`; `/mcp` in lane shows them, signs in and turns them on and off; agents call `mcp.name.tool(…)`. See [docs/mcp.md](docs/mcp.md)
+- ACP: `lane acp` for editors
+- How well a model does with lane: `lane bench` runs cases, and tasks in repositories with hidden tests, behind a wall, over models, thinking levels, versions of lane and pi, and says whether a difference is more than chance. See [docs/bench.md](docs/bench.md)
+- Settings: `/settings`; what there is, also in the files, is in [docs/settings.md](docs/settings.md)
+- How it is put together: [docs/internals.md](docs/internals.md); to work on lane itself: [AGENTS.md](AGENTS.md)
+
+## Safety
+
+Agents run with your permissions. `--sandbox` (needs `bwrap`) lets them write only in the project; with `--sandbox=closed`
+they also see nothing else and have no network, and with `--sandbox=readonly` they write nothing.
+
+The first time in a folder, `lane` asks whether you trust it. If you do, it uses the folder's Python and its settings, plugins, models and MCP servers
+for lane. If not, agents run on lane's own Python and nothing of that is loaded; `/trust` changes it. `lane run`, editors and programs cannot ask: they use the
+folder's Python, so start them only where you would run its tests, and the rest only if you have said yes before. Conversations that came with a project are set aside.
+Without the sandbox this guards against what a project brings, not against an agent that means harm.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Parts follow pi, see [NOTICE](NOTICE).

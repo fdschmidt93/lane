@@ -1,0 +1,283 @@
+"""Colours for code: highlight(code, "python") → rich Text. Code inside code gets the colours of its own language.
+
+Python and bash are parsed with tree-sitter, so half-written code and heredocs work; other languages use Pygments.
+Colours are the terminal's own. A plugin may change STYLES, or add a query to EXTRA.
+"""
+import contextlib
+import functools
+import itertools
+import re
+
+from markdown_it import MarkdownIt
+from rich.box import Box
+from rich.cells import cell_len
+from rich.markdown import CodeBlock, Markdown, TableElement
+from rich.padding import Padding
+from rich.segment import Segment
+from rich.style import Style
+from rich.syntax import Syntax
+from rich.table import Table
+from rich.text import Text
+
+STYLES = {
+    "keyword": "magenta", "function": "blue", "function.method": "blue", "function.builtin": "cyan", "constructor": "cyan", "type": "cyan",
+    "string": "green", "escape": "bright_green", "number": "yellow", "constant": "yellow", "constant.builtin": "yellow", "flag": "cyan",
+    "comment": "bright_black italic", "operator": "bright_black", "decorator": "yellow", "variable.shell": "yellow", "special": "yellow",
+    "embedded": "default not italic", "define": "bold blue", "assign": "bold", "argument": "italic", "magic": "bold magenta",
+}
+EXTRA = {
+    "bash": """
+        (command argument: (word) @flag (#match? @flag "^-"))
+        [(simple_expansion) (expansion)] @variable.shell
+        (variable_assignment name: (variable_name) @assign)
+        (function_definition name: (word) @define)
+        (number) @number
+        ["||" "&>" ">&" ";" "<<" "<<<" "&"] @operator
+        [(heredoc_start) (heredoc_end)] @operator
+        [(test_operator)] @flag
+    """,
+    "python": """
+        (function_definition name: (identifier) @define)
+        (class_definition name: (identifier) @define)
+        (decorator) @decorator
+        (decorator (identifier) @decorator)
+        (decorator (call function: (identifier) @decorator))
+        (keyword_argument name: (identifier) @argument)
+        (interpolation) @embedded
+        (interpolation ["{" "}"] @special)
+    """,
+}
+SHELLS, NAMES = ("bash", "sh", "zsh", "shell", "console"), {"py": "python", "python3": "python", "ipython": "python", "js": "javascript"}
+
+
+@functools.cache
+def _parser(lang):
+    """(parser, query) of tree-sitter, or None."""
+    with contextlib.suppress(ImportError, OSError):
+        import importlib
+        from importlib.resources import files
+
+        from tree_sitter import Language, Parser, Query
+
+        mod = importlib.import_module(f"tree_sitter_{lang}")
+        language = Language(mod.language())
+        own = (files(mod) / "queries/highlights.scm").read_text()
+        return Parser(language), Query(language, own + EXTRA.get(lang, ""))
+
+
+@functools.lru_cache(maxsize=2000)
+def _highlight(code, lang):
+    text = Text(code, no_wrap=False)
+    with contextlib.suppress(Exception):  # colours are never a reason to show nothing
+        for start, end, style in _spans(code, lang):
+            text.stylize(style, start, end)
+        return text
+    return Text(code)
+
+
+def fresh():
+    """Forget what was coloured, since a plugin may have changed STYLES or EXTRA."""
+    _parser.cache_clear()
+    _highlight.cache_clear()
+
+
+def highlight(code, lang):
+    """`code` as coloured Text."""
+    return _highlight(str(code).expandtabs(4), (lang or "text").lower()).copy()
+
+
+def settled(text):
+    """Output as a terminal leaves it: what was written over after a carriage return is gone."""
+    return "\n".join(x.rstrip("\r").rsplit("\r", 1)[-1] for x in text.split("\n")) if "\r" in text else text
+
+
+def coloured(text, style=""):
+    """What a program printed, with its colours and no other orders to the terminal: a link, too, could hide one in its address."""
+    return Text.from_ansi(re.sub(r"\x1b(?!\[[\d;:]*m)(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[ -/]*[0-~])?", "", text), style=style)
+
+
+class Output:
+    """What a command printed. Lines that fit are drawn as they are, which is much faster than Text when there are thousands."""
+
+    def __init__(self, text):
+        self.code = text
+
+    def __rich_console__(self, console, options):
+        dim, end = console.get_style("dim"), Segment.line()
+        for line in self.code.split("\n"):
+            line = line.expandtabs()
+            if "\x1b" in line or cell_len(line) > options.max_width:
+                yield coloured(line, "dim")
+            else:
+                yield Segment(line, dim)
+                yield end
+
+
+def _spans(code, lang, depth=0):
+    """[(start, end, style)] by character, in the order in which they apply."""
+    lang = "bash" if lang in SHELLS else NAMES.get(lang, lang)
+    ready = _parser(lang) if lang in EXTRA else None
+    if ready is None:
+        return _pygments(code, lang)
+    from tree_sitter import QueryCursor
+
+    parser, query = ready
+    out, lines = [], []
+    data = code.encode("utf-8", "replace")
+    root = parser.parse(data).root_node
+    if lang == "python" and root.has_error:  # IPython: !command, %magic, help?
+        for m in re.finditer(r"^[ \t]*(?:\w+\s*=\s*)?([!%][^\n]*)|^[ \t]*[\w.]+(\?\??)[ \t]*$", code, re.M):
+            lines.append(m)
+            if code[m.start(1) :].startswith("%%") and m.start(1) >= 0:
+                break
+        masked = list(code)
+        for m in lines:
+            a, b = m.span(1) if m[1] else m.span(2)
+            if m[1] and m[1].startswith("%%"):
+                b = len(code)
+            masked[a:b] = ["0" if i == 0 and code[m.start() : a].strip() else "\n" if c == "\n" else " " * len(c.encode("utf-8", "replace")) for i, c in enumerate(code[a:b])]
+        if lines:
+            data = "".join(masked).encode("utf-8", "replace")
+            root = parser.parse(data).root_node
+    if len(data) == len(code):
+        char = lambda n: n  # noqa: E731
+    else:
+        table = []
+        for i, c in enumerate(code):
+            table += [i] * len(c.encode("utf-8", "replace"))
+        table.append(len(code))
+        char = table.__getitem__
+    found = []
+    for pattern, captures in QueryCursor(query).matches(root):
+        for name, nodes in captures.items():
+            style = STYLES.get(name)
+            if style:
+                found += [(n.start_byte - n.end_byte, pattern, n.start_byte, n.end_byte, style) for n in nodes]
+    out = [(char(a), char(b), style) for _, _, a, b, style in sorted(found)]  # inner over outer, later rules over earlier ones
+
+    def inside(a, b, other):
+        out.append((a, b, Style.parse("default not bold not italic")))
+        out.extend((a + x, a + y, s) for x, y, s in _spans(code[a:b], other, depth + 1))
+
+    if depth < 3:
+        for a, b, other in (_in_bash if lang == "bash" else _in_python)(root, code, char):
+            inside(a, b, other)
+        for m in lines:
+            a = m.start(1) if m[1] else m.start(2)
+            if not m[1]:
+                out.append((a, m.end(2), STYLES["magic"]))
+            elif m[1].startswith("!"):
+                skip = len(m[1]) - len(m[1].lstrip("!"))
+                out.append((a, a + skip, STYLES["magic"]))
+                inside(a + skip, m.end(1), "bash")
+            else:
+                word = re.match(r"%+(\w*)", m[1])
+                out.append((a, a + word.end(), STYLES["magic"]))
+                if m[1].startswith("%%") and word[1] in ("bash", "sh"):
+                    inside(m.end(1), len(code), "bash")
+    return out
+
+
+def _walk(node):
+    yield node
+    for c in node.children:
+        yield from _walk(c)
+
+
+def _content(node, char):
+    """The inside of a string, without its quotes."""
+    a, b = char(node.start_byte), char(node.end_byte)
+    if node.type in ("raw_string", "string") and not node.child_by_field_name("x") and not any(c.type == "string_start" for c in node.children):
+        return a + 1, b - 1
+    inner = [c for c in node.children if c.type not in ("string_start", "string_end")]
+    return (char(inner[0].start_byte), char(inner[-1].end_byte)) if inner else (a, a)
+
+
+def _by_name(path):
+    ext = path.strip("'\"").rsplit(".", 1)[-1].lower() if "." in path else ""
+    return {"py": "python", "sh": "bash", "bash": "bash", "yml": "yaml", "md": "markdown", "rs": "rust"}.get(ext, ext)
+
+
+def _in_bash(root, code, char):
+    for n in _walk(root):
+        if n.type == "heredoc_body":
+            a, b = char(n.start_byte), char(n.end_byte)
+            line = code[: a].rstrip("\n").rsplit("\n", 1)[-1]
+            command = re.split(r"&&|\|\||[;|]", line.split("<<")[0])[-1]
+            target = re.search(r">>?\s*([^\s<>|;&]+\.\w+)", line)
+            if re.search(r"(^|[\s/])(python[\d.]*|ipython|py)(\s|$)", command):
+                yield a, b, "python"
+            elif re.search(r"(^|[\s/])(bash|sh)(\s|$)", command):
+                yield a, b, "bash"
+            elif target and _by_name(target[1]):
+                yield a, b, _by_name(target[1])
+        elif n.type == "command":
+            words = [(c, code[char(c.start_byte) : char(c.end_byte)]) for c in n.children]
+            before = ""
+            for i, (c, word) in enumerate(words):
+                name = word.rsplit("/", 1)[-1]
+                if c.type in ("raw_string", "string") and i and (words[i - 1][1] == "-c" and before or before == "py" and i == 1):
+                    yield *_content(c, char), "bash" if before == "bash" else "python"
+                elif re.fullmatch(r"python[\d.]*|py|bash|sh", name):
+                    before = "py" if name == "py" else "bash" if name in ("bash", "sh") else "python"
+
+
+def _in_python(root, code, char):
+    for n in _walk(root):
+        if n.type == "call":
+            f, args = n.child_by_field_name("function"), n.child_by_field_name("arguments")
+            if f and args and code[char(f.start_byte) : char(f.end_byte)] in ("bash", "sh", "os.system") and args.named_children:
+                s = args.named_children[0]
+                if s.type == "string" and not any(c.type == "interpolation" for c in s.children):
+                    yield *_content(s, char), "bash"
+        elif n.type == "binary_operator" and n.child_by_field_name("right") and n.child_by_field_name("right").type == "string":
+            left = n.child_by_field_name("left")  # bash("…") | "sort -u"
+            if code[char(left.end_byte) :].lstrip().startswith("|") and re.match(r"bash\(", code[char(left.start_byte) :]):
+                yield *_content(n.child_by_field_name("right"), char), "bash"
+
+
+def _pygments(code, lang):
+    text = Syntax("", lang, theme="ansi_dark").highlight(code)
+    return [(s.start, s.end, s.style) for s in text.spans if s.start < len(code)]
+
+
+class _Fence(CodeBlock):
+    def __rich_console__(self, console, options):
+        yield Padding(highlight(str(self.text).rstrip(), self.lexer_name), (0, 1))
+
+
+RULES = Box(" ━━ \n    \n ━━ \n    \n ── \n    \n    \n ━━ \n")  # as in a book: only lines across, heavy ones above, below the head and at the end
+NUMBER = re.compile(r"[-+−~≈<>]?\s*[$€£]?\s*\d[\d.,' ]*\s*(%|[a-zA-Zµ]{1,3})?|[-–—]?")
+
+
+def grid(columns, rows, right):
+    """A table as lane draws it, from Text; right: for each column whether it holds numbers."""
+    t = Table(box=RULES, show_lines=True, pad_edge=False, padding=(0, 1), border_style="dim", header_style="bold")
+    for c, r in zip(columns, right, strict=True):
+        t.add_column(c, justify="right" if r else "left", overflow="fold")
+    for r in rows:
+        for x in r:
+            x.justify = None  # as the column
+        t.add_row(*r)
+    return t
+
+
+class _Table(TableElement):
+    def __rich_console__(self, console, options):
+        columns = [c.content for c in self.header.row.cells] if self.header and self.header.row else []
+        rows = [[c.content for c in r.cells] for r in self.body.rows] if self.body else []
+        least = [min(3, max(x.cell_len for x in c)) + 3 for c in zip(columns, *rows, strict=True)]  # with less room Rich leaves some out
+        n = sum(x <= options.max_width + 1 for x in itertools.accumulate(least)) or 1
+        yield grid(columns[:n], [r[:n] for r in rows], [bool(rows) and all(NUMBER.fullmatch(r[i].plain.strip()) for r in rows) for i in range(len(columns[:n]))])
+        if n < len(columns):
+            yield Text(f"{len(columns) - n} more columns", "dim")
+
+
+class Marked(Markdown):
+    """Markdown whose code blocks have the same colours."""
+
+    elements = {**Markdown.elements, "fence": _Fence, "code_block": _Fence, "table_open": _Table}
+
+    def __init__(self, text, **kw):
+        super().__init__("", code_theme="ansi_dark", **kw)
+        self.markup, self.parsed = text, MarkdownIt("commonmark", {"html": False, "maxNesting": 100}).enable(["strikethrough", "table"]).parse(text)  # Rich leaves out what looks like HTML

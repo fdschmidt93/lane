@@ -1,0 +1,111 @@
+"""A connection to a running lane, for the interface, `lane run`, `lane acp` and your own scripts."""
+import asyncio
+import contextlib
+import itertools
+import json
+import os
+from pathlib import Path
+
+LARGEST = 2**26  # bytes of a message that the supervisor takes
+
+
+def run_dir():
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"lane-{os.getuid()}"
+
+
+def running():
+    """[{root, pid, socket}] of live lanes; entries of dead ones are removed."""
+    out, here = [], run_dir()
+    if here.exists() and here.stat().st_uid != os.getuid():  # in /tmp anybody could have made it
+        return out
+    for f in sorted(here.glob("*.json")):
+        try:
+            d = json.loads(f.read_text())
+            d["root"], d["pid"], d["socket"]
+        except (OSError, ValueError, LookupError, TypeError):  # just being written, or not ours
+            continue
+        with contextlib.suppress(OSError):
+            if b"_serve\0" + os.fsencode(d["root"]) + b"\0" in Path(f"/proc/{d['pid']}/cmdline").read_bytes():
+                out.append(d)
+                continue
+        for dead in (f, f.with_suffix(".sock")):
+            with contextlib.suppress(OSError):
+                dead.unlink()
+    for f in here.glob("*-*.sock"):  # those of `lane run`, which have no entry
+        if not f.with_suffix(".json").exists() and not os.path.exists(f"/proc/{f.name.split('-')[0]}"):
+            f.unlink(missing_ok=True)
+    return out
+
+
+def find(root):
+    """The socket of the lane in `root`; one that is just ending has none any more."""
+    return next((d["socket"] for d in running() if d["root"] == str(root) and os.path.exists(d["socket"])), None)
+
+
+class Client:
+    """await Client.open(socket); send(op, …); await ask(op, …); async for message in client."""
+
+    @classmethod
+    async def open(cls, socket, kind="script", answers=False):
+        """answers=True: this client shows the agents' questions to a person."""
+        self = cls()
+        self.reader, self.writer = await asyncio.open_unix_connection(str(socket), limit=2**31)
+        self.waiting, self.ids, self.queue = {}, itertools.count(1), asyncio.Queue()
+        if kind:
+            self.send("hello", kind=kind, answers=answers)
+        self.task = asyncio.create_task(self._read())
+        return self
+
+    def send(self, op, **fields):
+        data = (json.dumps({"op": op, **fields}, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        if len(data) > LARGEST:
+            raise ValueError(f"{len(data) / 2**20:.0f} MB are too much for one message; put it in a file")
+        self.writer.write(data)
+
+    async def ask(self, op, **fields):
+        """A request with an answer. Raises RuntimeError with the reason if it fails."""
+        if self.task.done():
+            raise RuntimeError("lane has ended")
+        rid = next(self.ids)
+        self.waiting[rid] = fut = asyncio.get_running_loop().create_future()
+        self.send(op, rid=rid, **fields)
+        try:
+            r = await fut
+        finally:
+            self.waiting.pop(rid, None)
+        if r.get("error"):
+            e = RuntimeError(r["error"])
+            e.kind = r.get("kind")
+            raise e
+        return r
+
+    async def _read(self):
+        try:
+            while line := await self.reader.readline():
+                m = json.loads(line)
+                if m["op"] == "answer" and isinstance(m.get("rid"), int):  # one of ask(); who sent a request with an id of its own reads the answer here
+                    fut = self.waiting.get(m["rid"])
+                    if fut and not fut.done():
+                        fut.set_result(m)
+                else:
+                    await self.queue.put(m)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            for fut in self.waiting.values():
+                if not fut.done():
+                    fut.set_result({"error": "lane has ended"})
+            await self.queue.put(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        m = await self.queue.get()
+        if m is None:
+            raise StopAsyncIteration
+        return m
+
+    async def close(self):
+        self.task.cancel()
+        self.writer.close()

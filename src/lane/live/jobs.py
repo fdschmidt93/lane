@@ -1,0 +1,1008 @@
+"""Work that takes time: shell commands, cells and background functions. All are Jobs."""
+import codecs
+import contextlib
+import copy
+import inspect
+import itertools
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Iterable
+from concurrent.futures import CancelledError
+from pathlib import Path
+
+from lane.core.box import open_own
+from lane.core.loop import Guard, Stop, name_of, force
+
+from . import attention, hooks, state, versions
+
+# The state is saved when the script has run, and on `exit` by the trap, which the script may replace by its own.
+# The RETURN trap runs when the script (or one in it) has ended without `exit`: it notes the codes of the last pipeline.
+PRELUDE = """__env=$1; __cwd=$2; __code=$3; __script=$4; __vars=$5; __keep=$6; shift 6
+[ -r "$__env" ] && { __here=$PWD; . "$__env"; PWD=$__here; }
+__saved=
+[ -r "$__cwd" ] && { __here=$OLDPWD; cd -- "$(<"$__cwd")" 2>/dev/null || echo "[the folder $(<"$__cwd") is gone; this ran in $PWD]"; OLDPWD=$__here; }
+__save() {
+  __c=$?; set +xa; [ -z "$__saved" ] || return "$__c"; __saved=1
+  if [ -n "$__keep" ]; then (umask 077; unset __c __pipe LANE_JOB; declare -px >"$__env.$$.new") && command -p mv -f "$__env.$$.new" "$__env.$$"; pwd >"$__cwd.$$"; fi
+  echo "$__c" "$@" >"$__code"
+}
+trap '{ __save; } 2>/dev/null' EXIT
+. "$__vars"
+__pipe=; trap '{ __pipe=("${PIPESTATUS[@]}"); } 2>/dev/null' RETURN
+. "$__script" "$@"
+{ __save "${__pipe[@]}"; } 2>/dev/null
+exit $__c
+"""
+SPECIAL = {"BASHOPTS", "SHELLOPTS", "EUID", "PPID", "UID", "LANE_JOB"}  # bash refuses to set these; the last one marks our processes
+ANSWERS = {"grep", "egrep", "fgrep", "rg", "test", "[", "[[", "diff", "cmp", "pgrep", "git"}  # exit 1 of these is an answer
+
+
+def _hints(table):
+    return {name: text for names, text in table.items() for name in names.split()}
+
+
+class Text(str):
+    """What a job has printed."""
+
+    @property
+    def lines(self):
+        return [x.removesuffix("\r") for x in self.removesuffix("\n").split("\n")] if len(self) else []
+
+    @property
+    def out(self):
+        """The text itself: a job has .out, too."""
+        return Text(self)
+
+    stdout = out
+
+
+class Output(Text):
+    """What bash() returns: stdout without the newline at its end, an ordinary str. Also .lines (a list) .ok .returncode .stderr .stdout."""
+
+    HINTS = _hints({
+        "output text": "it is the text itself; .stdout is the same with the newline at its end",
+        "err error": "use .stderr",
+        "code exit_code exitcode": "use .returncode",
+        "json": "use json.loads(x)",
+        "grep head tail sub": 'filter in bash, or in Python: [l for l in x.lines if "a" in l], x.lines[-20:]',
+        "wait result": "bash() has waited already and returned the output itself; bg(bash, script) gives a job, which has .wait()",
+        "stop kill on_line running name path again": "bash() has ended; bg(bash, script) gives a job that runs beside you",
+    })
+    _data, _err, _code, _how, _minor, _seen, _script = b"", "", 0, "", False, False, ""
+
+    def __new__(cls, text="", **fields):
+        x = super().__new__(cls, text)
+        x.__dict__.update(fields)
+        return x
+
+    @property
+    def ok(self):
+        """Did it end with exit 0, and the commands before a pipe too?"""
+        self._seen = True
+        return not self._how
+
+    @property
+    def returncode(self):
+        self._seen = True
+        return self._code
+
+    @property
+    def stderr(self):
+        self._seen = True
+        return self._err
+
+    @property
+    def stdout(self):
+        return Text(self._data, "utf-8", "replace")
+
+    def __iter__(self):
+        raise TypeError("this is one string: iterate .lines")
+
+    def __getattr__(self, name):
+        raise AttributeError(self.HINTS.get(name) or f"no {name!r}: what bash() returns is a str with .lines .ok .returncode .stderr .stdout")
+
+    def shown(self):
+        self._seen = True
+        return "\n".join(x for x in (str(self), self._err.rstrip("\n"), self._how and f"[{self._how}]") if x)
+
+    def _repr_pretty_(self, p, cycle):
+        p.text(self.shown() if len(p.stack) == 1 else repr(self))
+
+    def complaint(self):
+        """What to say if nobody looked at a failure."""
+        if self._seen or not self._how or self._minor and not len(self) and not self._err:
+            return ""
+        from .turn import view
+
+        why = view(self._err.strip(), limit=1000) or (self.lines or [""])[-1][-200:]
+        return f"`{_first(self._script)}` ended with {self._how}{why and ': '}{why}"
+
+
+def _first(script):
+    line = " ".join(script.split())
+    return f"{line[:60]}{'…' if len(line) > 60 else ''}"
+
+
+def _commands(script):
+    """The words of each command in the last pipeline. A guess: whoever uses it compares the number with bash's."""
+    out, cur, inside = [], [], False
+    last = re.sub(r"\\\n|(?<=\|)[ \t]*\n", " ", script).strip().rpartition("\n")[2]
+    lex = shlex.shlex(last[:10_000], posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    try:
+        for t in lex:
+            inside = t == "[[" or inside and t != "]]"
+            if not inside and t in ("|", "|&"):
+                out, cur = [*out, cur], []
+            elif not inside and re.fullmatch(r"[;&|]+", t):
+                out, cur = [], []
+            elif cur or not re.fullmatch(r"\w+=.*|!|[(){}]+|then|do|if|command|sudo", t):
+                cur.append(t)
+    except ValueError:
+        return []
+    return [*out, cur]
+
+
+def _judge(code, pipe, script):
+    """How a script failed ("" if it did not), and whether that may be a mere "no"."""
+    def answer(x, cmd):
+        return x == 1 and not ANSWERS.isdisjoint(cmd[:1]) or x == 123 and cmd[:1] == ["xargs"] and not ANSWERS.isdisjoint(cmd)
+
+    cmds = _commands(script)
+    # 141 before a pipe: the next command had read enough, as in `yes | head -1`; with pipefail it is the code of the script
+    known = cmds if len(cmds) == len(pipe) else [[]] * len(pipe)
+    bad = [x for x, cmd in zip(pipe[:-1], known, strict=False) if x not in (0, 141) and not answer(x, cmd)]
+    if code and not (code == 141 and pipe[-1:] == [0]):
+        return f"exit {code}", not bad and bool(cmds) and answer(code, cmds[-1])
+    return f"exit {bad[0]} before the pipe" if bad else "", False
+
+
+def unseen(failures):
+    """Lines about failed commands whose result nobody looked at; forgets them."""
+    rows = list(dict.fromkeys(x for x in map(Output.complaint, failures) if x))
+    for x in failures:
+        x._seen = True
+    failures.clear()
+    return rows[:3] + ([f"{len(rows) - 3} more commands failed"] if len(rows) > 3 else [])
+
+
+def _note(out):
+    """Give a failed result to the cell, function or rule that got it. It reports what nobody has looked at when it ends."""
+    from . import cells
+
+    by = cells.owner(guess=True)
+    if out._how and by is not None:
+        (by.setdefault("failures", []) if isinstance(by, dict) else by.failures).append(out)
+
+
+def _inside(who, failures):
+    return "\n".join(f"[in {who}: {x}]" for x in unseen(failures))
+
+
+def _handled(rule):
+    """The handler of a rule has run. If the same command fails every time, that is told once."""
+    attention.once(rule, _inside(name_of(rule["do"]), rule.get("failures", [])))
+
+
+state.loop.ran = lambda rule: _handled(rule)
+
+
+class Jobs(dict):
+    """All jobs by name; `jobs` prints the ones that matter, `for j in jobs` gives them, not their names."""
+
+    def __iter__(self):  # a copy: jobs begin and end meanwhile
+        return iter(list(self.values()))
+
+    def __missing__(self, name):
+        raise KeyError(f"no {name!r}; the latest are {', '.join(list(self.keys())[-8:])}")
+
+    def running(self):
+        return [j for j in self if j.running]
+
+    def __repr__(self):
+        rows = [*self.running(), *[j for j in self if not j.running][-8:]]
+        return "\n".join(map(repr, rows)) or "no jobs"
+
+
+jobs = Jobs()
+_ids = itertools.count(1)
+
+
+def place(letter, end=".txt", ids=_ids):
+    """The folder and a number for the files of a new job; those of an earlier process of this session stay."""
+    d = state.dir / "out"
+    d.mkdir(parents=True, exist_ok=True)
+    return d, next(n for n in ids if not (d / f"{letter}{n}{end}").exists())
+
+
+class Job:
+    """What runs in the background: see bg() in kit.py.
+
+    Attributes, besides those there:
+        .running: bool
+        .name: str
+        .path: Path  # the file with its output
+        .done: threading.Event  # .done.wait(5) waits, but takes no result and does not raise
+    """
+
+    HINTS = _hints({
+        "report result text output stdout last_text answer": "use .out for what there is so far, .wait() for the result",
+        "kill cancel terminate": "use .stop()",
+        "lines grep tail peek": 'use .out.lines: j.out.lines[-20:], [l for l in j.out.lines if "a" in l]',
+        "ok state": "use .status, .running or .returncode; for the end r = j.wait(), then r.ok",
+        "stderr err": "use .out, which has both; of a script also .wait().stderr",
+        "again": "start it again with bg(bash, script)",
+    })
+    kind, how, rest, thread, guard, shown, minor = "job", "", (), None, None, "", False  # shown: the value of a function, as text
+    lost, cause = "", ""  # why output is missing, and what stopped it: a time limit, the user, a failed input=
+    told = False  # its end has gone through attention.policy
+    reports = ()  # those that it has from wait() of agents; if this process dies before its end, you are told of them again
+    cut = False  # whether such a wait() was broken off
+    waits = False  # whether it has waited for a job or an agent
+
+    def __init__(self, name, path, backgrounded=False):
+        from . import cells
+
+        base, n = name, itertools.count(2)
+        while name in jobs and jobs[name].running:
+            name = f"{base}-{next(n)}"
+        self.name, self.path = name, Path(path)
+        self.code, self.error, self.started, self.ended = None, None, time.time(), None
+        # backgrounded: its end is told, unless it is quiet because somebody waits for it or stopped it
+        self.seen, self.skipped, self.quiet, self.backgrounded = 0, 0, False, backgrounded
+        self.done, self.failures = threading.Event(), []
+        by = cells.owner()
+        self.starter, self.rule = (None, by) if isinstance(by, dict) else (by, by and by.rule)
+        jobs.pop(name, None)
+        jobs[name] = self
+
+    def __getattr__(self, name):
+        raise AttributeError(self.HINTS.get(name) or f"a job has no {name!r}; it has .out .wait() .stop() .on_line(pattern, do) .name .running")
+
+    # -- output -----------------------------------------------------------------------------------
+    @property
+    def out(self):
+        """What it has printed so far."""
+        data = b""
+        with contextlib.suppress(OSError):
+            data = self.path.read_bytes()
+        return Text(data + b"".join(self.rest), "utf-8", "replace")
+
+    def fresh(self, most=1_000_000):
+        """Output since the last look; if that is a flood, only its beginning and its end."""
+        with contextlib.suppress(OSError), open(self.path, "rb") as f:
+            size = max(self.seen, f.seek(0, os.SEEK_END))
+            self.skipped = max(0, size - self.seen - 2 * most)
+            f.seek(self.seen)
+            data = f.read(most if self.skipped else size - self.seen)
+            if self.skipped:
+                f.seek(size - most)
+                data += b"\n" + f.read(most)
+            chars = codecs.getincrementaldecoder("utf-8")("replace")
+            text = chars.decode(data, final=not self.running)
+            self.seen = size - len(chars.getstate()[0])  # the first bytes of a character that is not complete yet
+            return text if self.running else text + self.lost
+        return "" if self.running else self.lost
+
+    # -- control -----------------------------------------------------------------------------------
+    @property
+    def running(self):
+        return not self.done.is_set()
+
+    @property
+    def returncode(self):
+        """None while it runs."""
+        return self.code
+
+    def wait(self, timeout=None):
+        """Wait for the end and return the result: of a script the same as bash(), of a function its value or its exception,
+        of a cell what it has printed.
+        After `timeout` only the waiting ends, with a TimeoutError; the job goes on."""
+        from . import cells
+
+        if self.thread is threading.current_thread():
+            raise RuntimeError("this would wait for itself")
+        end = None if timeout is None else time.monotonic() + seconds(timeout)
+        self.quiet = True  # you get the result here, so you are not told again
+        if isinstance(by := cells.owner(), Job):
+            by.waits = True
+        try:
+            while not self.done.wait(0.05):
+                self.quiet = True  # also after another wait() has given up
+                if end and time.monotonic() > end:
+                    raise TimeoutError(f"{self.name} still runs after {_span(timeout)}; only the waiting has ended. .out has its output so far")
+        except BaseException:
+            self.quiet = False
+            raise
+        attention.drop(self)
+        return self._result()
+
+    def _result(self):
+        return self.out
+
+    def on_line(self, pattern, do):
+        """Call do(line) for each output line that matches, also for those already there."""
+        if not callable(do):
+            raise TypeError(f"on_line() takes a pattern and a function that gets the line, such as wake, not {do!r}")
+        rule = {"on": f"line {pattern}", "do": do, "off": False}
+        threading.Thread(target=self._follow, args=(re.compile(pattern), rule), daemon=True).start()
+        return self
+
+    def _follow(self, pattern, rule):
+        pos, rest = 0, b""
+        while True:
+            ended, data = self.done.is_set(), b""
+            with contextlib.suppress(OSError), open(self.path, "rb") as f:
+                f.seek(pos)
+                data = f.read(1_000_000)
+                pos += len(data)
+                *full, rest = (rest + data).split(b"\n")
+                if ended and not data and rest:
+                    full.append(rest)
+                for raw in full:
+                    line = raw.decode("utf-8", "replace")
+                    if pattern.search(line):
+                        state.loop.queue(rule, line)
+            if data:
+                continue
+            if ended:
+                return
+            self.done.wait(0.05)
+
+    def finish(self, code, error=None, how=None):
+        self.code, self.error, self.ended = code, error, time.time()
+        self.how = how if how is not None else f"exit {code}" if code else ""
+        if not self.path.exists() and self.kind != "shell":  # a command has deleted .lane, such as `git clean -dfx`
+            self.lost = "[output is missing: its file was deleted]"
+        try:
+            for r in self.reports:
+                if self.how and (self.cut or code == 130) and f"{r['report']}\n" not in self.out:  # nobody has seen it
+                    attention.put(attention.describe({**r, "on": "agent.done", "agent": r["name"]}), about=r["name"])
+                else:
+                    state.send("waited", **r)
+        finally:  # describe() may be the agent's own, and wrong
+            self.done.set()
+            with attention.lock:
+                waiting = bool(attention.held)
+            if self.backgrounded:  # not for what was waited for: a handler that calls bash() would start itself again for ever
+                # for a handler e.job is this job itself, e["job"] its name
+                state.loop.emit("job.exit", self.rule, self, job=self.name, kind=self.kind, code=code, ok=not self.how)
+            elif waiting:
+                state.loop.emit("cell.end", job=self.name)
+
+    def stop(self):
+        raise NotImplementedError
+
+    @property
+    def status(self):
+        """A word, as with an agent: running, ok, stopped, exit 3."""
+        return "running" if self.running else self.how or "ok"
+
+    def __repr__(self):
+        t = (self.ended or time.time()) - self.started
+        n = 0
+        with contextlib.suppress(OSError):
+            n = self.path.stat().st_size
+        return f"<{self.kind} {self.name}: {self.status}, {t:.1f}s, {n} bytes in {state.rel(self.path)}{self._what()}>"
+
+    def __format__(self, spec):  # f"{e.job} failed"
+        return format(self.name, spec)
+
+    def __eq__(self, other):  # e.job == "build", e.job in ("a", "b"), results[e.job]: its name does, too
+        return self is other or isinstance(other, str) and other == self.name
+
+    def __hash__(self):
+        return hash(self.name)
+
+    def _what(self):
+        return ""
+
+    def brief(self):
+        """What the interface shows of it."""
+        return {"name": self.name, "kind": self.kind, "title": self._what().strip(" `"), "since": self.started, "path": str(self.path)}
+
+
+def seconds(t):
+    """30, "30s", "5m", "1h30m", "2d" → seconds."""
+    if isinstance(t, (int, float)):
+        return float(t)
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)", t)
+    if not parts or re.sub(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)|\s", "", t):
+        raise ValueError(f"not a duration: {t!r} (try 30, '30s', '5m', '1h30m')")
+    return sum(float(n) * {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400}[u] for n, u in parts)
+
+
+def _span(t):
+    return f"{t:g}s" if isinstance(t, (int, float)) else str(t)
+
+
+def _venv():
+    """The project's .venv as if activated, so that python, pytest and the like are the project's."""
+    own = os.path.join(sys.prefix, "bin")  # may be uv's temporary environment around the project's
+    path = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p != own]
+    for d in [state.root, *Path(state.root).parents]:
+        if (Path(d) / ".venv/bin/python").exists():
+            return {"PATH": os.pathsep.join([str(Path(d) / ".venv/bin"), *path]), "VIRTUAL_ENV": str(Path(d) / ".venv")}
+        if (Path(d) / "pyproject.toml").exists() or (Path(d) / ".git").exists():
+            break
+    return {}
+
+
+class Shell(Job):
+    kind, proc, timer, result, yours = "shell", None, None, None, False  # yours: you stopped it
+    broken = None  # the exception of input=, if that was why lane stopped it
+
+    def __init__(self, script, args=(), name=None, cwd=None, keep=False, input=None, timeout=None, split=False, backgrounded=False):
+        """keep: the tool, whose folder and variables carry over. split: stdout and stderr go to files of their own; for a
+        job that runs beside you they are also brought together in `path`."""
+        script, vars = _template(script) if type(script).__module__ == "string.templatelib" else (script, {})
+        if not isinstance(script, str):
+            raise TypeError(f"a script is text, not a {type(script).__name__}: bash('ls \"$1\"', folder)")
+        if args and "$" not in script and not re.search(r"(^|[;&|(\n])\s*(source|\.)\s", script):  # a sourced file gets them, too
+            raise TypeError("the script does not use its arguments")
+        if isinstance(input, dict):
+            raise TypeError("use input=json.dumps(x)")
+        script, limit = hooks.run("shell", script), None if timeout is None else seconds(timeout)
+        d, n = place("b", ".sh")
+        versions.settle()  # what changes from now on may be the work of this command
+        path = d / f"b{n}.txt"
+        self.script, self.keep = script, keep
+        self.names = {f"${i}": [str(x)] for i, x in enumerate(args, 1)} | {"$@": [*map(str, args)]} | {f"${{{k}}}": [v] for k, v in vars.items()}
+        self.outfile, self.errfile = d / f"b{n}.out" if split and backgrounded else path, d / f"b{n}.err"
+        self.codefile = d / f"b{n}.code"
+        self.shell_env, self.shell_cwd, self.shell_base = state.dir / "env.sh", state.dir / "cwd", state.dir / "env.json"
+        self.folder = os.fsdecode(self.shell_cwd.read_bytes()).strip() if keep and self.shell_cwd.exists() else os.path.join(state.root, cwd or "")
+        self.env = {**os.environ, **_venv(), "PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb", "PYTHONUNBUFFERED": "1", "GIT_TERMINAL_PROMPT": "0", "LANE_JOB": str(state.dir)}
+        self.before = self._kept()
+        super().__init__(name or f"b{n}", path, backgrounded)  # from here on it is in `jobs`
+        stdin = None
+        try:
+            (d / f"b{n}.sh").write_bytes(_bytes(script if script.endswith("\n") else script + "\n"))
+            env, changes = self._since_last()
+            # shell variables, not exported ones: big values are fine and children do not see them
+            varsfile = d / f"b{n}.vars"
+            varsfile.write_bytes(_bytes("\n".join([*changes, *(f"{k}={shlex.quote(v)}" for k, v in vars.items())]) + "\n"))
+            files = [self.shell_env, self.shell_cwd if keep else "", self.codefile, d / f"b{n}.sh", varsfile]
+            stdin, feed = _stdin(input, d)
+            with open(self.outfile, "wb") as out, open(self.errfile if split else os.devnull, "wb") as err, versions.quiet():
+                self.proc = subprocess.Popen(
+                    [shutil.which("bash") or "bash", "--noprofile", "--norc", "-c", PRELUDE, "bash", *map(str, files), "1" if keep else "", *map(str, args)],
+                    stdin=stdin or subprocess.PIPE, stdout=out, stderr=err if split else subprocess.STDOUT,
+                    start_new_session=True, cwd=os.path.join(state.root, cwd or ""), env=env,
+                )
+                self.pid = self.proc.pid
+            with open_own(state.dir / "jobs.jsonl", "a") as f:
+                rec = {"name": self.name, "pid": self.pid, "path": str(self.path), "code": str(self.codefile), "script": script, "lane": _lane()}
+                if limit is not None:
+                    rec["until"] = time.time() + limit, f"stopped after {_span(timeout)}"
+                f.write(json.dumps(rec) + "\n")
+            self._limit(rec)
+            threading.Thread(target=self._watch, daemon=True).start()
+            if feed:
+                threading.Thread(target=self._feed, args=(feed,), daemon=True).start()
+        except BaseException:  # nothing would ever tell that it ended
+            if self.proc:
+                self._signal(signal.SIGKILL)
+            self._forget()
+            raise
+        finally:
+            if stdin:
+                stdin.close()
+
+    def _feed(self, items):
+        """input= from an iterable: one item per line, as they come."""
+        try:
+            with self.proc.stdin as pipe:
+                try:
+                    for x in items:
+                        pipe.write(x if isinstance(x, bytes) else _bytes(str(x).removesuffix("\n") + "\n"))
+                        pipe.flush()
+                except BrokenPipeError:
+                    raise
+                except BaseException as e:  # while the pipe is open: its end would look like the end of the input
+                    self.broken = e
+                    self._expire(f"stopped because input= raised {type(e).__name__}: {e}")
+        except BrokenPipeError:
+            pass  # the command had read enough
+
+    def _limit(self, rec):
+        if "until" in rec:
+            end, cause = rec["until"]
+            self.timer = threading.Timer(min(max(0, end - time.time()), threading.TIMEOUT_MAX), self._expire, (cause,))
+            self.timer.daemon = True
+            self.timer.start()
+
+    def _expire(self, cause):
+        if self.running:
+            self.cause = cause
+            self.stop(quiet=False)
+
+    def _since_last(self):
+        """(environment to start with, lines that set what Python changed). Bash's own saved state supplies the rest,
+        so that a variable which the last script changed or unset does not come back."""
+        try:
+            last = json.loads(self.shell_base.read_text()) if self.shell_env.exists() else None
+        except (OSError, ValueError):
+            last = None
+        if last is None:
+            return self.env, []
+        plain = {k for k in {*self.env, *last} if re.fullmatch(r"[A-Za-z_]\w*", k, re.A) and k not in SPECIAL}
+        lines = [f"export {k}={shlex.quote(v)}" for k, v in self.env.items() if k in plain and last.get(k) != v]
+        lines += [f"unset -v {k}" for k in last if k in plain and k not in self.env]
+        return {k: v for k, v in self.env.items() if k not in plain}, lines
+
+    def _kept(self):
+        """Folder and variables that %%bash cells hand on."""
+        return [f.read_bytes() if f.exists() else first for f, first in ((self.shell_cwd, os.fsencode(f"{state.root}\n")), (self.shell_env, b""))]
+
+    def _over(self):
+        return self.proc.poll() is not None
+
+    def _watch(self):
+        """Wait for the end. Whatever goes wrong meanwhile, such as a full disk: who waits for the command must hear of it."""
+        try:
+            self._reap()
+        except Exception as e:
+            why = f"lane could not keep all of its result: {type(e).__name__}: {e}"
+            if self.done.is_set():
+                return state.hold(f"[{self.name}: {why}]")
+            while not self._over():
+                time.sleep(0.05)
+            code = self.proc.returncode if self.proc else -1
+            self.finish(code if code >= 0 else 128 - code, how=f"exit {code}; {why}")
+
+    def _merge(self):
+        """Bring the two streams together in `path`, line by line as they arrive, for .out and .on_line."""
+        self.rest, pause = [b"", b""], 0.002
+        with open(self.path, "wb") as to, open(self.outfile, "rb") as out, open(self.errfile, "rb") as err:
+            while True:
+                ended, more = self._over(), False
+                for i, f in enumerate((out, err)):
+                    data = f.read(1_000_000)
+                    more = more or len(data) == 1_000_000
+                    full, newline, part = (self.rest[i] + data).rpartition(b"\n")
+                    if len(part) > 1_000_000:  # too long to wait for its end
+                        full, newline, part = full + newline + part, b"", b""
+                    to.write(full + newline)
+                    self.rest[i] = part
+                if more:
+                    continue
+                if ended:
+                    to.write(b"".join(self.rest))
+                    self.rest = ()
+                    return
+                to.flush()
+                time.sleep(pause)
+                pause = min(2 * pause, 0.05)
+
+    def _reap(self):
+        if self.outfile != self.path:
+            self._merge()
+        code = self.proc.wait()
+        folder, env = self._kept()
+        if self.keep and folder == self.before[0] and self.before[1] in (b"", env):  # else another command has changed them meanwhile
+            with contextlib.suppress(OSError):
+                os.replace(f"{self.shell_cwd}.{self.pid}", self.shell_cwd)
+            with contextlib.suppress(OSError):
+                os.replace(f"{self.shell_env}.{self.pid}", self.shell_env)
+                new = f"{self.shell_base}.{self.pid}"
+                with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                    json.dump(self.env, f)
+                os.replace(new, self.shell_base)
+        for f in (self.shell_env, self.shell_cwd):
+            with contextlib.suppress(OSError):
+                os.unlink(f"{f}.{self.pid}")
+        self._ended(code if code >= 0 else 128 - code)
+
+    def _ended(self, code, how=None):
+        if self.timer:
+            self.timer.cancel()
+        pipe = []
+        with contextlib.suppress(OSError, ValueError):
+            pipe = [int(x) for x in self.codefile.read_text().split()[1:]]
+        self.path.with_suffix(".vars").unlink(missing_ok=True)  # see adopt()
+        how, self.minor = (how, False) if how else _judge(code, pipe, self.script)
+        try:  # has it said nothing, or could that not be written?
+            if not self.path.stat().st_size and how:
+                test = self.path.with_suffix(".try")
+                try:
+                    test.write_text("\n")
+                finally:
+                    test.unlink(missing_ok=True)
+        except OSError as e:
+            how, self.minor = f"{how or 'exit 0'}; its output is missing: {e.strerror}", False
+        if not self.backgrounded:
+            versions.commands.append((self.started, time.time()))
+            versions.shown(self.script, self.names, self.folder, self.outfile)
+        self.finish(code, how=self.cause or ("stopped" if how and self.yours else how))
+
+    def _output(self):
+        """What bash() returns."""
+        data = err = b""
+        with contextlib.suppress(OSError):
+            data = self.outfile.read_bytes()
+        with contextlib.suppress(OSError):
+            err = self.errfile.read_bytes()
+        return Output(
+            data.decode("utf-8", "replace").rstrip("\n"), _data=data, _err=err.decode("utf-8", "replace"),
+            _code=self.code, _how=self.how, _minor=self.minor, _script=self.script, _seen=self.yours,
+        )
+
+    def _result(self):
+        if self.broken:
+            raise self.broken
+        if self.result is None:  # always the same one, so that looking at it once is enough
+            self.result = self._output()
+            _note(self.result)
+        return self.result
+
+    def drop(self):
+        """Forget the command and its files, after stopping it if it still runs."""
+        if self.running:
+            self.stop()
+        self._forget()
+
+    def _forget(self):
+        if jobs.get(self.name) is self:
+            jobs.pop(self.name)
+        for x in (".sh", ".vars", ".code", ".txt", ".out", ".err"):
+            with contextlib.suppress(OSError):
+                os.unlink(self.path.with_suffix(x))
+
+    def stop(self, grace=2.0, quiet=True):
+        """End the command and everything it started. You are not told about an end that you caused; quiet=False is for the user."""
+        self.quiet, self.yours = self.quiet or quiet, self.yours or quiet and self.running
+        self.cause = self.cause or ("" if quiet else "stopped by the user")
+        for sig, t in ((signal.SIGINT, grace / 2), (signal.SIGTERM, grace / 2), (signal.SIGKILL, 1)):
+            self._signal(sig)
+            if self.done.wait(t):
+                break
+        self._signal(signal.SIGKILL)
+        return self
+
+    def _signal(self, sig):
+        """To all of its session: `timeout` and `set -m` make process groups of their own."""
+        groups = {self.pid}
+        for d in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError, IndexError):
+                group, session = (d / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[2:4]
+                if int(session) == self.pid:
+                    groups.add(int(group))
+        for g in groups:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(g, sig)
+
+    def _what(self):
+        return f" `{_first(self.script)}`"
+
+
+class Adopted(Shell):
+    """A shell job that outlived its session, or that has ended meanwhile: its pid may be another program's by now."""
+
+    def __init__(self, rec):
+        Job.__init__(self, rec["name"], rec["path"], backgrounded=True)
+        self.pid, self.codefile, self.script = rec["pid"], Path(rec["code"]), rec["script"]
+        out = self.path.with_suffix(".out")
+        self.outfile, self.errfile = out if out.exists() else self.path, self.path.with_suffix(".err")
+        if not self._over():
+            self._limit(rec)
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _over(self):
+        return not _ours(self.pid)
+
+    def _reap(self):
+        if self.outfile != self.path:
+            self._merge()
+        while not self._over():
+            time.sleep(0.2)
+        try:
+            self._ended(int(self.codefile.read_text().split()[0]))
+        except (OSError, ValueError, IndexError):  # it was killed, ended with `exec` or had an EXIT trap of its own
+            self._ended(-1, "an exit code that is not known")
+
+
+def _alive(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def adopt():
+    """Take back shell jobs that are still running. Those that ended while only this session was restarted are told as well."""
+    out, recs, log = [], {}, state.dir / "jobs.jsonl"
+    for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
+        with contextlib.suppress(ValueError):
+            rec = json.loads(line)
+            recs[rec["path"]] = rec  # the last one, as the number of a job that left no files is used again
+    for rec in recs.values():
+        untold = Path(rec["path"]).with_suffix(".vars")  # it is there until a process of lane has seen the end
+        if not untold.exists():
+            continue
+        if _ours(rec["pid"]):
+            out.append(Adopted(rec))
+        elif rec.get("lane") == _lane():
+            Adopted(rec)
+        else:
+            untold.unlink(missing_ok=True)
+    return out
+
+
+def _lane():
+    """The run of lane that this process belongs to."""
+    return state.run.partition(".")[0]
+
+
+def _ours(pid):
+    """Does the command still run, or is this another program by now?"""
+    try:
+        return _alive(pid) and os.getsid(pid) == pid and f"LANE_JOB={state.dir}".encode() in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return False
+
+
+class Code(Job):
+    """Python code on a thread of its own: a cell or a function."""
+
+    def _begin(self):
+        from . import cells
+
+        self.guard, self.parts = Guard(), []  # parts: the guards of its tasks that run in pools
+        self.thread = threading.Thread(target=cells.capture, args=(self, self._run), daemon=True, name=self.name)
+        try:
+            self.path.write_text("")
+            self.thread.start()
+        except BaseException:  # nothing would ever tell that it ended
+            jobs.pop(self.name)
+            raise
+
+    def part(self, fn):
+        """Run a task that it gave to a pool. It ends with an ordinary exception if this code is stopped: a later cell may ask for its result."""
+        guard, value, e = Guard(), None, None
+        self.parts.append(guard)
+        try:
+            if not self.guard.tries:
+                value, e = guard.run(fn)
+        finally:
+            self.parts.remove(guard)
+        if self.guard.tries:
+            raise CancelledError(f"{self.name} was stopped")
+        if e is not None:
+            raise e
+        return value
+
+    def stop(self, grace=1.5, quiet=True):
+        """Raise Stop in the code and in its tasks in pools, and end the processes that it has started; its own threads only if it
+        does not end otherwise, as a library may need them later. If it sits in a long C call, it is left behind and reported."""
+        if not self.running:
+            return self
+        self.quiet, self.cause = self.quiet or quiet, self.cause or ("" if quiet else "stopped by the user")
+        below, hit = set(), set()
+
+        def threads():
+            return [t for t in threading.enumerate() if getattr(getattr(t, "lane_sink", None), "job", None) is self]
+
+        def left():  # its processes that are still there; they are found only as long as a thread of it runs
+            below.update(p for t in (self.thread, *threads()) for p in _below(f"/proc/self/task/{t.native_id}"))
+            return [*filter(_alive, below)]
+
+        left()
+        for part, sig in ((6, signal.SIGINT), (6, signal.SIGINT), (6, signal.SIGTERM), (2, signal.SIGKILL)):
+            for guard in (self.guard, *self.parts):
+                guard.press()
+            for t in threads() if self.running and self.guard.tries > 2 else ():  # it seems to wait for them
+                if getattr(getattr(t, "_target", None), "__module__", "") not in ("concurrent.futures.thread", "multiprocessing.pool"):
+                    force.interrupt(t.ident, t.is_alive, SystemExit)  # a worker of a pool that ends like that is missed for ever
+            end = time.monotonic() + grace / part
+            while time.monotonic() < end:  # again and again: a list of commands in a C function starts the next one
+                pids = left()
+                if not pids and not self.parts and not self.running:
+                    return self
+                for pid in pids:
+                    if (pid, sig) not in hit:
+                        hit.add((pid, sig))
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, sig)
+                time.sleep(0.02)
+        if self.running:
+            attention.put(f"[{self.name} is inside a long C call and did not stop yet; it will when the call returns]", about=self)
+        return self
+
+
+class Thread(Code):
+    """Python code running beside everything else."""
+
+    kind = "function"
+
+    def __init__(self, fn, args=(), kwargs=None, name=None, backgrounded=False):
+        d, n = place("t")
+        super().__init__(name or getattr(fn, "__name__", "bg").strip("<>"), d / f"t{n}.txt", backgrounded)
+        self.fn, self.args, self.kwargs, self.value = fn, args, kwargs or {}, None
+        self._begin()
+
+    def _run(self):
+        from . import cells
+
+        def run():
+            value = self.fn(*self.args, **self.kwargs)
+            value = cells.run_async(value, own=True) if inspect.iscoroutine(value) else value
+            if self.backgrounded and value is not None:
+                self.shown = _pretty(value)
+            return value
+
+        self.value, e = self.guard.run(run)
+        self.fn = self.args = self.kwargs = None  # the job is kept, what it worked on need not be
+        try:
+            if e is not None and not isinstance(e, Stop):
+                print(cells.explain(e), file=cells.OUT)  # it may have replaced sys.stdout
+            # a failed Output that it returns is shown with its end, or is up to whoever waits for it
+            if text := _inside(self.name, [x for x in self.failures if x is not self.value]):
+                state.hold(text)
+        finally:
+            self.finish(*((0, None) if e is None else (130, "stopped", self.cause or "stopped") if isinstance(e, Stop) else (1, e)))
+
+    def _result(self):
+        if self.error is not None:
+            raise RuntimeError(f"{self.name} was stopped") if self.error == "stopped" else self.error
+        if isinstance(self.value, Output):
+            _note(self.value)
+        return self.value
+
+
+def _below(task):
+    """The processes that a thread has started, and theirs; not those with a session of their own, such as our jobs."""
+    with contextlib.suppress(OSError):
+        for pid in map(int, Path(f"{task}/children").read_text().split()):
+            if os.getsid(pid) == os.getsid(0):
+                yield pid
+                for t in Path(f"/proc/{pid}/task").iterdir():
+                    yield from _below(t)
+
+
+def _stdin(input, folder):
+    """(the file that a command reads, None), or (None, items to send it line by line)."""
+    if input is None or isinstance(input, os.PathLike):
+        return open(os.devnull if input is None else state.root / input, "rb"), None
+    if not isinstance(input, (str, bytes)):
+        return None, iter(input)
+    f = tempfile.TemporaryFile(dir=folder)
+    f.write(_bytes(input)), f.seek(0)
+    return f, None
+
+
+def _bytes(x):
+    """What input=x sends; of an Output exactly what the command had written."""
+    return x if isinstance(x, bytes) else x._data if isinstance(x, Output) else x.encode("utf-8", "surrogateescape")
+
+
+def _pretty(value):
+    from IPython.lib.pretty import pretty
+
+    try:  # a copy, as nobody has looked at it yet
+        return pretty(copy.copy(value) if isinstance(value, Output) else value, max_seq_length=100)
+    except Exception as e:
+        return f"[a {type(value).__name__} that cannot be shown: {type(e).__name__}: {e}]"
+
+
+def _parts(t):
+    """What a t-string consists of; one inside it is part of the script."""
+    for x in t:
+        yield from [x] if isinstance(x, str) or type(x.value) is not type(t) else _parts(x.value)
+
+
+def _words(part):
+    """The values of {part}, each as text."""
+    several = isinstance(part.value, Iterable) and not isinstance(part.value, (str, bytes, dict)) and not part.conversion
+    convert = {"r": repr, "a": ascii}.get(part.conversion, lambda x: x)
+    return [format(convert(x), part.format_spec) for x in (part.value if several else [part.value])]
+
+
+# What matters inside each kind of quotes ("<<" is the text after <<EOF, "<<'" that after <<'EOF'). A \0 stands for a value.
+INSIDE = {q: re.compile(pattern, re.S) for q, pattern in {
+    "": r"""\\.|\$?'|["()\n\0]|(?<![^\s;&|()])#|(?<!<)<<-?[ \t]*(['"\\]?)([A-Za-z_][\w.-]*)(?:\1)?""",
+    '"': r"""\\.|\$\(|["\0]""", "'": r"""['\0]""", "$'": r"""\\.|['\0]""", "#": r"""[\n\0]""", "<<": r"""\\.|\$\(|\0""", "<<'": r"""\0""",
+}.items()}
+
+
+def _template(t):
+    """A t-string (Python 3.14+) as (script, variables): each value is one word or a part of one, a list is several words.
+    The values go to variables, so that none of them can run as code, not even where this misjudges the quotes."""
+    parts = list(_parts(t))
+    script, values = "".join(x if isinstance(x, str) else "\0" for x in parts), (x for x in parts if not isinstance(x, str))
+    out, vars, texts, pos = [], {}, [], 0  # texts: (kind, end) of those that begin after this line, as in <<EOF
+    within = [("", len(script))]  # the quotes and brackets that are open here, and where each of them ends at the latest
+    while within:
+        q, stop = within[-1]
+        m = INSIDE[q].search(script, pos, stop)
+        out.append(script[pos : m.start() if m else stop])
+        if not m:
+            within.pop()
+            pos = stop
+            continue
+        token, pos = m[0], m.end()
+        if token == "\0":
+            words = _words(next(values))
+            if q == "<<'":  # bash replaces nothing here
+                out.append(" ".join(words))
+                if (end := script[stop:].partition("\n")[0].lstrip("\t")) in [x.lstrip("\t") for x in out[-1].split("\n")]:
+                    raise ValueError(f"a value has the line {end}, which would end the text after <<'{end}'; use another word")
+                continue
+            names = [f"__{len(vars) + i}" for i in range(1, len(words) + 1)]
+            vars.update(zip(names, words, strict=True))
+            text = (" " if q else '" "').join(f"${{{n}}}" for n in names)
+            out.append(text if q in ('"', "<<") else f"'\"{text}\"{q}" if q else text and f'"{text}"')
+            continue
+        out.append(token)
+        if token == "\n":
+            if q == "#":
+                within.pop()
+            if texts:
+                kind, end = texts.pop(0)
+                within.append((kind, m.start() if (m := end.search(script, pos)) else stop))
+        elif token[:2] == "<<":
+            end = re.compile(rf"^\t*{re.escape(m[2])}$", re.M)
+            if end.search(script, pos):  # else it is a shift, as in $((x << y))
+                texts.append(("<<'" if m[1] else "<<", end))
+        elif token in ("(", "$("):
+            within.append(("", stop))
+        elif token == ")":
+            if len(within) > 1:
+                within.pop()
+        elif token == q[-1:]:
+            within.pop()
+        elif token[0] != "\\":
+            within.append((token, stop))
+    return "".join(out), vars
+
+
+def _go_on():
+    """Not in a thread of a cell that was stopped: it may have a long list still to do."""
+    by = getattr(threading.current_thread(), "lane_sink", None)
+    if by and by.job.guard.tries and (by.job.running or time.time() - by.job.ended < 2):  # later cells may use its pool again
+        raise SystemExit
+
+
+def bash(script, /, *args, input=None, cwd=None, timeout=None):
+    """See kit.py. args are "$1", "$2", … or "$@"; on Python 3.14+ also bash(t"rg -l {pattern} src"). input= is text, lines or
+    a Path. It starts in the project's folder, or in cwd=. timeout=5 or "5m" stops it with a TimeoutError."""
+    _go_on()
+    job = Shell(script, args, None, cwd, input=input, timeout=timeout, split=True)
+    try:
+        job.quiet = True
+        while not job.done.wait(0.05):
+            _go_on()
+        if job.cause and not job.broken:
+            out = job._output()
+            raise TimeoutError(f"{job.cause}: {f'{out}{chr(10)}{out.stderr}'.strip()[-300:] or 'no output'}")
+        out = job._result()
+    except BaseException:  # also when the cell is stopped
+        threading.Thread(target=job.drop, daemon=True).start()
+        raise
+    job.drop()
+    return out
+
+
+def bg(do, /, *args, name=None, **kw):
+    """See kit.py. With `bash` the script itself is the job: you see its output as it comes, and it outlives a restart.
+    You are not told the end of what you waited for."""
+    if not callable(do):
+        raise TypeError(f"{type(do).__name__!r} object is not callable")  # now, not in the background
+    if do is bash or (getattr(do, "__module__", None), getattr(do, "__name__", None)) == (state.kit, "bash"):
+        if wrong := kw.keys() - {"input", "cwd", "timeout"}:
+            raise TypeError(f"bash() got an unexpected keyword argument {min(wrong)!r}")
+        job = Shell(*args[:1], args[1:], name, **kw, split=True, backgrounded=True)
+    else:
+        job = Thread(do, args, kw, name, backgrounded=True)
+    if name and job.name != name:
+        print(f"[{name} still runs; the new job is {job.name}]")
+    return job

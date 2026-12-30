@@ -1,0 +1,359 @@
+"""An old copy must not overwrite what somebody else has changed since.
+
+lane knows which text of a file this session has last read or written, with open(), Path, edit(), write() or a command that
+printed it, also after a restart.
+When a cell opens a file for writing that somebody else has changed since, that is refused before the file is emptied, with
+the difference; to read the file again is all it takes. Not refused: files this session never read, changes that its own
+cells and commands made, appending, what git ignores, binary and large files, files outside the project, files that were
+renamed with mv or deleted. After a restart the last 2000 files are known.
+Whose change was it? Its own if a cell or command of this session ran at that time and took less than 10 s. That may be wrong,
+so if such a change is lost, that is told afterwards.
+A script in bash writes unseen, so nothing refuses that.
+"""
+import collections
+import contextlib
+import difflib
+import glob
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+from lane.core.box import open_own
+
+from . import hooks, state
+
+MOST, ROOM = 1_000_000, 100_000_000  # bytes of one file, and of all that are kept
+SKIP = {".git", ".venv", "node_modules", "__pycache__"}
+OTHERS = "somebody else (or a job of yours)"
+LOST = b"(not known, because your process is a new one)"
+known = {}  # path -> Known, the newest last
+writing = {}  # path -> (text before, thread and line of code that opened it, stamp before): what is being written with open()
+told = []  # what the next one who asks should know about that
+commands = []  # (began, ended) of the commands that this session waited for
+_here, _follower = threading.local(), None
+
+
+class FileChanged(Exception):
+    """Somebody else has changed the file since you read it."""
+
+
+class FileEmptied(ValueError):
+    """The file was opened for writing before it was read."""
+
+
+class Known:
+    def __init__(self, text, stamp, by=""):
+        self.text, self.stamp = text, stamp  # as this session last read or wrote it, or its own commands have made it
+        self.seen = text  # as it last read it, or wrote it with write(): line numbers count in this
+        self.by = by  # who has changed it since: "own" commands or "others"
+        self.change = None  # (before, after) of the last such change, to notice if it is taken back
+
+
+@contextlib.contextmanager
+def quiet():
+    """What lane itself opens here is no business of the session."""
+    was, _here.quiet = getattr(_here, "quiet", False), True
+    try:
+        yield
+    finally:
+        _here.quiet = was
+
+
+# -- the files that count ---------------------------------------------------------------------------------------------
+
+def place(file):
+    """Its real path, or None if it is not in the project or belongs to lane's records."""
+    root, p = os.path.realpath(state.root), os.path.abspath(os.fsdecode(file))
+    if not p.startswith((f"{root}/", f"{state.root}/")):
+        return None
+    p = os.path.realpath(p)
+    return p if p.startswith(f"{root}/") and not p.startswith(f"{root}/.lane/s/") else None
+
+
+def _name(file):
+    return os.path.relpath(file, os.path.realpath(state.root))
+
+
+def _skip(file):
+    return not SKIP.isdisjoint(_name(file).split("/"))
+
+
+def _stamp(file):
+    try:
+        s = os.stat(file)
+        return s.st_ctime_ns, s.st_size, s.st_ino
+    except OSError:
+        return None
+
+
+def _text(file):
+    """Its bytes, or None if it is gone, binary or large."""
+    with contextlib.suppress(OSError):
+        s = os.stat(file)
+        if stat.S_ISREG(s.st_mode) and s.st_size <= MOST:
+            with open(file, "rb") as f:
+                data = f.read()
+            return None if b"\0" in data else data
+    return None
+
+
+def _ignored(name):
+    """Generated files and logs, which git does not track. What lies in .lane is written by hand."""
+    if name.startswith(".lane/"):
+        return False
+    with contextlib.suppress(OSError):
+        return subprocess.run(["git", "check-ignore", "-q", "--", name], cwd=state.root, capture_output=True).returncode == 0
+    return False
+
+
+# -- what others have changed -------------------------------------------------------------------------------------------
+
+def _own(at):
+    """Did a cell or command of this session run at this time? What ran for long proves nothing. Functions change files with
+    open() or bash(), so lane knows of that anyway."""
+    from .jobs import jobs
+
+    spans = [*commands, *((j.started, j.ended or time.time()) for j in list(jobs.values()) if j.kind != "function")]
+    return any(a - 0.005 <= at <= b and b - a < 10 for a, b in spans)  # the clock of the file system is a little behind
+
+
+def look(file):
+    """What is known of this file, after a look at the disk; None if nothing is."""
+    k = known.get(file)
+    if k is None or file in writing or (stamp := _stamp(file)) == k.stamp:
+        return k
+    k.stamp, now = stamp, _text(file)
+    if now is None or now == k.text:
+        k.by, k.change = "", None
+    else:
+        k.change = (k.text, now)
+        if k.by == "others" or not _own(stamp[0] / 1e9):
+            k.by = "others"
+        else:
+            k.by, k.text = "own", now
+            _note(file, now)
+    return k
+
+
+def check(file):
+    """Raise FileChanged if a new text for the whole file would undo what somebody else has changed."""
+    k = look(file)
+    if k and k.by == "others" and not _ignored(_name(file)):
+        raise FileChanged(f"{_name(file)} was changed by {OTHERS} after you had read it, so nothing was written. The change:\n"
+                          f"{difference(k.text, _text(file) or b'')}\nRead the file again and make your change in the text it has now.")
+
+
+# -- reading and writing --------------------------------------------------------------------------------------------------
+
+def read(file):
+    """This session gets to see the file as it is now."""
+    k, stamp = look(file), _stamp(file)
+    if k and not k.by and k.stamp == stamp:
+        k.seen = k.text
+        return
+    text = _text(file)
+    known.pop(file, None)
+    if text is None:
+        return
+    new = known[file] = Known(text, stamp)
+    new.change = k.change if k and k.by == "others" else None  # it may still write its old text
+    _note(file, text)
+    size = sum(len(x.text) for x in list(known.values())) if len(known) % 100 == 0 else 0
+    while size > ROOM:
+        size -= len(known.pop(next(iter(known))).text)
+
+
+def wrote(file, whole):
+    """The file is now what this session wants it to be. `whole`: it has given all of the text, so it knows the line numbers.
+    Returns what it should know about that, or ""."""
+    k, now = known.get(file), _text(file)
+    known.pop(file, None)
+    if now is None:
+        return ""
+    new = known[file] = Known(now, _stamp(file))
+    _note(file, now)
+    if k:
+        new.seen, new.change = now if whole else k.seen, k.change
+        if k.change and (lost := _undone(*k.change, now)):
+            new.change = None
+            return f"[{_name(file)}: this took back a change that {OTHERS} had made:\n{lost}]"
+    return ""
+
+
+def _note(file, text):
+    """What this session knows of a file, for its next process."""
+    with contextlib.suppress(OSError), open_own(state.dir / "known.jsonl", "a") as f:
+        f.write(json.dumps([file, hashlib.md5(text).hexdigest()]) + "\n")
+
+
+def restore(source):
+    """The conversation goes on in a new process: a file that has another text by now is one that somebody else has changed."""
+    marks = {}
+    with contextlib.suppress(OSError), open(source, errors="replace") as f:
+        for line in f:
+            with contextlib.suppress(ValueError, TypeError):  # a line that was cut off
+                file, mark = json.loads(line)
+                marks.pop(file, None)
+                marks[file] = mark
+    with quiet():
+        for file, mark in list(marks.items())[-2000:]:
+            if (text := _text(file)) is not None:
+                same = hashlib.md5(text).hexdigest() == mark
+                known[file] = Known(text if same else LOST, _stamp(file), "" if same else "others")
+
+
+# -- open() in a cell -----------------------------------------------------------------------------------------------------
+
+def opened(event, args):
+    """Python opens or replaces a file (called by the audit hook in core/session.py). A fault in here must not stop that."""
+    try:
+        _opened(event, args)
+    except (FileChanged, FileEmptied, hooks.Block):
+        raise
+    except Exception as e:
+        state.hold(f"[lane could not look whether {args[0]!r} was changed by somebody else: {type(e).__name__}: {e}]")
+
+
+def _opened(event, args):
+    if getattr(_here, "quiet", False) or (name := threading.current_thread().name).startswith("lane-") and name != "lane-handler":
+        return  # lane's own work, not that of a function of the loop
+    file, flags = (args[0], args[2]) if event == "open" else (args[1], os.O_WRONLY | os.O_TRUNC)
+    if isinstance(file, int) or not (file := place(file)):
+        return
+    at = sys._getframe(3)
+    by = threading.current_thread(), at.f_code, at.f_lineno  # with Path it is the same line for all, so the thread counts, too
+    with quiet():
+        if flags & os.O_ACCMODE:
+            before_write(file, bool(flags & os.O_TRUNC), by)
+            if not flags & (os.O_TRUNC | os.O_APPEND):  # "r+"
+                read(file)
+        elif _skip(file) or at.f_code.co_filename.endswith(("/tokenize.py", "_bootstrap_external>")):
+            pass  # an import or a traceback, which shows the file to nobody
+        elif (w := writing.get(file)) and w[0] and w[1] == by and not os.stat(file).st_size and file in _open():
+            with open(file, "wb") as f:
+                f.write(w[0])
+            raise FileEmptied(f"open({_name(file)!r}, 'w') in this line had emptied the file before it was read; now it has its text again. "
+                              f"Read it first: text = open({_name(file)!r}).read()")
+        else:
+            read(file)
+
+
+def before_write(file, whole, by=None):
+    """A cell is about to write. `whole`: what is in the file now will be gone. `by`: the thread and the line with open()."""
+    global _follower
+    hooks.run("write", file)
+    if _skip(file):
+        return
+    check(file) if whole else look(file)
+    if by:
+        writing[file] = (writing[file][0] if file in writing else _text(file), by, _stamp(file))
+        if not (_follower and _follower.is_alive()):
+            _follower = threading.Thread(target=_follow, daemon=True, name="lane-files")
+            _follower.start()
+
+
+def _follow():
+    """Note what open() has written soon after the file is closed: a change that comes later is not its work."""
+    while writing:
+        time.sleep(0.1)
+        _closed()
+
+
+def _open():
+    """The files that this process has open."""
+    out = set()
+    for n in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):  # another thread has closed it just now
+            out.add(os.readlink(f"/proc/self/fd/{n}"))
+    return out
+
+
+def _closed(ended=False, failed=False):
+    """Note what was written to the files that are closed by now. Until the cell has ended, one that is empty or as before may be
+    about to be written."""
+    with quiet():
+        rows = [(file, was, _stamp(file)) for file, was in list(writing.items())]
+        still = _open()  # after the stamps: what had changed by then and is not open now is complete
+        for file, was, stamp in rows:
+            if file in still or not ended and (stamp in (None, was[2]) or not stamp[1]):
+                continue
+            if failed and was[0] and was[1][0] is threading.current_thread() and _text(file) == b"":  # not what a job of yours has emptied
+                with open(file, "wb") as f:
+                    f.write(was[0])
+                told.append(f"[{_name(file)} has its text again: the cell had emptied it and then failed]")
+            k = known.get(file)
+            if k and k.by == "others":  # something was added at its end, the rest is still unread
+                k.stamp = _stamp(file)
+            elif lost := wrote(file, whole=False):
+                told.append(lost)
+            if writing.get(file) is was:  # else it was opened again meanwhile
+                del writing[file]
+
+
+def settle(failed=False):
+    """A cell or command begins or has ended: note what was written, say what is to know about that, and look at all files, as
+    only the last change of each can be seen later."""
+    from .cells import sink
+
+    if writing:
+        _closed(True, failed)
+    with contextlib.suppress(IndexError):  # another cell has said it
+        while told:
+            (print if sink() else state.hold)(told.pop(0))
+    with quiet():
+        for file in list(known)[-2000:]:
+            look(file)
+
+
+# -- differences ----------------------------------------------------------------------------------------------------------
+
+def _undone(before, after, now):
+    """The lines of a change that are gone again, as a difference; "" if it is still there."""
+    a, b, c = (collections.Counter(x.splitlines()) for x in (before, after, now))
+    if a == b:  # it has only moved lines
+        return difference(after, now) if now == before else ""
+    gone = [x for x in b - a if c[x] < b[x]]
+    back = [x for x in a - b if c[x] > b[x]]
+    if (gone or not b - a) and (back or not a - b):
+        return _short([f"{sign}{x.decode(errors='replace')}" for sign, xs in (("-", gone), ("+", back)) for x in xs])
+    return ""
+
+
+def difference(a, b):
+    if a == LOST:
+        return LOST.decode()
+    a, b = (x.decode(errors="replace").splitlines() for x in (a, b))
+    return _short([*difflib.unified_diff(a, b, n=0, lineterm="")][2:])
+
+
+def _short(rows, most=20):
+    rows = [x[:200] for x in rows]
+    return "\n".join(rows[:most] + ([f"… {len(rows) - most} more lines"] if len(rows) > most else []))
+
+
+# -- what bash prints ---------------------------------------------------------------------------------------------------------
+
+def shown(script, names, folder, output):
+    """A script has ended. It has read the files that it names and has printed a line of; one that others have changed only if it
+    has printed all new lines. A line in the script itself counts, too: it may have written it. `names`: what "$1" stands for."""
+    lines = lambda text: {x.strip() for x in text.splitlines()} - {b""}  # noqa: E731
+    with quiet(), contextlib.suppress(OSError, ValueError):
+        with open(output, "rb") as f:
+            text = os.fsencode(script) + b"\n" + f.read(MOST)
+        came = lines(text) | lines(re.sub(rb"(?m)^(?:[^\s:]+:)?(?:[ \t]*\d+[:\t-])?\+?", b"", text))  # after "a.py:12:", or "+" of a diff
+        words = {*re.split(r"""[\s'"`;|&<>(){}=,]+""", script)[:5000], *(x for value in names.values() for x in value[:200])} - {""}
+        folders = [folder, *(os.path.join(folder, d) for d in re.findall(r"\bcd +([\w./-]+)", script))]
+        paths = [p for d in folders for x in words for p in (glob.glob(os.path.join(d, x))[:200] if re.search(r"[*?[]", x) else [os.path.join(d, x)])]
+        files = {place(p) for p in paths if os.path.isfile(p)} - {None}
+        files |= {f for f, k in list(known.items()) if k.by == "others" and os.fsencode(os.path.basename(f)) in text}
+        for file in files:
+            if not _skip(file):
+                k, now = look(file), lines(_text(file) or b"")
+                if (now - lines(k.text) or now) <= came if k and k.by == "others" else now & came:
+                    read(file)

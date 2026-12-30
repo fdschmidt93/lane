@@ -1,0 +1,290 @@
+"""The screen /settings, and the list it is made of, which other screens can use. A plugin like defaults.py."""
+import textwrap
+
+from rich.text import Text
+from textual.binding import Binding
+from textual.containers import Container
+from textual.screen import ModalScreen
+from textual.widgets import Input, Static
+
+from lane.core import config
+from lane.ui.api import app, command
+from lane.ui.choices import Choices, safe
+from lane.ui.defaults import level_rows, model_rows
+from lane.ui.find import places
+
+
+class Lines(Choices):
+    """The wheel chooses, as the arrows do."""
+
+    def move(self, n):
+        self.screen.action_step(n) if n else super().move(0)
+
+
+class Rows(ModalScreen):
+    """A quiet list: rows with a value each, in groups. Typing narrows it, and below it stands more about the chosen row.
+
+    A class made from it has `async load()`, which fills self.rows and calls draw(), and `async enter(row)`. That can change something and
+    load again, or open what can be done with the row: self.choose([(value, label)], do) shows options below it, self.write(text, do) a
+    field in its place, where an unchanged text does nothing; then comes `await do(value)`, and if it raises RuntimeError, this is told and they stay open.
+    A row: {"id", "group", "name", "value", "note": at the right, "late": True if the note matters, "wrong": True if the value does, "help", "more": quiet words after it, "dim"}.
+    """
+
+    DEFAULT_CSS = """
+    Rows { background: ansi_default; }
+    Rows Static { padding: 0 1; }
+    Rows #list { height: 1fr; margin: 1 0 0 0; }
+    Rows #rows { height: 100%; padding: 0; }
+    Rows #about { height: 3; border-top: solid $surface-lighten-2; }
+    Rows Input, Rows Input:focus { height: 1; border: none; padding: 0 1; background: ansi_default; }
+    Rows #field, Rows #field:focus { position: absolute; display: none; padding: 0; background: $surface-lighten-1; }
+    """
+    AUTO_FOCUS = "#words"
+    BINDINGS = [Binding(k, do, priority=True) for k, do in {
+        "up": "step(-1)", "down": "step(1)", "pageup": "step(-10)", "pagedown": "step(10)", "enter": "enter", "escape,ctrl+c": "back"}.items()]
+    head, keys, none = "", (("enter", "open"), ("esc", "close")), ""  # the first line, the last one, and what stands there without rows
+
+    def __init__(self):
+        super().__init__()
+        self.rows, self.words, self.at = [], "", None  # at: id of the chosen row
+        self.list = Lines(lambda line, chosen, width: line[1], id="rows")  # of lines(): its rows with headings and options
+        self.row = self.options = self.do = None  # what is open: the row, its options as rows or None for the field, and what gets the answer
+        self.before = self.was = ""  # the words before that, and the text in the field
+
+    def compose(self):
+        yield Static(id="head", markup=False)
+        with Container(id="list"):
+            yield self.list
+            yield Input(id="field", select_on_focus=False)
+        yield Static(id="about", markup=False)
+        yield Input(id="words", placeholder="type to narrow", select_on_focus=False)
+        yield Static(id="keys", markup=False)
+
+    def on_mount(self):
+        app.call(self.load, what="settings")
+
+    def on_resize(self):
+        self.call_after_refresh(self.draw)
+
+    # -- choosing
+    @staticmethod
+    def fit(rows, words, where=("group", "name", "value", "more")):
+        words = words.lower().split()
+        return [r for r in rows if all(places(w, " ".join(str(r.get(k, "")) for k in where).lower()) for w in words)]
+
+    def hits(self):
+        """(what can be chosen now, the chosen one): the rows, or the options of one. After typing the first whose name has the words."""
+        hits = self.fit(self.options if self.options is not None else self.rows, self.words)
+        return hits, next((r for r in hits if r["id"] == self.at), next(iter(self.fit(hits, self.words, ("name",)) or hits), None))
+
+    def action_step(self, n):
+        hits, chosen = self.hits()
+        if chosen and (self.options or not self.do):
+            self.at = hits[max(0, min(len(hits) - 1, hits.index(chosen) + n))]["id"]
+            self.draw()
+
+    def action_enter(self):
+        chosen = self.hits()[1]
+        if self.do and (chosen or self.options is None):
+            app.call(self.answer, self.query_one("#field").value if self.options is None else chosen["id"], what="settings")
+        elif chosen and not self.do:
+            app.call(self.enter, chosen, what="settings")
+
+    def action_back(self):
+        self.close() if self.do else self.dismiss()
+
+    def on_input_changed(self, event):
+        if event.input.id == "words" and event.value != self.words:
+            self.words, self.at = event.value, None
+            self.draw()
+
+    def on_choices_chosen(self, event):
+        """Choose a row; a click on the chosen one is Enter."""
+        (hits, chosen), row = self.hits(), self.list.row[0]
+        if row in hits and (self.options or not self.do):
+            self.at = row["id"]
+            self.action_enter() if row is chosen else self.draw()
+        else:
+            self.draw()
+
+    # -- what a row opens
+    def choose(self, options, do, at=None):
+        self.row, self.options, self.do, self.before = self.hits()[1], [{"id": value, "name": label} for value, label in options], do, self.words
+        self.narrow("", at)
+
+    def write(self, text, do):
+        self.row, self.do, self.before, self.was = self.hits()[1], do, self.words, text
+        field = self.query_one("#field")
+        field.value, field.cursor_position, field.display = text, len(text), True
+        field.focus()
+        self.query_one("#words").disabled = True  # else other rows would come under the field
+        self.draw()
+
+    async def answer(self, value):
+        if self.options is not None or value != self.was:
+            await self.do(value)
+        self.close()
+
+    def close(self):
+        """Back from the options or the field to the rows."""
+        self.options = self.do = None
+        self.query_one("#field").display = False
+        words = self.query_one("#words")
+        words.disabled = False
+        words.focus()
+        self.narrow(self.before, self.row["id"])
+
+    def narrow(self, words, at):
+        box = self.query_one("#words")
+        self.words, self.at, box.value, box.cursor_position = words, at, words, len(words)
+        self.draw()
+
+    # -- drawing
+    def lines(self, room):
+        """[(row, or None if it cannot be chosen, Text)] of the groups with their rows, and of the options below theirs."""
+        (hits, chosen), out, group = self.hits(), [], None
+        now = self.row if self.do else chosen
+        for r in hits if self.options is None else self.fit(self.rows, self.before):
+            if r.get("group") != group:
+                group = r.get("group")
+                out.append((None, Text(f" {group}", "dim")))
+            mark = bool(now) and r["id"] == now["id"]  # the rows may be new ones since you opened it
+            out.append((r, self.line(r, mark)))
+            if mark and self.options is not None:
+                many = max(3, min(12, room - 4))
+                first = max(0, min(hits.index(chosen) - many // 2, len(hits) - many)) if hits else 0
+                for o in hits[first : first + many]:
+                    out.append((o, Text("     ").append("▌" if o is chosen else " ", "bold cyan").append(safe(o["name"]), "bold" * (o is chosen))))
+                if len(hits) > many or not hits:
+                    out.append((None, Text(f"      {len(hits) - many} more; type to narrow" if hits else "      nothing with these words" if self.options else "      …", "dim")))
+        return out or [(None, Text(x)) for x in (f" nothing with {self.words!r}" if self.words else self.none).split("\n")]
+
+    def line(self, r, chosen):
+        style, note = "bold" * chosen or "dim" * bool(r.get("dim")), Text(f"  {r.get('note') or ''} ", "yellow" if r.get("late") else "dim")
+        name, value = (" ".join(safe(r.get(k) or "").split("\n")) for k in ("name", "value"))
+        out = Text(" ").append("▌" if chosen else " ", "bold cyan").append(name.ljust(self.column - 3) + " " * bool(value), style)
+        out.append(value, f"{style} yellow" if r.get("wrong") else style)
+        out.truncate(min(100, self.list.size.width) - len(note), overflow="ellipsis", pad=True)
+        return out.append_text(note)
+
+    def draw(self):
+        if not self.query("#keys"):  # not on the screen yet
+            return
+        box, field, chosen = self.list, self.query_one("#field"), self.hits()[1]
+        room, names = max(1, box.size.height), [len(r["name"]) for r in self.rows if r.get("value")]
+        self.column = min(max(names, default=0) + 6, box.size.width // 2)  # where the values begin
+        lines = self.lines(room)
+        i = next((i for i, (r, _) in enumerate(lines) if r and r is chosen), 0)
+        for _, line in lines:
+            line.truncate(box.size.width, overflow="ellipsis")
+        if box.top == i and i and not lines[i - 1][0]:  # with its heading
+            box.top -= 1
+        box.rows, box.at = lines, i
+        box.move(0)
+        field.styles.offset, field.styles.width = (self.column, i - box.top), max(10, min(100, box.size.width) - self.column - 1)
+        about = (self.row if self.do else chosen) or {}
+        keys = (("enter", "choose" if self.options is not None else "save"), ("esc", "back")) if self.do else self.keys
+        self.query_one("#about").update(Text(about.get("help", "")).append(f"  {about.get('more', '')}", "dim"))
+        self.query_one("#head").update(self.head)
+        self.query_one("#keys").update(Text("   ").join(Text.assemble((k, "bold"), " ", (what, "dim")) for k, what in keys))
+
+
+# -- /settings -------------------------------------------------------------------------------------------------
+class Settings(Rows):
+    """What a person may want to change. What each setting is stands in lane/core/config.py."""
+
+    BINDINGS = [Binding("tab", "whose", priority=True), Binding("ctrl+r", "reset", priority=True)]
+    project = False  # whether what you change counts for this project, or for you
+
+    async def load(self, **change):
+        """Store a change, if any, and show how the settings are now, also those that were changed in the files."""
+        try:
+            got = (await app.ask("set", **{"session": app.current, "settings": {}, "project": self.project, **change}))["settings"]
+        except RuntimeError as e:
+            if change:
+                raise
+            self.rows, self.none = [], textwrap.indent(textwrap.fill(str(e), self.size.width - 3), " ")  # what is wrong with the file
+            return self.draw()
+        try:
+            servers = [s for s in (await app.ask("mcp", what="list"))["servers"] if s["enabled"]]
+            mcp = f"{sum(s['state'] == 'connected' for s in servers)} of {len(servers)} connected" if servers else "none"
+        except RuntimeError as e:  # this must not hide the settings
+            mcp = str(e)
+        self.rows = []
+        for group, settings in config.GROUPS.items():
+            if group == "tools and skills":
+                self.rows.append({"id": "mcp", "group": group, "name": "MCP servers", "value": mcp, "help": "Tools of other programs; this opens /mcp."})
+            for s in (s for s in settings if s.name):
+                now, only = got[s.key], self.project and s.user_only
+                value, note, late = now["value"], now["late"] or now["from"], bool(now["late"])
+                if not self.project and now["from"] not in ("", "you"):  # yours stands here, and what counts more beside it
+                    counts = s.show(value)
+                    value, note, late = now["yours"], f"{now['from']}: {counts[:24]}{'…' * (len(counts) > 24)}", True
+                lost = s.kind == "theme" and value not in app.available_themes
+                more = [s.key, now["from"] and f"default: {s.show(s.default)}", s.counts and f"counts {s.counts}"]
+                self.rows.append({"id": s.key, "group": group, "name": s.name, "value": s.show(value) + "  there is no such theme" * lost, "note": note, "late": late, "wrong": lost,
+                                  "help": "Only for you, not for a project. " * only + s.help, "more": " · ".join(filter(None, more)), "dim": only,
+                                  "is": now.get("own", value) if self.project else value})
+        whose, where, other = ("this project", "in .lane/settings.json", "you") if self.project else ("you", "in all projects", "this project")
+        self.head = Text.assemble(("Settings", "bold"), f"  for {whose}  ", (where, "dim"))
+        self.keys = ("enter", "change"), ("tab", f"for {other}"), ("ctrl+r", "default"), ("esc", "close")
+        self.draw()
+
+    async def save(self, key, value):
+        """None: the default."""
+        change = {"settings": {key: value}}
+        if key == "defaultModel":
+            change = {"model": value, "save": True} if value else {"settings": {"defaultProvider": None, key: None}}
+        elif key == "defaultThinkingLevel" and value:
+            change = {"thinking": value, "save": True}
+        await self.load(**change)
+        if key == "theme" and app.settings["theme"] in app.available_themes:  # also after /theme, which stores nothing
+            app.theme = app.settings["theme"]
+
+    async def enter(self, row):
+        if row["id"] == "mcp":
+            self.dismiss()
+            return app.run_command("/mcp")
+        s, now = config.SETTINGS[row["id"]], row["is"]
+        if row["dim"]:
+            raise RuntimeError(f"{s.key} can only be set for you; tab goes there")
+        if s.kind == "yes/no":
+            await self.save(s.key, not now)
+        elif s.kind == "model":
+            self.choose([], do := lambda value: self.save(s.key, value), at=row["value"])  # open at once: what you type while the list comes is for it
+            options = [{"id": value, "name": label} for value, label in await model_rows()]
+            if self.do is do:
+                self.options = options
+                self.draw()
+        elif s.kind in ("choice", "theme"):
+            if s.kind == "theme":
+                options = [(t, t) for t in sorted(app.available_themes)]
+            else:
+                options = level_rows() if s.key == "defaultThinkingLevel" else [(x, f"{x:10} {what}") for x, what in s.choices.items()]
+            at = now if s.kind == "theme" else row["value"]
+            if s.kind != "theme" and at not in dict(options):  # a level that this model does not have
+                options = [(at, at), *options]
+            self.choose(options, lambda value: self.save(s.key, value), at=at)
+        elif s.safe(now) != s.text(now):
+            raise RuntimeError(f"there is something secret in it; change {s.key} in the file")
+        else:
+            text = s.text(now)
+            self.write(text, lambda text: self.save(s.key, s.read(text)))
+
+    def action_whose(self):
+        if not app.settings.get("trusted", True):
+            app.notify("this project is not trusted yet; /trust to use its settings", severity="error")
+        elif not self.do:
+            self.project = not self.project
+            app.call(self.load, what="settings")
+
+    def action_reset(self):
+        chosen = self.hits()[1]
+        if chosen and not self.do and chosen["id"] != "mcp":
+            app.call(self.save, chosen["id"], None, what="settings")
+
+
+@command("settings", "see and change all settings")
+def settings(args):
+    if not isinstance(app.screen, ModalScreen):
+        app.push_screen(Settings())

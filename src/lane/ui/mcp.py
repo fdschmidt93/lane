@@ -1,0 +1,257 @@
+"""The screen /mcp, made of the list of /settings: the servers, and with Enter one of them with its tools and what can be done. A plugin like defaults.py."""
+import os
+from pathlib import Path
+from textwrap import wrap
+
+from rich.text import Text
+from textual.screen import ModalScreen
+
+from lane.ui.api import app, command, dock, link, on
+from lane.ui.agents import plain
+from lane.ui.app import Prompt
+from lane.ui.settings import Rows
+
+EXPOSURES = [("codemode", "codemode   agents call the tools in Python"), ("deferred", "deferred   the same in lane"), ("direct", "direct     the same in lane"),
+             ("hidden", "hidden     agents do not get the tools")]
+begun = set()  # the servers that you sign in to from here
+NEED = "needs-auth", "needs-permission", "failed"  # the states in which a server waits for you
+
+
+def short(path):
+    """A file as you would write it here."""
+    for folder, to in ((app.root, ""), (Path.home(), "~/")):
+        if path and Path(path).is_relative_to(folder):
+            return f"{to}{Path(path).relative_to(folder)}"
+    return path
+
+
+class Servers(Rows):
+    """All servers, or the one that is open."""
+
+    def __init__(self):
+        super().__init__()
+        self.servers, self.errors, self.project, self.open = [], [], False, None  # open: name of a server
+        self.doing, self.asked = 0, False  # how many requests run; did a question of one close the screen?
+
+    def on_mount(self):
+        super().on_mount()
+        self.set_interval(0.5, lambda: self.do or app.call(self.load, what="mcp"))  # what connects changes by itself
+
+    async def load(self):
+        try:
+            got = await app.ask("mcp", what="list")
+            self.servers, self.errors, self.project = got["servers"], got["errors"], got["project"]
+        except RuntimeError as e:  # told here, not twice a second
+            self.servers, self.errors = [], [str(e)]
+        self.fill()
+
+    def fill(self):
+        x = next((x for x in self.servers if x["name"] == self.open), None)
+        if x:
+            self.rows, self.head = self.one(x), Text.assemble((f"MCP server {x['name']}", "bold"), f"  {x['status'].split(':')[0]}")
+            self.keys = ("enter", "do it"), ("esc", "back")
+        else:
+            if self.open:  # it was taken out of the file
+                self.open, self.words, self.query_one("#words").value = None, "", ""
+            self.rows, self.head = self.all(), Text.assemble(("MCP servers", "bold"), ("  add one in a shell: lane mcp add" if self.servers else "", "dim"))
+            self.keys = Rows.keys
+        file = short(f"{app.settings.get('userDir')}/mcp.json")
+        self.none = f" None yet. In a shell: lane mcp add NAME -- COMMAND, or --url URL\n Or write them into {file} or .lane/mcp.json; docs/mcp.md shows how"
+        self.draw()
+
+    def all(self):
+        need, others, wrong = [], [], self.told("need attention", "\n".join(self.errors))
+        for x in sorted(self.servers, key=lambda x: (x["state"] == "disabled", x["name"])):
+            about = (x["error"] or x["description"]).split("\n")[0], " ".join(x["transport"].split())
+            unusual = x["exposure"] != "codemode" and x["exposure"], x["scope"] != "global" and x["scope"], x["override"] and "project override"
+            (need if x["state"] in NEED else others).append({
+                "id": x["name"], "name": x["name"], "value": x["status"], "note": " · ".join(filter(None, unusual)),
+                "wrong": x["state"] in NEED, "dim": x["state"] == "disabled", "help": "\n".join(filter(None, about))})
+        return [{**r, "group": "need attention"} for r in need] + wrong + [{**r, "group": "others" if need or wrong else None} for r in others]
+
+    def one(self, x):
+        """What can be done, what went wrong, where it is, and its tools."""
+        state, rows = x["state"], []
+        saved = "for this run" if x["scope"] in ("session", "editor") else f"in {short(x['override'] or x['source'])}"
+        here = self.project and x["scope"] == "global" and not x["override"]
+
+        def can(name, value, what, **more):
+            rows.append({"id": name.replace("Enable", "Disable"), "group": "what you can do", "name": name, "value": value, "do": {"what": what, **more}})
+
+        if state == "needs-auth":
+            can("Sign in", f"with /login {x['provider']}" if x["provider"] else "opens the browser", "login")
+        if state == "needs-permission":
+            can("Connect", "the project brought it, so lane asks you first", "reconnect")
+        elif state not in ("disabled", "connecting"):
+            can("Connect" if state == "off" else "Reconnect", "", "reconnect")
+        if state == "connected" and x["signed"]:
+            can("Sign out", "forgets the sign-in", "logout")
+        if x["enabled"]:
+            can("Exposure", x["exposure"], "exposure")
+        what = "Disable" if x["enabled"] else "Enable"
+        can(what, saved, what.lower())
+        if here:
+            can(f"{what} in this project", "in .lane/mcp.json", what.lower(), project=True)
+        rows += self.told("what went wrong", x["error"] or "")
+        for name, value in (("Address" if "://" in x["transport"].split(" ")[0] else "Command", x["transport"]), ("Defined in", short(x["source"])),
+                            ("Changed in", short(x["override"])), ("Description", x["description"])):
+            if value:
+                rows.append({"id": name, "group": "connection", "name": name, "value": value, "help": " ".join(value.split())})
+        for t in x["tools"]:
+            rows.append({"id": f"tool {t['name']}", "group": "tools", "name": t["name"], "value": t["description"].strip().split("\n")[0], "help": " ".join(t["description"].split()),
+                         "note": t["exposure"] if t["exposure"] != x["exposure"] else ""})
+        return rows
+
+    def told(self, group, text):
+        """All of a text, as rows."""
+        lines = [y for x in text.splitlines() if x.strip() for y in Text(x).wrap(app.console, min(100, self.size.width) - 5)]
+        return [{"id": f"{group} {i}", "group": group, "name": line.plain.rstrip()} for i, line in enumerate(lines)]
+
+    def go(self, name, at=None):
+        """Open a server, or with None go back to all."""
+        self.open = name
+        self.fill()
+        self.narrow("", at)
+
+    def action_back(self):
+        self.go(None, self.open) if self.open and not self.do else super().action_back()
+
+    async def enter(self, row):
+        x, do = next((x for x in self.servers if x["name"] == (self.open or row["id"])), None), row.get("do")
+        if do:
+            self.narrow("", row["id"])
+        if x and not self.open:
+            self.go(x["name"])
+        elif do and do["what"] == "exposure":
+            self.choose(EXPOSURES, lambda value: self.act(exposure=value, **do), at=x["exposure"])
+        elif do and do["what"] == "login" and x["provider"]:
+            self.dismiss()
+            app.run_command(f"/login {x['provider']}")
+        elif do:
+            await self.act(**do)
+
+    async def act(self, **do):
+        """Do it and show how the server is then. If you have left the screen, you are told; if a question closed it, it comes back."""
+        name = self.open
+        self.doing += 1
+        try:
+            said = await run(name=name, **do)
+        except RuntimeError as e:
+            if app.screen is self:
+                await self.load()
+            if app.screen is not self or not any(x["error"] and x["error"] in str(e) for x in self.servers):  # else it stands there
+                raise
+            return
+        finally:
+            self.doing -= 1
+            if self.asked and not isinstance(app.screen, ModalScreen) and not app.base.query_one(Prompt).text:
+                again = Servers()
+                again.open = name
+                app.push_screen(again)
+        if app.screen is self:
+            await self.load()
+        else:
+            app.notify(said)
+
+
+async def run(what, name, **more):
+    if what == "login":
+        begun.update([name] if name else [x["name"] for x in app.unsigned])
+    try:
+        return (await app.ask("mcp", what=what, name=name, **more))["result"]
+    finally:
+        begun.clear()
+
+
+def signing(name=None):
+    """The open sign-ins, or that of one server."""
+    return [a for a in app.asking.values() if a.get("sign") and not a["sign"].get("page") and name in (None, a["sign"]["server"])]
+
+
+def copy(a):
+    app.copy_to_clipboard(a["sign"]["url"])
+    a["copied"] = True
+    app.draw_panels()
+
+
+def field():
+    """Where the address goes that a sign-in ends at; pasted elsewhere, it is recognized, too."""
+    return [Text("    address it ends at: ").append("▏", "green").append("paste it here", "dim"), Text("    That page may not load; its address is enough.", "dim")]
+
+
+def pasted(a, text):
+    if not app.signed(text):
+        app.notify(f"this is not the address that the sign-in ends at; that begins with {a['sign']['back']}", severity="warning")
+
+
+def open_page(a):
+    app.copy_to_clipboard(a["sign"]["url"])
+    app.reply(a, "open")
+    app.notify("the address is copied" + "; open it in your browser" * ("SSH_CONNECTION" in os.environ))
+
+
+def page(a):
+    """A page that a server asks you to open: where it leads, why, and the whole address before you agree."""
+    x = a["sign"]
+    keys = {"ctrl+x": ("copy the address", lambda: app.copy_to_clipboard(x["url"]) or app.notify("copied")), "delete": ("decline", lambda: app.reply(a, "decline"))}
+    text = Text().append("? ", "yellow").append("MCP ", "dim").append(x["server"]).append("  asks you to open ", "dim").append(x["page"])
+    if not x["page"].isascii() or "xn--" in x["page"]:
+        text.append(" (unusual letters: is it the right place?)", "yellow")
+    text.append(f": {' '.join(plain(x['why']).split())}", "dim")
+    lines = [text, *(Text(f"    {y}", "dim") for y in wrap(x["url"], max(20, app.size.width - 10)))]
+    return [{"id": f"page {a['id']} {i}", "text": t, "do": lambda: open_page(a), "keys": keys, "first": not i} for i, t in enumerate(lines)]
+
+
+@dock("mcp")
+def unsigned():
+    """The MCP servers that wait for a sign-in or ask you to open a page, and what to do for a sign-in that you have begun."""
+    wait = signing()
+    pages = [r for a in app.asking.values() if a.get("sign", {}).get("page") for r in page(a)]
+    rows = [*pages]
+    for a in wait:
+        x = a["sign"]
+        text = Text().append("◌ ", "yellow").append("MCP ", "dim").append(x["server"]).append("  ")
+        if x["opened"] and not a.get("copied"):
+            text.append("sign in in your browser", "dim")
+        else:
+            text.append("address copied: " if a.get("copied") else "", "green").append("open it" if a.get("copied") else "open the sign-in page", f"underline link {x['url']}")
+            text.append(" in your browser, then paste the address it ends at", "dim")
+        rows.append({"id": f"mcp {x['server']}", "text": text, "first": True, "more": field, "paste": lambda text, a=a: pasted(a, text),
+                     "keys": {"ctrl+x": ("copy the address", lambda a=a: copy(a)), "delete": ("cancel", lambda a=a: app.reply(a, "cancel"))}})
+    for x in app.unsigned:
+        if not signing(x["name"]):
+            do = f"/login {x['provider']}" if x["provider"] else f"/mcp login {x['name']}"
+            rows.append({"id": f"mcp {x['name']}", "text": Text().append("? ", "yellow").append("MCP ", "dim").append(x["name"]).append("  needs sign-in", "dim"), "do": do, "stay": not x["provider"]})
+    if not rows:
+        return None
+    if len(rows) == 1 or wait or pages:
+        line = rows[0]["text"].copy() if wait or pages else link(rows[0]["text"], rows[0]["do"])
+    else:
+        line = Text().append("? ", "yellow").append("MCP ", "dim").append(", ".join(x["name"] for x in app.unsigned)).append("  need sign-in", "dim")
+    line.no_wrap, line.overflow = True, "ellipsis"
+    return line, rows
+
+
+@on("ask")
+def asked(m):
+    """What lane asks because of something you did here, such as to sign in, stands in the conversation."""
+    if m.get("sign") and not m["sign"].get("page") and m["sign"]["server"] in begun and ("SSH_CONNECTION" in os.environ or not m["sign"]["opened"]):
+        copy(m)
+    if isinstance(app.screen, Servers) and app.screen.doing and not m.get("session"):
+        app.screen.asked = True
+        app.screen.dismiss()
+
+
+def following(before):
+    return {} if before else {"login": "sign in", "logout": "forget the sign-in", "reconnect": "connect again"}
+
+
+@command("mcp", "see MCP servers, sign in, turn them on and off; or /mcp login, logout or reconnect [server]; `lane mcp add` in a shell adds one", words=following)
+async def mcp(args):
+    what, _, name = args.partition(" ")
+    if what == "login" and (a := next(iter(signing(name.strip() or None)), None)):  # it waits already
+        copy(a)
+    elif what and what != "list":
+        app.notify(await run(what, name.strip()))
+    elif not isinstance(app.screen, ModalScreen):
+        app.push_screen(Servers())

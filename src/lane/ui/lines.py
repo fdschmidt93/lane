@@ -1,0 +1,179 @@
+"""What a block shows, as finished lines. Each part is drawn once per width: after that it only costs its lines on the screen."""
+import re
+import textwrap
+
+from rich.cells import cell_len
+from rich.console import Group
+from rich.segment import Segment
+from rich.style import Style
+from rich.text import Text
+from textual.strip import Strip
+from textual.visual import Visual
+from textual.widgets import Static
+
+from .code import Marked
+
+
+class Growing:
+    """What is still being written, in parts: Growing(text, paragraphs, marked). Only the last part is drawn again with each word."""
+
+    def __init__(self, text, split, make):
+        self.markup, self.parts, self.make = text, split(text.rstrip("\n")) or [""], make
+
+    def __rich_console__(self, console, options):
+        yield from map(self.make, self.parts)
+
+
+def dim(text):
+    return Text(text, "dim italic")
+
+
+ALONE = re.compile(r"(?![-*+][ \t]|\d+[.)][ \t]|>|[^\n]*\|)\S")  # after an empty line: text, a heading or code, but no table. An item may go on with its list
+SPACELESS = re.compile(r"\s*([-*_])\s*(\1\s*){2,}$")  # a rule: no empty line comes after it
+FENCE = re.compile(r"(\s*((?:[-*+]|\d+[.)])\s+)?)(`{3,}|~{3,})")  # (what is before it, the mark of its item, the fence)
+LINK = re.compile(r"\s*(?:(?:>|[-*+]|\d+[.)])\s*)*\[[^\]]+\]:")  # says where a link in another part goes
+
+
+def paragraphs(md):
+    """Markdown in parts that look the same as in one piece."""
+    out, fence, empty, before = [""], None, False, ""
+    for line in md.splitlines(keepends=True):
+        text = line.strip()
+        deep = len(line) - len(line.lstrip())
+        if fence and text and fence[2] and deep < len(fence[1]):  # the item has ended, and its code with it
+            fence = None
+        if empty and not fence and ALONE.match(line) and not SPACELESS.match(before):
+            out.append("")
+        out[-1] += line
+        if fence:
+            if text.startswith(fence[3]) and not text.strip(fence[3][0]) and deep <= len(fence[1]) + 3:  # further in, it is part of the code
+                fence = None
+        elif LINK.match(line):
+            return [md]
+        else:
+            fence = FENCE.match(line)
+        empty = not text
+        before = before if empty else line
+    return out
+
+
+def marked(part):
+    """One of them, with the empty line that separates it from the next."""
+    return Group(Marked(part), Text("")) if part.endswith("\n") else Marked(part)
+
+
+def flat(x):
+    return [z for y in x.renderables for z in flat(y)] if isinstance(x, Group) else [x]
+
+
+class Lines(Visual):
+    """Parts below each other. Textual asks for the height, and then for the lines: here that is one drawing, not two."""
+
+    def __init__(self, app, parts, guard, done):
+        """guard: makes something that cannot fail of a part; done: the finished parts of the last time, {(width, make, text): lines}"""
+        self.app, self.parts, self.guard, self.done, self.drawn, self.styled = app, parts, guard, done, (0, []), (None, [])
+
+    def lines(self, width):
+        if self.drawn[0] != width:
+            out, done = [], {}
+            for x in self.parts:
+                if not isinstance(x, Growing):
+                    out += self.draw(x, width)
+                    continue
+                *finished, last = x.parts
+                for text in finished:
+                    key = width, x.make, text
+                    done[key] = self.done.get(key) or self.draw(x.make(text), width)
+                    out += done[key]
+                out += self.draw(x.make(last), width)
+            self.done.clear()
+            self.done.update(done)
+            self.drawn, self.styled = (width, out), (None, [])
+        return self.drawn[1]
+
+    def now(self, old, n):
+        """Where line n of `old`, which was here before, is now that something above it may have come in between."""
+        was, new = (v.lines(old.drawn[0]) for v in (old, self))
+        want = [x.text for x in was[n : n + 9]]
+        if [x.text for x in new[n : n + len(want)]] == want:
+            return n
+        new = [x.text for x in new]
+        return max(range(len(new)), key=lambda i: (sum(map(str.__eq__, want, new[i : i + 9])), -abs(i - n)), default=n)
+
+    def draw(self, x, width):
+        console = self.app.console
+        segments = console.render(self.guard(x), self.app.console_options.update(highlight=False, width=width, height=None))
+        return [Strip(line) for line in Segment.split_and_crop_lines(segments, width, include_new_lines=False, pad=False)]
+
+    def get_height(self, rules, width):
+        return len(self.lines(width))
+
+    def get_optimal_width(self, rules, container_width):
+        return max((x.cell_length for x in self.lines(container_width)), default=0)
+
+    def render_strips(self, width, height, style, options):
+        lines, style = self.lines(width), style.rich_style
+        if self.styled[0] != style:
+            self.styled = style, [x.apply_style(style) for x in lines]
+        return self.styled[1][:height]
+
+
+def unwrap(lines, source, room):
+    """Selected screen lines as text: a line the window broke is one line again, a break of the text itself stays.
+    room: for each line how many columns were left if the first word of the next one stood there, too. The window breaks a line only if the gap is wider."""
+    bare = lambda x: re.sub(r"((?<!\S)[*_`~\\]+(?!\S))|[*_`~\\]", r"\1", x)  # noqa: E731
+    source = bare(re.sub(r"!?\[([^\]\n]*)\]\([^)\n]*\)", r"\1", source))
+    gaps, source = re.findall(r"[^\S\n]+", source), re.sub(r"[^\S\n]+", " ", source)
+    out = []
+    for n, line in enumerate(textwrap.dedent("\n".join(re.sub(r"^(\s*)▌ ", r"\1", x).rstrip() for x in lines)).split("\n")):
+        if n and line.strip() and out[-1].strip():
+            a, b = " ".join(bare(out[-1][-300:]).split()[-3:]), " ".join(bare(line).split()[:3])
+            at = source.find(f"{a} {b}")
+            gap = gaps[source.count(" ", 0, at + len(a))] if at >= 0 else "" if a + b in source else None
+            if gap is not None and len(gap) > room[n - 1]:
+                out[-1] += gap + line.strip()
+                continue
+        out.append(line)
+    return "\n".join(out).strip("\n")
+
+
+class Page(Static):
+    """What Rich draws, for the mouse to select: Textual by itself cannot do it for Markdown, code and diffs."""
+
+    data = None  # the block it shows
+
+    def render_line(self, y):
+        strip = super().render_line(y)
+        picked = self.text_selection
+        span = picked.get_span(y) if picked else None
+        if span:
+            start, end = span
+            end, at, parts = len(strip.text) if end == -1 else end, 0, []
+            for text, style, control in strip:
+                a, b = max(0, min(len(text), start - at)), max(0, min(len(text), end - at))
+                for piece, on in ((text[:a], False), (text[a:b], True), (text[b:], False)):
+                    if piece:
+                        parts.append(Segment(piece, (style or Style()) + Style(reverse=True) if on else style, control))
+                at += len(text)
+            strip = Strip(parts, strip.cell_length)
+        return strip.apply_offsets(0, y)
+
+    def get_selection(self, selection):
+        rows = [super(Page, self).render_line(y).text for y in range(self.content_size.height)]
+        lines, room, (first, wide) = [], [], self.numbers(rows)
+        for y, text in enumerate(rows):
+            if span := selection.get_span(y):
+                skip = wide if y >= first else 0
+                a, b, text = max(0, span[0] - skip), None if span[1] == -1 else max(0, span[1] - skip), text[skip:]
+                lines.append(" " * a + text[a:b] if a and text[a:b] and not text[:a].strip() else text[a:b])
+                after = rows[y + 1].replace("▌", "").split() if y + 1 < len(rows) else []
+                room.append(self.content_size.width - 3 - cell_len(rows[y].rstrip()) - cell_len(after[0]) if after else 10**6)
+        source = f"{self.data.get('reasoning') or ''}\n{self.app.text_of(self.data)}" if self.data else ""
+        return (unwrap(lines, source, room), "\n") if lines else None
+
+    def numbers(self, rows):
+        """The first line with a number, and how many columns the line numbers of a file take; they are not copied."""
+        for y, row in enumerate(rows[:2] if self.data and self.data["kind"] == "file" else ()):
+            if (m := re.match(r" +\d+ ", row)) and str(self.data.get("code")).lstrip().startswith(row[m.end() :].strip()[:20]):
+                return y, m.end()
+        return 0, 0

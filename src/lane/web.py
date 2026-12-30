@@ -1,0 +1,756 @@
+"""Agents in a web page.
+
+    app.mount("/lane", lane.web("assistant", allow=visitor))      in any ASGI app; the script is then /lane/lane.js
+    def visitor(request): return request.session.get("user")      an id for whoever asks, or None to refuse
+
+    <script type="module" src="/lane/lane.js"></script>
+    <lane-chat src="/lane"></lane-chat>
+
+Visitors can talk to agents and see what these do, nothing else: they choose no model, folder or settings, and they see only
+their own chats. But an agent does what its visitor says, and it can read everything in the folder: so give it one that was made
+for it, not that of your app. It writes nothing there unless you say sandbox="closed"; then what one agent writes the others can
+read, and your app would run what they changed in its code. Everything is kept in one process, so run the app with one worker.
+For apps in other languages `lane serve` is the same as a program of its own.
+
+What lane.js uses, below the address where it is mounted (JSON; errors are {"error": text, "kind"}):
+
+    POST /chats {text}              -> {id, turn}      begin a chat
+    GET  /chats                     -> [{id, title, updated, status, turn}]   one's own; status: idle working waiting stopped failed
+    GET  /chats/{id}                -> the same with blocks, agents, questions, and event, the id of the last event
+    POST /chats/{id} {text}         -> {id, turn}      go on; while the agent works it reads it with its next step
+    POST /chats/{id}/stop           -> {}
+    POST /chats/{id}/answer {id, answer}               to a question; null: no answer
+    GET  /chats/{id}/events         server-sent events; Last-Event-ID goes on after an interruption, without it all is sent
+        {"type": "reset"}                              forget what you have, all of it follows
+        {"type": "block", "block": {id, kind, agent?, …}}      new or changed, see docs/internals.md; agent: whose it is, if a
+                                                       subagent's. {id, agent?, "add": {field: text}}: append this to the block
+                                                       {id, agent?, "state": "gone"}: it is no longer there
+        {"type": "agent", "agent": {name, task, status, parent?}}
+        {"type": "question", "question": {id, text, options, agent?}}, later {id, "over": true}
+        {"type": "chat", "chat": {id, title, status, turn, updated}}   a message is done when its turn is no longer working or waiting
+"""
+import asyncio
+import base64
+import contextlib
+import contextvars
+import fcntl
+import hashlib
+import hmac
+import inspect
+import ipaddress
+import json
+import logging
+import os
+import secrets
+import signal
+import socket
+import sys
+import time
+import types
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import FileResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from . import embed
+from .core import config, past
+from .core.box import open_own
+from .core.wire import valid
+
+log = logging.getLogger("lane.web")
+visitor = contextvars.ContextVar("visitor")  # in a function given as tools=: visitor.get() is the id of whoever it works for
+SCRIPT = Path(__file__).parent / "web" / "lane.js"
+CONVERSATION = ("model", "thinking", "instructions")  # options of one conversation; the others are settings of the lane
+WORDS = ("user", "text", "say", "table", "curves", "picture", "notice")  # kinds of blocks that visitors get with steps=False
+LARGEST = 2**20  # characters of a block that a browser gets
+DAY = 86400
+
+
+class No(Exception):
+    """Refused, with the HTTP status that says so."""
+
+    def __init__(self, status, text, kind=None):
+        super().__init__(text)
+        self.status, self.kind = status, kind
+
+
+class Chat:
+    """One conversation as its visitor sees it: items that change, each with the number of its last change."""
+
+    def __init__(self, id, about):
+        self.id, self.about = id, about  # about: what is kept in web.jsonl
+        self.items, self.n, self.epoch, self.changed = {}, 0, secrets.token_hex(3), asyncio.Event()
+        self.lock, self.open, self.watchers, self.seen = asyncio.Lock(), False, 0, time.time()
+        self.status, self.turn, self.began, self.ending = "idle", 0, 0, None
+        self.state, self.waiting, self.pending, self.halt = None, False, False, False
+        self.asked = False  # is it at work for its visitor, or only because of a timer?
+        self.before, self.costs = about["cost"], {}
+
+    busy = property(lambda self: self.status in ("working", "waiting"))
+
+    def put(self, kind, key, value):
+        self.n += 1
+        self.items[kind, key] = (self.n, value)
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def get(self, kind, key):
+        return self.items.get((kind, key), (0, {}))[1]
+
+    def all(self, kind):
+        return [v for (k, _), (_, v) in self.items.items() if k == kind]
+
+
+class Web:
+    def __init__(self, cwd, allow=None, *, token=None, hosts=(), max_text=100_000, chats_per_day=50, active_per_visitor=3, active_total=20,
+                 idle_seconds=600, steps=True, tools=(), mcp=(), cap=None, timeout=None, sandbox=None, **options):
+        # what is wrong shows when the app starts, not to the first visitor
+        if bad := {"answer", "on_block", "session", "name"} & options.keys():
+            raise TypeError(f"lane.web takes no {', '.join(sorted(bad))}")
+        if allow is not None and not callable(allow):
+            raise TypeError(f"allow is a function (request) -> id of the visitor or None, not {allow!r}")
+        embed.numbers(cap=cap, timeout=timeout, max_text=max_text, chats_per_day=chats_per_day, active_per_visitor=active_per_visitor,
+                      active_total=active_total, idle_seconds=idle_seconds)
+        self.allow, self.steps = allow, steps
+        self.token = None if allow else token or secrets.token_urlsafe(24)
+        self.hosts = {h.split("//")[-1].rstrip("/").lower() for h in ([hosts] if isinstance(hosts, str) else hosts)}
+        self.size, self.per_day, self.each, self.most, self.idle = max_text, chats_per_day, active_per_visitor, active_total, idle_seconds
+        self.cap, self.timeout = cap, timeout
+        self.tools, specs = embed.offered(list(tools))
+        self.new = {
+            "own": True, "answers": True, "tools": specs, "mcp": [mcp] if isinstance(mcp, str) else list(mcp), **{k: options.pop(k, None) for k in CONVERSATION},
+        }
+        self.root, self.settings = embed.checked(cwd, {"sandbox": "readonly" if sandbox is None else sandbox, **options})  # never empty, so the lane is our own
+        if self.new["model"] or self.new["thinking"]:
+            from .providers import ProviderError, Registry, level
+
+            try:
+                level({}, self.new["thinking"])
+                if self.new["model"]:
+                    Registry(config.user_dir(), self.root / ".lane", config.load(self.root, self.settings)[0]["projectPlugins"]).find(self.new["model"])
+            except ProviderError as e:
+                raise embed.Failed(str(e), kind="model") from None
+        self.client, self.end, self.connecting, self.tasks, self.loop, self.alone = None, None, asyncio.Lock(), {}, None, None
+        self.known, self.chats, self.family, self.asks = None, {}, {}, {}  # family: name of any agent -> its chat
+
+    # -- the lane behind it -----------------------------------------------------------------------------------------------
+    async def connect(self):
+        async with self.connecting:
+            if not self.client:
+                self.client, self.end = await embed.connect(self.root, **self.settings)
+                self.loop = asyncio.get_running_loop()
+                self._task("read", self._read(self.client))
+                if "sweep" not in self.tasks:
+                    self._task("sweep", self._sweep())
+                self._only_one()
+
+    def _only_one(self):
+        if not self.alone:
+            self.alone = open_own(self.root / ".lane/s/web.lock", "a")
+            try:
+                fcntl.flock(self.alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                log.warning("lane: another process has chats for %s too, and neither knows those of the other; run the app with one worker", self.root)
+
+    async def close(self):
+        end, self.end, self.client, self.loop = self.end, None, None, None
+        if end:
+            await end()
+        for t in list(self.tasks.values()):
+            t.cancel()
+
+    def _task(self, key, coro):
+        self.tasks[key] = t = asyncio.create_task(coro)
+
+        def ended(t):
+            if self.tasks.get(key) is t:
+                del self.tasks[key]
+            if not t.cancelled() and t.exception():
+                log.error("lane: %s failed", key, exc_info=t.exception())
+
+        t.add_done_callback(ended)
+
+    async def _read(self, client):
+        async for m in client:
+            try:
+                self._hear(m)
+            except Exception:
+                log.exception("lane: message %s", m.get("op"))
+        if self.client is client:
+            self.client = None  # the next message starts another one
+        for chat in [c for c in self.chats.values() if c.open]:
+            self._ended(chat, "stopped")
+
+    def _hear(self, m):
+        op = m["op"]
+        if op == "session":
+            s = m["session"]
+            chat = self.family.get(s["name"]) or self.family.get(s["parent"])
+            if chat:
+                self.family[s["name"]] = chat
+                chat.costs[s["name"]] = s["usage"]["cost"] or 0
+                chat.about["cost"] = chat.before + sum(chat.costs.values())
+                self._main(chat, s) if s["name"] == chat.id else self._agent(chat, s)
+        elif op == "call":
+            chat = self.family[m["session"]]
+            visitor.set(chat.about["owner"])  # the task starts with a copy
+            self._task(m["id"], embed.serve_call(self.client, self.tools, m))
+        elif op == "call.end" and m["id"] in self.tasks:
+            self.tasks[m["id"]].cancel()
+        elif op == "asked" and m["id"] in self.asks:
+            self.asks.pop(m["id"]).put("question", m["id"], {"id": m["id"], "over": True})
+        elif chat := self.family.get(m.get("session")):
+            if op == "block":
+                self._block(chat, m["session"], m["block"])
+            elif op == "delta":
+                self._delta(chat, m["session"], m)
+            elif op == "ask":
+                self.asks[m["id"]] = chat
+                chat.seen = time.time()
+                chat.put("question", m["id"], {"id": m["id"], "text": str(m["question"]), "options": [str(x) for x in m["options"]], "free": bool(m.get("free")), **self._whose(chat, m["session"])})
+            elif op == "notify":
+                self._block(chat, m["session"], {"id": f"notify-{chat.n}", "kind": "notice", "text": m["text"]})
+            elif op == "dropped":  # a hook has kept the message
+                chat.pending = False
+                self._judge(chat)
+
+    def _whose(self, chat, name):
+        return {} if name == chat.id else {"agent": name}
+
+    def _agent(self, chat, s):
+        if not self.steps:
+            return
+        a = {"name": s["name"], "task": s["task"], "status": s["status"], **({} if s["parent"] == chat.id else {"parent": s["parent"]})}
+        if a != chat.get("agent", a["name"]):
+            chat.about["agents"][a["name"]] = {k: v for k, v in a.items() if k != "status"}
+            chat.put("agent", a["name"], a)
+
+    def _main(self, chat, s):
+        chat.state, chat.waiting = s["status"], bool(s["waiting"]) and s["status"] != "stopped"
+        if chat.state == "working" and chat.halt:
+            chat.halt = False
+            self.client.send("stop", session=chat.id, all=True)
+        elif chat.state == "failed":
+            chat.pending = False
+        self._judge(chat)
+
+    def _judge(self, chat):
+        """Is the chat at work? It is over only when that has been so for a moment: between two turns it looks idle too."""
+        works = chat.pending or chat.state in ("working", "frozen")
+        if works or chat.waiting:
+            if chat.ending:
+                chat.ending.cancel()
+                chat.ending = None
+            self._set(chat, "working" if works else "waiting")
+        elif chat.busy and not chat.ending:
+            chat.ending = asyncio.get_running_loop().call_later(1 if chat.status == "waiting" else 0.3, self._over, chat)
+
+    def _over(self, chat):
+        if chat.asked or chat.watchers:
+            chat.seen = time.time()
+        chat.ending, chat.asked = None, False
+        self._set(chat, chat.state if chat.state in ("failed", "stopped") else "idle")
+        self._save(chat)
+
+    def _set(self, chat, status):
+        if status != chat.status:
+            if not chat.busy:  # a timer can begin work, too
+                chat.began = time.time()
+            chat.status = status
+            self._show(chat)
+
+    def _show(self, chat):
+        chat.put("chat", "", self._about(chat.id, chat.about, chat))
+
+    def _about(self, id, about, chat=None):
+        cost = {} if self.allow else {"cost": round(about["cost"], 6)}
+        return {"id": id, "title": about["title"], "updated": about["last"], "status": chat.status if chat else "idle", "turn": chat.turn if chat else 0, **cost}
+
+    # -- blocks ----------------------------------------------------------------------------------------------------------
+    def _block(self, chat, name, new):
+        """Agents make blocks as they like, so nothing about their fields is sure."""
+        new, id = valid(new), str(new.get("id"))
+        old = chat.get("block", (name, id))
+        if new.get("state") == "gone":
+            return old and chat.put("block", (name, id), {"id": id, "kind": "", "state": "gone", **self._whose(chat, name)})
+        if "pane" in new:  # there it is replaced as a whole
+            old = {}
+        if name == chat.id and new.get("kind") == "user" and not new.get("sender"):
+            chat.pending = chat.pending and new.get("state") == "queued"
+            self._judge(chat)
+            if not old and "text" not in new:
+                return
+        b = {**{k: v for k, v in old.items() if k not in ("writing", "note") or new.get("state") == "running"}, **new, "id": id, **self._whose(chat, name)}
+        b.pop("usage", None)
+        if self.allow and isinstance(b.get("took"), dict):
+            b["took"] = {k: v for k, v in b["took"].items() if k != "cost"}
+        if not self.steps:
+            if name != chat.id or b.get("kind") not in WORDS:
+                return
+            b.pop("reasoning", None)
+        for k in ("kind", "md", "reasoning", "text", "title", "output", "diff", "code"):
+            if k in b and not isinstance(b[k], str):
+                b[k] = "" if b[k] is None else str(b[k])
+        if b.get("sender") == chat.id:
+            del b["sender"]
+        if b["kind"] == "notice" and b.get("level") == "error" and self.allow:
+            log.warning("lane: chat %s: %s", chat.id, b["text"])  # for you; it may name folders, servers and accounts
+            b["text"] = "This conversation has reached its limit." if "spending cap" in b["text"] else "Something went wrong here."
+        if len(json.dumps(b)) > LARGEST:
+            b = {"id": id, "kind": "notice", "text": "This is too large to be shown.", **self._whose(chat, name)}
+        chat.put("block", (name, id), b)
+
+    def _delta(self, chat, name, m):
+        key = name, m["block"]
+        b = dict(chat.get("block", key))
+        if not b:
+            return
+        if m.get("reset"):
+            b.update(md="", reasoning="", writing=0)
+        for k, field in (("text", "md"), ("reasoning", "reasoning")):
+            if m.get(k) and (self.steps or k == "text"):
+                b[field] = b.get(field, "") + m[k]
+        if m.get("tool") and self.steps:
+            b["writing"] = b.get("writing", 0) + len(m["tool"])
+        if "note" in m or b.get("note"):
+            b["note"] = "" if "note" not in m else "The model does not answer; trying again…" if self.allow else m["note"]
+        chat.put("block", key, b)
+
+    # -- conversations ------------------------------------------------------------------------------------------------------
+    def _index(self):
+        """{id: about} of all chats there were. Agents in a sandbox cannot write to this file."""
+        if self.known is None:
+            self.known = {}
+            if config.foreign(self.root):  # it came with the project, and is set aside when the first agent starts
+                return self.known
+            with contextlib.suppress(FileNotFoundError), open_own(self.root / ".lane/s/web.jsonl", "r") as f:
+                for line in f:
+                    with contextlib.suppress(ValueError, KeyError):  # a line cut short by a crash
+                        about = json.loads(line)
+                        self.known[about.pop("id")] = about
+        return self.known
+
+    def _save(self, chat):
+        chat.about["last"] = time.time()
+        with open_own(self.root / ".lane/s/web.jsonl", "a") as f:
+            f.write(json.dumps({"id": chat.id, **chat.about}) + "\n")
+
+    def _past(self, name):
+        """The blocks of a conversation on disk. The agent could have written there."""
+        out, folder = {}, (self.root / ".lane/s").resolve() / name
+        for path in (folder / "blocks.jsonl", *sorted((folder / "pane").glob("*.json"))):
+            with contextlib.suppress(OSError), open_own(path, "rb", folder) as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 2**24))  # the newest part is what counts
+                out |= past.blocks(past.rows(f.read(2**24).splitlines()))[0]
+        return [b for b in out.values() if isinstance(b.get("kind"), str)]
+
+    async def _chat(self, request, who):
+        id = request.path_params["id"]
+        about = self._index().get(id)
+        if not about or about["owner"] != who:
+            raise No(404, "There is no such chat.")
+        if id not in self.chats:
+            names = [id, *about["agents"]]
+            past = await run_in_threadpool(lambda: [(n, self._past(n)) for n in names])
+            if id not in self.chats:
+                chat = Chat(id, about)
+                self._show(chat)
+                for a in about["agents"].values():
+                    chat.put("agent", a["name"], {**a, "status": "done"})
+                for name, blocks in past:
+                    for b in blocks:
+                        self._block(chat, name, b)
+                self._cut(chat)
+                said = [b for b in past[0][1] if "pane" not in b]
+                said = said[max((i for i, b in enumerate(said) if b["kind"] == "user" and not b.get("sender")), default=len(said)):]
+                if said and not any(b["kind"] == "notice" or b["kind"] == "text" and b.get("final") for b in said):
+                    self._block(chat, id, {"id": "interrupted", "kind": "notice", "text": "This was interrupted. Write again to go on."})
+                self.chats[id] = chat
+        return self.chats[id]
+
+    async def _open(self, chat):
+        """Start its session, if it has none."""
+        left = None if self.cap is None else self.cap - chat.about["cost"]
+        if left is not None and left <= 0:
+            raise No(403, "This conversation has reached its limit.", "cap")
+        for some, limit, why in (
+            ([c for c in self.chats.values() if c.about["owner"] == chat.about["owner"]], self.each, "Your other chats are still at work. Stop one or wait until it is done."),
+            (list(self.chats.values()), self.most, "Too many people are here right now. Try again in a moment."),
+        ):
+            some = [c for c in some if c.open]
+            if len(some) >= limit:
+                free = min((c for c in some if (not c.busy or self._left(c)) and not c.lock.locked()), key=lambda c: (c.busy, c.seen), default=None)
+                if not free:
+                    raise No(429, why, "busy")
+                await self._shut(free)
+        chat.open, chat.before, chat.costs, chat.state = True, chat.about["cost"], {}, None
+        self.family[chat.id] = chat  # before it is made, to hear everything about it
+        try:
+            await self.connect()
+            begun = (self.root / ".lane/s" / chat.id / "messages.jsonl").exists()
+            await self.client.ask("new", name=chat.id, resume=begun, cap=left, **self.new)
+        except BaseException as e:
+            self._ended(chat)
+            if isinstance(e, RuntimeError | embed.Failed | OSError):
+                raise self._trouble(e) from e
+            raise
+
+    def _trouble(self, e):
+        log.error("lane: %s", e)
+        return No(503, "The assistant is not available right now." if self.allow else str(e), getattr(e, "kind", None))
+
+    def _left(self, chat):
+        """Only a job of it still runs, and nobody has been there for long."""
+        return chat.status == "waiting" and not chat.watchers and time.time() - chat.seen > self.idle
+
+    async def _shut(self, chat):
+        async with chat.lock:
+            if chat.open and (not chat.busy or self._left(chat)):
+                with contextlib.suppress(RuntimeError, OSError):
+                    await self.client.ask("end", session=chat.id)
+                self._ended(chat)
+
+    def _ended(self, chat, status="idle"):
+        """Its session is gone; the next message starts it again."""
+        chat.open = chat.pending = chat.halt = chat.waiting = False
+        chat.state = None
+        self.family = {n: c for n, c in self.family.items() if c is not chat}
+        for i in [i for i, c in self.asks.items() if c is chat]:
+            self.asks.pop(i).put("question", i, {"id": i, "over": True})
+        for a in chat.all("agent"):
+            if a["status"] not in ("done", "failed", "stopped"):
+                chat.put("agent", a["name"], {**a, "status": "stopped"})
+        self._cut(chat)
+        if chat.busy:
+            self._set(chat, status)
+            self._save(chat)
+
+    def _cut(self, chat):
+        """Lane is gone, so what still ran there will not say that it has ended."""
+        for (kind, key), (_, b) in list(chat.items.items()):
+            if kind == "block" and b.get("state") == "running":
+                chat.put("block", key, {**b, "state": "failed" if b["kind"] == "tool" else "done"})
+            elif kind == "block" and b.get("state") == "queued":
+                chat.put("block", key, {**b, "state": "withdrawn"})
+
+    async def _say(self, chat, text):
+        async with chat.lock:
+            if not chat.open:
+                await self._open(chat)
+            if not chat.busy:
+                chat.turn += 1
+            chat.pending, chat.asked, chat.halt = True, True, False
+            chat.began = chat.seen = time.time()
+            self._judge(chat)
+            self._show(chat)
+            try:
+                await self.client.ask("user", session=chat.id, text=text)
+            except (RuntimeError, OSError, AttributeError) as e:
+                self._ended(chat)
+                raise self._trouble(e) from e
+        return {"id": chat.id, "turn": chat.turn}
+
+    async def _sweep(self):
+        """End chats that nobody uses, stop those that take too long."""
+        while True:
+            await asyncio.sleep(1)
+            now = time.time()
+            for chat in list(self.chats.values()):
+                if chat.busy and self.timeout and now - chat.began > self.timeout:
+                    chat.began = now
+                    self._block(chat, chat.id, {"id": f"timeout-{chat.n}", "kind": "notice", "text": "Stopped, because it took too long."})
+                    await self._halt(chat)
+                if now - chat.seen > self.idle:
+                    for i in [i for i, c in self.asks.items() if c is chat and not chat.watchers]:  # nobody is going to answer
+                        self.client.send("answer", id=i, answer=None)
+                    if chat.open and not chat.busy:
+                        await self._shut(chat)
+                    if not chat.open and not chat.watchers and not chat.lock.locked():
+                        self.chats.pop(chat.id, None)
+
+    async def _halt(self, chat):
+        if chat.open and self.client:
+            chat.halt = chat.pending and chat.state != "working"  # then again when it has begun
+            for i in [i for i, c in self.asks.items() if c is chat]:
+                self.client.send("answer", id=i, answer=None)
+            with contextlib.suppress(RuntimeError):
+                await self.client.ask("stop", session=chat.id, all=True)
+
+    # -- requests ------------------------------------------------------------------------------------------------------------------
+    def check(self, request):
+        """Only pages of this server may use it. A page elsewhere can send requests here, and with a name of its own that
+        points to this machine (DNS rebinding) it even passes for one of ours; Host and Origin show it."""
+        host, origin = request.headers.get("host", "").lower(), request.headers.get("origin")
+        if not (_name(host) in self.hosts or host in self.hosts or _local(_name(host))):
+            raise No(403, f"The host {host[:100]!r} is not known here. If it is yours, name it: hosts=[\"{_name(host)[:100]}\"]", "host")
+        if origin is not None:
+            origin = urlsplit(origin.lower()).netloc
+            if origin != host and origin not in self.hosts and _name(origin) not in self.hosts:
+                raise No(403, "Requests from other sites are refused. If it is your site, name it with hosts=[…]", "origin")
+
+    async def who(self, request):
+        if not self.allow:
+            kind, _, token = request.headers.get("authorization", "").partition(" ")
+            if kind.lower() != "bearer" or not hmac.compare_digest(token.strip().encode(), self.token.encode()):
+                raise No(401, "This needs the token that lane has printed.", "token")
+            return request.headers.get("lane-visitor") or "token"  # an app that has the token may serve many people
+        ask = inspect.iscoroutinefunction(self.allow) or inspect.iscoroutinefunction(getattr(self.allow, "__call__", None))  # noqa: B004
+        id = await self.allow(request) if ask else await run_in_threadpool(self.allow, request)
+        if id is None:
+            raise No(403, "You may not use this.", "refused")
+        if isinstance(id, int | uuid.UUID) and not isinstance(id, bool):  # as they come from a database
+            id = str(id)
+        if not isinstance(id, str) or not id:  # True for everybody would show them each other's chats
+            raise TypeError(f"allow must give an id for the visitor (text or a whole number) or None, not {id!r}")
+        return id
+
+    async def body(self, request):
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise No(415, "Send application/json.")
+        data = b""
+        async for part in request.stream():
+            data += part
+            if len(data) > 12 * self.size + 1000:  # one character may take 12 bytes in JSON
+                raise No(413, f"Too long: at most {self.size} characters.")
+        try:
+            data = json.loads(data)
+        except (ValueError, RecursionError):
+            data = None
+        if not isinstance(data, dict):
+            raise No(400, "Send a JSON object.")
+        return data
+
+    def text(self, data, key):
+        text = data.get(key)
+        if not isinstance(text, str) or not text.strip():
+            raise No(400, f"{key!r} must be a text.")
+        if len(text) > self.size:
+            raise No(413, f"Too long: at most {self.size} characters.")
+        return text
+
+    async def begin(self, request, who):
+        text, now = self.text(await self.body(request), "text"), time.time()
+        known = self._index()
+        if sum(a["owner"] == who and now - a["made"] < DAY for a in known.values()) >= self.per_day:
+            raise No(429, "You have begun too many chats today. Go on in one of them.", "chats")
+        id = f"chat-{secrets.token_hex(6)}"
+        title = " ".join(text.split())
+        known[id] = {"owner": who, "title": title[:79] + "…" if len(title) > 80 else title, "made": now, "last": now, "cost": 0.0, "agents": {}}
+        chat = self.chats[id] = Chat(id, known[id])
+        self._show(chat)
+        try:
+            out = await self._say(chat, text)
+        except BaseException:
+            known.pop(id), self.chats.pop(id, None)
+            raise
+        self._save(chat)
+        return out
+
+    async def list(self, request, who):
+        mine = [self._about(i, a, self.chats.get(i)) for i, a in self._index().items() if a["owner"] == who]
+        return sorted(mine, key=lambda c: -c["updated"])
+
+    async def show(self, request, who):
+        chat = await self._chat(request, who)
+        return {
+            **self._about(chat.id, chat.about, chat), "blocks": [b for b in chat.all("block") if b.get("state") != "gone"], "agents": chat.all("agent"),
+            "questions": [q for q in chat.all("question") if not q.get("over")], "event": f"{chat.epoch}-{chat.n}",
+        }
+
+    async def say(self, request, who):
+        chat = await self._chat(request, who)
+        return await self._say(chat, self.text(await self.body(request), "text"))
+
+    async def stop(self, request, who):
+        await self._halt(await self._chat(request, who))
+        return {}
+
+    async def answer(self, request, who):
+        chat, data = await self._chat(request, who), await self.body(request)
+        answer = None if data.get("answer", "") is None else self.text(data, "answer")
+        if self.asks.get(data.get("id") if isinstance(data.get("id"), str) else None) is not chat:
+            raise No(404, "This question is no longer open.")
+        chat.seen = time.time()
+        self.client.send("answer", id=data["id"], answer=answer)
+        return {}
+
+    async def events(self, request, who):
+        chat = await self._chat(request, who)
+        chat.seen = time.time()
+        return StreamingResponse(self._events(chat, request.headers.get("last-event-id", "")), media_type="text/event-stream",
+                                 headers={"X-Accel-Buffering": "no"})
+
+    async def _events(self, chat, last):
+        """What has changed since `last`, then what changes. Items come in the order in which they were made; only the last
+        one of a batch has an id, so whoever is cut off in the middle gets the batch again."""
+        epoch, _, n = last.partition("-")
+        seen, sent, quiet = int(n) if epoch == chat.epoch and n.isdecimal() else -1, {}, time.monotonic()
+        chat.watchers += 1
+        try:
+            yield ": here\n\n" if seen >= 0 else f"data: {json.dumps({'type': 'reset'})}\n\n"
+            while not _leaving():
+                changed = chat.changed
+                new = [(k, v) for k, (n, v) in chat.items.items() if n > seen]
+                new.sort(key=lambda x: x[0][0] == "chat")  # that it is done comes after what it has done
+                if new:
+                    seen, rows = chat.n, []
+                    for key, v in new:
+                        rows.append(json.dumps({"type": key[0], key[0]: _growth(sent.get(key), v)}, ensure_ascii=False))
+                        sent[key] = v
+                    yield ("".join(f"data: {r}\n\n" for r in rows[:-1]) + f"id: {chat.epoch}-{seen}\ndata: {rows[-1]}\n\n").encode("utf-8", "replace")
+                    quiet = time.monotonic()
+                    await asyncio.sleep(0.05)  # many small changes go out together
+                    continue
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(changed.wait(), 1)
+                if time.monotonic() - quiet > 15:
+                    quiet = time.monotonic()
+                    yield ": still here\n\n"
+        finally:
+            chat.watchers -= 1
+            chat.seen = time.time()
+
+    def app(self):
+        def api(f):
+            async def run(request):
+                if self.loop not in (None, asyncio.get_running_loop()):  # its connection to the agents would hang here
+                    raise RuntimeError("lane.web was used in another event loop before; in tests use `with TestClient(app) as client:`")
+                try:
+                    self.check(request)
+                    if request.method == "OPTIONS":  # a browser asks before a page on another host of yours may send
+                        r = Response(status_code=204, headers={
+                            "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": "authorization, content-type, last-event-id", "Access-Control-Max-Age": "600"})
+                    else:
+                        out = await f(request, await self.who(request))
+                        r = out if isinstance(out, Response) else _json(out)
+                except No as e:
+                    r = _json({"error": str(e), "kind": e.kind}, e.status)
+                    if e.kind in ("host", "origin"):
+                        log.warning("lane: %s", e)
+                        return r
+                r.headers["Cache-Control"] = "no-store"
+                if origin := request.headers.get("origin"):
+                    r.headers.update({"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"})
+                return r
+            return run
+
+        async def script(request):
+            return FileResponse(SCRIPT, media_type="text/javascript", headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff"})
+
+        async def page(request):
+            return Response(PAGE, media_type="text/html", headers={"Content-Security-Policy": POLICY, "Cache-Control": "no-cache", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
+
+        @contextlib.asynccontextmanager
+        async def life(app):  # not used when mounted in another app; then the agents end with the process
+            yield
+            await self.close()
+
+        get, post = (lambda path, f, m=m: Route(path, api(f), methods=[m, "OPTIONS"]) for m in ("GET", "POST"))
+        return Starlette(lifespan=life, routes=[
+            Route("/", page), Route("/lane.js", script),
+            get("/chats", self.list), post("/chats", self.begin), get("/chats/{id}", self.show), post("/chats/{id}", self.say),
+            post("/chats/{id}/stop", self.stop), post("/chats/{id}/answer", self.answer), get("/chats/{id}/events", self.events),
+        ])
+
+
+def _json(data, status=200):
+    return Response(json.dumps(data), status, media_type="application/json")  # ASCII: half a character of an agent is no error
+
+
+def _name(host):
+    try:
+        return urlsplit(f"//{host}").hostname or ""
+    except ValueError:
+        return ""
+
+
+def _local(name):
+    """A name that no other site can have: this machine, or an address in numbers."""
+    with contextlib.suppress(ValueError):
+        return bool(ipaddress.ip_address(name))
+    return name == "localhost" or name.endswith(".localhost")
+
+
+def _leaving():
+    """uvicorn waits for open connections before it ends, and these stay open: so look whether it wants to."""
+    return getattr(getattr(signal.getsignal(signal.SIGINT), "__self__", None), "should_exit", False)
+
+
+def _growth(old, new):
+    """Of a text that has only become longer, {"add": {field: what is new}} instead of all of it again."""
+    if not old:
+        return new
+    grown = {k: new[k][len(old.get(k) or ""):] for k in ("md", "reasoning") if new.get(k) and new[k] != old.get(k) and new[k].startswith(old.get(k) or "")}
+    rest = lambda b: {k: v for k, v in b.items() if k not in grown}
+    return {"id": new["id"], **({"agent": new["agent"]} if "agent" in new else {}), "add": grown} if grown and rest(old) == rest(new) else new
+
+
+START = """
+const token = location.hash.slice(1) || sessionStorage.getItem("lane-token");
+if (token) sessionStorage.setItem("lane-token", token);
+history.replaceState(null, "", location.pathname);
+addEventListener("hashchange", () => location.reload());  // the address with a new token was pasted into this tab
+const chat = document.querySelector("lane-chat");
+chat.token = token;
+chat.src = ".";
+"""
+LOOK = ":root { color-scheme: light dark } body { margin: 0 } lane-chat { height: 100dvh }"
+PAGE = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Chat</title><link rel="icon" href="data:,"><style>{LOOK}</style>
+<script type="module" src="lane.js"></script></head>
+<body><lane-chat></lane-chat><script type="module">{START}</script></body></html>
+"""
+_sha = lambda text: f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
+POLICY = (f"default-src 'none'; script-src 'self' {_sha(START)}; style-src {_sha(LOOK)}; connect-src 'self'; img-src data:; "
+          "base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+
+
+def web(cwd, allow=None, **options):
+    """An ASGI app to mount in yours, for agents that work in the folder `cwd`. Every visitor can read all that is in it.
+
+    allow      a function (request) -> id of the visitor (text or a whole number), or None to refuse; may be async. Without it
+               whoever has the token can use everything: `token`, or a new one that is printed. With the token, an app may say
+               for whom it asks in the header Lane-Visitor
+    hosts      names under which your site is reached, such as "app.example.com"; needed for all but localhost and addresses in
+               numbers. Pages on these hosts may use it too, also from another port ("localhost:5173")
+    cap        dollars that one chat may cost; spendingCap: all of them together, until the app is started again
+    timeout    seconds that one message may take
+    steps      False: visitors see what the agent says and the tables and curves it shows, not its reasoning, code, output and subagents
+    sandbox    "readonly" unless you say otherwise; "closed": it may also write in the folder
+    mcp        names of the servers in your mcp.json that visitors' agents may use, none unless you say
+    tools, model, thinking, instructions, and settings: as in lane.open
+    max_text   characters of a message, 100000
+    chats_per_day        that a visitor may begin, 50
+    active_per_visitor, active_total    chats that have a process at the same time, 3 and 20; one that is not at work makes room
+    idle_seconds         after which the process of an unused chat ends, 600; the next message brings it back
+    A function in `tools` finds the visitor's id with lane.web.visitor.get(), as text.
+    """
+    w = Web(cwd, allow, **options)
+    if w.token and not options.get("token"):
+        print(f"lane: whoever uses the chat for {w.root} needs this token: {w.token}\n      (or give lane.web an allow=…)", file=sys.stderr, flush=True)
+    return w.app()
+
+
+async def serve(cwd, host="127.0.0.1", port=8010, **options):
+    """`lane serve`: the same as a program of its own. Raises Failed or OSError if it cannot start."""
+    import uvicorn
+
+    w = Web(cwd, **options)
+    with socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET) as s:
+        await w.connect()  # so that it fails now if it is going to
+        name = f"[{host}]" if ":" in host else host
+        print(f"lane: http://{name}:{s.getsockname()[1]}/" + (f"#{w.token}" if w.token and not options.get("token") else ""), flush=True)
+        await uvicorn.Server(uvicorn.Config(w.app(), log_level="warning", timeout_graceful_shutdown=2)).serve(sockets=[s])
+
+
+class _Callable(types.ModuleType):  # so that lane.web(cwd) works, and `from lane.web import visitor` too
+    def __call__(self, *args, **options):
+        return web(*args, **options)
+
+
+sys.modules[__name__].__class__ = _Callable

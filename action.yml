@@ -1,0 +1,81 @@
+name: lane
+description: Give an agent a task in your repository and use its answer in the steps that follow
+branding: {icon: message-square, color: blue}
+
+# The key of your model provider comes as an environment variable of the step, such as ANTHROPIC_API_KEY. Examples and what
+# to know about pull requests from forks: docs/embedding.md.
+inputs:
+  task:
+    description: What the agent should do
+    required: true
+  model:
+    description: provider/id, such as anthropic/claude-sonnet-5
+    required: true
+  input-file:
+    description: A file with material for the task, such as a diff or a log
+  schema:
+    description: A JSON schema, or a file with one; the answer is then JSON that fits it, in the output data
+  sandbox:
+    description: >-
+      closed: the agent sees only the project and has no network. readonly: it also cannot write there.
+      on: it can write only in the project, but read everything and use the network. off: no limits
+    default: closed
+  cap:
+    description: Dollars that this may cost at most
+  timeout:
+    description: How long it may take, such as 90s or 30m
+    default: 30m
+  working-directory:
+    description: Where to start. The project is the repository around it
+    default: .
+
+outputs:
+  answer:
+    description: The agent's answer, or as much as there is if it failed
+    value: ${{ steps.run.outputs.answer }}
+  data:
+    description: With schema, the checked JSON
+    value: ${{ steps.run.outputs.data }}
+  cost:
+    description: What it cost, in dollars
+    value: ${{ steps.run.outputs.cost }}
+
+runs:
+  using: composite
+  steps:
+    # No input is ever written into a script: they arrive as environment variables.
+    - name: Install lane
+      shell: bash
+      env:
+        LANE_SANDBOX: ${{ inputs.sandbox }}
+      run: |
+        [ "$RUNNER_OS" = Linux ] || { echo "::error title=lane::lane needs a Linux runner"; exit 1; }
+        cd "$GITHUB_ACTION_PATH"  # nothing below may load code from the checked-out project
+        # the key is in the environment here too; what gets installed must not see it
+        clean() { env -i PATH="$PATH" HOME="$HOME" ${HTTPS_PROXY:+"HTTPS_PROXY=$HTTPS_PROXY"} "$@"; }
+        uv=$(command -v uv) || {
+          uv=$RUNNER_TEMP/uv/bin/uv
+          clean python3 -I -m pip install -q --disable-pip-version-check --target "$RUNNER_TEMP/uv" uv ||
+            { echo "::error title=lane::lane needs uv, and pip could not get it; add the step astral-sh/setup-uv before this one"; exit 1; }
+        }
+        clean UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/lane" "$uv" sync -q --frozen --no-dev --no-editable
+        # Set up the sandbox on GitHub's own machines, which are thrown away afterwards. If it does not work, lane says so.
+        if [ "$LANE_SANDBOX" != off ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+          root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+          command -v bwrap >/dev/null || { root apt-get -qq update && root apt-get -qq install -y bubblewrap; } >/dev/null || true
+          bwrap --unshare-all --ro-bind / / true 2>/dev/null || root sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        fi
+
+    - name: Run the agent
+      id: run
+      shell: bash
+      env:
+        LANE_TASK: ${{ inputs.task }}
+        LANE_MODEL: ${{ inputs.model }}
+        LANE_INPUT_FILE: ${{ inputs.input-file }}
+        LANE_SCHEMA: ${{ inputs.schema }}
+        LANE_SANDBOX: ${{ inputs.sandbox }}
+        LANE_CAP: ${{ inputs.cap }}
+        LANE_TIMEOUT: ${{ inputs.timeout }}
+        LANE_DIRECTORY: ${{ inputs.working-directory }}
+      run: exec "$RUNNER_TEMP/lane/bin/python" -I "$GITHUB_ACTION_PATH/tools/action.py"

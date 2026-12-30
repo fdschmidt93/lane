@@ -1,0 +1,215 @@
+"""What reaches you, and when. Change `policy` to change your own scheduling."""
+import threading
+
+from . import agents, state
+
+inbox = []  # texts waiting to be seen: {"text", "wake", "about", "seen", "later", "team"}; those of the user have "seen" and "block",
+# those about an agent "earlier" once it has new work
+lock = threading.RLock()
+cv = threading.Condition(lock)
+held = []  # ends of jobs whose cell may be about to wait for them, see _early()
+
+
+def put(text, wake=False, about=None, seen=None, later=False, team=None, said=None, block=None):
+    """`about` names the job or agent, see drop(); `seen(state)` is called when the text reaches you; `later`: not before your
+    next turn; `team`: see release(); `said`: what of the text are the user's own words, if not all; `block`: their id on the screen."""
+    from .turn import engine
+
+    text = str(text)  # anything else would stop all that waits
+    with lock:
+        halted = engine["halted"]
+        wake = wake and not (about and (halted or halted is None and about != "wake()"))
+        same = next((x for x in inbox if about and (x["text"], x["about"]) == (text, about)), None)  # not for messages: two may be equal
+        if same:  # a timer that came round again before you looked
+            same["wake"] = same["wake"] or wake
+        else:
+            inbox.append({"text": text, "wake": wake, "about": about, "seen": seen, "later": later, "team": team, "said": said or text, "block": block})
+        cv.notify_all()
+
+
+def waking():
+    """Does something wait that gives you a turn?"""
+    return any(x["wake"] for x in list(inbox))
+
+
+def asked():
+    """Has another agent written something that you have not seen?"""
+    return any(x["wake"] and not x["about"] and not x["seen"] for x in list(inbox))
+
+
+def speaker():
+    """The rule or timer whose function calls this, or "you"."""
+    return getattr(state.loop.local, "rule", None) or "you"
+
+
+def wake(text):
+    """Send yourself a message: with your next step, or as a new turn. After think() it starts the turn that has the new level."""
+    from . import turn
+
+    plan = turn.engine["chosen"] is speaker()  # not what a timer says in the meantime
+    put(text, wake=True, about="think()" if plan else "wake()", later=plan)
+
+
+def hold(text):
+    """Show yourself this text with the next step, without causing a turn."""
+    put(text, about="hold()")
+
+
+def once(entry, text):
+    """The same for a hook, renderer or rule that has something to report, unless that is what it said the last time."""
+    if text and text != entry.get("said"):
+        hold(text)
+    entry["said"] = text
+
+
+state.hold = hold
+
+
+def drop(about):
+    """Forget what is waiting about a job or agent, because you have just looked at it yourself."""
+    with lock:
+        # the types, as a job equals its name, which an agent may have, too
+        inbox[:] = [x for x in inbox if type(x["about"]) is not type(about) or x["about"] != about or x.get("earlier")]
+
+
+def earlier(name):
+    """An agent gets new work: what waits about it is not what you will look at next."""
+    with lock:
+        for x in inbox:
+            if type(x["about"]) is str and x["about"] == name:
+                x["earlier"] = True
+
+
+def fetch(later=False):
+    """Everything waiting, for turn.told(); what was meant for later only if you say so."""
+    with lock:
+        items = [x for x in inbox if later or not x["later"]]
+        inbox[:] = [x for x in inbox if x["later"] and not later]
+    return items
+
+
+def release():
+    """Agents started in one turn are a team: the first reports only wait, and wake you when none of the team works any more."""
+    from .turn import engine
+
+    with lock:
+        busy = {a.turn for a in list(agents.agents.values()) if a.running and a.status != "paused" or not a.told}  # told: its report is here
+        for x in inbox:
+            if x.get("team") is not None and x["team"] not in busy:
+                x["wake"], x["team"] = engine["halted"] is False, None
+                cv.notify_all()
+
+
+def withdraw():
+    """The user takes back what you have not seen yet."""
+    with lock:
+        items = [x for x in inbox if x["seen"]]
+        inbox[:] = [x for x in inbox if not x["seen"]]
+    for x in items:
+        x["seen"]("withdrawn")
+
+
+def _job(e):
+    from .jobs import jobs
+
+    return e._job or jobs.get(e.get("job"))
+
+
+def policy(e):
+    """Decide what an event does: "wake" (gives you a turn), "hold" (shown with your next step), "team" (waits
+    for the other agents that you started in the same turn) or None."""
+    from . import turn
+
+    kind = e["on"]
+    if kind == "message":
+        return "wake"
+    if kind == "job.exit":
+        job = _job(e)
+        known = job is None or job.running or job.quiet or not job.backgrounded
+        return None if known else "wake"
+    if kind == "agent.done":
+        a = agents.agents.get(e["agent"])
+        if a and a.quiet and not a.running:  # else it has new work, and this is what it said before
+            return None
+        if e.get("by_user"):
+            return "hold"
+        if a and e["status"] == "done":
+            return "team"
+        return "team" if a and turn.engine.get("failed") else "wake"  # another turn may fail, too: one for all of them, not for each
+    return None
+
+
+def describe(e):
+    """The one short text you see for an event."""
+    if e["on"] == "message":
+        return f"[message from {e.get('sender', '?')}]\n{e.get('text', '')}"
+    if e["on"] == "job.exit":
+        return _ended(_job(e))
+    if e["on"] == "agent.done":
+        return f"[agent {e['agent']} {e.get('status', 'done')}]\n{_report(e)}".rstrip()
+    return repr(e)
+
+
+def _ended(job):
+    """How a job ended, and what you have not seen of its output."""
+    from . import turn
+
+    how = "finished" if not job.how else f"was {job.how}" if job.how.startswith("stopped") else f"ended with {job.how}"
+    texts = [turn.view(job.fresh(), job, 2000).rstrip("\n"), turn.view(job.shown, None, 2000) if job.shown else ""]
+    return "\n".join([f"[{job.kind} {job.name} {how}]", *(x for x in texts if x.strip())])
+
+
+def _report(e):
+    """The report of an agent. Those of a team arrive together, so they share the room."""
+    report, a = (e.get("report") or "").strip(), agents.agents.get(e["agent"])
+    most = 100_000 // sum(x.turn == a.turn for x in agents.agents.values()) if a else 100_000
+    if len(report) <= most:
+        return report
+    return f"{report[:most]}\n… {len(report) - most} more characters in me.agents[{e['agent']!r}].report"
+
+
+def _early(e):
+    """May the cell or function that started the job still wait for it? In the background only one that has used wait()."""
+    by = _job(e).starter if e["on"] == "job.exit" and _job(e) else None
+    return bool(by and by.running and (by.waits or not by.backgrounded) and not by.guard.tries)  # one that was stopped may hang on
+
+
+def after(e):
+    """Runs after all handlers were given an event."""
+    failed = None
+    with lock:  # so that drop() of something you look at just now comes before or after all of this
+        events, held[:] = [*held, e], []
+        for x in events:
+            if _early(x):
+                held.append(x)
+            else:
+                failed = _deliver(x) or failed
+    release()
+    if failed:
+        raise failed
+
+
+def _deliver(e):
+    """Do what policy(e) says. If it or describe(e) fails, you still hear of the event; returns the error."""
+    failed, team, job, a = None, None, e._job, agents.agents.get(e.get("agent"))
+    try:
+        todo = policy(e)
+        text = describe(e) if todo else ""
+        if not isinstance(text, str):
+            raise TypeError(f"describe(e) returned a {type(text).__name__}, not a text")
+        team = a.turn if todo == "team" else None
+    except BaseException as error:
+        failed, todo = error, "wake" if e["on"] in ("job.exit", "agent.done", "message") else None
+        text = "\n".join(f"{k}: {v}" for k, v in e.items())
+    if todo:
+        about = job or e.get("job") or e.get("agent") or (None if e["on"] == "message" else e["on"])
+        put(text, wake=todo == "wake", about=about, team=team)
+        if a and a.running:  # you gave it new work before this came
+            earlier(a.name)
+    if who := job or a:
+        who.told = True
+    return failed
+
+
+state.loop.after = lambda e: after(e)
+state.loop.report = lambda text, wake=False: put(f"[{text}]", wake=wake, about="loop")

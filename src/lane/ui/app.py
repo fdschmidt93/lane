@@ -1,0 +1,1910 @@
+"""The terminal interface: a list of blocks, a prompt and a status line. Looks, keys and commands are plugins (defaults.py)."""
+import asyncio
+import contextlib
+import hashlib
+import inspect
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from collections import Counter
+from pathlib import Path
+
+from rich.console import Group
+from rich.protocol import is_renderable
+from rich.segment import Segment
+from rich.text import Text
+from rich.theme import Theme
+from textual.actions import SkipAction
+from textual.app import App
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Key
+from textual.screen import ModalScreen
+from textual.widget import Widget
+from textual.widgets import Static, TextArea
+
+from lane.client import Client
+from lane.core import packages
+from lane.core.box import argv
+from lane.core.live import LANE
+
+from . import api, images
+from .choices import CONTROL, safe
+from .code import fresh, settled
+from .dialogs import Line, Pick, Reader
+from .lines import Growing, Lines, Page, flat
+from .menu import Menu
+from .pane import Pane, Tile
+
+api.live.anew = (Widget,)
+LEVELS = {"minimal": "ansi_blue", "low": "ansi_blue", "medium": "ansi_cyan", "high": "ansi_magenta", "xhigh": "ansi_bright_magenta", "max": "#fe8019"}  # red is for what has failed
+PAGE, MOST = 120, 400  # blocks loaded at a time, and at most to be seen at once; the others load on the way
+SEEN = 0.5  # what you begin to write this many seconds after a question came up answers it
+YOURS = {"answer", "btw", "close", "history", "trust", "cap", "login", "logout", "mcp", "model", "new", "settings", "quit", "detach", "reload"}  # an agent cannot run these with ui.do
+EMPTY = "message, /command, @file, @agent message, !bash or >python"
+
+ESCAPE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[ -/]*[0-~])")  # colours and other orders to a terminal
+
+
+class Shown:
+    """Something from Rich. If it fails while it is drawn, `instead` is shown."""
+
+    def __init__(self, x, app, what, instead):
+        self.x, self.app, self.what, self.instead = x, app, what, instead
+
+    def __rich_console__(self, console, options):
+        self.app.alive()  # drawing a lot takes long, but it goes on
+        try:
+            out = list(console.render(self.x, options))
+        except (Exception, SystemExit) as e:
+            self.app.fail(self.what, e)
+            out = console.render(Text(safe(self.instead)), options)
+        for s in out:
+            if not s.control:
+                yield s if s.text.isprintable() or s.text == "\n" else Segment(safe(s.text), s.style)
+
+
+def drawable(x, app, what="", instead=""):
+    """Anything a plugin returned, as something that can be drawn."""
+    if isinstance(x, Widget):
+        return x
+    if not isinstance(x, Text):
+        if not isinstance(x, str) and is_renderable(x):
+            return Shown(x, app, what, instead)
+        x = Text(str(x))
+    if not x.plain.isprintable():
+        x.plain = safe(x.plain)
+    return x
+
+
+def plain(x):
+    """The text of anything a renderer returned."""
+    if isinstance(x, Text):
+        return x.plain
+    if isinstance(x, Group):
+        return "\n".join(map(plain, x.renderables))
+    return getattr(x, "markup", None) or getattr(x, "code", None) or (plain(x.renderable) if hasattr(x, "renderable") else str(x))
+
+
+def clean(text):
+    """What goes into the message box: no orders to a terminal."""
+    return ESCAPE.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).translate(dict.fromkeys(CONTROL))
+
+
+def is_a(b, kind):
+    return bool(b.get("reasoning")) if kind == "thinking" else b["kind"] == kind
+
+
+async def arrange(box, widgets, old):
+    """Have just these widgets in a box, in this order, in place of `old`; those that are there already stay as they are."""
+    await box.remove_children([w for w in old if w not in widgets])
+    new = []
+    for w in [*widgets, None]:
+        if w is not None and w.parent is not box:
+            new.append(w)
+        elif new:
+            await box.mount_all(new, before=w)
+            new = []
+
+
+class Block(Page, can_focus=True):
+    """One block: a title that is always there, and a body unless folded. One widget, so many of them stay fast."""
+
+    FOCUS_ON_CLICK = False  # a press may start a selection; on_click decides
+    auto_links = False  # a link() looks as its plugin wrote it
+
+    def __init__(self, data):
+        kind = re.sub(r"[^A-Za-z0-9_-]", "-", str(data["kind"]))
+        super().__init__(classes=f"block {kind if kind[:1].isalpha() else 'k' + kind}", markup=False)
+        self.data, self.folded, self.done = data, None, {}
+        self.titled = False  # whether its first line stands for all of it
+
+    def draw(self):
+        b, kind = self.data, "thinking" if self.data.get("reasoning") else self.data["kind"]
+        opened = self.app.opened(kind, b)
+        title, body, fold, preview = self.app.look(b)
+        if hide := kind in self.app.hidden and not opened and self.app.folds.get(b["id"], fold) is not False:
+            if not b.get("md"):
+                self.display, self.folded = False, True
+                return
+            title, body, *_, preview = self.app.look({**b, "reasoning": ""})  # the answer below a thought
+        self.titled = title is not None or preview is not None
+        self.display = not (title is None and body is None and preview is None)  # another block shows it
+        if not self.display:
+            return
+        if hide:  # what folds is the thought, and folded it is not there at all
+            title, preview = None, Group(*(x for x in (title, body) if x is not None))
+        if self.folded is None or fold is None:  # None: there is nothing to fold, so far
+            self.folded = self.app.folds.get(self.data["id"], fold and not opened)
+        self.set_class(self.folded, "folded")
+        self.set_class(self.data["kind"] == "text" and not self.data.get("md"), "thought")
+        show = [title] if title is not None else []
+        if not self.folded or title is None:
+            show.append(body)
+        if preview is not None and self.folded:
+            show = [preview]
+        elif title is None and self.folded:
+            lines = (self.app.text_of(self.data) if isinstance(body, Widget) else safe(plain(body))).strip().splitlines() or [""]
+            show = [Text(lines[0] + (f"  … {len(lines) - 1} more lines" if len(lines) > 1 else ""), "dim")]
+        guard = lambda x: drawable(x, self.app, f"render({self.data['kind']!r})", self.app.text_of(self.data))  # noqa: E731
+        show = [x if isinstance(x, Growing) else guard(x) for y in show if y is not None for x in flat(y)]
+        if any(isinstance(x, Widget) for x in show):  # a plugin's own widgets
+            self.update("")
+            self.run_worker(self.app._await(self.put([x if isinstance(x, Widget) else Static(x, markup=False) for x in show]), "render"), exclusive=True)
+        else:
+            if self.children:
+                self.remove_children()
+            self.update(Lines(self.app, show, guard, self.done))  # so all blocks are selected the same way: by screen line
+
+    async def put(self, widgets):
+        await self.remove_children()
+        await self.mount_all(widgets)
+
+    def on_mount(self):
+        self.draw()
+
+    def on_click(self, event):
+        event.stop()
+        if event.button == 2:
+            self.app.insert(self.app.picked or self.app.clipboard)
+            return
+        if event.button == 3:
+            self.app.quote(self)
+            return
+        if self.screen.get_selected_text():  # the end of a selection, not a click
+            if event.style.meta.get("@click"):
+                event.prevent_default()
+            return
+        if event.style.meta.get("@click"):  # a link, which runs by itself
+            return
+        self.focus()
+        if event.y == 0 and self.titled or event.chain > 1 or self.folded and not self.data.get("md"):  # an answer is there also while its thought is folded
+            self.app.fold(self)
+
+
+class Aside(Static):
+    """Below the conversation: not a part of what you select above it."""
+
+    def get_selection(self, selection):
+        return super().get_selection(selection) if len(self.screen.selections) == 1 else None
+
+
+class Dock(Aside, can_focus=True):
+    """Below the message box: one quiet line each for agents, jobs and what plugins add. It opens when you go there."""
+
+    FOCUS_ON_CLICK = False
+    auto_links = False
+
+    def __init__(self):
+        super().__init__(id="dock", markup=False)
+        self.parts, self.rows, self.lines = [], [], []
+        self.at, self.near = None, 0  # the id of the selected row, and where it stood
+        self.open, self.fresh, self.view = False, False, {}  # view: what plugins remember while it is open
+        self.part_ = None  # the part whose line you clicked
+
+    @property
+    def row(self):
+        return next((r for r in self.rows if r["id"] == self.at), None)
+
+    def part(self, name, do):
+        """What a plugin shows here: (name, line, rows), or None."""
+        if not (out := do()):
+            return None
+        if not (isinstance(out, tuple) and len(out) == 2):
+            raise TypeError(f"expected (line, rows) or None, got {str(out)[:80]}")
+        rows = [{**r, "id": (name, r.get("id", n)), "text": drawable(r["text"], self.app), "keys": {k: (str(what), do) for k, (what, do) in (r.get("keys") or {}).items()}}
+                for n, r in enumerate(out[1])]
+        line = drawable(out[0], self.app)
+        if isinstance(line, Widget) or not all(isinstance(r["text"], Text) for r in rows):
+            raise TypeError("the line is no widget, and the text of a row a str or a Text")
+        return str(name), line, rows
+
+    def fill(self, parts):
+        self.parts = parts
+        self.rows = [r for _, _, rows in self.parts for r in rows]
+        self.display = bool(parts)
+        if self.open and self.app.app_focus and not self.has_focus:  # you went elsewhere while the terminal was in the background
+            self.shut()
+        if self.fresh and self.rows:
+            rows = [r for r in self.rows if r["id"][0] == self.part_] if self.part_ not in (None, "agents") else []
+            self.at, self.fresh, self.part_ = next((r["id"] for k in ("first", "here") for r in rows or self.rows if r.get(k)), (rows or self.rows)[0]["id"]), False, None
+        if row := self.row:
+            self.near = self.rows.index(row)
+        else:  # it has gone, and its neighbour is not what you meant
+            self.at = None
+        if self.open and not self.rows:
+            self.app.type(stay=True)
+        self.draw()
+
+    def draw(self):
+        if not self.open:
+            self.lines = [None] * len(self.parts)
+            self.update(Group(*(line for _, line, _ in self.parts)))
+            return
+        out, row = [], self.row
+        for name, _, rows in self.parts:
+            if len(self.parts) > 1:
+                out.append((None, Text(name, "dim")))
+            for r in rows:
+                t = Text(no_wrap=True, overflow="ellipsis").append("▌" if r is row else " ", "bold cyan").append_text(r["text"])
+                if r is row:
+                    t.stylize("bold")
+                out.append((r["id"], t))
+        details = 3 if any(r.get("more") for r in self.rows) else 0  # always as many, so that nothing jumps
+        room = max(4, self.app.size.height // 2 - 1 - details)
+        near = self.at or self.rows and self.rows[min(self.near, len(self.rows) - 1)]["id"]
+        cursor = next((i for i, (at, _) in enumerate(out) if at == near and at), 0)
+        start = max(0, min(cursor - room // 2, len(out) - room))
+        shown = out[start : start + room]
+        more = (self.app.safely(lambda: [*row["more"]()], what="dock", failed=[]) if row and row.get("more") else [])[:details]
+        shown += [(None, drawable(str(x) if isinstance(x, Widget) else x, self.app)) for x in [*more, *[""] * (details - len(more))]]
+        hint = [*([("↑↓", "choose")] if not row else [("enter", "open")] if row.get("do") else []), *((k, what) for k, (what, _) in (row or {"keys": {}})["keys"].items()), ("esc", "back")]
+        if needs := Counter(r["needs"] for r in self.rows if r.get("needs") and r is not row):
+            hint.insert(0, ("tab", "next: " + ", ".join(f"{n} {k}" for k, n in needs.items())))
+        if len(out) > room:
+            hint.insert(0, (str(len(out) - room), "more"))
+        gap = "   " if sum(len(k) + len(what) + 4 for k, what in hint) < self.app.size.width else "  "
+        hint = Text(gap, "dim").join(Text.assemble((k, "bold"), " ", (what, "dim")) for k, what in hint)
+        hint.no_wrap, hint.overflow = True, "ellipsis"
+        self.lines = [at for at, _ in shown]
+        self.update(Group(*(t for _, t in shown), hint))
+
+    def enter(self, **view):
+        """Open it, on the row that needs you, else on the one where you are."""
+        if not self.rows:  # agents that have just started
+            self.app.draw_panels()
+        if self.rows:
+            self.view, self.fresh = view, True
+            self.screen.set_focus(self)
+            if self.open:
+                self.app.draw_panels()
+
+    def shut(self):
+        self.open, self.at, self.view = False, None, {}
+        self.remove_class("open")
+
+    def watch_has_focus(self, has):
+        super().watch_has_focus(has)
+        if has == self.open or not has and not self.app.app_focus:  # in a terminal that is not in front it stays as it is
+            return
+        if has:
+            self.fresh = self.at is None
+            self.open = True
+            self.add_class("open")
+        else:
+            self.shut()
+        self.app.draw_panels()
+
+    def run(self, do, stay=False):
+        if isinstance(do, str):
+            self.app.run_command(do)
+        elif do:
+            self.app.call(do, what="dock")
+        if not stay:  # after it, so that what you type next is for the agent it goes to
+            self.app.type(stay=True)
+
+    def move(self, step):
+        i = self.near + step if self.at is not None else self.near - (step < 0)
+        if i < 0:
+            self.app.type(stay=True)  # the message box is above
+        elif self.rows:
+            self.near = min(i, len(self.rows) - 1)
+            self.at = self.rows[self.near]["id"]
+            self.draw()
+
+    def on_key(self, event):
+        if self.app.late(self, event):
+            return
+        k, row = event.key, self.row or {}
+        keys = row.get("keys", {})
+        if k in ("up", "down"):
+            self.move(-1 if k == "up" else 1)
+        elif k in ("home", "end") and self.rows:
+            self.at = self.rows[0 if k == "home" else -1]["id"]
+            self.near = self.rows.index(self.row)
+            self.draw()
+        elif k == "tab" and (rows := [r for r in [*self.rows[self.near + 1 :], *self.rows[: self.near + 1]] if r.get("needs")]):
+            self.at, self.near = rows[0]["id"], self.rows.index(rows[0])
+            self.draw()
+        elif k == "escape":
+            self.app.type(stay=True)
+        elif k == "enter":
+            self.run(row.get("do"), stay=row.get("stay") or not row)
+        elif k in keys or event.character in keys:
+            self.run((keys.get(k) or keys[event.character])[1], stay=True)
+        elif "+" in k or k.startswith("page") or re.fullmatch(r"f\d+", k):
+            return  # as everywhere
+        elif event.is_printable:  # you are writing
+            self.app.type(stay=True)
+            self.app.insert(event.character)
+        event.stop(), event.prevent_default()  # other keys are for the conversation, which you are not in
+
+    def on_paste(self, event):
+        event.stop(), event.prevent_default()
+        self.app.call((self.row or {}).get("paste") or self.app.insert, event.text, what="dock")
+
+    def on_mouse_scroll_up(self, event):
+        event.stop(), self.open and self.near and self.move(-1)
+
+    def on_mouse_scroll_down(self, event):
+        event.stop(), self.open and self.move(1)
+
+    def on_click(self, event):
+        event.stop()
+        if event.style.meta.get("@click"):
+            return
+        at = event.get_content_offset(self)
+        self.part_ = self.parts[at.y][0] if not self.open and at is not None and at.y < len(self.parts) else None
+        n = self.lines[at.y] if self.open and at is not None and at.y < len(self.lines) else None
+        row = next((r for r in self.rows if n and r["id"] == n), None)
+        if row:
+            self.at, self.near = n, self.rows.index(row)
+            self.draw()
+            self.run(row.get("do"), row.get("stay"))
+        elif not self.open:
+            self.enter()
+
+
+class Turn(Vertical):
+    """A message of the user and everything until the next one."""
+
+    def __init__(self, items=()):
+        super().__init__(classes="turn")
+        self.items, self.folded = list(items), False
+        self.key = None  # its place in app.folds: ("turn", the id of its question, also while that is not loaded)
+
+    def shown(self):
+        """The blocks that are visible: all, or in a folded turn the question and the last answer."""
+        if not self.folded:
+            return self.items
+        last = next((b for b in reversed(self.items) if b["kind"] == "text" and b.get("md")), None)
+        return [b for b in self.items if b is self.items[0] or b is last]
+
+    def stale(self):
+        return [w.data["id"] for w in self.children] != [b["id"] for b in self.shown()]
+
+    async def fill(self):
+        """Bring the widgets in line with shown(); those that stay keep focus and folding."""
+        have = {w.data["id"]: w for w in self.children}
+        await arrange(self, [have.get(b["id"]) or Block(b) for b in self.shown()], self.children)
+
+    async def on_mount(self):
+        await self.fill()
+
+
+class Prompt(TextArea):
+    """Enter sends, ctrl+j or shift+enter starts a new line, up and down go through earlier messages at the edges."""
+
+    def __init__(self):
+        super().__init__(id="prompt", soft_wrap=True, tab_behavior="focus", show_line_numbers=False, highlight_cursor_line=False, compact=True, placeholder=EMPTY)
+        self.cursor_blink = False
+        self.past, self.at, self.draft, self.again = [], 0, "", ""
+        self.began = None  # when you began to write what is there
+        self.given = ""  # what did not come from typing opens no list
+
+    @property
+    def row(self):
+        """The line of the screen where the cursor is; a long line of text takes several."""
+        return self.wrapped_document.location_to_offset(self.cursor_location).y
+
+    @property
+    def looking(self):
+        """Whether an earlier message is in the box, as it was."""
+        return self.at < len(self.past) and self.text == self.past[self.at]
+
+    @property
+    def own(self):
+        """What you are writing, also while you look at earlier messages. One that you have changed is yours, too."""
+        return self.draft if self.looking else self.text
+
+    def on_text_area_changed(self):
+        self.began = (self.began or time.time()) if self.text else None
+        self.app.menu.soon()
+
+    def on_text_area_selection_changed(self):
+        self.app.menu.soon()
+
+    def action_paste(self):
+        self.app.insert(self.app.picture_from_clipboard() or self.app.from_clipboard())
+
+    def on_paste(self, event):
+        event.prevent_default(), event.stop()
+        self.app.insert(event.text)
+
+    def on_click(self, event):
+        if event.button == 2:
+            self.app.insert(self.app.picked or self.app.clipboard)
+
+    async def _on_key(self, event):
+        if self.app.late(self, event):
+            return
+        if self.special(event.key):
+            event.prevent_default(), event.stop()
+        else:
+            await super()._on_key(event)
+
+    def special(self, k):
+        """Do what a key means here. False if it is a key like any other."""
+        if self.app.menu.key(k):
+            return True
+        mine = k != "left" or not self.text  # the left arrow is a key of its own only in an empty message
+        if mine and any(x["key"] == k and x["typing"] and not str(x["src"][0]).startswith("lane.") for x in api.keys):  # of a plugin
+            return self.app.press(k, typing=True)
+        last, dock = self.row == self.wrapped_document.height - 1, self.app.base.query_one(Dock)
+        if k in ("enter", "alt+enter"):
+            self.submit(later=k == "alt+enter")
+        elif k in ("ctrl+j", "shift+enter"):
+            self.insert("\n")
+        elif k == "tab":
+            self.app.menu.look(tab=True)
+        elif k == "up" and self.row == 0 and self.past:
+            self.look_back(-1)
+        elif k == "down" and last and self.at < len(self.past):
+            self.look_back(1)
+        elif k == "down" and last and dock.rows:
+            dock.enter()
+        elif k == "ctrl+d" and not self.text:
+            self.app.leave()
+        elif k == "ctrl+x" and self.selected_text:
+            self.action_cut()
+        elif k in ("alt+left", "alt+b"):
+            self.action_cursor_word_left()
+        elif k in ("alt+right", "alt+f"):
+            self.action_cursor_word_right()
+        else:
+            return mine and self.app.press(k, typing=True)
+        return True
+
+    def submit(self, later):
+        text, began = re.sub(r"\A(\s*\n)+", "", self.text).rstrip(), self.began
+        text = text if "\n" in text else text.strip()  # the first of several lines keeps its indentation
+        if text:
+            self.store(text)
+            self.app.submit(text, later=later, began=began)
+
+    def store(self, text):
+        """Put what was in the box into the history. If it was from there, what you were writing before comes back."""
+        draft = self.draft if self.at < len(self.past) else ""
+        self.past.append(text)
+        self.at = len(self.past)
+        self.put(draft, self.began)
+
+    def rewrite(self, text):
+        """An earlier message comes back to be changed, if there is one. What you were writing is then the last one that arrow up brings."""
+        draft = self.own if self.own != self.again else ""  # one that came back before, and that you left as it was, is not yours
+        if text or not draft:
+            self.past += [draft] if draft.strip() else []
+            self.at = len(self.past)
+            self.put(text)
+            self.again = text
+
+    def look_back(self, step):
+        """To the message you sent before this one, or after it; behind the last one is what you were writing."""
+        if self.at == len(self.past):
+            self.draft = self.text
+        elif self.text:
+            self.past[self.at] = self.text  # you may have changed it
+        self.at = max(0, self.at + step)
+        self.put(self.past[self.at] if self.at < len(self.past) else self.draft, self.began)
+
+    def put(self, text, began=None):
+        """Have this text in the box, with the cursor behind it; began: when you began to write it."""
+        self.given = text
+        self.text, self.began = text, began if text else None
+        self.move_cursor(self.document.end)
+
+
+class Log(VerticalScroll):
+    """The conversation. While you are at its end it moves on with what comes."""
+
+    def watch_scroll_y(self, old, new):
+        super().watch_scroll_y(old, new)
+        self.app.asked_above()
+
+    def watch_virtual_size(self):  # the text has another height now
+        self.call_after_refresh(self.app.asked_above)
+
+    def _check_anchor(self):
+        if not self.app.below:  # else this is only the end of what is loaded
+            super()._check_anchor()
+
+
+class Asked(Static):
+    """Your message to which all belongs that you see, once it is above the window. A click brings you there."""
+
+    block = None
+
+    def on_click(self, event):
+        event.stop()
+        if b := self.app.blocks[self.app.current].get(self.block):
+            self.app.call(self.app.visit, b, True)
+
+
+class Cell(Static):
+    """A panel that is not a widget of its own."""
+
+    was = None
+
+    def __init__(self, x):
+        super().__init__(markup=False)
+        self.update(x)
+
+    def update(self, x):
+        if isinstance(x, Text):
+            now = x.copy(), x.style, x.justify, x.no_wrap, x.overflow  # a copy, as a plugin may add to the same Text
+            if now == self.was:
+                return
+            self.was = now
+            self.styles.text_wrap = "nowrap" if x.no_wrap else None  # Textual does not ask the Text
+            self.styles.text_overflow = ("ellipsis" if x.overflow == "ellipsis" else "clip") if x.no_wrap else None
+        else:
+            self.was = None
+        super().update(x)
+
+
+class LaneApp(App):
+    CSS = """
+    Screen { background: ansi_default; }
+    #log { height: 1fr; scrollbar-size-vertical: 1; scrollbar-gutter: stable; padding: 0 1; }
+    .turn, .block, .block > * { height: auto; }
+    .shown, .shown Static { height: auto; }
+    .block { border-left: blank; padding: 0 0 0 1; }
+    #earlier { height: auto; color: $text-muted; display: none; }
+    .block:focus { border-left: thick $accent; }
+    .user { margin: 1 0; border-left: thick ansi_cyan; background: $surface-lighten-2; }
+    #asked { height: 1; padding: 0 1; border-left: thick ansi_cyan; background: $surface-lighten-2; text-style: bold; visibility: hidden; }  /* its row stays, so nothing moves */
+    .shown, .text, .say, .file, .notice { margin: 1 0; }
+    .diff { margin: 0 0 0 4; }  /* belongs to the call above it */
+    .thought { margin: 1 0 0 0; }  /* belongs to what comes next */
+    #prompt { height: auto; max-height: 40vh; border: none; border-top: solid $surface-lighten-2; padding: 0 1; background: ansi_default; border-title-align: left; border-title-color: ansi_default; }
+    #prompt .text-area--cursor, Input > .input--cursor { color: ansi_default; background: ansi_default; text-style: reverse; }  /* the terminal's colours, swapped */
+    #dock { height: auto; padding: 0 1; display: none; }
+    #dock.open { border-top: solid $surface-lighten-2; }
+    #status, #hint { height: auto; max-height: 4; padding: 0 1; }
+    #hint { color: $text-muted; display: none; }
+    #menu { overlay: screen; offset-y: -100%; width: 100%; height: auto; max-height: 11; display: none; padding: 0 1; background: ansi_default; border: none; border-top: solid $surface-lighten-2; border-title-color: $text-muted; }
+    #right { width: 36; max-width: 40vw; border-left: solid $surface-lighten-2; padding: 0 1; display: none; }
+    .tiles #right { width: 45%; max-width: 45%; }
+    .tile { height: auto; max-height: 60vh; margin: 0 0 1 0; }
+    .tile > Rows, .tile > VerticalScroll { height: auto; max-height: 56vh; scrollbar-size-vertical: 1; }
+    .tile > .head { height: 1; }
+    .tile:focus > .head { color: $accent; text-style: bold; }
+    .tile > .record { margin: 1 0 0 0; display: none; }
+    .large .large > .record { height: auto; max-height: 40%; }
+    .tiles #bottom { max-height: 45vh; overflow-y: auto; border-top: solid $surface-lighten-2; }
+    Screen, Screen * { scrollbar-color: ansi_bright_black; scrollbar-color-hover: ansi_white; scrollbar-color-active: ansi_white; scrollbar-background: ansi_default; scrollbar-background-hover: ansi_default; scrollbar-background-active: ansi_default; }
+    .large #log, .large #right > *, .large #bottom > .tile { display: none; }
+    .large #right { width: 100%; max-width: 100%; border-left: none; }
+    .large.below #bottom { height: 3fr; max-height: 80vh; }
+    .large #right > .large, .large #bottom > .large { display: block; height: 1fr; max-height: 100%; margin: 0; }
+    .below .tile > Rows, .below .tile > VerticalScroll { max-height: 36vh; }  /* not higher than #bottom */
+    .large .large > Rows, .large .large > VerticalScroll { height: 1fr; max-height: 100%; }
+    #top, #bottom { height: auto; max-height: 20vh; display: none; padding: 0 1; }
+    #right Static, #top Static, #bottom Static, #status Static { height: auto; }
+    ToastRack { dock: top; align: right top; margin: 1 0 0 0; overflow-y: auto; }  /* down along the right edge */
+    Pick, Line { align: center middle; background: $background 40%; }
+    .dialog { width: 80; max-width: 90%; height: auto; max-height: 80%; border: round $accent; padding: 0 1; background: ansi_default; }
+    .dialog .label { height: auto; max-height: 40vh; }
+    .dialog .above { dock: top; height: auto; max-height: 50vh; }
+    .dialog Choices { height: auto; max-height: 100%; }  /* the room that is left */
+    """
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [Binding("ctrl+c", "copy_or_hint", priority=True)]  # Textual's own copies without a word, again and again
+
+    def __init__(self, socket, plugins=True, session="main", beat=None, kept=None, hung=False, choose=None):
+        super().__init__(ansi_color=True)
+        api._App.now = self
+        self.socket, self.plugins_on, self.current, self.beat = socket, plugins, session, beat
+        self.sessions, self.blocks, self.values, self.settings = {}, {}, {}, {}
+        self.choose = choose  # lane -r: words to search a conversation with, until you have seen the list
+        self.pinned, self.pane = {}, Pane(self)  # blocks beside the conversation: {agent: {id: block}}
+        self.console.push_theme(Theme({"markdown.code": "cyan"}))  # code within a sentence; Rich also makes it bold, on black
+        self.root, self.home, self.busy_since, self.client = Path.cwd(), None, None, None
+        self.dirty, self.told, self.asking, self.drafts, self.picked = {}, set(), {}, {}, ""
+        self.unsigned = []  # the MCP servers that wait for a sign-in: {"name", "provider"}
+        self.start, self.stop = 0, 0  # which blocks are loaded
+        self.stale, self.rest = False, 0  # whether panels have changed; until when nothing is drawn
+        self.folds, self.places = {}, {}  # blocks you folded or opened, and where you were reading in the other agents
+        self.spot = 0, (None, 0), 0  # the width of the conversation, where you were reading with it, and the height of that block
+        self.hidden = set()  # the kinds of which you see only what is open; "thinking" is one, too
+        self.pictures = {} if images.drawable() else None  # {(path, columns, lines): its number in the terminal}
+        self.open_kinds, self.newest, self.wanted, self.asked = {}, {}, set(), 0  # {kind: "last" or "all"}, {id: kind} of those open because they were the last
+        self.unsent = []  # what you sent while the connection was away
+        self.kept = kept  # a file with what you are writing, for the interface that comes after this one if it fails
+        self.hung = hung  # whether the interface before this one did
+        self.building = asyncio.Lock()  # one change of the list of blocks at a time
+        self.picking = None, None
+        for name in ("defaults", "agents", "history", "settings", "mcp"):
+            if f"lane.ui.{name}" not in sys.modules:
+                api.live.import_file(f"lane.ui.{name}", str(Path(__file__).parent / f"{name}.py"))
+
+    # -- start -------------------------------------------------------------------------------------------
+    def compose(self):
+        yield Vertical(id="top")
+        with Horizontal():
+            with Vertical():
+                yield Asked(id="asked", markup=False)
+                with Log(id="log", can_focus=False):
+                    yield Static(id="earlier")
+            yield VerticalScroll(id="right", can_focus=False)
+        yield Vertical(id="bottom")
+        yield Static(id="hint", markup=False)
+        box = Prompt()
+        self.menu = Menu(box)
+        yield self.menu
+        yield box
+        yield Dock()
+        yield Vertical(id="status")
+
+    async def on_mount(self):
+        self.log_view.anchor()
+        self.query_one(Prompt).focus()
+        self.client = await Client.open(self.socket, "ui", answers=True)
+        self.run_worker(self.listen(), exit_on_error=True)
+        self.set_interval(0.08, self.flush)
+        self.set_interval(1, self.tick)
+
+    @property
+    def base(self):
+        """The conversation screen, also while a dialog is open."""
+        return self.screen_stack[0]
+
+    @property
+    def log_view(self):
+        return self.base.query_one("#log")
+
+    async def listen(self):
+        while self.client:
+            async for m in self.client:
+                try:
+                    await self.take(m)
+                except Exception as e:
+                    self.fail("interface", e)
+            await asyncio.sleep(0.2)
+            try:  # it hangs up on a client that did not read for long, such as one behind an editor
+                self.client = await Client.open(self.socket, "ui", answers=True)
+            except OSError:
+                break
+            for op, fields in self.unsent:
+                self.client.send(op, **fields)
+            self.unsent = []
+        text = "\n".join([*(x["text"] for op, x in self.unsent if op == "user"), *self.writing()])
+        self.exit(message="lane has ended" + (f"; you were writing:\n{safe(text)}" if text else ""))
+
+    async def take(self, m):
+        op = m["op"]
+        if op == "state":
+            self.sessions = {s["name"]: s for s in m["sessions"]}
+            self.blocks, self.pinned = {}, {}
+            for name, bs in m["blocks"].items():
+                self.blocks[name] = {b["id"]: {"kind": "", **b} for b in bs if "pane" not in b}
+                self.pinned[name] = {b["id"]: b for b in bs if "pane" in b}
+            self.values, self.root, self.began, self.unsigned = m["ui"], Path(m["root"]), m.get("began", 0), m.get("unsigned", [])
+            self.take_settings(m["settings"])
+            if self.home is None:
+                self.take_up()
+            name = self.current if self.current in self.sessions else next(iter(self.sessions), self.current)
+            if self.home is None:
+                self.current = name  # what you have typed by now is for this one
+            self.home = self.root / ".lane"
+            self.load_plugins()
+            if not (box := self.base.query_one(Prompt)).past:
+                box.past = [b["text"] for b in self.blocks.get(name, {}).values() if b["kind"] == "user" and b.get("text") and not b.get("sender")]
+                box.at = len(box.past)
+            await self.show_session(name)
+            self.left_over()
+            if self.hung:
+                self.fail("ui/", TimeoutError("the interface stopped answering, most likely in a plugin, and has started again without plugins; /reload of the user brings them back"))
+            self.menu.paths("")  # reads the names of the files, so that the first @ need not wait
+            for n in m["notes"]:
+                self.notify(n, timeout=10, markup=False)
+            self.asking = {a["id"]: a for a in m["asks"]}
+            self.asked_now()
+            if self.choose is not None:
+                words, self.choose = self.choose, None
+                self.run_command(f"/history --all {words}")
+        elif op == "session":
+            s = m["session"]
+            old = self.sessions.get(s["name"], {})
+            was = old.get("status")
+            if not old:  # one that was closed may have had this name
+                self.blocks[s["name"]], self.pinned[s["name"]] = {}, {}
+            self.sessions[s["name"]] = s
+            if s["name"] == self.current and s["status"] != was:
+                self.busy_since = s.get("since") if s["status"] == "working" else None
+            if s["status"] == "failed" and was not in (None, "failed"):
+                self.ring()
+            if not s.get("parent") and s["status"] == "idle" and not s.get("waiting") and (was == "working" or old.get("waiting")):
+                self.ring()  # all of its work is done
+            self.stale = True
+        elif op == "settings":
+            self.take_settings(m["settings"])
+        elif op == "gone":
+            self.sessions.pop(m["name"], None)
+            self.values = {k: v for k, v in self.values.items() if not k.startswith(m["name"] + ":")}
+            self.stale = True
+            if m["name"] == self.current and self.sessions:
+                await self.show_session(next(iter(self.sessions)))
+            self.left_over()
+        elif op == "block":
+            self.got_block(m["session"], m["block"])
+        elif op == "blocks":  # it went back to an earlier place, or is a copy of another one
+            self.blocks[m["session"]] = {b["id"]: {"kind": "", **b} for b in m["blocks"] if "pane" not in b}
+            self.pinned[m["session"]], self.stale = {b["id"]: b for b in m["blocks"] if "pane" in b}, True
+            if m["session"] == self.current:
+                self.log_view.anchor()
+                await self.show_session(self.current)
+        elif op == "delta":
+            if m["block"] not in self.blocks.get(m["session"], {}):
+                self.got_block(m["session"], {"id": m["block"], "kind": "text", "state": "running"})
+            b = self.blocks[m["session"]][m["block"]]
+            if m.get("reset"):
+                b.update(md="", reasoning="", tool="", note=m.get("note"))
+            else:
+                b["note"] = None
+                for k, to in (("text", "md"), ("reasoning", "reasoning"), ("tool", "tool")):
+                    if k in m:
+                        b[to] = (b.get(to) or "") + m[k]
+            self.dirty[b["id"]] = b
+        elif op == "mcp":
+            self.unsigned, self.stale = m["unsigned"], True
+        elif op == "notify" and not m.get("unsigned"):  # that stands below the message box
+            self.notify(m["text"], title=m["title"], severity="warning" if m.get("urgent") else "information", markup=False)
+        elif op == "ask":
+            self.asking[m["id"]] = m
+            self.ring()
+            self.asked_now()
+        elif op == "asked":
+            self.asking.pop(m["id"], None)
+            self.asked_now()
+        elif op == "ui.set":
+            self.values[f"{m['session']}:{m['name']}"] = m["value"]
+            self.stale = True
+            if m["name"] in (f"commands:{self.current}", f"words:{self.current}") and self.base.query_one(Prompt).text[:1] == "/":  # you may be typing one
+                self.menu.seen = None
+                self.menu.soon()
+        elif op == "ui.do":
+            line = re.sub(r"\A[/\s]+", "", m["command"]).rstrip()
+            if re.match(r"\S*", line)[0] in YOURS:
+                self.notify(f"{m['session']} wants you to run /{line}")
+            elif m["session"] == self.current:  # not the view of another agent
+                self.run_command("/" + line)
+        elif op == "answer" and m.get("error"):
+            self.notify(m["error"], severity="error", markup=False)
+        for w in list(api.watchers):
+            if w["op"] in (op, "*"):
+                self.call(w["do"], m, what=f"on({op!r})")
+
+    def take_settings(self, new):
+        """A theme that you chose with /theme stays until the setting changes."""
+        if (hide := new.get("hideThinkingBlock")) is not self.settings.get("hideThinkingBlock") and hide != ("thinking" in self.hidden):
+            self.hide_kind("thinking")
+        old, self.settings = self.settings.get("theme"), new
+        if (theme := new.get("theme")) in self.available_themes:
+            self.theme = theme if theme != old else self.theme
+        elif theme and theme != old:
+            self.notify(f"settings.json: there is no theme {theme!r}; /theme shows all", severity="warning")
+
+    def writing(self):
+        """What you have written and not sent, to any agent; that to the one on screen is the last."""
+        return [t for t in (*(t for n, (t, _) in self.drafts.items() if n != self.current), self.base.query_one(Prompt).own) if t.strip()]
+
+    def keep(self):
+        """Note what you are writing to each agent, and which is on screen."""
+        if self.kept and self.home:
+            texts = {n: t for n, (t, _) in self.drafts.items()} | {self.current: self.base.query_one(Prompt).own}
+            self.kept.seek(0)
+            self.kept.truncate()
+            json.dump([self.current, texts], self.kept)
+            self.kept.flush()
+
+    def take_up(self):
+        """Go on where the interface before this one failed."""
+        with contextlib.suppress(ValueError):
+            if self.kept:
+                self.kept.seek(0)
+                self.current, texts = json.load(self.kept)
+                self.drafts, box = {n: (t, None) for n, t in texts.items() if t}, self.base.query_one(Prompt)
+                box.put(self.drafts.pop(self.current, ("", None))[0] + box.text)  # you may have written on
+
+    def left_over(self):
+        """What you were writing to an agent that is gone, closed in another window: you see it, and arrow up brings it."""
+        box = self.base.query_one(Prompt)
+        for name in [n for n in self.drafts if n not in self.sessions]:
+            text, _ = self.drafts.pop(name)
+            if text.strip():
+                box.past.insert(box.at, text)
+                box.at += 1
+                self.notify(f"{name} was closed; you were writing: {text}", timeout=20)
+
+    def got_block(self, session, b):
+        if "pane" in b:
+            mine = self.pinned.setdefault(session, {})
+            mine.pop(b["id"], None) if b.get("state") == "gone" else mine.update({b["id"]: b})
+            self.stale = True
+            return
+        if b.get("state") == "withdrawn" and b["id"] in self.wanted:
+            self.wanted.discard(b["id"])
+            text, box = self.blocks.get(session, {}).get(b["id"], b).get("text", "") + "\n", self.base.query_one(Prompt)
+            if session == self.current:
+                box.move_cursor(box.document.end)
+                self.insert("\n" * bool(box.cursor_location[1]) + text)
+            else:  # you went on to another agent
+                own, began = self.drafts.get(session, ("", None))
+                self.drafts[session] = own + "\n" * (own[-1:] not in ("", "\n")) + text, began
+        mine = self.blocks.setdefault(session, {})
+        old = mine.get(b["id"])
+        if old is not None:
+            if b.get("state") not in (None, "running"):
+                old.pop("note", None)
+                if old["kind"] == "text":
+                    old.pop("tool", None)
+            old.update(b)
+            self.dirty[b["id"]] = old
+            return
+        mine[b["id"]] = {"kind": "", **b}
+
+    async def show_session(self, name):
+        """Look at another agent. What you were writing stays with the agent it was for, and so does the place where you were reading."""
+        async with self.building:
+            box, view = self.base.query_one(Prompt), self.log_view
+            if self.reading and (view.scroll_y < view.max_scroll_y or self.below):
+                self.places[self.current] = self.top()
+            if name != self.current:
+                self.drafts[self.current] = box.own, box.began
+                if box.at < len(box.past) and not box.looking and box.draft.strip():
+                    box.past.append(box.draft)  # arrow up brings it
+                box.at = len(box.past)
+                box.put(*self.drafts.pop(name, ("", None)))
+                self.pane.leave()
+            self.current = name
+            self.send("shows")
+            self.type(stay=True)  # not at the end: what follows takes a while, and you may have gone on to the list
+            path = [name]
+            while (up := self.sessions.get(path[0], {}).get("parent")) in self.sessions and up not in path:
+                path.insert(0, up)
+            box.border_title = " › ".join(f"[@click=app.command('/agents {n}')]{n}[/]" for n in path) if path[1:] else None
+            box.placeholder = f"message to {name}; ← goes to {path[-2]}" if path[1:] else EMPTY
+            if self.load_plugins():
+                fresh()
+            await view.remove_children("Turn, .shown")
+            ids, (block, lines) = list(self.blocks.setdefault(name, {})), self.places.pop(name, (None, 0))
+            at = ids.index(block) if block in ids else len(ids)
+            await self.load(at - PAGE, at + PAGE)
+            self.back_to(block, lines) if block in ids else view.anchor()
+        s = self.sessions.get(name)
+        self.busy_since = s.get("since") if s and s["status"] == "working" else None
+        self.asked_now()
+
+    @property
+    def reading(self):
+        """Whether you have scrolled away from the end."""
+        return self.log_view._anchor_released
+
+    @property
+    def below(self):
+        """Whether there are blocks after those that are loaded."""
+        return self.stop < len(self.blocks.get(self.current, ()))
+
+    def top(self):
+        """(block, line of it) at the top of the window. If you see the block you are in, it is that one, and the line may be above it."""
+        view, at = self.log_view, self.here()
+        line = lambda w: view.scroll_offset.y - w.parent.virtual_region.y - w.virtual_region.y  # noqa: E731 - w.region is where it was before the last scrolling
+        w = at if at and -view.size.height < line(at) < at.region.height else next((w for w in self.items() if line(w) < w.region.height), None)
+        return (w.data["id"], line(w)) if w else (None, 0)
+
+    def asked_above(self):
+        """Keep the first line of your message at the top while you see only what came after it."""
+        view, line = self.log_view, self.base.query_one(Asked)
+        at = view.scroll_offset.y
+        turn = next((t for t in view.query_children(Turn) if t.virtual_region.y <= at < t.virtual_region.bottom), None)
+        b = turn and turn.key and self.blocks.get(self.current, {}).get(turn.key[1])
+        if b and b["kind"] == "user" and turn.children and turn.children[0].data is b:  # else it is not loaded, so it is above
+            w = turn.children[0]
+            b = b if turn.virtual_region.y + w.virtual_region.bottom <= at else None
+        line.block = b["id"] if b and b["kind"] == "user" else None
+        line.visible = line.block is not None
+        if line.visible:
+            line.update((f"{b['sender']}: " if b.get("sender") else "") + safe(next((x for x in b.get("text", "").splitlines() if x.strip()), "")))
+
+    def back_to(self, block, lines, tall=0):
+        """tall: how high the block was when this was its line at the top; at another width it is another line."""
+        w, view = self.widget(block), self.log_view
+        if w:
+            view.release_anchor()
+            if lines > 0 and tall:
+                lines = lines * w.region.height // tall
+            y = w.parent.virtual_region.y + w.virtual_region.y
+            view.scroll_to(y=y + min(lines, w.region.height - 1), animate=False, immediate=True)
+
+    def widget(self, block):
+        return next((w for w in self.log_view.query(Block) if w.data["id"] == block), None)
+
+    async def load(self, start, stop):
+        """Have just these blocks in the list, each in its place on the screen; the widgets of those that were there stay."""
+        blocks, view = list(self.blocks[self.current].values()), self.log_view
+        start, stop = max(0, start), min(stop, len(blocks))
+        while start and blocks[start]["kind"] == blocks[start - 1]["kind"] == "agent":  # the first of them may draw them all
+            start -= 1
+        first = next((n for n in range(start, 0, -1) if blocks[n]["kind"] == "user"), 0)
+        if blocks and self.folds.get(("turn", blocks[first]["id"])):
+            start = first  # a folded turn shows its question
+        self.start, self.stop, groups = start, stop, []
+        for b in blocks[start:stop]:
+            if b["kind"] == "user" or not groups:
+                groups.append([])
+            groups[-1].append(b)
+        old = {b["id"]: t for t in view.query(Turn) for b in t.items}
+        turns = [next((old[b["id"]] for b in g if b["id"] in old), None) or Turn(g) for g in groups]
+        for t, g in zip(turns, groups, strict=True):
+            t.items, t.key = g, ("turn", (blocks[first] if t is turns[0] else g[0])["id"])
+            if not t.parent:
+                t.folded = self.folds.get(t.key, False)
+        await arrange(view, turns, view.query(Turn))
+        for t in turns:
+            if t.stale():
+                await t.fill()
+        self.mark()
+        await self.drawing()
+
+    async def drawing(self):
+        """Wait for the next picture."""
+        done = asyncio.Event()
+        self.call_after_refresh(done.set)
+        await done.wait()
+
+    async def more(self, step):
+        """Load blocks above or below, and let as many go at the other end if there are too many. False if there are none.
+        At the end of the conversation all that have come are loaded; elsewhere a page, and what you are reading stays where it is.
+        Only blocks that can be seen count: hundreds in a folded turn take no room."""
+        async with self.building:
+            if not (self.start if step < 0 else self.below):
+                return False
+            ids, seen, at = list(self.blocks[self.current]), [w.data["id"] for w in self.items()], self.top()
+            start, stop, follow = self.start, self.stop, not self.reading
+            if step < 0:
+                start = max(0, start - PAGE)
+                now = ids[start : self.start] + seen
+                stop = ids.index(now[MOST - PAGE]) if len(now) > MOST else stop
+            else:
+                stop = len(ids) if follow else stop + PAGE
+                now = seen + ids[self.stop : stop]
+                start = ids.index(now[PAGE - MOST]) if len(now) > MOST else start
+            await self.load(start, stop)
+            if not follow:
+                self.back_to(*at)
+            return True
+
+    async def visit(self, b, top=False):
+        """Go to a block, which may have to be loaded first. None if it is not to be seen, or you have gone to another agent meanwhile."""
+        self.pane.leave()
+        async with self.building:
+            n = next((n for n, x in enumerate(self.blocks[self.current].values()) if x is b), None)
+            if n is None:
+                return
+            if not self.start <= n < self.stop:
+                await self.load(n - PAGE, n + PAGE)
+            turn = next((t for t in self.log_view.query(Turn) if b in t.items), None)
+            if turn and self.widget(b["id"]) is None:
+                await self.fold_turns([turn], False, b["id"])
+            w = self.widget(b["id"])
+            if w and w.display:
+                self.goto(w)
+                if top:
+                    w.scroll_visible(animate=False, top=True)
+                await self.drawing()
+                return w
+
+    async def to_end(self):
+        """To the end of the conversation, and stay there."""
+        async with self.building:  # what is loaded now would go back to its own place
+            self.log_view.anchor()
+        await self.more(1)
+
+    def mark(self):
+        w = self.base.query_one("#earlier")
+        w.display = bool(self.start)
+        w.update(f"↑ {self.start} earlier blocks")
+
+    # -- drawing --------------------------------------------------------------------------------------------
+    def look(self, b):
+        """(title or None, body, starts folded) from the newest renderer that works."""
+        for r in [r for kind in (b["kind"], "*") for r in reversed(api.renderers) if r["kind"] == kind]:
+            what = f"render({r['kind']!r})"
+            out = self.safely(r["do"], b, what=what)
+            if isinstance(out, tuple) and not (2 <= len(out) <= 4 and (len(out) == 2 or out[2] is None or isinstance(out[2], bool))):
+                self.fail(what, TypeError(f"expected (title, body) or (title, body, folded, preview), got {out!r:.80}"))
+            elif out is not None:
+                title, body, *more = out if isinstance(out, tuple) else (None, out)
+                return title, body, more[0] if more else r["fold"], more[1] if len(more) > 1 else None
+        return None, Text(repr(b)), None, None
+
+    def flush(self):
+        """Many times a second: show what has changed since the last time."""
+        if not self.is_running or time.monotonic() < self.rest or self.selecting():  # not running: closing
+            return
+        view, dirty, free = self.log_view, self.dirty, not self.building.locked()
+        width, (before, spot, tall) = view.size.width, self.spot
+        if width != before:  # the lines are broken elsewhere
+            self.back_to(*spot, tall)
+        else:
+            spot = self.top() if self.reading else (None, 0)
+            tall = w.region.height if (w := self.widget(spot[0])) else 0
+        self.spot = width, spot, tall
+        fits, at_end = not view.max_scroll_y, view.scroll_target_y >= view.max_scroll_y
+        grow = free and self.below and (at_end or not self.reading)
+        if self.stale or grow or dirty:
+            self.call_after_refresh(self.drawn, time.process_time())
+        if self.stale:
+            self.stale = False
+            self.draw_panels()
+        if grow:
+            self.call(self.more, 1, what="interface")
+        elif free and self.start and (fits or self.reading and view.scroll_y <= 0):
+            self.call(self.more, -1, what="interface")
+        elif free and self.reading and not self.below and (fits or at_end and not self.here()):
+            view.anchor()  # scrolling lets go of the end, also where there is nothing to scroll
+        self.dirty, over = {}, set()
+        if not self.reading:  # else what you read would move
+            for id in [id for id, kind in self.newest.items() if id != self.last(kind)]:
+                del self.newest[id]
+                if b := self.blocks.get(self.current, {}).get(id):
+                    dirty[id] = b
+                    over.add(id)
+        if dirty:
+            at, still, line, moved = self.here(), self.reading and width == before, spot[1], False
+            for w in self.log_view.query(Block):
+                if w.data["id"] in dirty:
+                    if w is at and w.region.bottom <= self.log_view.region.bottom:  # it may grow out of sight
+                        self.call_after_refresh(w.scroll_visible, animate=False)
+                    if w.data["id"] in over:
+                        w.folded = None
+                    moved |= w.data["id"] != spot[0] and w.region.y < view.region.y  # above what you read
+                    old = w.visual
+                    w.draw()
+                    if still and w.data["id"] == spot[0] and line > 0 and isinstance(old, Lines) and isinstance(w.visual, Lines):
+                        line = w.visual.now(old, line)
+            if still and (moved or line != spot[1]):
+                self.call_after_refresh(lambda y=view.scroll_y: view.scroll_y == y and self.back_to(spot[0], line))  # unless you have moved on
+            for t in self.log_view.query(Turn):
+                if t.folded and t.stale():
+                    self.call(self.refill, t, what="interface")
+
+    def selecting(self):
+        """Whether you select with the mouse: then nothing moves under it. After 3 s without a movement it goes on."""
+        now = self.screen._select_state if self.screen._selecting else None
+        if now is not self.picking[0]:
+            self.picking = now, time.monotonic()
+        return bool(now) and time.monotonic() - self.picking[1] < 3
+
+    def drawn(self, since):
+        """Drawing takes at most a third of the time, so that keys stay quick beside a very long answer or hundreds of agents.
+        Only work counts: your editor or ctrl+z may have come between."""
+        self.rest = time.monotonic() + 2 * (time.process_time() - since)
+
+    async def refill(self, turn):
+        async with self.building:
+            await turn.fill()
+
+    def draw_panels(self):
+        got = {}
+        for p in reversed(api.panels):
+            if p["name"] not in got:
+                out = self.safely(p["do"], what=f"panel({p['name']!r})", failed=p)
+                if out is not p:
+                    got[p["name"]] = p["where"], out if out is None else drawable(out, self, f"panel({p['name']!r})")
+        parts = {}
+        for name in dict.fromkeys(p["name"] for p in api.panels):
+            where, x = got.get(name, (None, None))
+            if x is not None:
+                if where == "right" and self.size.width < 100:  # no room beside the conversation
+                    where = "bottom"
+                parts.setdefault(where, []).append(x)
+        tiles, side = self.pane.follow(), "right" if self.size.width >= 100 else "bottom"
+        parts[side] = [*parts.get(side, []), *tiles]
+        self.base.set_class(bool(tiles), "tiles")
+        self.base.set_class(side == "bottom", "below")
+        for where in sorted(("right", "top", "bottom", "status"), key=lambda x: x == side):  # what changes its box leaves the old one first
+            box, new = self.base.query_one("#" + where), parts.get(where, [])
+            if where != "status":
+                box.display = bool(new)
+            olds = list(box.children)
+            if len(olds) == len(new) and all(p is o or type(o) in (Cell, Aside) and not isinstance(p, Widget) for o, p in zip(olds, new, strict=True)):
+                for o, p in zip(olds, new, strict=True):
+                    if p is not o:
+                        o.update(p)
+            else:
+                self.call(self.place, box, new, self.focused, what="panel")
+        colour = "ansi_bright_yellow" if self.question(self.current) else LEVELS.get((self.session or {}).get("thinking"))
+        if colour != getattr(self, "_colour", 0):  # the line above the message shows how much the agent thinks, or that it asks you
+            self._colour = colour
+            self.base.query_one(Prompt).styles.border_top = ("solid", colour or "ansi_bright_black")
+        box = self.base.query_one(Dock)
+        docks = [self.safely(box.part, name, do, what=f"dock({name!r})") for name, do in {d["name"]: d["do"] for d in api.docks}.items()]
+        box.fill([x for x in docks if x])
+
+    async def place(self, box, parts, focused):
+        """Put panels into their box; widgets that are already there stay, and one that comes from another box keeps the keys."""
+        moved = focused in parts and focused.parent is not box
+        async with self.building:
+            at = self.focused
+            await arrange(box, [p if isinstance(p, Widget) else Aside(p, markup=False) if box.id == "status" else Cell(p) for p in parts], box.children)
+            if at and not at.is_attached and not isinstance(self.focused, Tile) and not isinstance(self.screen, ModalScreen):
+                self.type(stay=True)
+        if moved:
+            self.call_after_refresh(focused.focus)
+
+    # -- plugins ------------------------------------------------------------------------------------------------
+    def safely(self, fn, *args, what="", failed=None):
+        try:
+            return fn(*args)
+        except (Exception, SystemExit) as e:
+            self.fail(what, e)
+            return failed
+
+    def fail(self, what, e):
+        """Tell the user and the agent once; the default is used instead."""
+        at = [(f.f_code.co_filename, line) for f, line in traceback.walk_tb(e.__traceback__)]
+        mine = [x for x in at if x[0].startswith(tuple(d + os.sep for d, own in api.live.roots if own))]
+        if not mine and isinstance(e, SyntaxError) and e.lineno:
+            at = [(e.filename, e.lineno)]
+        where = "".join(f" at {Path(file).name}:{line}" for file, line in (mine or at)[-1:])  # in the plugin, not in what it calls
+        text = f"interface plugin {what} failed{where}: {type(e).__name__}: {e}"
+        once = f"{what}{where}: {type(e).__name__}"  # the message may differ each time
+        if once not in self.told:
+            self.told.add(once)
+            self.notify(text, severity="error", timeout=10, markup=False)
+            if self.client:
+                self.send("event", event="ui.error", fields={"text": text})
+
+    def _handle_exception(self, error):
+        """What Textual cannot go on after, such as an error in a plugin's own widget; `lane` then starts this again without plugins."""
+        self.fail("interface", error)
+        self.safely(self.keep, what="interface")
+        super()._handle_exception(error)
+
+    def plugin_dirs(self):
+        user = packages.folders(self.settings.get("userDir"), "ui")
+        if self.settings.get("projectPlugins"):
+            return [*user, self.home / "ui", self.home / "s" / self.current / "ui"]
+        return user
+
+    def load_plugins(self):
+        """Import plugin files that are new; changed files follow by themselves; other agents' plugins leave."""
+        if not self.plugins_on or self.home is None:
+            return False
+        if not self.settings.get("projectPlugins") and any((self.home / "s" / self.current / "ui").glob("*.py")):
+            self.fail(f"{self.current}/ui/", RuntimeError("not loaded: with the sandbox on, or in a project that is not trusted, only ~/.config/lane/ui counts"))
+        changed, dirs = False, [os.path.realpath(d) for d in self.plugin_dirs()]
+        sys.path[:] = [d for d in sys.path if d in dirs or d not in dict(api.live.roots)]
+        for name, u in list(api.live.units.items()):
+            if not name.startswith("lane.") and (os.path.realpath(os.path.dirname(u.path)) not in dirs or not os.path.exists(u.path)):
+                api.live.forget(name)
+                changed = True
+        for d in dirs:
+            for f in sorted(Path(d).glob("*.py")) if os.path.isdir(d) else []:
+                if f.stem[0] == "_" and f.stem[:2] != "__":
+                    self.safely(api.live.alone, f.stem, str(f), what=f.name)
+                name = f"lane_ui_{abs(hash(d)) % 10**8}_{f.stem}"
+                if name in sys.modules or f.name.startswith(("_", ".")) or not f.is_file() or api.live.hopeless(name, str(f)):
+                    continue
+                changed = True
+                api.live.add_root(d, own=True)  # so that it can import others there
+                try:
+                    api.live.import_file(name, str(f))
+                except (Exception, SystemExit) as e:
+                    self.fail(f.name, e)
+        return changed
+
+    def alive(self, sign=b"."):
+        if self.beat is not None:
+            with contextlib.suppress(OSError):
+                os.write(self.beat, sign)
+
+    def tick(self):
+        """Once a second: follow changed plugin files, refresh panels, tell the watcher that we are alive."""
+        if not self.is_running:  # closing
+            return
+        self.alive()
+        self.keep()
+        if self.plugins_on and self.home is not None:
+            changed = self.load_plugins()
+            done, failed = api.live.sync()
+            for name, e in failed.items():
+                file = name.split("_", 3)[-1] + ".py"
+                self.told = {x for x in self.told if not x.startswith(file)}  # it has a new text
+                self.fail(file, e)
+            if changed or done:
+                self.told.clear()
+                fresh()
+                for w in self.log_view.query(Block):
+                    w.done.clear()
+                    w.draw()
+        self.restyle()
+        self.draw_panels()
+
+    async def on_unmount(self):
+        if self.client:
+            await self.client.close()
+
+    def restyle(self):
+        want = [str(s["css"]) for s in api.styles]
+        if want == getattr(self, "_style", []):
+            return
+        self._style, good = want, ""
+        for css in want:  # one with a mistake does not take the others with it
+            trial = self.stylesheet.copy()
+            try:
+                trial.add_source(css, read_from=("lane", "trial"), is_default_css=False)
+                trial.parse()
+                good += css + "\n"
+            except Exception as e:
+                rules = getattr(getattr(e, "errors", None), "rules", ())  # what Textual found, without its pages of help
+                says = "; ".join(f"{getattr(m, 'summary', m)}, in {t.value!r}" for r in rules for t, m in r.errors)
+                self.fail("css", ValueError(says) if says else e)
+        sheet = self.stylesheet.copy()
+        sheet.add_source(good, read_from=("lane", "plugins"), is_default_css=False)
+        sheet.parse()
+        self.stylesheet = sheet
+        self.refresh_css(animate=False)
+
+    # -- used by keys, commands and plugins -------------------------------------------------------------------------
+    @property
+    def session(self):
+        return self.sessions.get(self.current)
+
+    @property
+    def state(self):
+        """Values an agent shared with ui.set, of the agent on screen."""
+        cut = self.current + ":"
+        return {k[len(cut):]: v for k, v in self.values.items() if k.startswith(cut)}
+
+    @property
+    def typing(self):
+        return isinstance(self.focused, Prompt)
+
+    def send(self, op, **fields):
+        fields = {"session": self.current, **fields}
+        self.unsent.append((op, fields)) if self.client.task.done() else self.client.send(op, **fields)
+
+    async def ask(self, op, **fields):
+        return await self.client.ask(op, **fields)
+
+    def notify(self, message, *, title="", **kw):
+        text = safe(message)
+        short = "\n".join(text.split("\n")[:8])[:600]  # a taller one is not shown at all
+        super().notify(short + ("" if short == text else " …"), title=safe(title), **{"markup": False, **kw})
+
+    def wake(self, text):
+        """Tell the agent on screen, as wake(text) in its own code does."""
+        self.send("event", event="ui.wake", fields={"text": str(text)})
+
+    def press(self, name, typing=False):
+        """Run the newest binding of a key. True if there is one."""
+        if isinstance(self.screen, ModalScreen):
+            return False
+        k = next((k for k in reversed(api.keys) if k["key"] == name and (k["typing"] or not typing)), None)
+        if k is None:
+            return False
+        self.call(k["do"], what=f"key({name!r})")
+        return True
+
+    def on_key(self, event):
+        if isinstance(self.screen, ModalScreen):
+            return
+        if self.focused is None or isinstance(self.focused, (Block, Dock)):
+            done = self.press(event.key)
+            if not done and event.is_printable:  # you are writing
+                self.type(stay=True)
+                self.insert(event.character)
+                done = True
+        elif self.typing:  # the message box keeps what you type, so this was on its way when the key before it brought you there
+            done = (event.is_printable or event.key == "enter") and self.late(self, event)
+        else:  # a widget in a panel, which did not take this key
+            done = {"escape": lambda: self.type(stay=True), "tab": lambda: self.pane.step(1), "shift+tab": lambda: self.pane.step(-1)}.get(event.key)
+            done = done() or True if done else self.press(event.key, typing=True)
+        if done:
+            event.stop(), event.prevent_default()
+
+    def late(self, w, event):
+        """Pass a key on that waited in `w` while the one before it moved the focus. Returns whether it was one."""
+        if w.screen.focused in (None, w):
+            return False
+        event.stop(), event.prevent_default()
+        w.screen.focused._forward_event(Key(event.key, event.character))
+        return True
+
+    def call(self, fn, *args, what=""):
+        out = self.safely(fn, *args, what=what)
+        if inspect.isawaitable(out):
+            return self.run_worker(self._await(out, what))
+
+    async def _await(self, coro, what):
+        try:
+            await coro
+        except (Exception, SystemExit) as e:
+            last = [f for f, _ in traceback.walk_tb(e.__traceback__)][-1]
+            if isinstance(e, RuntimeError) and last.f_code.co_filename.startswith(LANE + os.sep):  # the supervisor or a command of lane said no
+                self.notify(str(e), severity="error", timeout=8, markup=False)
+            else:
+                self.fail(what, e)
+
+    def submit(self, text, later=False, began=None):
+        """What you wrote in the message box, and when you began to."""
+        self.hint("")
+        names, rest, one = self.recipients(text)
+        only = self.to_agents(text)
+        if names and not only:
+            answered = [self.write(name, rest, later, (began or time.time()) if one else 0) for name in names]
+            if answered == [True]:
+                self.notify(f"answered {names[0]}")
+            elif names != [self.current]:
+                asks = [] if one else [n for n in names if self.question(n)]
+                self.notify(f"sent to {', '.join(names) if len(names) < 6 else f'{len(names)} agents'}" + (f"; {', '.join(asks)} still asks you something" if asks else ""))
+            return
+        self.call(self.to_end, what="interface")
+        if not one:
+            self.notify(f"nobody to write to: @{rest}", severity="error")
+            self.begin(text)
+        elif only:  # it is not for the agent on screen
+            self.notify("write your message after the name")
+            self.begin(text + " ")
+        elif re.match(r"/skill\s+\S", text) and "skill" in self.commands():  # a message; the agent puts the skill in
+            self.send("user", text=text, **({"later": True} if later else {}))
+        elif text[0] == "/" and "/" not in text.split()[0][1:]:
+            self.run_command(text)
+        elif text[0] == "!":
+            self.send("bash", text=text[1:].strip())
+        elif text[0] == ">" and text[1:2] != " ":  # with a space it is a quote
+            self.send("python", text=text[1:].strip())
+        else:
+            self.write(self.current, text, later, began or time.time())
+            if len(self.sessions) > 1 and (m := re.match(r"\s*@([\w-]+)[:,]?\s+\S", text)) and not (Path(self.app.session["root"]) / m[1]).exists():
+                self.notify(f"no agent {m[1]}; sent to {self.current}")
+
+    def recipients(self, text):
+        """(names, message, whether it is for one agent) of "@name message"; also several names, @all and @#tag."""
+        names, one = [], True
+        while m := re.match(r"\s*@(\S+?)(?:,+(?=@)|[:,]*(?:\s*\n|\s+)(?=\s*\S))", text):  # the first line of the message keeps its indentation
+            who = self.named(m[1])
+            if who is None:
+                break
+            if not who:
+                return [], m[1], False
+            one = one and not names and who[0].lower() == m[1].lower()
+            names += [n for n in who if n not in names]
+            text = text[m.end() :]
+        return names, text, one
+
+    def origin(self, name=None):
+        """The conversation of your own that an agent, or the one on screen, belongs to."""
+        name = name or self.current
+        while (up := self.sessions.get(name, {}).get("parent")) in self.sessions:
+            name = up
+        return name
+
+    def named(self, word):
+        """The agents meant by a name, or in this conversation by "all" or #tag: those that have not finished, with a tag all if all have.
+        None if it is nothing of this."""
+        if same := [word] if word in self.sessions else [n for n in self.sessions if n.lower() == word.lower()][:1]:
+            return same
+        if word[:1] == "#" or word == "all":
+            here = [n for n, s in self.sessions.items() if s.get("parent") and self.origin(n) == self.origin() and (word == "all" or word[1:] in (s.get("tags") or []))]
+            return [n for n in here if self.sessions[n]["status"] not in ("done", "stopped")] or (here if word != "all" else [])
+
+    def write(self, name, text, later=False, began=0):
+        """Write to an agent. If it asks something, and did so before you began to write, this is the answer. Returns whether it was."""
+        a = self.question(name)
+        if a and not later and self.answers(a, began) and self.answer(a, text):
+            return True
+        self.send("user", session=name, text=text, **({"later": True} if later else {}))
+        return False
+
+    def run_command(self, line):
+        name, args = re.match(r"/*(\S*)\s?(.*)", line, re.S).groups()
+        c = next((c for c in reversed(api.commands) if c["name"] == name), None)
+        if c:
+            self.call(c["do"], args.strip(), what="/" + name)
+        else:
+            self.send("command", line=line)
+
+    def hint(self, text):
+        h = self.base.query_one("#hint")
+        h.update(safe(text))
+        h.display = bool(text)
+
+    def commands(self):
+        """{name: what it does}, of the interface and of the agent on screen."""
+        return {**(self.state.get(f"commands:{self.current}") or {}), **{c["name"]: c["help"] for c in api.commands}}
+
+    def words(self):
+        """{command: {word: {"takes", "help"}}}, what can follow a command of the agent on screen: a skill, or a prompt of an MCP server."""
+        return self.state.get(f"words:{self.current}") or {}
+
+    def to_agents(self, text):
+        """Whether this is nothing but names of agents, so that another one can follow."""
+        return all(w[0] == "@" and self.named(w[1:].rstrip(":")) for w in re.findall(r"[^\s,]+", text))
+
+    def known(self):
+        """{name: how it is}, those that have not ended first; then tags and "all"."""
+        names = sorted(self.sessions, key=lambda n: self.sessions[n]["status"] in ("done", "failed", "stopped"))
+        tags = dict.fromkeys(f"#{t}" for s in self.sessions.values() for t in s.get("tags") or [])
+        return {n: self.sessions[n]["status"] for n in names} | {x: "agents" for x in (*tags, "all") if self.named(x)}
+
+    def items(self):
+        return [w for t in self.log_view.children for w in t.children if isinstance(w, Block) and w.display]  # query() is slow, and this is asked often
+
+    def here(self):
+        w = self.focused
+        while w is not None and not isinstance(w, Block):
+            w = w.parent
+        return w
+
+    async def go(self, step):
+        all_, at = self.items(), self.here()
+        if all_ and at is all_[0 if step < 0 else -1] and await self.more(step):
+            all_ = self.items()
+        if all_:
+            i = all_.index(at) + step if at in all_ else len(all_) - 1
+            if i >= len(all_):
+                return self.type()
+            self.goto(all_[max(0, i)])
+
+    def goto(self, w):
+        self.log_view.release_anchor()
+        w.focus(scroll_visible=False)  # it would scroll once more, at some later time
+        w.scroll_visible(animate=False, top=w.size.height > self.log_view.size.height)
+
+    async def go_turn(self, step):
+        blocks, at = list(self.blocks[self.current].values()), self.here()
+        i = next((i for i, b in enumerate(blocks) if at and b is at.data), len(blocks))
+        yours = [b for b in (blocks[:i] if step < 0 else blocks[i + 1 :]) if b["kind"] == "user"]
+        if yours:
+            await self.visit(yours[-1 if step < 0 else 0], top=True)
+        elif step < 0:
+            await self.go_first()
+        else:
+            self.type()
+
+    async def go_first(self):
+        if self.blocks[self.current]:
+            await self.visit(next(iter(self.blocks[self.current].values())), top=True)
+
+    async def go_last(self):
+        self.pane.leave()
+        await self.to_end()
+        if self.items():
+            self.goto(self.items()[-1])
+
+    def begin(self, text, stay=False):
+        """Begin a message or command for the user to go on with."""
+        self.type(stay)
+        self.base.query_one(Prompt).put(text)
+
+    def type(self, stay=False):
+        """To the message box and the end of the conversation; stay: without moving the conversation."""
+        self.base.set_focus(self.base.query_one(Prompt))  # at once: focus() would let the keys that wait go to the old place
+        if not stay:
+            self.call(self.to_end, what="interface")
+
+    def fold(self, w=None):
+        w = w or self.here()
+        if w:
+            w.folded = self.folds[w.data["id"]] = not w.folded
+            w.draw()
+            self.call_after_refresh(lambda: self.goto(w) if w.size.height > self.log_view.size.height else w.scroll_visible(animate=False))
+
+    async def fold_turn(self, t=None, to=None):
+        at = self.here()
+        t = t or next((t for t in self.log_view.query(Turn) if at in t.children), None)
+        if t:
+            async with self.building:
+                await self.fold_turns([t], not t.folded if to is None else to)
+            if at is not None and t.children:
+                self.goto(t.children[0])
+
+    async def fold_all(self, to=None):
+        async with self.building:
+            turns, here, reading, (at, line) = list(self.log_view.query(Turn)), self.here(), self.reading, self.top()
+            to = not all(t.folded for t in turns) if to is None else to
+            for n, b in enumerate(self.blocks[self.current].values()):  # also those that are not loaded
+                if not n or b["kind"] == "user":
+                    self.folds["turn", b["id"]] = to
+            turn = next((t for t in turns if any(b["id"] == at for b in t.items)), None)
+            await self.fold_turns(turns, to)
+            if turn and self.widget(at) is None:
+                at, line = turn.items[0]["id"], 0
+            if here and not here.is_attached:
+                self.widget(at).focus(scroll_visible=False)
+            if reading:
+                self.back_to(at, line)
+
+    async def fold_turns(self, turns, to, at=None):
+        """Fold or unfold them. If that would show too many blocks, only those around `at`, or where you are, stay loaded."""
+        for t in turns:
+            if t.items:
+                t.folded = self.folds[t.key] = to
+        start, stop = self.start, self.stop
+        if not to and stop - start > MOST:
+            ids, here = list(self.blocks[self.current]), self.here()
+            at = at or (here.data["id"] if here else self.top()[0] if self.reading else ids[-1])
+            start, stop = ids.index(at) - PAGE, ids.index(at) + PAGE
+        await self.load(start, stop)
+
+    def fold_kind(self, kind):
+        """Open the last block of a kind, then all of them, then none; "thinking" is a kind here, too."""
+        how = self.open_kinds[kind] = {"last": "all", "all": ""}.get(self.open_kinds.get(kind), "last")
+        self.redraw(kind, fold=not how)
+        self.notify(f"{'calls' if kind == 'tool' else kind}: {f'{how} open' if how else 'collapsed'}", timeout=2)
+
+    def hide_kind(self, kind):
+        """Hide those of a kind that are not open, or show a line of each."""
+        self.hidden ^= {kind}
+        self.redraw(kind)
+        self.notify(f"{'calls' if kind == 'tool' else kind}: {'hidden' if kind in self.hidden else 'one line each'}, unless open", timeout=2)
+
+    def redraw(self, kind, fold=False):
+        """Forget which of a kind you have opened or folded by yourself. fold: fold all that are there now, also those that start open."""
+        for id in [b["id"] for blocks in self.blocks.values() for b in blocks.values() if is_a(b, kind)]:
+            self.folds.pop(id, None)
+            if fold:
+                self.folds[id] = True
+        before, here, (at, line) = self.items(), self.here(), self.top()
+        for w in self.log_view.query(Block):
+            if is_a(w.data, kind):
+                w.folded = None
+                w.draw()
+
+        def left(w):
+            """The same, or if it is hidden now the next one, or else the one before."""
+            i = before.index(w)
+            return next((x for x in [*before[i:], *before[:i][::-1]] if x.display), None)
+
+        if here in before and not here.display and left(here):
+            left(here).focus(scroll_visible=False)
+        if self.reading and at and (top := left(self.widget(at))):
+            self.call_after_refresh(self.back_to, top.data["id"], line if top.data["id"] == at else 0)
+
+    def opened(self, kind, b):
+        how = self.open_kinds.get(kind)
+        if how == "last" and b["id"] == self.last(kind):
+            self.newest[b["id"]] = kind
+            return True
+        return how == "all"
+
+    def last(self, kind):
+        return next((b["id"] for b in reversed(self.blocks.get(self.current, {}).values()) if is_a(b, kind)), None)
+
+    def unqueue(self):
+        """Take back what the agent has not seen yet, to change it."""
+        mine = [b["id"] for b in self.blocks.get(self.current, {}).values() if b["kind"] == "user" and b.get("state") in ("queued", "later")]
+        if mine:
+            self.wanted.update(mine)
+            self.send("unqueue")
+        else:
+            self.notify("no message is waiting", timeout=2)
+
+    def leave(self):
+        """Leave the interface; agents that work go on. What you have not sent stays in the terminal."""
+        text = "\n".join(self.writing())
+        self.exit(message=f"you were writing:\n{safe(text)}" if text else None)
+
+    action_quit = leave  # Textual's ctrl+q
+
+    @staticmethod
+    def text_of(b):
+        a = b["args"] if isinstance(b.get("args"), dict) else {}
+        out = b.get("output")
+        if isinstance(out, str) and ("\x1b" in out or "\r" in out):
+            b = {**b, "output": settled(ESCAPE.sub("", out))}
+        return "\n".join(str(x) for x in (b.get("md") or b.get("reasoning"), b.get("text"), b.get("code") if b["kind"] == "file" else None, b.get("diff"), a.get("code") or a.get("script"), b.get("output")) if x)
+
+    def copy(self):
+        w = self.here()
+        if w and (text := self.text_of(w.data)):
+            self.copy_to_clipboard(text)
+            self.notify("copied")
+
+    def copy_answer(self):
+        """The last answer, as it was written."""
+        b = next((b for b in reversed(self.blocks.get(self.current, {}).values()) if b["kind"] == "text" and b.get("md")), None)
+        if b:
+            self.copy_to_clipboard(b["md"])
+            self.notify("copied the last answer")
+        else:
+            self.notify("there is no answer yet", timeout=2)
+
+    def to_terminal(self, codes):
+        """Past the screen, straight to the terminal."""
+        if self._driver:
+            self._driver.write(codes)
+
+    # -- the clipboard ----------------------------------------------------------------------------
+    def on_text_selected(self, event):
+        """What you select with the mouse is copied when you let go."""
+        text = re.sub(f"(?:{images.HOLDER}..)+\n?", "", self.screen.get_selected_text() or "")  # a picture is no text
+        if text.strip():
+            self.picked = text
+            if self.settings.get("copyOnSelect", True):
+                self.copy_to_clipboard(text)
+                self.notify("copied; alt+q quotes it", timeout=2)
+
+    def on_mouse_down(self, event):
+        if event.button == 1:  # nothing is selected any more
+            self.picked = ""
+
+    def copy_to_clipboard(self, text):
+        """To the terminal (which also works over ssh and in herdr), to tmux, which by itself does not pass that on, and to the desktop
+        for terminals that do not take it."""
+        super().copy_to_clipboard(text)
+        tool = "SSH_CONNECTION" not in os.environ and self.clipboard_tool()
+        for cmd in () if self.is_headless else filter(None, ("TMUX" in os.environ and ["tmux", "load-buffer", "-w", "-"], tool and tool[0])):
+            with contextlib.suppress(OSError):
+                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                p.stdin.write(text.encode())
+                p.stdin.close()
+
+    @staticmethod
+    def clipboard_tool():
+        """(command to copy, command to paste) of this desktop, or None."""
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            return ["wl-copy"], ["wl-paste", "-n"]
+        if os.environ.get("DISPLAY") and shutil.which("xclip"):
+            return ["xclip", "-selection", "clipboard"], ["xclip", "-selection", "clipboard", "-o"]
+        if sys.platform == "darwin":
+            return ["pbcopy"], ["pbpaste"]
+
+    def picture_from_clipboard(self):
+        """A screenshot in the clipboard becomes a file of this conversation; returns how a message names it, "" if there is none."""
+        tool = None if self.is_headless or "SSH_CONNECTION" in os.environ else self.clipboard_tool()
+        kinds, as_png = (["-l"], ["-t", "image/png"]) if tool and "wl-paste" in tool[1] else (["-t", "TARGETS"], ["-t", "image/png"])
+        if not tool or tool[1][0] not in ("xclip", "wl-paste"):
+            return ""
+        try:
+            there = subprocess.run([*tool[1], *kinds], capture_output=True, timeout=1).stdout.split()
+            if b"image/png" not in there or {b"UTF8_STRING", b"text/plain"} & {*there}:  # a spreadsheet offers both and means the text
+                return ""
+            data = subprocess.run([*tool[1], *as_png], capture_output=True, timeout=5).stdout
+            f = self.home / "s" / self.current / "images" / f"{hashlib.sha256(data).hexdigest()[:16]}.png"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.notify(f"the picture could not be pasted: {e}", severity="error")
+            return ""
+        return f"@{os.path.relpath(f, (self.session or {}).get('root') or self.root)} "  # the agent may work in another folder
+
+    def from_clipboard(self):
+        tool = None if self.is_headless or "SSH_CONNECTION" in os.environ else self.clipboard_tool()
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if tool:
+                r = subprocess.run(tool[1], capture_output=True, timeout=1)
+                if r.returncode == 0:
+                    return "" if b"\0" in r.stdout else r.stdout.decode("utf-8", "replace")  # a picture is no text
+        return self.clipboard
+
+    def signed(self, text):
+        """If this is the address that a sign-in waits for, it goes there. Returns whether it is."""
+        to = text.strip().removeprefix("http://")
+        a = next((a for a in self.asking.values() if a.get("sign") and a["sign"]["back"] and to.split("?")[0] == a["sign"]["back"].removeprefix("http://")), None)
+        if a:
+            self.reply(a, f"http://{to}")
+        return bool(a)
+
+    def insert(self, text):
+        """Put text into the message you are writing, wherever the cursor of the conversation is."""
+        if not self.signed(text) and (text := clean(text)):
+            box = self.base.query_one(Prompt)
+            box.move_cursor(box.replace(text, *box.selection, maintain_selection_offset=False).end_location)
+            box.given = box.text
+            self.type(stay=True)
+
+    def on_paste(self, event):
+        if not self.typing and not isinstance(self.screen, ModalScreen):  # nobody else took it
+            self.insert(event.text)
+
+    def quote(self, w=None):
+        """Quote what is selected, or else a whole block, in the message you are writing."""
+        w = w or self.here()
+        text = self.picked or self.screen.get_selected_text() or (self.text_of(w.data) if w else "")  # at another width the screen has other words there
+        if text.strip():
+            self.cite(text)
+            self.picked = ""
+            self.screen.clear_selection()
+        else:
+            self.notify("nothing is selected", timeout=2)
+
+    def cite(self, text):
+        """Put a text into the message you are writing, as a quote."""
+        box = self.base.query_one(Prompt)
+        before = "" if not box.text[: box.document.get_index_from_location(box.cursor_location)].rstrip(" ") or box.cursor_location[1] == 0 else "\n"
+        text = re.sub(r"\A(\s*\n)+", "", text).rstrip("\n")  # a ">" alone in the first line would begin code
+        self.insert(before + "\n".join(f"> {x}".rstrip() for x in text.split("\n")) + "\n\n")
+
+    def action_copy_or_hint(self):
+        picked = getattr(self.focused, "selected_text", "") or self.screen.get_selected_text()
+        if picked:
+            self.copy_to_clipboard(picked)
+            self.notify("copied", timeout=2)
+            self.screen.clear_selection()
+        elif isinstance(self.screen, ModalScreen):
+            raise SkipAction  # it has a ctrl+c of its own
+        elif (box := self.base.query_one(Prompt)).text and self.typing:
+            box.store(box.text)  # arrow up brings it back
+        elif time.monotonic() - self.asked < 2:
+            self.leave()
+        else:
+            self.asked = time.monotonic()
+            self.notify("ctrl+c again to leave; agents go on, `lane` brings you back. /quit ends them", timeout=2)
+
+    def editor(self, *args):
+        """Your editor, in place of the interface. True if it ended well."""
+        try:
+            cmd = argv((self.settings.get("externalEditor") or "").strip() or os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi")
+        except ValueError as e:
+            return self.notify(f"cannot read externalEditor in the settings, or $VISUAL or $EDITOR: {e}", severity="error")
+        self.alive(b"p")  # we are silent while the editor runs
+        wrong = None
+        try:
+            with self.suspend():
+                try:
+                    return subprocess.run([*cmd, *args], check=False).returncode == 0
+                except OSError as e:  # must not leave this block: we would stay suspended
+                    wrong = e
+            self.notify(f"cannot start your editor {cmd[0]}: {wrong.strerror}; $EDITOR or externalEditor in the settings names another", severity="error")
+        finally:
+            self.alive()
+
+    def open_block(self):
+        w = self.here()
+        if not w:
+            return
+        b, root = w.data, Path((self.session or {}).get("root") or self.root)
+        if b["kind"] == "file" and (root / b["path"]).exists():
+            return self.editor(f"+{b.get('line') or 1}", str(root / b["path"]))
+        with tempfile.NamedTemporaryFile("w", suffix=".diff" if b["kind"] == "diff" else ".md", delete=False) as f:
+            f.write(self.text_of(b))
+        self.editor(f.name)
+        os.unlink(f.name)
+
+    def edit_prompt(self):
+        box = self.base.query_one(Prompt)
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+            f.write(box.text)
+        if self.editor(f.name):
+            box.put(clean(Path(f.name).read_text(errors="replace")).rstrip("\n"), box.began)
+        os.unlink(f.name)
+
+    def read(self, renderable):
+        """Show something long on a screen of its own, which Escape closes."""
+        self.push_screen(Reader(Page(drawable(renderable, self, "help"), markup=False)))
+
+    def show(self, renderable, title=""):
+        """Show something in the conversation that only you see."""
+        x = drawable(renderable, self, title)
+        w = x if isinstance(x, Widget) else Page(x, markup=False)
+        box = Vertical(Static(Text(title, "bold")), w, classes="shown say")
+        self.run_worker(self._show(box))
+
+    async def _show(self, box):
+        await self.to_end()
+        await self.log_view.mount(box)
+        self.log_view.anchor()
+
+        def begin():
+            if box.outer_size.height > self.log_view.size.height:  # read it from its beginning
+                self.log_view.release_anchor()
+                box.scroll_visible(animate=False, top=True)
+
+        self.call_after_refresh(begin)
+
+    async def pick(self, title, rows):
+        return await self._screen(Pick(title, rows))
+
+    async def prompt(self, title, password=False):
+        return await self._screen(Line(title, password))
+
+    async def _screen(self, screen):
+        """Dialogs open one after the other."""
+        while any(isinstance(s, Pick | Line) for s in self.screen_stack):
+            await asyncio.sleep(0.05)
+        done = asyncio.get_running_loop().create_future()
+        self.push_screen(screen, lambda r: done.done() or done.set_result(r))
+        return await done
+
+    # -- questions: they stand above the message box and never take your keys
+    def question(self, name):
+        """The oldest open question of an agent. lane's own belong to the agent on screen."""
+        return next((a for a in self.asking.values() if not a.get("sign") and (a.get("session") == name or name == self.current and not a.get("session"))), None)
+
+    def asked_now(self):
+        """Questions have come or gone: remember since when each can be seen."""
+        for name in {self.current, *(a.get("session") for a in self.asking.values())}:
+            if a := self.question(name):
+                a.setdefault("shown", time.time())
+        self.draw_panels()
+
+    def answers(self, a, began):
+        """Whether something you began to write then is meant for this question."""
+        return a.get("shown", began) + SEEN < began
+
+    def answer(self, a, text):
+        """Answer with the words or the number of a choice; an agent also takes your own words. False if it is none of these."""
+        text, options = text.strip(), a.get("options") or []
+        if text in options:
+            pass  # also where the choices are numbers themselves
+        elif text.isdecimal() and len(text) < 9 and 0 < int(text) <= len(options):
+            text = options[int(text) - 1]
+        elif not a.get("free"):
+            text = next((o for o in options if o.lower() == text.lower()), None if options else text)
+        if text is None:
+            return False
+        self.reply(a, text)
+        return True
+
+    def reply(self, a, answer):
+        """None: no answer."""
+        if self.asking.pop(a["id"], None):
+            a["do"](answer) if "do" in a else self.send("answer", id=a["id"], answer=answer)
+            self.asked_now()
+
+    def ring(self):
+        """Something needs you: if the terminal is not in front, it says so once."""
+        if not self.app_focus:
+            self.bell()
+
+    def action_command(self, line):
+        """What a link() runs."""
+        self.run_command(line)
+
+    def end_all(self):
+        self.send("quit")
+
+
+def main():
+    """python -m lane.ui.app SOCKET [--plain] [--session NAME] [--beat FD] [--kept FD] [--hung]"""
+    import argparse
+
+    p = argparse.ArgumentParser()
+    p.add_argument("socket")
+    p.add_argument("--plain", action="store_true")
+    p.add_argument("--session", default="main")
+    p.add_argument("--choose")
+    p.add_argument("--beat", type=int)
+    p.add_argument("--kept", type=int)
+    p.add_argument("--hung", action="store_true")
+    a = p.parse_args()
+    for name in ("COLUMNS", "LINES"):  # exported by a shell they would stand for the size of the window, also after it has changed
+        os.environ.pop(name, None)
+    app = LaneApp(a.socket, not a.plain, a.session, a.beat, a.kept and open(a.kept, "r+"), a.hung, a.choose)
+    app.run()
+    sys.exit(app.return_code or 0)
+
+
+if __name__ == "__main__":
+    main()

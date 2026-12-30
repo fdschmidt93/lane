@@ -1,0 +1,684 @@
+"""The `lane` command. One background process per project; interfaces attach to it and leave it as they like.
+`lane run` and `lane serve` are embedded lanes instead (lane/embed.py), which end with their command."""
+import argparse
+import asyncio
+import contextlib
+import json
+import math
+import os
+import re
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+from pathlib import Path
+
+from lane.client import find, run_dir, running  # noqa: F401
+from lane.core import config
+from lane.core.box import KINDS, open_own
+
+RESET = "\x1b[?1049l\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1015l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[0m"
+LARGEST = 2 * 10**6  # bytes of stdin that `lane run` takes
+HUNG = 8  # seconds without a sign of life from the interface
+HELP = """lane [message]         work with an agent here, or join the lane that runs here
+lane -c, lane -r       go on with what was open last, or choose from the history
+lane run "task"        do the task, print the answer, end; stdin is material
+lane ls, attach, stop  which lanes are running; join or end the one here
+lane models [text]     models you have a key for, or all with this in the name
+lane add, remove       plugins, skills: github.com/x/y (again: update), ./x
+lane mcp               add, list and sign in to MCP servers; see lane mcp --help
+lane serve             agents for web pages and other programs, over HTTP
+lane acp               for editors: Agent Client Protocol on stdin and stdout
+lane bench             how well a model works with lane; see lane bench --help
+
+-C DIR                 start in DIR, not here
+-m, --model NAME       provider/id, or a part of it
+-t, --thinking LEVEL   off, minimal, low, medium, high, xhigh or max
+--cap DOLLARS          make no model call that could take the cost above this
+--sandbox [KIND]       on: write only in the project; closed: nor see anything
+                       else, no network; readonly (serve): also write nothing
+run:    --timeout 10m  -v (show steps)  --json (steps and result as JSON lines)
+        -c (go on with the last)  --schema FILE (or JSON; the answer fits it)
+many:   lane.arun(task, cwd=folder) in one Python program, see help(lane)
+serve:  --port 8010  --host 127.0.0.1  --hosts NAMES (by which it is reached)
+        --token SECRET (or LANE_TOKEN)  --timeout (a message)  --cap (a chat)
+others: --plain (no interface plugins)  --version  -- (the rest is the message)
+Exit codes of run: 1 failed, 2 wrong use, 3 no model or key, 4 cap or timeout"""
+OPTIONS = {  # what goes with which command, besides -C
+    None: "resume choose model thinking cap sandbox plain", "attach": "plain", "ls": "", "stop": "", "models": "", "add": "", "remove": "",
+    "run": "resume model thinking cap sandbox timeout schema json verbose", "acp": "model thinking cap sandbox",
+    "serve": "model thinking cap sandbox timeout port host hosts token",
+}
+CODES = {"model": 3, "auth": 3, "cap": 4, "timeout": 4}  # exit codes for the kinds of lane.Failed
+
+
+def fail(text, code=1):
+    print(f"lane: {text}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def start(root, given, resume=False):
+    """Start the background process and return its socket once it listens."""
+    notes = config.sessions(root)
+    r, w = os.pipe()
+    with open_own(root / ".lane" / "s" / "supervisor.err", "wb") as err:
+        subprocess.Popen(
+            # -P: a json.py in the project must not get in here, where the keys are
+            [sys.executable, "-P", "-m", "lane.cli", "_serve", str(root), json.dumps({"given": given, "resume": resume, "fd": w, "notes": notes})],
+            pass_fds=[w], stdin=subprocess.DEVNULL, stdout=err, stderr=err, start_new_session=True, cwd=root,
+        )
+    os.close(w)
+    with os.fdopen(r) as f:
+        socket = f.readline().strip()
+    if not socket:
+        last = (root / ".lane/s/supervisor.err").read_text(errors="replace").strip().splitlines()[-1:] or ["it ended at once"]
+        for _ in range(50 if "a lane already runs" in last[0] else 0):  # started at the same moment in another window
+            if socket := find(root):
+                return socket
+            time.sleep(0.1)
+        fail("lane does not start: " + re.sub(r"^[\w.]*(Error|Exception): ", "", last[0]))
+    return socket
+
+
+async def serve(root, opts):
+    from lane.core.supervisor import Supervisor
+
+    sup = await Supervisor(root, opts["given"]).start()
+    sup.notes += opts.get("notes") or []
+    if opts["resume"] is not None:
+        sup.reopen() if opts["resume"] else sup.new()
+    entry = sup.socket.with_suffix(".json")
+    about = json.dumps({"root": str(root), "pid": os.getpid(), "socket": str(sup.socket)})
+    entry.write_text(about)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, lambda: loop.create_task(sup.close()))
+    os.write(opts["fd"], f"{sup.socket}\n".encode())
+    os.close(opts["fd"])
+    alone = time.time()
+    try:
+        while not sup.over.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(sup.over.wait(), 5)
+            if not sup.over.is_set() and not (entry.exists() and sup.socket.exists()):  # /run/user/… goes away when you log out
+                with contextlib.suppress(OSError, RuntimeError):
+                    await sup.listen()
+                    entry.write_text(about)
+            busy = sup.clients or any(s.status in ("working", "starting") or s.jobs or s.timers for s in sup.sessions.values())
+            alone = time.time() if busy else alone
+            if time.time() - alone > 600:  # nobody here and nothing to do
+                await sup.close()
+    finally:
+        with contextlib.suppress(OSError):
+            entry.unlink()
+
+
+def interface(socket, plain=False, session="main", choose=None):
+    """Run the interface in its own process, with this conversation on screen. If a plugin hangs or ends it, start it again without plugins."""
+    tty = termios.tcgetattr(0)
+    signal.signal(signal.SIGINT, lambda *_: None)  # it ends the interface if that does not read the keys yet; then we tidy up here
+    code = "import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)\nfrom lane.ui.app import main; main()"
+    kept = tempfile.TemporaryFile()  # what you were writing, for the next one
+    hung, asked = False, plain
+    while True:
+        r, w = os.pipe()
+        ui = subprocess.Popen([sys.executable, "-P", "-c", code, socket, "--beat", str(w), "--kept", str(kept.fileno()), f"--session={session}", *([f"--choose={choose}"] if choose is not None else []), *(["--plain"] if plain else []), *(["--hung"] if hung else [])], pass_fds=[w, kept.fileno()])
+        os.close(w)
+        choose = None  # only the first time
+        for sig in (signal.SIGTERM, signal.SIGHUP):  # as with ctrl+c: it ends, and we tidy up
+            signal.signal(sig, lambda sig, _: ui.terminate() if ui.poll() is None else sys.exit(-sig))
+        seen, paused, hung = time.monotonic() + 20, False, False  # monotonic: a suspended computer is not a hung interface
+        while ui.poll() is None:
+            if select.select([r], [], [], 0.5)[0]:
+                data = os.read(r, 4096)
+                if not data:
+                    break
+                seen, paused = time.monotonic(), data.endswith(b"p")
+            if not select.select([], [0], [], 0)[1]:  # the terminal takes nothing, so the interface waits for it
+                seen = time.monotonic()
+            state = _state(ui.pid)
+            if state == "T":  # stopped by you, with ctrl+z: so do we, else the shell waits for us, or for `uv run`, and nobody has the keyboard
+                os.killpg(0, signal.SIGSTOP)
+                seen = time.monotonic()
+            if not paused and time.monotonic() - seen > HUNG:
+                hung = True
+                ui.kill()
+        ui.wait()
+        os.close(r)
+        if ui.returncode not in (0, 75):
+            sys.stdout.write(RESET)
+            sys.stdout.flush()
+            termios.tcsetattr(0, termios.TCSADRAIN, tty)
+        failed = hung or ui.returncode == 1 and not plain
+        if failed:
+            print(f"The interface {'stopped answering' if hung else 'failed'}, most likely in a plugin. Starting it again without plugins; /reload brings them back.")
+            time.sleep(1.5)
+        elif ui.returncode != 75:
+            return 130 if ui.returncode == -signal.SIGINT else ui.returncode
+        plain = failed or asked
+
+
+def _state(pid):
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return ""
+
+
+# -- lane run -----------------------------------------------------------------------------------------------------
+
+class Progress:
+    """What `lane run` shows while it works: on stdout the answer as it is written if that is a terminal, or JSON lines;
+    on stderr a line for each step, and in a terminal also what goes on now."""
+
+    def __init__(self, a):
+        self.json, self.task, self.blocks, self.steps = a.json, asyncio.current_task(), {}, 0
+        self.tty = sys.stdout.isatty()
+        self.text = self.tty and not a.json and not a.schema
+        self.live = sys.stderr.isatty() and not (a.json and self.tty)
+        self.log = self.live or a.verbose
+        self.shown, self.pending = "", False
+
+    def write(self, text):
+        """To stdout. If nobody reads it any more, the work ends."""
+        try:
+            print(config.plain(text) if self.tty else text, end="", flush=True)
+        except OSError as e:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+            if not isinstance(e, BrokenPipeError):
+                print(f"lane: cannot write the answer: {e.strerror}", file=sys.stderr)
+            self.task.cancel()
+
+    def clear(self):
+        if self.pending:
+            print("\r\x1b[K", end="", file=sys.stderr, flush=True)
+            self.pending = False
+
+    def line(self, text, now=False):
+        """A line on stderr; now=True: only until the next one."""
+        if not (self.live if now else self.log):
+            return
+        self.clear()
+        if self.shown and not self.shown.endswith("\n"):  # it comes below the text
+            self.answer("\n")
+        text = config.plain(" ".join(text.split()))
+        if self.live:
+            from rich.cells import cell_len, chop_cells
+
+            width = max(20, os.get_terminal_size(2).columns)
+            text = f"\x1b[2m{text if cell_len(text) < width else chop_cells(text, width - 2)[0] + '…'}\x1b[0m"
+        print(text, end="" if now else "\n", file=sys.stderr, flush=True)
+        self.pending = now
+
+    def answer(self, piece):
+        if self.text and piece:
+            self.clear()
+            self.shown += piece
+            self.write(piece)
+
+    def block(self, b):
+        b = self.blocks[b["id"]] = b if "pane" in b else {**self.blocks.get(b["id"], {}), **b}  # in the pane it is replaced as a whole
+        running = b.get("state") in ("running", "queued")
+        if self.json and not running:
+            self.write(json.dumps(b, ensure_ascii=False) + "\n")
+        text = step(b)
+        if text and running:
+            self.line(f"… {text}", now=True)
+        elif text:
+            self.steps += b["kind"] == "tool"
+            took = f"  {b['seconds']:.0f} s" if isinstance(b.get("seconds"), int | float) and b["seconds"] >= 1 else ""
+            self.line(f"{'✗' if b.get('state') == 'failed' or b.get('level') == 'error' else '✓' if b['kind'] == 'tool' else '·'} {text}{took}")
+            self.line("… thinking", now=True)
+
+    def end(self, reply):
+        """The rest of the answer: what was streamed can lack what the agent put in from files."""
+        if self.text and self.shown.rstrip().endswith(reply.rstrip()):
+            self.answer("" if self.shown.endswith("\n") else "\n")
+        else:
+            self.clear()
+            self.write(reply + "\n")
+
+
+def step(b):
+    """One line about a block, or "" if it is no step. Agents make blocks as they like, so any field can be of any kind."""
+    if b["kind"] == "tool":
+        args, tool = b.get("args") or {}, str(b.get("tool"))
+        code = isinstance(args, dict) and (args.get("code") or args.get("script")) or args
+        code = code if isinstance(code, str) else json.dumps(code, ensure_ascii=False)
+        text = f"{ {'python': '>', 'bash': '$'}.get(tool, tool) } {next((x for x in code.splitlines() if x.strip()), '')}"
+    elif b["kind"] == "agent":
+        text = f"agent {b.get('name')}: {b.get('task') or ''}"
+    elif b["kind"] in ("notice", "diff"):
+        text = str(b.get("title") or b.get("text") or "")
+    else:
+        return ""
+    who = b.get("session") or "run"
+    if re.fullmatch(r"run(-\d+)?", who):
+        return "" if text.startswith("turn failed: ") else text  # that is said at the end
+    return f"{who}: {text}"
+
+
+def last_run(root):
+    runs = [f for f in (root / ".lane" / "s").glob("run*/messages.jsonl") if re.fullmatch(r"run(-\d+)?", f.parent.name)]
+    return max(runs, key=lambda f: f.stat().st_mtime).parent.name if runs else None
+
+
+def material():
+    """What is piped in, as text."""
+    if sys.stdin is None or sys.stdin.isatty():
+        return ""
+    if not select.select([sys.stdin], [], [], 3)[0]:
+        print("lane: waiting for the end of stdin; add </dev/null if nothing comes from there", file=sys.stderr)
+    data = sys.stdin.buffer.read(LARGEST + 1)
+    if len(data) > LARGEST:
+        fail(f"more than {LARGEST // 10**6} MB on stdin is too much for a model; put it in a file in the project and name that in the task", 2)
+    return data.decode(errors="replace")
+
+
+async def run_task(root, a, task, input, schema):
+    """lane run: one task for an agent that ends with this command."""
+    from lane.embed import AsyncAgent, Failed, task_text
+
+    show, started = Progress(a), time.time()
+    show.line("… starting", now=True)
+    session, reply, error, code = last_run(root) if a.resume else None, None, None, 0
+
+    async def waits(agent):
+        while True:  # else it looks as if it hung after its answer, as when the agent has left a server running
+            await asyncio.sleep(1)
+            if agent.waits_for:
+                show.line(f"… waiting for {agent.waits_for}", now=True)
+
+    options = {"model": a.model, "thinking": a.thinking, "cap": a.cap, "timeout": a.timeout, "session": session, "sandbox": a.sandbox}
+    try:
+        async with AsyncAgent(root, on_block=show.block, **options) as agent:
+            beside = asyncio.create_task(waits(agent))
+            async with contextlib.aclosing(agent.stream(task_text(task, input or None), schema)) as pieces:
+                async for piece in pieces:
+                    show.answer(piece)
+            beside.cancel()
+            reply = agent.reply
+    except Failed as e:
+        reply, error, code = e.reply, str(e), CODES.get(e.kind, 1)
+        if error.startswith("no model is chosen"):  # it speaks of commands of the interface
+            error = "no model is chosen; add -m NAME (`lane models` lists them), or start `lane` and choose a default with /model"
+        elif e.kind == "cap":
+            error += " (--cap)" if a.cap else ""
+    except asyncio.CancelledError:
+        show.clear()
+        raise
+    show.clear()
+    data = getattr(reply, "data", None)
+    if a.json:
+        used = {"cost": reply.cost, "tokens": reply.tokens, "session": reply.session} if reply is not None else {"cost": 0, "tokens": {}, "session": None}
+        show.write(json.dumps({"kind": "result", "ok": not code, "answer": str(reply or ""), "data": data, **used, **({"error": error} if code else {})}, ensure_ascii=False) + "\n")
+    elif not code:
+        show.end(json.dumps(data, ensure_ascii=False, indent=2 if sys.stdout.isatty() else None) if schema else str(reply))
+    if reply is not None:
+        steps = f"{show.steps} step{'s' * (show.steps != 1)}, " if show.steps else ""
+        show.line(f"· {steps}{time.time() - started:.0f} s, ${reply.cost:.4f}")
+    if code:
+        print(f"lane: {error}", file=sys.stderr)
+    return code
+
+
+# -- the other commands ----------------------------------------------------------------------------------------
+
+def models(root, text):
+    """lane models: what can be used now, or all that match."""
+    from lane.providers import Registry
+
+    try:
+        settings, _ = config.load(root)
+    except ValueError as e:
+        fail(e)
+    reg = Registry(config.user_dir(), root / ".lane", settings["projectPlugins"])
+    reg.look()
+    for p in reg.problems:
+        print(f"lane: {p}", file=sys.stderr)
+    ready = {name for name in reg.providers if reg.has_key(name)}
+    if text:
+        rows = [m for m in reg.models if text.lower() in f"{m['provider']}/{m['id']} {m['name']}".lower()]
+    else:
+        rows = [m for m in reg.models if m["provider"] in ready]
+    if not rows and text:
+        fail(f"no model has {text!r} in its name")
+    if not rows:
+        fail("no key yet: start `lane` and use /login, or set a variable such as ANTHROPIC_API_KEY; `lane models TEXT` finds models", 3)
+    default = f"{settings.get('defaultProvider')}/{settings.get('defaultModel')}"
+    rows = [(f"{m['provider']}/{m['id']}", m) for m in sorted(rows, key=lambda m: (m["provider"] not in ready, m["provider"], m["id"]))]
+    wide = max(len(name) for name, _ in rows)
+    if sys.stdout.isatty():
+        print(f"\x1b[2m  {'':{wide}}  context  $ per million tokens in, out\x1b[0m")
+    for name, m in rows:
+        cost = m.get("cost") or {}
+        price = f"{cost['input']:g}, {cost['output']:g}" if cost else "?"
+        note = "" if m["provider"] in ready else "  no key" + (f" ({' or '.join(m['env'])})" if m.get("env") else "")
+        print(f"{'*' if name == default else ' '} {name:{wide}}  {(m.get('contextWindow') or 0) / 1000:6.0f}k  {price}{note}")
+    return 0
+
+
+def serve_http(a):
+    """lane serve: the web layer (lane/web.py) as a process of its own. For just this folder, also inside of a project: strangers
+    can have all of it read out."""
+    from lane.embed import Failed
+    from lane.web import serve as web
+
+    host, port = a.host or "127.0.0.1", 8010 if a.port is None else a.port
+    token = a.token or os.environ.get("LANE_TOKEN")
+    os.environ.pop("LANE_TOKEN", None)  # agents need not know it
+    options = {"token": token, "hosts": (a.hosts or "").replace(",", " ").split(), "cap": a.cap, "timeout": a.timeout, "model": a.model, "thinking": a.thinking, "sandbox": a.sandbox}
+    try:
+        asyncio.run(web(a.dir or ".", host, port, **options))
+    except Failed as e:
+        fail(e, CODES.get(e.kind, 1))
+    except NotADirectoryError as e:
+        fail(e, 2)
+    except ValueError as e:  # a mistake in settings.json
+        fail(e)
+    except (OSError, OverflowError) as e:
+        fail(f"cannot listen on {host}, port {port}: {(getattr(e, 'strerror', None) or str(e)).split(' (')[0]}; --port and --host choose another")
+    except KeyboardInterrupt:  # the usual way to end it
+        pass
+    return 0
+
+
+async def sandbox_of(socket):
+    """The sandbox of a running lane, by the name that --sandbox has for it."""
+    from lane.client import Client
+
+    c = await Client.open(socket)
+    kind = (await anext(c))["settings"]["sandbox"]
+    await c.close()
+    return {True: "on", False: "off"}.get(kind, kind)
+
+
+async def tell(socket, op, **fields):
+    from lane.client import Client
+
+    c = await Client.open(socket)
+    c.send(op, **fields)
+    async for _ in c:
+        pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        fail(f"{message}; `lane --help` shows what there is", 2)
+
+
+def _dollars(text):
+    with contextlib.suppress(ValueError):
+        if 0 < float(text) < math.inf:
+            return float(text)
+    raise argparse.ArgumentTypeError(f"{text!r} is no amount of dollars such as 2.50")
+
+
+def _seconds(text):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smh]?)", text)
+    if not m or not float(m[1]):
+        raise argparse.ArgumentTypeError(f"{text!r} is no time such as 90s, 10m or 1h")
+    return float(m[1]) * {"m": 60, "h": 3600}.get(m[2], 1)
+
+
+def parse(argv):
+    """(options, command or None, words). A command with words that do not fit it is a message: `lane stop the server`."""
+    end = argv.index("--") if "--" in argv else len(argv)
+    argv, more = argv[:end], argv[end + 1:]
+    argv = ["--sandbox=on" if x == "--sandbox" and not {*argv[i + 1:i + 2]} & {*KINDS} else x for i, x in enumerate(argv)]
+    p = Parser(prog="lane", add_help=False, allow_abbrev=False)
+    p.add_argument("words", nargs="*")
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("--version", action="store_true")
+    p.add_argument("-C", dest="dir")
+    p.add_argument("-c", "--continue", dest="resume", action="store_true")
+    p.add_argument("-r", "--resume", dest="choose", action="store_true")
+    p.add_argument("-m", "--model")
+    p.add_argument("-t", "--thinking", choices=config.LEVELS)
+    p.add_argument("--cap", type=_dollars)
+    p.add_argument("--sandbox", choices=KINDS)
+    p.add_argument("--timeout", type=_seconds)
+    p.add_argument("--schema")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--plain", action="store_true")
+    p.add_argument("--port", type=int)
+    p.add_argument("--host")
+    p.add_argument("--hosts")
+    p.add_argument("--token")
+    a = p.parse_intermixed_args(argv)
+    first, n = a.words[0] if a.words else None, len(a.words) + len(more)
+    a.help = a.help or first == "help" and n == 1
+    what = first if first == "run" or first in ("models", "add") and n <= 2 or first == "remove" and n == 2 or first in ("ls", "attach", "stop", "acp", "serve") and n == 1 else None
+    for k, v in vars(a).items():
+        if v not in (None, False) and k not in ("words", "help", "version", "dir") and k not in OPTIONS[what].split():
+            only = [c for c in OPTIONS if c and k in OPTIONS[c].split()]
+            fail(f"--{ {'resume': 'continue', 'choose': 'resume'}.get(k, k)} is for `lane {'`, `lane '.join(only)}`, not for {f'`lane {what}`' if what else 'the interface'}", 2)
+    return a, what, a.words[1 if what else 0:] + more
+
+
+def version():
+    from importlib import metadata
+
+    try:
+        return metadata.version("lane")
+    except metadata.PackageNotFoundError:
+        return "(not installed, runs from its source)"
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["_serve"]:
+        return asyncio.run(serve(Path(argv[1]), json.loads(argv[2])))
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name) is None:  # closed by the shell (>&-)
+            setattr(sys, name, open(os.devnull, "w"))
+        getattr(sys, name).reconfigure(errors="replace")
+    try:
+        there, rest = (argv[1], argv[2:]) if argv[:1] == ["-C"] and argv[2:] else (None, argv)
+        other = {"mcp": mcp, "bench": bench}.get(rest[0] if rest else None)
+        code = other(rest[1:], there) if other else command(*parse(argv))
+        sys.stdout.flush()
+        return code
+    except (KeyboardInterrupt, EOFError):  # Ctrl-C, or Ctrl-D at a question
+        print("\nlane: interrupted", file=sys.stderr)
+        return 130
+    except OSError as e:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)  # else Python tries to write the rest when it ends
+        if isinstance(e, BrokenPipeError):  # as in `lane models | head`
+            return 1
+        fail(re.sub(r"^\[Errno \d+\] ", "", str(e)))
+
+
+def mcp(args, there):
+    from lane.core import mcp_cli
+
+    return mcp_cli.run(args, project_root(there))
+
+
+def bench(args, there):
+    from lane.bench import run
+
+    os.chdir(there or ".")
+    return run.main(args)
+
+
+@contextlib.contextmanager
+def ahead():
+    """You may type before the interface is there: Enter stays Enter, which the terminal would make a new line."""
+    try:
+        was = termios.tcgetattr(0)
+    except termios.error:  # no terminal
+        yield
+        return
+    termios.tcsetattr(0, termios.TCSANOW, [was[0] & ~termios.ICRNL, *was[1:]])
+    try:
+        yield
+    finally:
+        termios.tcsetattr(0, termios.TCSADRAIN, was)
+
+
+def command(a, what, words):
+    if a.help or a.version:
+        print(HELP if a.help else f"lane {version()}")
+        return 0
+    if what == "run":
+        if words == ["/mcp"]:
+            return mcp(["list"], a.dir)
+        return run(a, " ".join(words))
+    if what == "serve":
+        return serve_http(a)
+    root = project_root(a.dir)
+    if what == "models":
+        return models(root, " ".join(words))
+    if what in ("add", "remove"):
+        from lane.core import packages
+
+        return getattr(packages, what if words else "show")(config.user_dir(), *words)
+    if what == "ls":
+        for d in (found := running()):
+            print(f"{d['root']}  (pid {d['pid']})")
+        if not found:
+            print("lane: none is running", file=sys.stderr)
+        return 0
+    socket = find(root)
+    if what in ("stop", "attach") and not socket:
+        fail(f"no lane runs in {root}; `lane ls` shows where some do")
+    if what == "stop":
+        return asyncio.run(tell(socket, "quit"))
+    if what != "acp" and not (sys.stdin and sys.stdin.isatty()):
+        fail('the interface needs a terminal; without one use `lane run "task"`', 2)
+    if socket and a.sandbox and asyncio.run(sandbox_of(socket)) != a.sandbox:
+        fail(f"the lane that runs in {root} has another sandbox; end it with `lane stop`, then start again", 2)
+    given = {"defaultModel": a.model, "defaultThinkingLevel": a.thinking, "spendingCap": a.cap, "sandbox": a.sandbox}
+    if a.model:
+        given["defaultProvider"], given["defaultModel"] = a.model.split("/", 1) if "/" in a.model else ("", a.model)
+    given = {k: v for k, v in given.items() if v is not None}
+    if what == "acp":
+        if socket and a.cap:
+            fail("a lane already runs in this project, and --cap only counts when it starts; `lane stop` ends it", 2)
+        from lane.acp import serve as acp
+        from lane.client import Client
+
+        mine, made = None, []
+
+        def there():
+            """The lane here. It may have ended meanwhile: with /quit in a terminal, or because nobody used it."""
+            nonlocal mine
+            if not (socket := find(root)):
+                socket = mine = start(root, given, None)
+            return socket
+
+        async def work():
+            try:
+                await acp(root, connect)
+            finally:
+                for c in made:
+                    await c.close()
+
+        async def connect():
+            made.append(await Client.open(there(), None))
+            return made[-1]
+
+        there()  # at once, so that you hear at once if it cannot start
+        try:
+            return asyncio.run(work())
+        finally:
+            with contextlib.suppress(OSError):  # it has ended already
+                if mine and find(root) == mine:
+                    asyncio.run(tell(mine, "quit", last=True))
+    if socket and (a.model or a.thinking or a.cap):
+        print("A lane already runs in this project; attaching to it. Options such as --model do not apply, use /model there.")
+        time.sleep(1.5)
+    if not socket and not config.known(root):
+        print(f"{root}\n\nlane is new in this folder. If you trust it, lane uses what it brings: its Python (.venv), and its settings, plugins,"
+              "\nmodels and MCP servers for lane. All of these can run commands on this computer. If not, agents work here without them.\n")
+        if yes("Do you trust this folder?"):
+            config.trust(root)
+        else:
+            given["trusted"] = False
+    if not socket and config.foreign(root):
+        print(f"The conversations in {root / '.lane/s'} came with the project, or from an older lane. Continuing one runs code from it.")
+        if yes("Are they yours?"):
+            config.sessions(root, own=True)
+    with ahead():
+        if a.choose:
+            return interface(socket or start(root, given, None), a.plain, choose=" ".join(words))
+        joined, socket = socket, socket or start(root, given, a.resume)
+        try:
+            name = asyncio.run(first(socket, " ".join(words), a.resume)) if joined or words or a.resume else "main"
+        except RuntimeError as e:  # it is just ending
+            fail(e)
+        return interface(socket, a.plain, name)
+
+
+def yes(question):
+    while (said := input(f"{question} [y/N] ").strip().lower()) not in ("y", "yes", "n", "no", ""):
+        print("That is no answer to this question; it was not sent to the agent.")  # you typed ahead
+    return said in ("y", "yes")
+
+
+def run(a, task):
+    """lane run, after everything that can be wrong with the command itself was looked at."""
+    schema = None
+    if a.schema is not None:
+        from lane.embed import checker
+
+        try:
+            schema = json.loads(a.schema if a.schema.lstrip().startswith("{") else Path(a.schema).read_text())
+            if not isinstance(schema, dict):
+                raise ValueError("a schema is a JSON object")
+            checker(schema)
+        except (OSError, ValueError) as e:
+            fail(f"--schema {' '.join(a.schema.split())[:80]}: {'not JSON: ' if isinstance(e, json.JSONDecodeError) else ''}{getattr(e, 'strerror', None) or e}", 2)
+    root = project_root(a.dir)
+    if a.resume and not last_run(root):
+        fail(f"there is no run to continue in {root}", 2)
+    if a.resume and config.foreign(root):
+        fail(f"the conversations in {root / '.lane/s'} came with the project, or from an older lane; start `lane` once and say whether they are yours", 2)
+    input = material()
+    if not task.strip() and not input.strip():
+        fail('nothing to do; say what: lane run "task"', 2)
+    try:
+        return asyncio.run(run_task(root, a, task, input, schema))
+    except asyncio.CancelledError:  # nobody reads the answer
+        return 1
+
+
+async def first(socket, text, resume):
+    """Give `text` to `main`, or with `resume` to the conversation used last. Returns its name."""
+    from lane.client import Client
+
+    c = await Client.open(socket)
+    there = [s["name"] for s in (await anext(c))["sessions"]]
+    name = "main"
+    if resume:
+        try:
+            r = await c.ask("reopen")
+        except RuntimeError as e:
+            fail(str(e))
+        if text and r["missing"]:
+            fail(f"the conversation used last, {r['missing']}, could not be opened, so your message was not sent; `lane` shows the others")
+        name = r["name"]
+    if name not in there and not resume and (text or not there):  # an editor has started this lane
+        await c.ask("new", name=name)
+    if text:
+        await c.ask("user", session=name, text=text)
+    await c.close()
+    return name
+
+
+def project_root(start=None):
+    """The folder with .git or .lane above `start` or here, else that itself."""
+    here = Path(start or ".").resolve()
+    if not here.is_dir():
+        fail(f"no folder {start}", 2)
+    home = Path.home().resolve()
+    return next((d for d in [here, *here.parents] if d != home and ((d / ".git").exists() or (d / ".lane").is_dir())), here)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

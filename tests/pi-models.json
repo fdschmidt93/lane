@@ -1,0 +1,97 @@
+{
+  // Every field in pi's docs/models-configuration.md. The keys are made up, SERVER is the stand-in of the test.
+  "providers": {
+    "full": {
+      "name": "Full",
+      "baseUrl": "http://SERVER/v1?tenant=5",
+      "apiKey": "$FULL_KEY",
+      "api": "openai-completions",
+      "authHeader": true,
+      "headers": {"X-Team": "$FULL_TEAM", "x-place": "provider", "authorization": "Token of-the-provider"},
+      "compat": {
+        "supportsStore": true, "supportsDeveloperRole": true, "supportsReasoningEffort": true, "supportsUsageInStreaming": true, "supportsFinishReason": true,
+        "maxTokensField": "max_tokens", "promptCacheKeyMode": "enabled", "supportsLongCacheRetention": false, "supportsStrictMode": true,
+        "requiresToolResultName": true, "requiresAssistantAfterToolResult": true, "requiresNonNullAssistantContent": true, "requiresThinkingAsText": true,
+        "supportsOpenAIGrammarTools": false, "supportsMidConvoSystemMessages": true, "supportsMidConvoToolAdditions": true,
+        "openRouterRouting": {"only": ["one"], "max_price": {"prompt": 1}},
+        "vercelGatewayRouting": {"only": ["a"]},
+        "chatTemplateKwargs": {"think": {"$var": "thinking.effort", "omitWhenOff": true}, "keep": 1},
+      },
+      "models": [
+        {
+          "type": "chat", "id": "all", "name": "All fields", "api": "openai-completions", "baseUrl": "http://SERVER/own/", "input": ["text", "image"],
+          "inputLimits": {"maxRequestBytes": 1000, "images": {"maxPerMessage": 1, "maxPerRequest": 2, "resize": {"maxWidth": 1, "maxHeight": 1, "maxBytes": 1, "jpegQuality": 80}}},
+          "cost": {"input": 1, "output": 2, "cacheRead": 0.1, "cacheWrite": 1.5, "imageOutput": 30,
+                   "tiers": [{"inputTokensAbove": 1000, "input": 10, "output": 20, "cacheRead": 1, "cacheWrite": 15}]},
+          "headers": {"X-Place": "model", "Authorization": "Token of-the-model"},
+          "reasoning": true, "thinkingLevelMap": {"low": null, "high": "hard", "max": "most"},
+          "promptCache": {"short": 300, "long": 3600}, "contextWindow": 1e5, "maxTokens": 3e3,
+          "samplingParams": {"temperature": 0.5, "extra": {"a": 1}}, "samplingParamsByThinkingLevel": {"high": {"temperature": 0.7}, "off": {"top_k": 1}},
+          "compat": {
+            "thinkingFormat": "chat-template", "chatTemplateKwargs": {"think": {"$var": "thinking.enabled"}, "size": {"$var": "thinking.budget"}},
+            "openRouterRouting": {"max_price": {"completion": 2}}, "vercelGatewayRouting": {"order": ["b"]},
+            "thinkingTokenBudgetField": "thinking_budget", "cacheControlFormat": "anthropic", "vllmPriority": 3,
+            "sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openrouter",
+          },
+        },
+        {"id": "plain"},
+        {"id": "other", "reasoning": true, "baseUrl": "http://SERVER/v1",
+         "compat": {"thinkingFormat": "baseten", "chatTemplateArgs": {"on": {"$var": "thinking.enabled"}}, "zaiToolStream": true, "supportsThinkingTokenBudget": true,
+                    "requiresToolsWithToolHistory": true, "requiresReasoningContentOnAssistantMessages": true, "requiresThinkingAsText": false, "requiresAssistantAfterToolResult": false, "requiresNonNullAssistantContent": false}},
+        {"type": "image", "id": "all", "name": "Pictures", "api": "openrouter-images", "baseUrl": "http://SERVER", "input": ["text"], "output": ["image", "text"],
+         "inputLimits": {"maxRequestBytes": 1}, "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1, "imageOutput": 1}, "headers": {"X": "1"}},
+        {"type": "classifier", "id": "judge", "name": "Judge", "api": "typesafe-system-one", "baseUrl": "http://SERVER", "input": ["text"], "contextWindow": 1000,
+         "cost": {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}, "headers": {"X": "1"}, "compat": {"imageInput": "assets", "sendImageOptInHeader": true}},
+      ],
+      "modelOverrides": {
+        "all": {
+          "name": "All, changed", "reasoning": true, "thinkingLevelMap": {"max": null}, "input": ["text"], "inputLimits": {"images": {"resize": {"maxWidth": 2}}},
+          "cost": {"output": 4}, "promptCache": {"short": 60}, "contextWindow": 90000, "maxTokens": 2000,
+          "samplingParams": {"extra": {"b": 2}}, "samplingParamsByThinkingLevel": {"high": {"top_p": 0.9}},
+          "headers": {"X-More": "!echo from-a-command"}, "compat": {"vllmPriority": 4},
+        },
+        "unknown": {"name": "ignored"},
+      },
+      "imageModelOverrides": {"all": {"name": "x", "output": ["image"], "cost": {"imageOutput": 2}}},
+      "classifierModelOverrides": {"judge": {"name": "x", "contextWindow": 2000, "compat": {"imageInput": "images"}}},
+    },
+    "answers": {
+      "baseUrl": "http://SERVER", "apiKey": "made-up-2",
+      "models": [
+        {"id": "r", "api": "openai-responses", "reasoning": true, "samplingParamsByThinkingLevel": {"low": {"top_k": 1}, "high": {"top_k": 2}},
+         "compat": {"supportsDeveloperRole": false, "sessionAffinityFormat": "openai-nosession", "promptCacheKeyMode": "disabled", "supportsStrictMode": true, "supportsMaxOutputTokens": false,
+                    "supportsMidConvoEffort": true, "supportsMidConvoSystemMessages": true, "supportsLongCacheRetention": true, "supportsOpenAIGrammarTools": true, "supportsAdditionalTools": true,
+                    "supportsToolSearch": true, "supportsExplicitPromptCacheMode": true, "supportsReasoningEffort": false}},
+        {"id": "same-api-as-the-first"},
+      ],
+    },
+    "claude": {
+      "baseUrl": "http://SERVER", "api": "anthropic-messages", "apiKey": "made-up-3",
+      "models": [
+        {"id": "c", "reasoning": true, "cost": {"input": 10, "output": 50, "cacheRead": 1, "cacheWrite": 12.5},
+         "compat": {"supportsEagerToolInputStreaming": false, "supportsCacheControlOnTools": false, "sendSessionAffinityHeaders": true, "sessionAffinityFormat": "openrouter",
+                    "allowEmptySignature": false, "supportsMidConvoEffort": true, "supportsLongCacheRetention": true, "supportsTemperature": false, "supportsStrictTools": true,
+                    "supportsMidConvoSystemMessages": true, "supportsMidConvoToolChanges": true, "supportsMessageThreads": false,
+                    "allowedFallbackModels": [{"provider": "claude", "model": "c-small", "cost": {"input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 1.25}}]}},
+        {"id": "forced", "reasoning": true, "compat": {"forceAdaptiveThinking": true, "allowEmptySignature": true}},
+      ],
+    },
+    "gemini": {
+      "baseUrl": "http://SERVER", "api": "google-generative-ai", "apiKey": "made-up-4",
+      "models": [
+        {"id": "gemini-2.5-pro", "reasoning": true, "thinkingLevelMap": {"medium": "HIGH"}, "compat": {"supportsStrictMode": true, "requiresToolCallId": true}},
+        {"id": "claude-there", "reasoning": true, "compat": {"thinkingConfig": "level"}},
+        {"id": "gemini-3-argon", "reasoning": true},
+      ],
+    },
+    // changes to providers that are built in
+    "deepseek": {"modelOverrides": {"deepseek-flash": {"cost": {"input": 9}, "api": "ignored", "baseUrl": "http://ignored"}}},
+    "openrouter": {"baseUrl": "http://SERVER/proxy"},
+    "fireworks": {"models": [{"id": "new"}]},
+    // what lane has no use for spoils nothing else
+    "gate": {"baseUrl": "http://SERVER", "oauth": "radius"},
+    "mistral": {"apiKey": "made-up-5"},
+    "bed": {"baseUrl": "http://SERVER", "api": "bedrock-converse-stream", "models": [{"id": "b", "compat": {"supportsStrictMode": true, "supportsReasoningReplay": false}}]},
+    "judges": {"baseUrl": "http://SERVER", "models": [{"type": "classifier", "id": "j", "api": "typesafe-system-one", "contextWindow": 1000}]},
+  },
+}

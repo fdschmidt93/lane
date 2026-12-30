@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""lane's interface with hundreds of agents that are made up: teams, agents below agents, questions, failures and long names, all at work at once.
+No model, no sessions, no tokens; everything that you do in it reaches only this program.
+
+    uv run tools/desk/crowd.py [N] [--rate 10] [--seconds 60]
+
+N agents (300) of which about a third writes, each `rate` pieces of text a second. With --seconds it ends by itself and says how the interface kept up."""
+import argparse
+import asyncio
+import json
+import multiprocessing
+import random
+import resource
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+AREAS = "tokenizer data-loader checkpointing eval-harness mixed-precision-training distributed-sampler metrics cli configuration attention rotary-embeddings scheduler".split()
+SAID = ["Found 3 places where the mask is off by one.", "All tests pass.", "## Summary\n\nThe loader drops the last batch when `drop_last` is false.", '{"severity": "high", "where": "src/loader.py:88", "what": "the last batch is lost"}']
+CODE = ["bash('rg -n \"def \" src/loader.py')", "print(open('src/model.py').read()[:4000])", "%%bash\npytest -q tests/test_loader.py", "edit('src/loader.py', 'n - 1', 'n')"]
+
+
+class Crowd:
+    """Speaks the protocol of a supervisor to one interface."""
+
+    def __init__(self, folder, n, rate):
+        self.root, self.rate, self.sessions, self.blocks, self.n, self.asks = folder / "project", rate, {}, {}, 0, {}
+        self.root.mkdir(), (self.root / ".lane").mkdir()
+        self.add("main", None, "Review the training code, then fix what stands.", status="working")
+        self.add("main-2", None, "Why is the loss nan after step 4,000?", status="idle")
+        i = 0
+        while len(self.sessions) < n + 2:
+            i += 1
+            area = random.choice(AREAS)
+            if i % 9 == 0:
+                lead = self.add(f"fix-{area}-{i}", "main", f"Repair what the review found in {area}.", tags=["fix"])
+                for k in range(random.randint(1, 4)):
+                    self.add(f"test-{area}-{i}-{k}", lead, f"Write a test for finding {k} of {area}.", tags=["tests"])
+            elif i % 23 == 0:
+                self.add(f"scout-{i}", "main", "Look up how others do this.")
+            else:
+                self.add(f"review-{area}-{i}", "main", f"Find bugs that a user of this project would meet: wrong results, lost data, hangs.\n\nYour area: {area}, part {i}.", tags=["review", area])
+
+    def add(self, name, parent, task, status="waiting", tags=()):
+        s = {"name": name, "status": status, "parent": parent, "task": task, "model": "lab/some-model-4.1", "thinking": "high", "levels": ["off", "high", "max"], "tags": [*tags], "usage": {"input": 0, "cached": 0, "output": 0, "cost": 0.0},
+             "context": 9000, "window": 128000, "root": str(self.root), "python": "", "jobs": [], "timers": 0, "waiting": 0}
+        self.sessions[name], self.blocks[name] = s, [{"id": f"{name}-task", "kind": "user", "text": task}]
+        if parent:
+            self.blocks[parent].append({"id": f"{name}-card", "kind": "agent", "name": name, "task": task})
+        return name
+
+    async def client(self, r, w):
+        self.w = w
+        while line := await r.readline():
+            m = json.loads(line)
+            if m["op"] == "hello":
+                self.send("state", root=str(self.root), sessions=[*self.sessions.values()], blocks=self.blocks, ui={}, notes=[], asks=[], settings={"projectPlugins": True, "userDir": str(self.root)})
+                self.live = asyncio.create_task(self.go())
+            elif m["op"] == "answer":
+                self.send("asked", id=m["id"])
+                self.asks.pop(m["id"]).set()
+            elif m["op"] == "user":
+                self.block(m.get("session", "main"), kind="user", text=m["text"])
+            elif m.get("rid"):
+                self.send("answer", rid=m["rid"])
+        self.live.cancel()
+
+    def send(self, op, **kw):
+        self.w.write((json.dumps({"op": op, **kw}) + "\n").encode())
+
+    def block(self, name, **b):
+        self.n += 1
+        b.setdefault("id", f"n{self.n}")
+        self.send("block", session=name, block=b)
+        return b["id"]
+
+    def status(self, name, status, **kw):
+        s = self.sessions[name]
+        s.update(kw, status=status)
+        s.setdefault("began", time.time())
+        if status in ("done", "failed"):
+            s["done_at"] = time.time()
+        self.send("session", session=s)
+
+    async def go(self):
+        names = [n for n, s in self.sessions.items() if s["parent"]]
+        async with asyncio.TaskGroup() as g:
+            places = asyncio.Semaphore(max(4, len(names) * 2 // 3))
+            for n in ["main", *names]:
+                g.create_task(self.work(n, places))
+            while True:
+                await self.w.drain()
+                await asyncio.sleep(0.1)
+
+    async def write(self, name, text, field):
+        id = self.block(name, kind="text", md="", state="running")
+        for word in text.split(" "):
+            self.send("delta", session=name, block=id, **{field: word + " "})
+            await asyncio.sleep(random.uniform(0.5, 1.5) / self.rate)
+        return id
+
+    async def work(self, name, places):
+        async with places:
+            self.status(name, "working")
+            for _ in range(random.randint(4, 40) if name != "main" else 10**6):
+                await self.write(name, "The mask has one entry too few when the batch is padded on the left so I look at who calls it " * random.randint(1, 3), "reasoning")
+                args = {"code": random.choice(CODE)}
+                call = self.block(name, kind="tool", tool="python", args=args, state="running")
+                await asyncio.sleep(random.expovariate(0.3))
+                self.block(name, id=call, kind="tool", tool="python", args=args, state="done", output="src/loader.py:88: x = x[: n - 1]\n" * random.randint(1, 30))
+                s = self.sessions[name]
+                s["usage"]["cost"] += 0.002
+                self.status(name, "working", context=s["context"] + 1500)
+                if random.random() < 0.006:
+                    id = f"q{self.n}"
+                    self.asks[id] = asyncio.Event()
+                    self.send("ask", id=id, session=name, question="The test and the docs say different things. Which counts?", options=["the test", "the docs", "ask again later"])
+                    await self.asks[id].wait()
+            failed = random.random() < 0.08
+            self.block(name, kind="text", md=random.choice(SAID))
+            self.status(name, "failed" if failed else "done", report="429 Too many requests" if failed else random.choice(SAID))
+
+
+def serve(folder, n, rate):
+    async def main():
+        crowd = Crowd(Path(folder), n, rate)
+        server = await asyncio.start_unix_server(crowd.client, f"{folder}/s.sock", limit=2**26)
+        async with server:
+            await server.serve_forever()
+
+    asyncio.run(main())
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("n", nargs="?", type=int, default=300), p.add_argument("--rate", type=float, default=10), p.add_argument("--seconds", type=float)
+    a = p.parse_args()
+    from lane.ui.app import LaneApp
+
+    with tempfile.TemporaryDirectory() as folder:
+        other = multiprocessing.get_context("spawn").Process(target=serve, args=(folder, a.n, a.rate), daemon=True)
+        other.start()
+        while not Path(folder, "s.sock").exists():
+            time.sleep(0.05)
+        app, late = LaneApp(f"{folder}/s.sock"), []
+
+        async def watch():
+            """How late the interface comes to what is due: that is how long a key waits."""
+            end = time.monotonic() + a.seconds
+            while (now := time.monotonic()) < end:
+                await asyncio.sleep(0.02)
+                late.append(time.monotonic() - now - 0.02)
+            app.exit()
+
+        try:
+            app.run(**({"auto_pilot": lambda _: watch()} if a.seconds else {}))
+        finally:
+            other.terminate()
+    if late:
+        late.sort()
+        use = resource.getrusage(resource.RUSAGE_SELF)
+        print(f"{a.n} agents, {a.seconds:.0f} s: a key waits {1000 * late[len(late) // 2]:.0f} ms, 1 in 100 more than {1000 * late[-len(late) // 100]:.0f} ms, at most {1000 * late[-1]:.0f} ms; "
+              f"{100 * (use.ru_utime + use.ru_stime) / a.seconds:.0f}% of a core, {use.ru_maxrss // 1024} MB")
+
+
+if __name__ == "__main__":
+    main()

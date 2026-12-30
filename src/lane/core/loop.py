@@ -1,0 +1,528 @@
+"""The event loop. Events, rules, timers and failures are ordinary lists of ordinary dicts."""
+import asyncio
+import collections
+import contextlib
+import ctypes
+import fnmatch
+import inspect
+import itertools
+import os
+import sys
+import threading
+import time
+import traceback
+
+from .live import Registry
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__))) + os.sep
+
+
+class Stop(BaseException):
+    """Raised inside code that must end now. Not an Exception, so `except Exception` lets it through."""
+
+
+class Event(dict):
+    """An event is a dict; fields also read as attributes: e.text, e["text"]. e.job is the job itself, e["job"] its name."""
+
+    _rule = None  # the rule whose handler caused it; that one does not hear of it, or it would start itself for ever
+    _rules = None  # those that it is for, if a file that is being loaded sends it: also the new ones of that file
+    _given = False  # have all rules got it?
+    _job = None  # the job that ended; a new one may have its name by now
+
+    def __getattr__(self, k):
+        if k == "job" and self._job is not None:
+            return self._job
+        try:
+            return self[k]
+        except KeyError:
+            raise AttributeError(f"event {self.get('on')!r} has no {k!r}; it has {', '.join(self)}") from None
+
+    def __repr__(self):
+        rest = " ".join(f"{k}={_short(v)}" for k, v in self.items() if k not in ("id", "on", "at"))
+        return f"<event {self.get('id')} {self.get('on')} {rest}>"
+
+
+def _short(v, n=60):
+    s = repr(v)
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+class Entry(dict):
+    """A rule or a timer: an ordinary dict that prints as one line."""
+
+    def stop(self):
+        """It does not run again."""
+        self["table"].drop(lambda x: x is self)
+
+    def __repr__(self):
+        off = " OFF" if self.get("off") else ""
+        if "at" in self:
+            return f"{self.get('what') or 'timer'} in {max(0, self['at'] - time.time()):.0f}s → {name_of(self.get('do'))}{off}"
+        return f"on {self.get('on')!r} → {name_of(self.get('do'))}{off} ({self.get('hits', 0)} hits)"
+
+
+def interrupt(ident, exc=Stop):
+    """Raise `exc` in another thread as soon as it runs Python code again."""
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), ctypes.py_object(exc) if exc else None)
+
+
+class Forcer:
+    """Raises Stop in other threads: at the start of a line of their code, never in lane's own code that holds locks.
+    An exception between taking a lock and the code that gives it back would leave it taken for ever.
+    Before Python 3.12 there is only interrupt(); there `with lock` is safe from it, but not `with condition`."""
+
+    TOOL = 4
+    SPARED = (*(HERE + x for x in ("core/loop.py", "core/live.py", "core/code.py", "core/adopt.py", "core/project.py", "core/wire.py", "live/attention.py", "live/cells.py")),
+              threading.__file__, traceback.__file__)
+    ENDS = ("/live/attention.py", "/live/cells.py", "/_weakrefset.py", "/weakref.py")
+
+    def __init__(self):
+        self.targets, self.on, self.lock = {}, False, threading.Lock()
+
+    def once(self, ident, active):
+        """Raise in thread `ident` one time, unless active() has become false."""
+        self._aim(ident, (active, False))
+
+    def add(self, ident, active):
+        """Keep raising in thread `ident` while active() is true: for code that swallows Stop."""
+        self._aim(ident, (active, True))
+        if hasattr(sys, "monitoring"):
+            self.interrupt(ident, active)
+
+    def interrupt(self, ident, active, exc=Stop):
+        """The other way, for a thread that stays on one line: wait for a moment when it is not in spared code."""
+        for _ in range(200):
+            with self.lock:
+                if not active():
+                    return
+                if self._free(ident):
+                    if not self.targets.get(ident, (0, True))[1]:
+                        del self.targets[ident]
+                    interrupt(ident, exc)
+                    f = sys._current_frames().get(ident)
+                    if f and f.f_code is threading.Condition.wait.__code__:  # it would sleep on, for ever if what it waits for was stopped, too
+                        with contextlib.suppress(KeyError, RuntimeError):
+                            f.f_locals["waiter"].release()
+                    return
+            time.sleep(0.001)
+
+    def remove(self, ident):
+        with self.lock:
+            self.targets.pop(ident, None)
+            if self.on and not self.targets:
+                sys.monitoring.set_events(self.TOOL, 0)
+                self.on = False
+
+    def _aim(self, ident, target):
+        mon = getattr(sys, "monitoring", None)
+        with self.lock:
+            if not target[0]():
+                return
+            self.targets[ident] = target
+            if mon and not self.on:
+                if mon.get_tool(self.TOOL) is None:
+                    mon.use_tool_id(self.TOOL, "lane")
+                mon.register_callback(self.TOOL, mon.events.LINE, self._line)
+                mon.set_events(self.TOOL, mon.events.LINE)
+                self.on = True
+        if not mon:
+            threading.Thread(target=self._press, args=(ident, target), daemon=True).start()
+
+    def _spared(self, code):
+        f = code.co_filename
+        if code.co_name in ("policy", "describe"):  # of attention.py; the loop waits for them
+            return False
+        return f in self.SPARED or "/IPython/core/" in f or f.endswith(self.ENDS)
+
+    def _free(self, ident):
+        """Is the thread outside the code that must not be hit? Waiting may be interrupted anywhere."""
+        f = sys._current_frames().get(ident)
+        if f is None or f.f_code.co_name == "wait":
+            return f is not None
+        return not self._spared(f.f_code) if hasattr(sys, "monitoring") else f.f_code.co_filename != threading.__file__
+
+    def _line(self, code, line):
+        me = threading.get_ident()
+        active, again = self.targets.get(me) or (None, False)
+        if active and not self._spared(code) and active():
+            if not again:
+                self.targets.pop(me, None)
+            raise Stop
+
+    def _press(self, ident, target):
+        """For Python 3.10 and 3.11."""
+        while True:
+            with self.lock:
+                if self.targets.get(ident) is not target or not target[0]():
+                    return
+                if self._free(ident):
+                    interrupt(ident, _Pressing if target[1] else Stop)
+                    if not target[1]:
+                        return
+            time.sleep(0.02 if target[1] else 0.001)
+
+
+class _Pressing(Stop):
+    """Made in the thread that it hits, where it traces the code that catches it, to hit that as well."""
+
+    def __init__(self):
+        def trace(frame, event, arg):
+            if event == "line" and not force._spared(frame.f_code):
+                raise Stop  # this ends the tracing
+            return trace
+
+        sys._getframe(1).f_trace = trace
+        sys.settrace(trace)
+
+
+force = Forcer()
+
+
+class Guard:
+    """Runs code that another thread may stop."""
+
+    def __init__(self):
+        self.ident, self.active, self.tries = threading.get_ident(), False, 0
+
+    def run(self, fn):
+        """(value, error) of fn(). When this returns, no Stop can hit the thread any more."""
+        self.ident, value, error, begun = threading.get_ident(), None, None, False
+        while True:
+            try:
+                if not begun:
+                    begun = self.active = True
+                    value = fn()
+                self.active = False
+                interrupt(self.ident, None)
+                force.remove(self.ident)
+                interrupt(self.ident, None)
+                if self.tries > 3 and not hasattr(sys, "monitoring"):
+                    sys.settrace(None)
+                return value, error
+            except BaseException as e:
+                error = error or e
+
+    def press(self):
+        """Stop the code; call it again, with pauses, for code that does not end."""
+        self.tries += self.active
+        how = {1: force.once, 2: force.interrupt, 3: force.interrupt, 4: force.add}.get(self.tries)
+        if how and self.active:
+            how(self.ident, lambda: self.active)
+
+
+class Log(list):
+    """The last events."""
+
+    def append(self, event):
+        super().append(event)
+        del self[:-2000]
+
+
+class Loop:
+    """Events and timers, and what runs when they come. Each function runs on a thread of its own.
+
+    Attributes, besides those in kit.py:
+        .emit(event: str, **fields: object)  # an event of your own
+        .retry()  # runs again what failed
+        .rules, .timers, .pending, .failed, .log: list  # can be changed: loop.timers.drop(lambda t: t["do"] is look)
+
+    Events: job.exit agent.done user message tool.done turn.start turn.end, "*" for all; .log has their fields
+
+    Examples:
+        loop.on("turn.end", lambda e: bash("ruff check --fix src"))
+        loop.on("agent.done", lambda e: wake(f"{e.agent}: {e.report}"), status="failed")
+    """
+
+    rules, timers = property(lambda self: self._rules), property(lambda self: self._timers)  # change the lists; new ones in their place would be deaf
+
+    def __init__(self, live):
+        self.live = live
+        self.pending = collections.deque()
+        self._rules, self._timers = Registry(live), Registry(live)
+        self.log, self.failed = Log(), []
+        self.limit = 2.0  # seconds that what runs on the loop itself may take: `where` and `after`. Handlers have threads
+        self.report = lambda text, wake=False: None  # how failures reach the agent
+        self.after = lambda event: None  # runs once all rules were given an event (attention)
+        self.ran = lambda rule: None  # runs on the thread of a handler when it has ended (failed commands)
+        self.local = threading.local()  # .rule: the rule whose handler runs on this thread, .event: what it got
+        self.last = {"on": "attention", "do": None, "off": False}
+        self.ids, self.lock, self.now, self.thread = itertools.count(1), threading.RLock(), None, None
+        self.cv = threading.Condition(self.lock)
+
+    # -- events ------------------------------------------------------------------------------------
+    def emit(self, _event, _rule=None, _job=None, **kw):
+        """Put an event on the loop; handlers registered with on(...) get it."""
+        e, by = Event(id=next(self.ids), on=_event, at=time.time(), **kw), getattr(self.local, "rule", None)
+        # a handler for "*" does not hear of its own events either; one for "step" that emits "step" means it
+        e._rule, e._job = _rule or (by if by and by.get("on") != _event else None), _job
+        e._rules = self.rules.now() if self.live.change else None
+        with self.lock:
+            self.pending.append(e)
+            self.cv.notify()
+        return e
+
+    def on(self, pattern, do, where=None, **match):
+        """Register `do` for events whose name matches `pattern` (wildcards allowed) and whose fields are those in `match`."""
+        if not isinstance(pattern, str) or not callable(do):
+            raise TypeError(f"it takes the name of an event and a function, not {_short(pattern)} and {_short(do)}")
+        rule = Entry(on=pattern, do=do, where=where, match=match, key=((pattern, match), identity(do)), off=False, hits=0, table=self.rules)
+        rule["close"] = lambda: self.halt(rule)
+        with self.rules.lock:  # no event sees both or none
+            self.rules.add(rule)
+            self.rules.drop(lambda r: replaces(rule, r))
+        return rule
+
+    def timer(self, seconds, do, repeat=False, what=""):
+        if not callable(do):
+            raise TypeError(f"it takes seconds and a function, not {_short(do)}")
+        seconds = max(0, float(seconds))
+        t = Entry(at=time.time() + seconds, every=max(0.01, seconds) if repeat else None, do=do, what=what, off=False, table=self.timers, close=lambda: self.halt(t))
+        t["key"] = ("timer", identity(do)) if repeat else None
+        self.timers.drop(lambda x: replaces(t, x))
+        self.timers.add(t)
+        by = getattr(self.local, "rule", None) or {}
+        if "src" in by and t["src"][0] is None:  # a timer that sets itself again goes on being of its file
+            t["src"] = by["src"] if "at" in by else (by["src"][0], "a handler")
+        with self.lock:
+            self.cv.notify()
+        return t
+
+    # -- running -------------------------------------------------------------------------------------
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name="lane-loop", daemon=True)
+        self.thread.start()
+        threading.Thread(target=self._watch, name="lane-watch", daemon=True).start()
+
+    def _next(self):
+        """Wait for the next event or due timer."""
+        with self.cv:
+            while True:
+                if self.pending:
+                    return self.pending.popleft(), None
+                now = time.time()
+                t = min((t for t in list(self.timers) if "at" in t and not t.get("off") and not t.get("fired")), key=lambda t: t["at"], default=None)
+                if t and t["at"] <= now:
+                    if t.get("every"):
+                        t["at"] = max(t["at"] + t["every"], now + 0.01)
+                    else:
+                        t["fired"] = True  # it is taken out of the list when its function has ended
+                    return None, t
+                self.cv.wait(min(1, t["at"] - now) if t else 1)  # not longer: the list may be changed by hand
+
+    def _run(self):
+        while True:
+            try:
+                event, timer = self._next()
+                if timer:
+                    if not timer.get("busy"):  # else the last run still works
+                        self.queue(timer, Event(id=next(self.ids), on="timer", at=time.time(), what=timer.get("what", "")))
+                else:
+                    self.handle(event)
+            except Stop:
+                pass  # a stop that arrived just after its handler had ended
+            except Exception as e:  # the loop itself must go on
+                with contextlib.suppress(Exception):
+                    self.report(f"event loop: {type(e).__name__}: {e}")
+
+    def handle(self, event):
+        self.log.append(event)
+        for rule in event._rules or list(self.rules):
+            try:
+                if not rule.get("off") and rule is not event._rule and fnmatch.fnmatchcase(event["on"], rule["on"]) and self._fits(rule, event):
+                    rule["hits"] = rule.get("hits", 0) + 1
+                    self.queue(rule, event)
+            except Exception as e:  # it was put there by hand
+                self.report(f"event loop: {type(e).__name__}: {e}, with the rule {_short(rule)}")
+        event._given = True
+        self.last["do"] = self.after
+        self._call(self.last, event)
+
+    def _fits(self, rule, event):
+        return all(event.get(k) == v for k, v in rule.get("match", {}).items()) and (not rule.get("where") or self._call(rule, event, rule["where"]))
+
+    def at_work(self, event):
+        """Has a rule still to get this event, or does its handler still work on it?"""
+        return not event._given or any(event is x for r in list(self.rules) for x in (r.get("now"), *r.get("todo", ())))
+
+    def queue(self, rule, event):
+        """Run the handler of a rule beside the loop: one run at a time and in order, on a thread that lives while there
+        is work. So a handler may take its time, and different rules do not wait for each other."""
+        with self.lock:
+            if new := rule.get("gone"):  # dropped or defined again meanwhile, see halt()
+                return None if new is True else self.queue(new, event)
+            rule.setdefault("todo", collections.deque()).append(event)
+            if not rule.get("busy"):
+                threading.Thread(target=self._work, args=(rule,), name="lane-handler", daemon=True).start()
+                rule["busy"] = True
+
+    def _work(self, rule):
+        self.local.rule = rule
+        while True:
+            with self.lock:
+                if not rule["todo"]:
+                    rule["busy"] = rule["now"] = None
+                    break
+                event = self.local.event = rule["now"] = rule["todo"].popleft()
+            try:
+                self._call(rule, event)
+                self.ran(rule)
+            except BaseException as e:  # a thread that ended here would leave the rule busy for ever
+                with contextlib.suppress(Exception):
+                    self.report(f"event loop: {type(e).__name__}: {e}")
+        if rule.get("fired"):
+            self.timers.take(lambda t: t is rule)
+
+    def halt(self, rule):
+        """The rule is gone: stop its handler, unless that is what removes it. What waits for it goes to its new version, if there is one."""
+        new = next((r for r in list(self.rules) if replaces(r, rule)), None)
+        with self.lock:
+            rule["gone"] = new or True
+            todo, rule["todo"] = rule.get("todo", ()), collections.deque()
+            for event in todo if new else ():
+                self.queue(new, event)
+        if rule.get("busy") and getattr(self.local, "rule", None) is not rule:
+            threading.Thread(target=self._press, args=(rule,), name="lane-halt", daemon=True).start()
+
+    def _press(self, rule):
+        for _ in range(4):
+            if "guard" in rule:
+                rule["guard"].press()
+            time.sleep(0.3)
+
+    def _call(self, rule, event, fn=None):
+        """Run the function of a rule, or `fn`, its `where`, so that it can be stopped."""
+        do, guard, here = fn or rule["do"], Guard(), threading.current_thread() is self.thread
+        if here:
+            self.now = (time.monotonic(), guard)  # _watch() stops it if it takes too long
+        else:
+            rule["guard"] = guard
+
+        def run():
+            value = do(event) if _wants_event(do) else do()
+            return asyncio.run(awaited(value)) if inspect.iscoroutine(value) else value
+
+        value, e = guard.run(run)
+        if here:
+            self.now = None
+        if e is not None:
+            self._failure(rule, event, e, here)
+        elif not fn:  # it works again
+            rule.get("told", set()).discard(_kind(event))
+        return value
+
+    def _failure(self, rule, event, e, here):
+        """Keep it for retry(). The agent is told once per kind of event, until the function works again."""
+        stopped, gone, kind = isinstance(e, Stop), rule.get("gone"), _kind(event)
+        if stopped and gone is True:  # that was the wish
+            return
+        traceback.clear_frames(e.__traceback__)  # else it would keep all values of its functions
+        self.failed.append({"event": event, "rule": rule, "error": e})
+        del self.failed[:-50]
+        why, then = _where(e), "Fix it, then loop.retry()"
+        if stopped and here:
+            why = f"stopped after {self.limit:g}s"
+            if rule is not self.last:
+                rule["off"], why = True, f"{why} and switched off"
+        elif stopped:
+            why = "stopped, as it was defined again" if gone else "stopped"
+        if gone:
+            then = "loop.retry() runs it again"
+        if kind in rule.setdefault("told", set()):
+            return
+        rule["told"].add(kind)
+        name = rule.get("on") or f"timer {rule.get('what') or ''}".strip()
+        what = f"handler {name_of(rule['do'])} for {name!r}" if rule is not self.last else "policy(e) or describe(e) of attention.py"
+        # an agent at rest would wait for ever for what a handler was to tell it; but a failure at its own steps must not cause new ones
+        own = kind.startswith(("turn.", "tool.", "ui.")) or kind == "user"
+        self.report(f"{what} failed: {why}. {then}", wake=not own)
+
+    def _watch(self):
+        while True:
+            time.sleep(0.05)
+            now = self.now
+            if now and time.monotonic() - now[0] > self.limit:
+                now[1].press()
+
+    # -- repair ----------------------------------------------------------------------------------------
+    def retry(self):
+        """Run failed events again, each only through the handler that failed."""
+        todo, self.failed[:] = {id(f["rule"] if f["rule"].get("at") else f): f for f in self.failed}, []  # a timer once
+        for f in todo.values():
+            f["rule"]["off"], f["rule"]["told"] = False, set()
+            rule = next((r for r in [*self.rules, *self.timers] if replaces(r, f["rule"])), f["rule"])
+            if self._fits(rule, f["event"]):
+                self._call(rule, f["event"])
+        return f"{len(todo)} retried, {len(self.failed)} failed again"
+
+    def __repr__(self):
+        n = lambda x, w: f"{len(x)} {w}"  # noqa: E731
+        head = ", ".join([n(self.pending, "pending"), n(self.rules, "rules"), n(self.timers, "timers"), n(self.failed, "failed")])
+        rows = [f"  {Entry(x)!r}" for x in [*self.rules, *self.timers]]
+        rows += [f"  FAILED {f['event']} {_where(f['error'])}" for f in self.failed]
+        return "\n".join([f"loop: {head}", *rows])
+
+
+def _kind(event):
+    return event["on"] if isinstance(event, Event) else "line"  # of a job's output, see on_line()
+
+
+def name_of(f):
+    return getattr(f, "lane_label", None) or getattr(f, "__qualname__", None) or repr(f)
+
+
+def _where(e):
+    tb, last = e.__traceback__, None
+    while tb:
+        if not tb.tb_frame.f_code.co_filename.startswith(HERE + "core"):
+            last = tb
+        tb = tb.tb_next
+    file = last.tb_frame.f_code.co_filename if last else ""
+    at = f" at {'cell' if file.startswith('<ipython') else file}:{last.tb_lineno}" if last else ""
+    return f"{type(e).__name__}: {e}{at}"
+
+
+async def awaited(coro):
+    """Run it in a loop that wakes up now and then: a Stop can only hit code that does something."""
+    task = asyncio.ensure_future(coro)
+    while not task.done():
+        await asyncio.wait([task], timeout=0.2)
+    return task.result()
+
+
+def signature(fn):
+    """inspect.signature(), also where a type is named that is not there, such as one imported under `if TYPE_CHECKING:`."""
+    if sys.version_info < (3, 14):
+        return inspect.signature(fn)
+    from annotationlib import Format
+
+    return inspect.signature(fn, annotation_format=Format.FORWARDREF)
+
+
+def _wants_event(fn):
+    """Has it a place for the event? The n of `lambda n=n: …` is none."""
+    try:
+        p = next(iter(signature(fn).parameters.values()), None)
+    except (TypeError, ValueError):
+        return True
+    return p is not None and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL) and (p.default is p.empty or p.default is None)
+
+
+def identity(f):
+    """What a function is known by when its cell or file runs again: module, name, and the object of a method. A lambda has
+    none, nor what was made inside another function: each of them is a new one."""
+    name, owner = getattr(f, "__qualname__", None) or repr(f), getattr(f, "__self__", None)
+    return None if "<" in name and owner is None else (getattr(f, "__module__", ""), name, id(owner))
+
+
+def replaces(new, old):
+    """Is `old`, a rule, timer or hook, an earlier version of `new`: from the same cell or file, or moved from a cell to a file as it was?"""
+    (when, who), (when_old, who_old) = new.get("key") or (None, None), old.get("key") or (None, None)
+    if new is old or not who or not who_old or when != when_old or who[1:] != who_old[1:]:
+        return False
+    return who[0] == who_old[0] or who_old[0] == "__main__" and _does(new["do"]) == _does(old["do"])
+
+
+def _does(f):
+    """What a function does, wherever it stands."""
+    c = f if inspect.iscode(f) else getattr(inspect.unwrap(f), "__code__", None)
+    return (c.co_code, c.co_names, [_does(x) if inspect.iscode(x) else x for x in c.co_consts]) if c else f

@@ -1,0 +1,55 @@
+[project]
+name = "lane"
+version = "0.1.0"
+description = "A small agent harness with a fixed core and a live Python session the agent can reshape while it runs"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.12"
+classifiers = ["Operating System :: POSIX :: Linux", "Environment :: Console", "Programming Language :: Python :: 3"]
+dependencies = [
+    "agent-client-protocol>=1.2.0",
+    "httpx2>=2",
+    "ipython>=9",
+    "mcp>=2.4.1",
+    "textual>=8,<9",
+    "tree-sitter>=0.25",
+    "tree-sitter-bash>=0.25",
+    "tree-sitter-python>=0.25",
+]
+
+[project.urls]
+Source = "https://github.com/fdschmidt93/lane"
+
+[project.scripts]
+lane = "lane.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=1", "pytest-xdist>=3", "ruff"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lane"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "docs", "examples", "LICENSE", "NOTICE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 110
+extend-exclude = [".lane"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B"]
+ignore = ["E501", "E731", "B023", "B006", "B010", "B904", "E402", "E702"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/lane/api.py" = ["F401"]
+"tests/*" = ["B", "E"]
