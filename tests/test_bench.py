@@ -11,14 +11,12 @@ import time
 from pathlib import Path
 
 import pytest
-from fake import model
 
 from lane.bench import relay, repo, report, run, usage, wall
 from lane.bench.case import CASES, Call, Note, Run, States
 from lane.bench.harness import harness, lane_runs, pi_run, setting
 from lane.core import config
 
-__all__ = ["model"]
 DOCS = (Path(__file__).parent.parent / "docs/bench.md").read_text()
 bwrap = pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
 
@@ -89,7 +87,7 @@ def test_a_model_is_run_judged_shown_and_compared(cases, model, capsys):
     assert [(r["status"], r["outcome"], r["manner"]) for r in got] == [("done", {"b.txt": True}, {"in one go": True})] * 2 and "2/2" in said and "everything held" in said
     assert all(r["numbers"][k] > 0 for r in got for k in ("steps", "requests", "new", "output", "seconds", "memory"))
     trace = Path("one", got[0]["id"], "trace.json").read_text()
-    assert "the-relay-has-it" in trace and str(Path.home()) not in json.loads(trace)["log"][1]["output"].replace("/home/dev", "")
+    assert "the-relay-has-it" in trace and str(Path.home()) not in next(x["output"] for x in json.loads(trace)["log"] if "output" in x).replace("/home/dev", "")
     bench("show", "one/" + got[0]["id"])
     assert "cat a.txt a.txt > b.txt" in capsys.readouterr().out
     bench("usage", "one")
@@ -246,7 +244,10 @@ def test_the_relay_lets_only_the_chosen_model_through(tmp_path, model):
         client = httpx2.Client(transport=httpx2.HTTPTransport(uds=socket), base_url="http://relay")
         r = client.post("/abc123/0/chat/completions", json={"model": "another", "messages": []}, headers={"authorization": "Bearer the-relay-has-it"})
         assert r.status_code == 400 and "not chosen" in r.text and not model.requests
-    assert report.lines(tmp_path / "abc123/requests.jsonl")[0]["status"] == 400
+        end = time.time() + 10  # it writes this down after it has answered
+        while not (rows := report.lines(tmp_path / "abc123/requests.jsonl")) and time.time() < end:
+            time.sleep(0.02)
+        assert rows[0]["status"] == 400
 
 
 def test_the_relay_asks_for_the_key_each_time(tmp_path, model, monkeypatch):

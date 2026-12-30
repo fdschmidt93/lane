@@ -6,11 +6,14 @@ import queue
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 import pytest
+
+from lane.fake import Fake, reply
 
 SRC = Path(__file__).parent.parent / "src" / "lane"
 
@@ -121,18 +124,7 @@ class Driver:
             self.wire.writer.close()
 
 
-def reply(step):
-    """"text" → an answer; {"python": code} or {"bash": script} → a tool call; a list → several."""
-    if isinstance(step, dict) and "message" in step:
-        return step
-    if isinstance(step, str):
-        return {"message": {"role": "assistant", "content": step}, "finish": "stop", "usage": {}}
-    calls = []
-    for i, s in enumerate(step if isinstance(step, list) else [step]):
-        name = next(iter(s))
-        args = s[name] if isinstance(s[name], dict) else {"code" if name == "python" else "script": s[name]}
-        calls.append({"id": f"c{time.time_ns()}{i}", "name": name, "arguments": json.dumps({**args, **{k: v for k, v in s.items() if k != name}})})
-    return {"message": {"role": "assistant", "content": "", "reasoning_content": "hm", "tool_calls": calls}, "finish": "tool_calls", "usage": {}}
+linux = pytest.mark.skipif(sys.platform != "linux", reason="only Linux has it")
 
 
 @pytest.fixture(autouse=True)
@@ -160,6 +152,25 @@ def lane(tmp_path):
             raise d.broken
 
 
+@pytest.fixture
+def model(tmp_path, monkeypatch):
+    """The made-up model, with a LANE_HOME that uses it; one call costs 0.002 dollars. The project is tmp_path / "project"."""
+    m, home = Fake({"*": []}, pace=500, usage={"prompt_tokens": 1000, "completion_tokens": 100}), tmp_path / "home"
+    m.end = "done"
+    home.mkdir(), (tmp_path / "project").mkdir()
+    run = tempfile.mkdtemp(prefix="lane-", dir="/tmp")  # socket paths must be short
+    m.home(home, settings={"python": [sys.executable], "retry": {"enabled": False}}, reasoning=False, contextWindow=100_000, maxTokens=1000)
+    for k in list(os.environ):  # nothing real is in reach
+        if k.upper().endswith(("_KEY", "_TOKEN", "_PROXY")):
+            monkeypatch.delenv(k)
+    monkeypatch.setenv("LANE_HOME", str(home))
+    monkeypatch.setenv("LANE_NO_DESKTOP", "1")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", run)
+    yield m
+    m.close()
+    shutil.rmtree(run, ignore_errors=True)
+
+
 @functools.cache
 def pythons():
     """Commands for the oldest and newest Python at hand that can run a session."""
@@ -172,4 +183,4 @@ def pythons():
     return out
 
 
-__all__ = ["queue"]
+__all__ = ["linux", "queue"]

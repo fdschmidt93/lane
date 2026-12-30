@@ -6,12 +6,13 @@ import threading
 import time
 
 import pytest
+from conftest import linux
 from test_supervisor import start, until  # noqa: F401
 
 from lane.core import procs
 
 
-@pytest.fixture(params=[True, False], ids=["proc", "ps"])
+@pytest.fixture(params=[pytest.param(True, marks=linux), False], ids=["proc", "ps"])
 def way(request, monkeypatch):
     monkeypatch.setattr(procs, "PROC", request.param)
     return request.param

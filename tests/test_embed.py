@@ -17,14 +17,12 @@ from pathlib import Path
 
 import anyio
 import pytest
-from fake import model
 from pydantic import BaseModel
 
 import lane
 from lane import cli, embed
 from lane.core import config
 
-__all__ = ["model"]
 boxed = pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
 
 
@@ -64,9 +62,9 @@ def test_run(model, project):
 
 
 def test_an_answer_cut_at_the_output_limit_is_whole(model, project):
-    model.script["run"] = [{"python": "1+1"}, {"cut": "[1, "}, {"cut": "2, "}, "3]"]
+    model.script["run"] = [{"python": "1+1"}, {"say": "[1, ", "finish": "length"}, {"say": "2, ", "finish": "length"}, "3]"]
     assert lane.run("Count.", project) == "[1, 2, 3]"
-    model.script["run-2"] = [{"cut": "[4, "}, "5]"]
+    model.script["run-2"] = [{"say": "[4, ", "finish": "length"}, "5]"]
     r = lane.run("Count.", project, returns=list[int])
     assert r.data == [4, 5] and r.session == "run-2"
 

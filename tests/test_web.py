@@ -19,7 +19,6 @@ import httpx2 as httpx
 import pytest
 import uvicorn
 from browser import Browser, Page
-from fake import model
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse
 from starlette.routing import Mount, Route
@@ -28,7 +27,6 @@ import lane
 from lane.web import Web, visitor
 
 pytestmark = pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
-__all__ = ["model"]
 DOCS = Path(__file__).parent.parent / "docs/embedding.md"
 JSON = {"Content-Type": "application/json"}
 
@@ -378,10 +376,7 @@ def test_functions_know_their_visitor(serve, model):
 
 
 def test_visitors_do_not_see_what_is_wrong_here(serve, model, caplog, tmp_path):
-    def broken(body):
-        raise RuntimeError
-
-    model.script["*"] = [broken]
+    model.script["*"] = [{"status": 500, "text": f"nobody answers at {model.url}"}]
     v = Visitor(serve())
     with caplog.at_level(logging.WARNING, "lane.web"):
         c = v.done(v.post("/chats", text="x")["id"], "failed")

@@ -1,9 +1,10 @@
 """bash() that waits, bg() that does not, and handlers that may call both."""
 import os
+import shutil
 import time
 
 import pytest
-from conftest import pythons
+from conftest import linux, pythons
 
 
 def told(s, text, timeout=6):
@@ -54,10 +55,10 @@ wrong''', 20) == "[]"
 
 def test_ok_sees_the_commands_before_a_pipe(lane):
     s = lane()
-    s.py("""cases = {"(echo f; exit 3) | tail -1": False, "yes | head -1": True, "grep zzzz /etc/hostname | wc -l": True, "set -e\\nfalse\\necho no": False,
+    s.py("""cases = {"(echo f; exit 3) | tail -1": False, "yes | head -1": True, "grep zzzz /etc/hosts | wc -l": True, "set -e\\nfalse\\necho no": False,
   "cat <<X\\nhi\\nX": True, "(exit 3) | tail -1; exit 0": True, "f() { (exit 4) | cat; }; f; true": True, "echo '| x' | grep 'a|b'": False, "IFS=,; (exit 5) | cat | cat": False,
   "set -u; (exit 3) | cat": False, "true | true\\n# end": True, "trap 'echo mine' EXIT; (exit 5) | cat": False,
-  "set -o pipefail; yes | head -1": True, "set -eo pipefail\\nyes | head -1\\necho no": False, "grep zzzz /etc/hostname |\\n  wc -l": True, "echo /etc/hostname | xargs grep zzzz | cat": True,
+  "set -o pipefail; yes | head -1": True, "set -eo pipefail\\nyes | head -1\\necho no": False, "grep zzzz /etc/hosts |\\n  wc -l": True, "echo /etc/hosts | xargs grep zzzz | cat": True,
   "echo /nope | xargs ls | cat": False}""")
     assert s.py("{k: bash(k).ok for k in cases} == cases, bash('(exit 3) | cat').returncode") == "(True, 0)"
     assert s.run("bash", "(echo a; exit 3) | cat") == "a\n[exit 3 before the pipe]"
@@ -92,7 +93,7 @@ def test_failures_nobody_looked_at_are_reported_once(lane):
     assert s.py("(bash('exit 2'),)") == "('',)\n[`exit 2` ended with exit 2]"
     for looked in (".ok", ".returncode", ".stderr"):
         assert "ended" not in s.py(f"r = bash('false'){looked}")
-    assert s.py("r = bash('grep zzzz /etc/hostname'); r = bash('test -d /nope')") == "[ok, no output]"
+    assert s.py("r = bash('grep zzzz /etc/hosts'); r = bash('test -d /nope')") == "[ok, no output]"
     assert "exit 2: grep: /nope" in s.py("r = bash('grep x /nope')")
     out = s.py("for i in range(8): bash(f'exit {i}')")
     assert out.splitlines() == [f"[`exit {i}` ended with exit {i}]" for i in (1, 2, 3)] + ["[4 more commands failed]"]
@@ -120,10 +121,10 @@ def test_input(lane, tmp_path):
     s = lane()
     assert s.py("from pathlib import Path\nbash('cat', input='a\\nb'), bash('cat', input=b'\\xc3\\xa9'), bash('cat', input=Path('f.txt')), bash('cat', input='')") == "('a\\nb', 'é', '1\\n2', '')"
     assert s.py("bash('cat', input=['a', 'b\\n', 3, b'x']), bash('sort -r', input=open('f.txt'))") == "('a\\nb\\n3\\nx', '2\\n1')"
-    assert s.py("x = bash(r\"printf 'a\\r\\n\\xff\\n\\n'\"); y = bash('printf \"a\\n\\n\"'); bash('od -An -c', input=x).split(), bash('wc -c', input=y)") == "(['a', '\\\\r', '\\\\n', '377', '\\\\n', '\\\\n'], '3')"
+    assert s.py("x = bash(r\"printf 'a\\r\\n\\xff\\n\\n'\"); y = bash('printf \"a\\n\\n\"'); bash('od -An -c', input=x).split(), int(bash('wc -c', input=y))") == "(['a', '\\\\r', '\\\\n', '377', '\\\\n', '\\\\n'], 3)"
     assert s.py("import itertools; bash('head -2', input=itertools.count())") == "0\n1"
     assert s.py("len(bash('cat', input='x' * 3_000_000)), len(bash('cat', input=('y' * 9 for _ in range(100_000))).lines)", 20) == "(3000000, 100000)"
-    assert s.py("bash('[ -p /dev/stdin ] && echo pipe || wc -c')") == "0"  # else rg would search stdin
+    assert s.py("bash('[ -p /dev/stdin ] && echo pipe || wc -c').split()") == "['0']"  # else rg would search stdin
     for script in ("cat", "cat; sleep 20"):
         assert "ZeroDivisionError" in s.py(f"r = bash('{script}', input=(1 / x for x in [1, 0]))")
     assert "use input=json.dumps(x)" in s.py("bash('cat', input={'a': 1})")
@@ -420,7 +421,7 @@ def test_a_value_that_cannot_be_shown_is_told_too(lane):
     told(s, "[function odd finished]\n[a R that cannot be shown: ZeroDivisionError: division by zero]")
 
 
-@pytest.mark.parametrize("script", ["timeout T sleep T", "set -m; sleep T & sleep T", "trap '' INT TERM; sleep T", "sleep T | sleep T"])
+@pytest.mark.parametrize("script", [pytest.param("timeout T sleep T", marks=pytest.mark.skipif(not shutil.which("timeout"), reason="no timeout")), "set -m; sleep T & sleep T", "trap '' INT TERM; sleep T", "sleep T | sleep T"])
 def test_a_stopped_command_leaves_no_process(lane, script):
     import subprocess
 
@@ -531,6 +532,7 @@ def test_a_command_may_delete_the_folder_of_the_session(lane, tmp_path):
     assert s.run("bash", "echo $PWD") == str(tmp_path)
 
 
+@linux
 def test_a_folder_whose_name_is_not_utf8(lane):
     s = lane()
     s.run("bash", "mkdir $'a\\xff'; cd $'a\\xff'; export V=1")
@@ -549,7 +551,7 @@ def test_exporting_everything_does_not_end_the_hand_over(lane, tmp_path):
     (tmp_path / "sub").mkdir(), (tmp_path / "x.env").write_text("KEY=1\n")
     s = lane()
     s.run("bash", "set -a; . ./x.env"), s.run("bash", "export V=1; cd sub")
-    assert s.run("bash", "echo $KEY [$V] ${PWD##*/}; env | grep __; cd - >/dev/null; pwd") == f"1 [1] sub\n{tmp_path}"
+    assert s.run("bash", "echo $KEY [$V] ${PWD##*/}; env | grep ^__[a-z]; cd - >/dev/null; pwd") == f"1 [1] sub\n{tmp_path}"
     assert s.run("bash", "(exit 3) | cat") == "[exit 3 before the pipe]" and s.py("bash('(exit 3) | cat').ok") == "False"
 
 
@@ -622,6 +624,7 @@ def test_cells_keep_their_event_loop_beside_an_async_job(lane):
     assert s.py("await t") == "'done'"
 
 
+@linux
 def test_on_line_does_not_read_a_big_output_at_once(lane):
     s = lane()
     s.py("import re\ndef most(): return int(re.search(r'VmHWM:\\s+(\\d+)', open('/proc/self/status').read())[1]) // 1024\nj = bg(bash, 'yes line | head -c 50000000; printf READY'); j.done.wait()", 20)

@@ -3,15 +3,15 @@ import json
 import shutil
 import subprocess
 import sys
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from test_cli import place  # noqa: F401
 from test_supervisor import start, until  # noqa: F401
 from test_ui import Run, say, screen
+
+from lane.fake import Fake
 
 EX = Path(__file__).parent.parent / "examples"
 
@@ -110,45 +110,14 @@ async def test_todo_with_its_panel(start, tmp_path):  # noqa: F811
     assert "todo.add(*texts)  # Add todos" in system and "todo._share" not in system
 
 
-class Model(BaseHTTPRequestHandler):
-    """An OpenAI-style server: first a tool call, then the answer built from its result."""
-
-    seen = []
-
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        self.seen.append((self.path, self.headers.get("authorization"), body))
-        last = body["messages"][-1]
-        if last["role"] == "user":
-            args = json.dumps({"code": "import os; print(sum(range(10)), os.environ.get('FAKE_KEY'))"})
-            deltas = [{"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "python", "arguments": args[:9]}}]}, {"tool_calls": [{"index": 0, "function": {"arguments": args[9:]}}]}]
-            end = "tool_calls"
-        else:
-            deltas, end = [{"content": "The answer is "}, {"content": last["content"]}], "stop"
-        self.send_response(200)
-        self.send_header("content-type", "text/event-stream")
-        self.end_headers()
-        for d in deltas:
-            self.wfile.write(b"data: " + json.dumps({"choices": [{"index": 0, "delta": d}]}).encode() + b"\n\n")
-        self.wfile.write(b"data: " + json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": end}], "usage": {"prompt_tokens": 100, "completion_tokens": 10}}).encode() + b"\n\ndata: [DONE]\n\n")
-
-    def log_message(self, *a): pass
-
-
 def test_lane_run_over_http(place):  # noqa: F811
-    root, env = place
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    home = Path(env["LANE_HOME"])
-    (home / "models.json").write_text(json.dumps({"providers": {"fake": {
-        "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "api": "openai-completions", "apiKey": "$FAKE_KEY",
-        "models": [{"id": "m", "contextWindow": 32000, "maxTokens": 1000, "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}}]}}}))
+    (root, env), t = place, time.time()
     env["FAKE_KEY"] = "sk-fake"
-    t = time.time()
-    r = subprocess.run([sys.executable, "-m", "lane.cli", "run", "-m", "fake/m", "--cap", "1", "add them up"], cwd=root, env=env, capture_output=True, text=True, timeout=40)
-    server.shutdown()
+    model = Fake({"*": [{"ipython": "import os; print(sum(range(10)), os.environ.get('FAKE_KEY'))"}, lambda body: f"The answer is {body['messages'][-1]['content']}"]})
+    f = Path(model.home(env["LANE_HOME"], "/v1", {"python": [sys.executable]}), "models.json")
+    f.write_text(f.read_text().replace('"none"', '"$FAKE_KEY"'))
+    r = subprocess.run([sys.executable, "-m", "lane.cli", "run", "--cap", "1", "add them up"], cwd=root, env=env, capture_output=True, text=True, timeout=40)
+    model.close()
     assert r.stdout.strip() == "The answer is 45 None", r.stderr
-    path, auth, body = Model.seen[0]
-    assert path == "/v1/chat/completions" and auth == "Bearer sk-fake"
-    assert [t["function"]["name"] for t in body["tools"]] == ["ipython"] and time.time() - t < 15
+    assert model.paths[0] == "/v1/chat/completions" and [t["function"]["name"] for t in model.requests[0]["tools"]] == ["ipython"] and time.time() - t < 15
     assert "sk-fake" not in "".join(p.read_text(errors="replace") for p in root.rglob(".lane/**/*") if p.is_file())

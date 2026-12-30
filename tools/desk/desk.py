@@ -2,14 +2,18 @@
 """A desk that nobody sees, to try the interface as a person does: i3 and real kitty windows on a virtual display. Each window is a shell behind
 the wall of `lane bench`, in which `lane` is this copy of lane. Needs Xvfb, i3, kitty, bwrap, and import (ImageMagick) for pictures.
 
-desk.py up [-m MODEL] [--cap 5]    start it, in the background; it ends all with it. Without a model of yours a made-up one answers, which costs
-                                   nothing and does what you write, step by step: "Let me look. ;; > bash('ls') ;; That is all."
+desk.py up [-m MODEL] [--cap 5]    start it, in the background; it ends all with it. Without a model of yours a made-up one answers (lane/fake.py), which costs
+                                   nothing and does what your message says: "Let me look. ;; > print(1) ;; ! ls ;; That is all.", or
+                                   "scene team": one of scenes/, or of your own in .lane/desk/scenes/. "scene" alone names them
 desk.py open NAME [FOLDER]         a window NAME: a shell in FOLDER (below .lane/desk/work), with a home of its own; /opt/tools and /opt/tests are there
 desk.py type NAME TEXT             type, without Enter        desk.py key NAME KEY…     such as enter escape ctrl+r alt+up shift+tab
 desk.py text NAME                  the screen as text         desk.py shot [FILE]       the whole screen as a PNG, 1600x900
 desk.py click X Y [BUTTON]         in pixels of the picture; 4 and 5 are the wheel       desk.py drag X Y X2 Y2
 desk.py i3 COMMAND                 such as '[title="^a$"] focus', 'resize shrink width 300 px', 'layout tabbed'
 desk.py clipboard                  what lies in it            desk.py cost              dollars and tokens of each window
+desk.py wait NAME TEXT [SECONDS]   until TEXT is on the screen (20)                     desk.py down              ends it
+
+DESK=2 before a command means another desk, with its own display, homes and folders. Programs in its folder bin/ are there for the windows.
 """
 import argparse
 import contextlib
@@ -23,32 +27,21 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 from lane.bench.harness import Lane  # noqa: E402
-from lane.bench.run import SCRIPTED, Scripted, relay  # noqa: E402
+from lane.bench.run import SCRIPTED, relay  # noqa: E402
+from lane.fake import Fake  # noqa: E402
 
-DESK, RUN, DISPLAY = ROOT / ".lane/desk", Path(f"/tmp/lane-desk-{os.getuid()}"), ":79"
+N = int(os.environ.get("DESK", 0))
+DESK, RUN, DISPLAY = ROOT / f".lane/desk{N or ''}", Path(f"/tmp/lane-desk-{os.getuid()}-{N}"), f":{79 + N}"
 HOMES, WORK, SHOTS = DESK / "homes", DESK / "work", DESK / "shots"
+SCENES = ROOT / "tools/desk/scenes", DESK / "scenes"
 ENV = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8", "DISPLAY": DISPLAY, "XDG_RUNTIME_DIR": str(RUN), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={RUN}/bus", "LIBGL_ALWAYS_SOFTWARE": "1", "KITTY_CACHE_DIRECTORY": str(RUN)}
 QUIET = {"env": ENV, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-
-
-class Told(Scripted):
-    """The made-up model: your message has its steps, `> code` for a call, else what it says."""
-
-    def answer(self, id, messages):
-        text = lambda m: m["content"] if isinstance(m["content"], str) else "".join(b.get("text", "") for b in m["content"] or [])  # noqa: E731
-        at = max((i for i, m in enumerate(messages) if m["role"] == "user" and not text(m).startswith("[")), default=0)
-        replies = [[]]  # each ends with a call, as an answer without one ends the turn
-        for step in map(str.strip, text(messages[at]).split(";;")):
-            replies[-1].append({"name": "ipython", "arguments": {"code": step[1:].strip()}} if step.startswith(">") else step)
-            if step.startswith(">"):
-                replies.append([])
-        n = sum(m["role"] == "assistant" for m in messages[at:])
-        return n < len(replies) and replies[n] or ["Done."]
 
 
 def call(*cmd):
@@ -60,6 +53,12 @@ def kitty(name, *cmd):
     if r.returncode:
         sys.exit(r.stderr.strip() or "it did not work")
     return r.stdout
+
+
+def made():
+    fake = Fake(scenes=SCENES)
+    fake.requests, fake.paths = deque(maxlen=9), deque(maxlen=9)  # it runs for hours
+    return fake
 
 
 def up(*args):
@@ -79,8 +78,8 @@ def up(*args):
         running.append(subprocess.Popen(["dbus-daemon", "--session", "--nofork", f"--address=unix:path={RUN}/bus"], **QUIET))
         running.append(subprocess.Popen(["sh", "-c", f"until [ -S {RUN}/bus ]; do sleep 0.1; done; exec dunst -config /dev/null"], **QUIET))
     try:
-        with tempfile.TemporaryDirectory() as made_up, relay(HOMES, [a.model or SCRIPTED], a.cap, home=None if a.model else Told().home(made_up)) as (socket, models):
-            (RUN / "desk.json").write_text(json.dumps({"socket": socket, "model": models[0], "cap": a.cap}))
+        with tempfile.TemporaryDirectory() as made_up, relay(HOMES, [a.model or SCRIPTED], a.cap, home=None if a.model else made().home(made_up, "/{run}")) as (socket, models):
+            (RUN / "desk.json").write_text(json.dumps({"socket": socket, "model": models[0], "cap": a.cap, "pid": os.getpid()}))
             print("ready", flush=True)
             running[0].wait()
     finally:
@@ -103,7 +102,8 @@ def open_(name, folder="project"):
         old = json.loads(kept)
         mine.write_text(json.dumps({**json.loads(mine.read_text()), **{k: v for k, v in old.items() if not k.startswith("default")}}))  # what was changed in /settings stays
     (h.home / "bin/lane").write_text(f'#!/bin/sh\nexec {sys.executable} -P -m lane.cli "$@"\n'), (h.home / "bin/lane").chmod(0o755)
-    cmd = h.behind([sys.executable, "-P", "/run/inside.py", "bash", "-c", "export PATH=$HOME/bin:$PATH; exec bash --norc -i"], {ROOT / x: f"/opt/{x}" for x in ("tools", "tests")})
+    cmd = h.behind([sys.executable, "-P", "/run/inside.py", "bash", "-c", "export PATH=$HOME/bin:/opt/bin:$PATH; exec bash --norc -i"],
+                   {ROOT / x: f"/opt/{x}" for x in ("tools", "tests")} | ({DESK / "bin": "/opt/bin"} if (DESK / "bin").is_dir() else {}))
     cmd.remove("--new-session")  # it needs a terminal of its own
     (RUN / f"{name}.sock").unlink(missing_ok=True)
     with open(RUN / f"{name}.log", "w") as log:
@@ -135,6 +135,15 @@ def text(name):
     print("\n".join(re.sub("  +", "  ", x) for x in kitty(name, "get-text").splitlines() if x.strip()))
 
 
+def wait(name, words, seconds=20):
+    end = time.time() + float(seconds)
+    while words not in " ".join(kitty(name, "get-text").split()):
+        if time.time() > end:
+            text(name)
+            sys.exit(f"after {seconds} s there is no {words!r}")
+        time.sleep(0.2)
+
+
 def shot(file=None):
     file = Path(file or SHOTS / f"{time.strftime('%H%M%S')}.png")
     print(call("import", "-window", "root", file).stderr or file)
@@ -154,7 +163,7 @@ def cost():
 
 
 COMMANDS = {
-    "up": up, "open": open_, "key": key, "text": text, "shot": shot, "drag": drag, "cost": cost,
+    "up": up, "open": open_, "key": key, "text": text, "shot": shot, "wait": wait, "down": lambda: os.kill(json.loads((RUN / "desk.json").read_text())["pid"], signal.SIGTERM), "drag": drag, "cost": cost,
     "type": lambda name, words: kitty(name, "send-text", "--", words.replace("\\", "\\\\")),
     "click": lambda x, y, button="1": mouse(f"to,{x},{y}", f"down,{button}", f"up,{button}"),
     "i3": lambda *a: print(call("i3-msg", "-s", RUN / "i3.sock", *a).stdout.strip()),

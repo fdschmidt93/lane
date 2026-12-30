@@ -158,7 +158,7 @@ class Lane(Harness):
         return lane_runs(self.folder / "work/.lane/s")
 
     def script(self, step):
-        return {"name": "ipython", "arguments": {"code": step["python"] if "python" in step else f"%%bash\n{step['shell']}"}}
+        return {"ipython": step["python"] if "python" in step else f"%%bash\n{step['shell']}"}
 
     interface = property(lambda self: [sys.executable, "-P", "-m", "lane.cli"])
 
@@ -277,7 +277,7 @@ class Pi(Harness):
         return pi_runs(self.home / ".pi/agent/sessions")
 
     def script(self, step):
-        return {"name": "bash", "arguments": {"command": step["shell"] if "shell" in step else f"python3 - <<'STEP'\n{step['python']}\nSTEP"}}
+        return {"bash": {"command": step["shell"] if "shell" in step else f"python3 - <<'STEP'\n{step['python']}\nSTEP"}}
 
     interface = property(lambda self: self.args)
 

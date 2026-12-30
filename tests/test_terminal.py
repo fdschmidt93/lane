@@ -10,7 +10,6 @@ import threading
 import time
 
 import pytest
-from fake import model  # noqa: F401
 
 from lane.core import config
 

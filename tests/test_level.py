@@ -210,7 +210,7 @@ def test_the_level_stays_when_the_agent_changes_its_settings(lane):
 
 @pytest.mark.parametrize("how", ["stop", "another choice"])
 def test_what_a_timer_says_after_a_choice_is_not_part_of_it(lane, how):
-    sleep = {"python": "import time; me.thinking = 'high'; time.sleep(1.2)"}
+    sleep = {"python": "import time; me.thinking = 'high'; chosen = False\nwhile not chosen: time.sleep(0.02)"}
     d = lane([sleep, "one", "two", "three"], **TURN)
     d.handlers["think"] = lambda m: {"text": "x"}
     d.wire.send("user", text="go")
@@ -220,7 +220,7 @@ def test_what_a_timer_says_after_a_choice_is_not_part_of_it(lane, how):
     if how == "stop":
         d.wire.send("stop")
     else:
-        d.py("me.thinking = 'low'")
+        d.py("me.thinking = 'low'; chosen = True")
     d.wait_for(lambda: [m for m in d.sent if m["op"] == "status"][-1]["status"] in ("idle", "stopped"))
     d.turn("so?")
     assert "the deploy FAILED" in str(d.messages) and "the plan" not in str(users(d))

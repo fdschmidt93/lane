@@ -927,8 +927,9 @@ def _template(t):
                 continue
             names = [f"__{len(vars) + i}" for i in range(1, len(words) + 1)]
             vars.update(zip(names, words, strict=True))
-            text = (" " if q else '" "').join(f"${{{n}}}" for n in names)
-            out.append(text if q in ('"', "<<") else f"'\"{text}\"{q}" if q else text and f'"{text}"')
+            bare = q in ('"', "<<") or not q and all(re.fullmatch(r"-?\d+", x) for x in words)  # numbers: bash 3.2 takes no quotes in $((…))
+            text = (" " if q or bare else '" "').join(f"${{{n}}}" for n in names)
+            out.append(text if bare else f"'\"{text}\"{q}" if q else text and f'"{text}"')
             continue
         out.append(token)
         if token == "\n":

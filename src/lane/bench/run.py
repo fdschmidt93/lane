@@ -5,7 +5,6 @@ import contextlib
 import dataclasses
 import fnmatch
 import hashlib
-import http.server
 import importlib.util
 import json
 import math
@@ -17,13 +16,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 from pathlib import Path
 
 import lane
 from lane.core.config import LEVELS
+from lane.fake import Fake, plain
 from lane.providers import common
 
 from . import report, wall
@@ -31,34 +31,25 @@ from .case import CASES, GIT, INTERRUPTED, Case, Run, States
 from .harness import harness, join
 
 HERE = Path(".lane/bench")
-SCRIPTED = "scripted/m"
+SCRIPTED = "fake/m"
 
 
 # -- the model -------------------------------------------------------------------------------------------------------
 
-class Scripted(http.server.ThreadingHTTPServer):
-    """A provider on this computer that answers from scripts. It is behind the relay as a real one is."""
-    daemon_threads, request_queue_size = True, 512
+class Scripted(Fake):
+    """The made-up model with the script of each run. It is behind the relay as a real one is."""
 
     def __init__(self):
-        super().__init__(("127.0.0.1", 0), Answer)
+        super().__init__(pace=None)
+        self.requests, self.paths = deque(maxlen=1), deque(maxlen=1)  # a benchmark makes many, and long ones
         self.scripts, self.given = {}, {}  # id of a run -> (asks, steps, {text: steps of a subagent}, its harness); how many steps it has had
-        threading.Thread(target=self.serve_forever, daemon=True).start()
 
-    def home(self, folder):
-        """Settings for lane that name only this provider."""
-        model = {"id": "m", "reasoning": True, "contextWindow": 200000, "maxTokens": 8000, "cost": {"input": 0.1, "output": 0.1, "cacheRead": 0, "cacheWrite": 0}}
-        at = {"baseUrl": f"http://127.0.0.1:{self.server_port}/{{run}}", "api": "openai-completions", "apiKey": "scripted-key", "models": [model]}
-        (Path(folder) / "models.json").write_text(json.dumps({"providers": {"scripted": at}}))
-        return str(folder)
-
-    def answer(self, id, messages):
-        """The next step of whoever asks: a text, a call, or a list of them."""
+    def step(self, path, body):
+        id, messages = path.split("/")[1], body["messages"]
         asks, main, agents, h = self.scripts[id]
-        text = lambda m: m["content"] if isinstance(m["content"], str) else "".join(b.get("text", "") for b in m["content"] or [])
         n, steps = 0, ["(the script knows nobody with this task)"]
         for i in range(len(messages) - 1, -1, -1):  # a fork has its parent's conversation before its own task
-            if messages[i]["role"] == "user" and not (said := text(messages[i])).startswith("["):
+            if messages[i]["role"] == "user" and not (said := plain(messages[i])).startswith("["):
                 mine = main if not asks or any(a in said for a in asks) else next((s for key, s in agents.items() if key in said), None)
                 if mine is main:  # also in a second session, or after a shortening
                     n = self.given[id] = self.given.get(id, -1) + 1
@@ -68,24 +59,8 @@ class Scripted(http.server.ThreadingHTTPServer):
                     steps = mine
                     break
         given = steps[n] if n < len(steps) else "(the script has no step for this)"
-        given = given(text(messages[-1])) if callable(given) else given
+        given = given(plain(messages[-1])) if callable(given) else given
         return [h.script(s) if isinstance(s, dict) else s for s in (given if isinstance(given, list) else [given])]
-
-
-class Answer(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a):
-        pass
-
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        steps = self.server.answer(self.path.split("/")[1], body["messages"])
-        calls = [{"index": i, "id": secrets.token_hex(4), "type": "function", "function": {"name": s["name"], "arguments": json.dumps(s["arguments"])}} for i, s in enumerate(x for x in steps if isinstance(x, dict))]
-        delta = {"role": "assistant", "content": "".join(s for s in steps if isinstance(s, str)), **({"tool_calls": calls} if calls else {})}
-        used = {"prompt_tokens": len(json.dumps(body)) // 4, "completion_tokens": len(json.dumps(delta)) // 4}
-        parts = [{"choices": [{"index": 0, "delta": delta}]}, {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if calls else "stop"}]}, {"choices": [], "usage": used}]
-        with contextlib.suppress(OSError):
-            self.send_response(200), self.send_header("content-type", "text/event-stream"), self.end_headers()
-            self.wfile.write(("".join(f"data: {json.dumps(p)}\n\n" for p in parts) + "data: [DONE]\n\n").encode())
 
 
 @contextlib.contextmanager
@@ -414,11 +389,11 @@ def go(a, bench, chosen, levels, codes):
     try:
         if speed or a.scripted:
             provider = Scripted()
-            with tempfile.TemporaryDirectory(prefix="lane-bench-") as d, relay(bench.out, [SCRIPTED], None, provider.home(d)) as (socket, models):
+            with tempfile.TemporaryDirectory(prefix="lane-bench-") as d, relay(bench.out, [SCRIPTED], None, provider.home(d, "/{run}")) as (socket, models):
                 asyncio.run(measured(bench, bench.plan([Job(n, s, models[0], 0, "", i, code=codes[s]) for i in range(a.n) for n, s in speed]), socket, provider))
                 if a.scripted and talks:
                     good = asyncio.run(self_test(bench, list(dict.fromkeys(n for n, _ in talks)), codes.items(), socket, models, provider))
-            provider.shutdown(), provider.server_close()
+            provider.close()
         if talks and not a.scripted:
             with relay(bench.out, a.model.split(",") if a.model else [None], a.cap) as (socket, models):
                 kinds = [(i, m, t) for i, m in enumerate(models) for t in dict.fromkeys(common.level(m["model"], x) for x in levels)]

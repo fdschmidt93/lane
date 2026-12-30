@@ -9,9 +9,7 @@ import textwrap
 from pathlib import Path
 
 import pytest
-from fake import model
 
-__all__ = ["model"]
 ROOT = Path(__file__).parent.parent
 ACTION = (ROOT / "action.yml").read_text()
 NASTY = "it's \"so\"\n$(touch pwned) `touch pwned` ${{ github.token }}\n--json; touch pwned"

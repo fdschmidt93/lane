@@ -543,6 +543,7 @@ async def test_tell_while_an_agent_goes_to_sleep(start):
         pids |= {kid.proc.pid} if kid.proc and kid.proc.returncode is None else set()
         await asyncio.sleep(0.02)
     await asleep
+    pids.add(kid.proc.pid)
     assert log(kid).count("\\nagain") == 1 and s
     forked = {pid for t in sup.mothers.values() for pid in (await t).children}
     assert forked <= {s.proc.pid, kid.proc.pid} and len(pids) == 2

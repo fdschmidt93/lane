@@ -28,7 +28,7 @@ def test_everything_basic_on_each_python(lane, python, tmp_path):
 
 
 def test_turn_with_tools(lane):
-    s = lane([{"python": "a = 1\na"}, [{"bash": "cd /tmp; export V=7; echo hi"}, {"bash": "pwd; echo $V; false"}], "finished"])
+    s = lane([{"think": "hm", "python": "a = 1\na"}, [{"think": "hm", "bash": "cd /tmp; export V=7; echo hi"}, {"bash": "pwd; echo $V; false"}], "finished"])
     s.turn("go")
     roles = [m["role"] for m in s.messages]
     assert roles == ["system", "user", "assistant", "tool", "assistant", "tool", "tool", "assistant"]
@@ -135,7 +135,7 @@ def test_project_module_follows_edits(lane, tmp_path):
     (tmp_path / "src/app/core.py").write_text("def f(): return 1\nclass K:\n    def g(self): return 1\n")
     s = lane()
     assert s.py("from app.core import f, K\nk = K()\nf(), k.g()") == "(1, 1)"
-    assert "app.core now has the new" in s.run("bash", "sed -i 's/return 1/return 2/' src/app/core.py; touch -d '+1 sec' src/app/core.py")
+    assert "app.core now has the new" in s.run("bash", "sed -i.old 's/return 1/return 2/' src/app/core.py; touch -t 203801010000 src/app/core.py")
     assert s.py("f(), k.g()") == "(2, 2)"
     out = s.run("bash", "echo 'def f(: x' >> src/app/core.py")
     assert "stays active" in out and "SyntaxError" in out and s.py("f()") == "2"

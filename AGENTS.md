@@ -13,6 +13,7 @@ Run lane's code only like this: there it has no network and an empty home, so no
 - No test calls a model. `tests/conftest.py` has a session on its own (`lane`), whose model says what the test wrote; `tests/test_supervisor.py` a supervisor with
   sessions (`start`), `tests/test_review_ui.py` the interface with agents that are made up (`ui`). New tests take these.
 - A test says what somebody would notice, not how a text is worded.
+- `lane.fake` is a made-up model for tests, the desk and plugins: it says what a script or the message tells it, also errors and broken connections.
 - To see and use the interface: `tools/desk/desk.py`, real kitty windows on a display that nobody sees, with a made-up model. `tools/desk/crowd.py 300`
   shows hundreds of made-up agents; `tools/desk/tracker.py` is a made-up MCP server with a sign-in.
 - How well models do with lane: `lane bench`, see docs/bench.md. That costs money: ask first.

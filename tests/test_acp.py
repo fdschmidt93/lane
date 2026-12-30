@@ -18,7 +18,6 @@ if __name__ == "__main__":
 import acp
 import pytest
 from acp import schema as sc
-from fake import model
 from test_pictures import png
 from test_supervisor import start
 
@@ -26,7 +25,7 @@ from lane.acp import LaneAgent, Open, _hunks, _kind_of_choice, serve
 from lane.cli import find
 from lane.client import Client
 
-__all__ = ["model", "start"]
+__all__ = ["start"]
 DIFF = "--- a.py\n+++ a.py\n@@ -3,2 +3,3 @@\n one\n-two\n+2\n+3\n"
 MODELS = [
     {"provider": "zai", "id": "glm", "name": "GLM", "reasoning": True, "thinkingLevelMap": {"minimal": None, "max": "max"}},

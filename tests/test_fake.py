@@ -1,0 +1,163 @@
+"""The made-up model: lane takes it for a real one, and every scene of the desk plays."""
+import json
+import os
+import shutil
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx2
+import pytest
+from test_embed import project
+from test_supervisor import Ui, texts, until
+
+import lane
+from lane.core.supervisor import Supervisor
+from lane.fake import Fake, own, replay, reply, told
+
+__all__ = ["project"]
+SCENES = Path(__file__).parents[1] / "tools/desk/scenes"
+
+
+@pytest.fixture
+def plays(model):
+    """The model does what the messages say, as fast as it can."""
+    model.script, model.pace, model.usage, model.scenes = {}, None, None, [SCENES]
+    settings = Path(os.environ["LANE_HOME"], "settings.json")
+    settings.write_text(json.dumps(json.loads(settings.read_text()) | {"retry": {"enabled": True, "baseDelayMs": 10}}))
+    return model
+
+
+def test_steps_in_a_message():
+    assert told("Hello.") == [["Hello."]]
+    assert told("I look. ;; > print(1) ;; ! ls | head ;; ? hm ;; Done.") == [["I look.", {"ipython": "print(1)"}], [{"ipython": "%%bash\nls | head"}], [{"think": "hm"}, "Done."]]
+    assert told("""{"status": 429, "text": "slow; down"} ;; > agent("> 1 ;;; Two.")""") == [{"status": 429, "text": "slow; down"}, [{"ipython": 'agent("> 1 ;; Two.")'}]]
+    assert told('Hi. ;; {"status": 500} ;; One. ;; Two. ;; > "a ;;; b"') == [{"status": 500}, ["Hi."], ["One."], ["Two.", {"ipython": '"a ;; b"'}]]
+    both = reply(["Now both.", {"think": "a", "bash": "ls", "wait": 3}, {"python": "1"}])["message"]
+    assert both["content"] == "Now both." and both["reasoning_content"] == "a"
+    assert [json.loads(c["arguments"]) for c in both["tool_calls"]] == [{"script": "ls", "wait": 3}, {"code": "1"}]
+
+
+def test_the_message_says_what_happens(plays, project):
+    began = time.time()
+    r = lane.run("""I look. ;; ? hm ;; > print(6 * 7) ;; {"status": 429, "text": "slow down", "headers": {"retry-after": "1"}} ;;
+        {"say": "It wor", "finish": "drop"} ;; ! echo hi ;; It works.""", project)
+    assert r == "It works." and [b["output"].strip() for b in r.blocks if b["kind"] == "tool"] == ["42", "hi"]
+    assert len(plays.requests) == 5 and r.tokens["cached"] > r.tokens["input"] and r.cost > 0
+    assert [b["reasoning"] for b in r.blocks if b.get("reasoning")] == ["hm"] and time.time() - began > 1
+
+
+def test_agents_do_what_their_task_says(plays, project):
+    r = lane.run("""> print(agent("> print(5) ;;; It is five.", name="kid").wait()) ;; Done.""", project)
+    assert "It is five." in next(b["output"] for b in r.blocks if b["kind"] == "tool")
+
+
+@pytest.mark.parametrize("scene", sorted(f.stem for f in SCENES.glob("*.py")))
+async def test_scenes_play(plays, project, tmp_path, scene):
+    sup = Supervisor(project, {}, socket=tmp_path / "s.sock")
+    await sup.start()
+    try:
+        s, ui = sup.new(), await Ui.open(sup)
+        ui.send("user", text=f"scene {scene}")
+        if scene == "slow":
+            await until(lambda: any("3" in str(b.get("output")) for b in s.blocks.values()), 15)
+        else:
+            await until(lambda: s.status == "idle" and len(texts(s)) and any(b["kind"] == "tool" for b in s.blocks.values()), 40)
+        if scene == "team":
+            await until(lambda: sup.sessions["types"].status == "failed" and sup.asks and "shuffle" in sup.sessions, 15)
+        failed = [b for b in s.blocks.values() if b.get("state") == "failed"]
+        assert len(failed) == (scene == "work"), failed  # there one call fails on purpose
+        assert not any("no scene" in str(t) or "Scenes:" in str(t) for t in texts(s))
+    finally:
+        await sup.close()
+
+
+@pytest.fixture
+async def one(plays, project, tmp_path):
+    """A lane with one agent: say(text) gives what it answers."""
+    sup = Supervisor(project, {}, socket=tmp_path / "s.sock")
+    await sup.start()
+    s, ui = sup.new(), await Ui.open(sup)
+
+    async def say(text, op="user", session=s):
+        n = len(texts(session))
+        ui.send(op, text=text, session=session.name)
+        await until(lambda: len(texts(session)) > n and session.status != "working")
+        return texts(session)[-1]
+    yield sup, s, ui, say
+    await sup.close()
+
+
+def ran(s):
+    return [b["output"].strip() for b in s.blocks.values() if b["kind"] == "tool"]
+
+
+async def test_it_does_what_you_write_whatever_lane_says_beside_it(one, plays):
+    sup, s, ui, say = one
+    assert await say("[1, 2] is a list") == plays.end
+    ui.send("bash", text="echo mine", session=s.name)
+    await until(lambda: "mine" in ran(s))
+    ui.send("set", thinking="low", session=s.name)
+    assert await say("> print(42) ;; Then this.") == "Then this." and ran(s)[-1] == "42"
+    assert await say("Hello.") == "Hello."
+
+
+async def test_errors_come_each_time_the_message_is_sent(one, plays):
+    sup, s, ui, say = one
+    for _ in range(2):
+        before = len(plays.requests)
+        assert await say('{"status": 503, "text": "busy"} ;; Good.') == "Good." and len(plays.requests) == before + 2
+
+
+async def test_a_script_goes_on(one):
+    """After a text when something wakes the agent, with what you write meanwhile, and in a shortened conversation."""
+    sup, s, ui, say = one
+    for _ in range(4):  # else there is nothing to shorten
+        await say("word " * 9000)
+    await say("> loop.timer(0.3, lambda: wake('ERROR no space')) ;; I wait. ;; ;; > print('woken') ;; It ended. ;; ;; > print('more') ;; The end.")
+    await until(lambda: texts(s)[-1] == "It ended.")
+    ui.send("command", line="/compact", session=s.name)
+    await until(lambda: any("conversation shortened" in str(b) for b in s.blocks.values()) and s.status != "working")
+    assert await say("and now?") == "The end." and ran(s)[-2:] == ["woken", "more"]
+
+
+def test_your_words_among_the_news():
+    assert own("scene team\n[agent docs done]\nIt is up to date.\n\n[your thinking level: low]") == "scene team"
+    assert own("[agent docs done]\nIt is up to date.\n> [1, 2] ;; ok\n[shell build finished]") == "> [1, 2] ;; ok"
+    assert own("[WIP] look") == "" and own("> x = 1\n[x for y in z]") == "> x = 1\n[x for y in z]"
+
+
+async def test_a_scene_plays_twice(one):
+    sup, s, ui, say = one
+    for n in ("types", "types-2"):
+        await say("scene team")
+        await until(lambda: n in sup.sessions and sup.sessions[n].status == "failed")
+
+
+def test_many_at_once():
+    fake = Fake(pace=None)
+    try:
+        ask = lambda i: httpx2.post(f"{fake.url}/{i % 9}", json={"messages": [{"role": "system", "content": "x"}, {"role": "user", "content": f"n{i}"}]}, timeout=20)
+        with ThreadPoolExecutor(100) as pool:
+            assert all(f"n{i}" in r.text for i, r in enumerate(pool.map(ask, range(200))))
+    finally:
+        fake.close()
+
+
+def test_a_conversation_plays_again(plays, project):
+    first = lane.run("> x = 2 ;; > print(x + 3) ;; Five.", project)
+    kept = project.parent / "kept"
+    shutil.copytree(project / ".lane/s", kept)
+    plays.script = {"*": replay(kept)[first.session]}
+    again = lane.run("something else", project)
+    assert again == first == "Five." and "5" in [b["output"].strip() for b in again.blocks if b["kind"] == "tool"]
+
+
+def test_mistakes_in_a_script_are_told():
+    fake = Fake({"*": [lambda body: 1 / 0, 5, None, {"status": "many"}]})
+    try:
+        for _ in range(4):
+            r = httpx2.post(f"{fake.url}/chat/completions", json={"messages": [{"role": "system", "content": "x"}]})
+            assert r.status_code == 400 and "script of the made-up model" in r.text
+    finally:
+        fake.close()

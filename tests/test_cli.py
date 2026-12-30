@@ -17,12 +17,11 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from fake import model
+from conftest import linux
 from rich.cells import cell_len
 
 from lane import cli
 
-__all__ = ["model"]
 
 
 @pytest.fixture
@@ -292,6 +291,7 @@ def test_run_ends_when_nobody_reads_the_answer(model, tmp_path):
     assert p.returncode == 1 and p.stderr == b""
 
 
+@linux
 def test_run_when_the_answer_cannot_be_written(model, tmp_path):
     sh = lambda script: subprocess.run(["sh", "-c", script, sys.executable], cwd=tmp_path / "project", stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30)
     r = sh('"$0" -P -m lane.cli run x > /dev/full')
@@ -343,7 +343,7 @@ def test_what_is_wrong_around_it_is_one_line_too(model, tmp_path):
     lane = f"'{sys.executable}' -P -m lane.cli"
     assert sh(f"mkdir gone; cd gone; rmdir ../gone; {lane} ls")[0] == 1
     assert sh(f"{lane} --help | true; exit ${{PIPESTATUS[0]}}") == (1, "")
-    assert "No space" in sh(f"{lane} --help > /dev/full")[1]
+    assert sys.platform != "linux" or "No space" in sh(f"{lane} --help > /dev/full")[1]
     (tmp_path / "home/settings.json").write_text("{nonsense")
     code, says = sh(f"{lane} models")
     assert code == 1 and "settings.json" in says
@@ -357,7 +357,8 @@ def test_which_lanes_run(model, tmp_path):
     try:
         for p, root, socket in zip(ps, (ending, odd), ("gone", "home")):
             (cli.run_dir() / f"{p.pid}.json").write_text(json.dumps({"root": root, "pid": p.pid, "socket": str(tmp_path / socket)}))
-        while not all(Path(f"/proc/{p.pid}/cmdline").read_bytes() for p in ps):  # not there at once
+        end = time.time() + 10
+        while len(cli.running()) < 2 and time.time() < end:  # not there at once
             time.sleep(0.01)
         assert {d["root"] for d in cli.running()} == {ending, odd}
         assert cli.find(ending) is None and cli.find(odd) == str(tmp_path / "home")

@@ -11,12 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fake import model
 
 import lane as package
 
 ROOT = Path(__file__).parent.parent
-__all__ = ["model"]
 
 
 def blocks(file, lang):

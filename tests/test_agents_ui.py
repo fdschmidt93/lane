@@ -400,7 +400,8 @@ async def test_tags_group_agents(start):  # noqa: F811
 async def test_paused_means_until_you_write(start):  # noqa: F811
     """Also for agents that have not begun yet, and whatever ends in the meantime."""
     sup = await start({"main": [{"python": "xs = [agent(f'part {i}', name=f'p{i}') for i in range(3)]"}, *["ok"] * 9],
-                       "p0": [{"python": "a = agent('x', name='sub')"}, "I wait", "it said so"], "sub": [{"bash": "sleep 2"}, "sub is done"]}, maxAgents=2)
+                       "p0": [{"python": "a = agent('x', name='sub')"}, "I wait", "it said so"], "sub": [{"bash": "sleep 2"}, "sub is done"],
+                       "p1": [{"bash": "sleep 9"}, "ok"], "p2": [{"bash": "sleep 9"}, "ok"]}, maxAgents=2)
     sup.new()
     kids = lambda: {n: s.status for n, s in sup.sessions.items() if n[0] == "p"}
     async with Run(sup) as (app, pilot):
