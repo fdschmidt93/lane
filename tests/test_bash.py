@@ -60,7 +60,7 @@ def test_ok_sees_the_commands_before_a_pipe(lane):
   "set -u; (exit 3) | cat": False, "true | true\\n# end": True, "trap 'echo mine' EXIT; (exit 5) | cat": False,
   "set -o pipefail; yes | head -1": True, "set -eo pipefail\\nyes | head -1\\necho no": False, "grep zzzz /etc/hosts |\\n  wc -l": True, "echo /etc/hosts | xargs grep zzzz | cat": True,
   "echo /nope | xargs ls | cat": False}""")
-    assert s.py("{k: bash(k).ok for k in cases} == cases, bash('(exit 3) | cat').returncode") == "(True, 0)"
+    assert s.py("[k for k in cases if bash(k).ok != cases[k]], bash('(exit 3) | cat').returncode") == "([], 0)"
     assert s.run("bash", "(echo a; exit 3) | cat") == "a\n[exit 3 before the pipe]"
     assert s.py("bash('(echo a; echo b >&2; exit 3) | cat')") == "a\nb\n[exit 3 before the pipe]"
 
@@ -741,3 +741,15 @@ def test_arguments_that_the_script_does_not_use_are_an_error(lane, tmp_path):
         assert "TypeError: the script does not use its arguments" in s.py(call)
     for script in ('echo "$1"', "for x; do echo $x; done", ". ./say.sh", "true; source ./say.sh", "echo ${1}", "echo $@"):
         assert s.py(f"bash({script!r}, 'x')") == "x", script
+
+
+def test_a_call_that_did_not_work_does_not_look_as_if_it_did(lane):
+    s = lane()
+
+    def state():
+        return [b["state"] for b in s.blocks.values() if b["kind"] == "tool"][-1]
+
+    for code, how in {"1/0": "failed", "1 +": "failed", "1": "done", "%%bash\nexit 3": "failed", "%%bash\ntrue": "done", "print('[exit 3]')": "done", "%%bash\necho '[exit 3]'": "done",
+                      "print(1)\nraise ValueError('no')": "failed", "bash('exit 3').returncode": "done"}.items():
+        s.run("python", code)
+        assert (code, state()) == (code, how)

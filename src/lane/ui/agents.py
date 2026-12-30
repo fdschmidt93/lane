@@ -25,6 +25,7 @@ NEWS, QUIET = 20, 120  # seconds: how long the closed line tells what an agent h
 cards = {}  # agent → the block that shows it in the conversation of the agent that started it
 signs = {}  # agent → when something last came from it
 seen = {}  # agent → when the work ended of which you have seen the end
+listed = {}  # the same for what the open list has shown
 unfolded = {}  # team → whether you want its rows; without an entry only while you are inside
 
 
@@ -466,10 +467,14 @@ def unfold(key, team):
 
 
 def look(box):
-    """Remember what you have seen: the agent on screen and the rows that the list has shown."""
+    """Remember what you have seen: the agent on screen, and once you close the list the rows that it has shown."""
     for s in app.sessions.values():
-        if s["name"] == app.current or app.app_focus and ("agents", s["name"]) in box.lines:
+        if s["name"] == app.current:
             seen[s["name"]] = s.get("done_at")
+        elif app.app_focus and ("agents", s["name"]) in box.lines:
+            listed[s["name"]] = s.get("done_at")
+    if not box.open:
+        seen.update(listed), listed.clear()
 
 
 @dock("agents")
@@ -481,8 +486,8 @@ def agents_line():
     for s, _ in rows:
         if s["status"] == "working":
             touch(s["name"])  # its time moves on
-    line, all_ = closed(rows, box.room) if len(rows) > 1 else None, tokens(used(*app.sessions.values())) if len(rows) > 1 else ""
     look(box)
+    line, all_ = closed(rows, box.room) if len(rows) > 1 else None, tokens(used(*app.sessions.values())) if len(rows) > 1 else ""
     if not (box.open or box.fresh):  # the rows are made when somebody looks
         return line, [{"id": s["name"], "text": ""} for s, _ in rows], all_
     work, teams = under(rows), started(rows)

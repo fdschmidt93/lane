@@ -348,7 +348,7 @@ class Supervisor:
     async def close(self):
         """End every agent, job and server started here."""
         for a in list(self.asks.values()):
-            if not a["answer"].done():
+            if not a["session"] and not a["answer"].done():  # of an MCP server; those of agents end with them
                 a["answer"].set_result(None)
         for s in self.sessions.values():
             s.closing = s.closing or "closed"
@@ -1327,9 +1327,13 @@ class Supervisor:
 
     def on_notify(self, s, m):
         self.tell_clients("notify", session=s.name, text=m["text"], title=m["title"], urgent=m.get("urgent", False))
-        if not self.top(s).host and not any(c.shows for c in self.clients):  # a terminal that shows lane tells you itself
-            if cmd := desktop.command(m["title"], m["text"], m.get("urgent")):
-                self.spawn_task(self._quiet_run(*cmd))
+        if not self.top(s).host:
+            self._desktop(m["title"], m["text"], m.get("urgent"))
+
+    def _desktop(self, title, text, urgent=False):
+        """A notification of the system, unless a terminal shows lane: that one tells you itself."""
+        if not any(c.shows for c in self.clients) and (cmd := desktop.command(title, text, urgent)):
+            self.spawn_task(self._quiet_run(*cmd))
 
     async def _quiet_run(self, *cmd):
         with contextlib.suppress(OSError, TimeoutError):
@@ -1353,17 +1357,19 @@ class Supervisor:
         return {"answer": await self.ask(s.name, m["question"], m.get("options") or [], free=True)}
 
     async def ask(self, session, question, options=(), free=False, sign=None):
-        """Ask the user, or the program an agent is embedded in. None if nobody is there to answer.
+        """Ask the user, who may come later, or the program an agent is embedded in. None if that takes no questions.
         free: an agent asks, so words of the user's own are an answer, too. sign: it is a sign-in, see McpHost.sign_in."""
         top = self.top(self.sessions[session]) if session in self.sessions else None
         host = top.host if top else None
-        if not (host in self.clients and top.conf.get("answers") if host else any(c.answers for c in self.clients)):
+        if not (host in self.clients and top.conf.get("answers") if host else not self.private or any(c.answers for c in self.clients)):
             return None
         self.n += 1
         aid = f"ask-{self.n}"
         fut = asyncio.get_running_loop().create_future()
         self.asks[aid] = {"id": aid, "session": session, "question": question, "options": list(options), "free": free, **({"sign": sign} if sign else {}), "answer": fut, "host": host}
         self.tell_clients("ask", host, **{k: v for k, v in self.asks[aid].items() if k not in ("answer", "host")})
+        if not host:
+            self._desktop(f"{session or 'lane'} asks", question)
         try:
             return await fut
         finally:

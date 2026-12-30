@@ -41,10 +41,6 @@ class Client:
             self.writer.write(b"".join(self.out))
             self.out = []
         self.writer.close()
-        nobody = not any(c.answers for c in self.sup.clients)
-        for a in list(self.sup.asks.values()):
-            if (a["host"] is self if a["host"] else nobody) and not a["answer"].done():
-                a["answer"].set_result(None)
         for fut in self.calls.values():
             if not fut.done():
                 fut.set_exception(RuntimeError("the program that offers this function has gone"))

@@ -362,6 +362,9 @@ async def test_a_failure_says_why_and_stays_until_you_look(start):  # noqa: F811
         await until(lambda: "esc back" in dock(app))
         assert time.time() - t < 0.5  # not with the next tick
         assert "▌○ main" in dock(app) and "tab next: 1 failed" in dock(app)  # you always land where you are
+        app.draw_panels()
+        app.draw_panels()
+        assert "tab next: 1 failed" in dock(app)  # also after a while
         await pilot.press("tab")
         await until(lambda: "529 overloaded" in dock(app) and "▌  ✗ review" in dock(app))
         await pilot.press("escape")

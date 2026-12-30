@@ -1,5 +1,6 @@
 """Screens over the interface: choose from a list, type one line, read something long."""
 from rich.text import Text
+from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static
@@ -46,6 +47,27 @@ class Pick(ModalScreen):
         elif event.key == "enter":  # the field does not have the focus
             event.stop()  # else the dialog that comes next gets it, too
             self.on_input_submitted()
+
+
+class Search(ModalScreen):
+    """A list below a field to search it: self.words is what it was searched for, typed(words) searches again."""
+
+    @staticmethod
+    def keys_for(actions):
+        """Bindings that come before those of the field, and yet after what you typed before them: the field may still have to get it."""
+        return [Binding(k, f"then({do!r})", priority=True) for k, do in actions.items()]
+
+    def action_then(self, do):
+        (self.focused if isinstance(self.focused, Input) else self).call_later(self.do_now, do)
+
+    async def do_now(self, do):
+        if self.is_current:
+            self.on_input_changed()
+            await self.app.run_action(do, self)
+
+    def on_input_changed(self):
+        if (words := self.query_one("#words", Input).value) != self.words:
+            self.typed(words)
 
 
 class Line(ModalScreen):

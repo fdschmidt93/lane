@@ -133,9 +133,7 @@ def test_choose_a_conversation(place):
     t.end()
     t = Term(["-r"], *place)
     t.until("the second one")
-    t.type("first")
-    t.until("open it")
-    t.type("\r")
+    t.type("first\r")  # as fast as it goes
     t.until("esc back")  # at the message that was found
     assert json.loads((place[0] / ".lane/s/open.json").read_text())["open"] == ["main"]
     t.type("\x1b")  # to the prompt

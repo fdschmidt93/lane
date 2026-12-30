@@ -7,6 +7,7 @@ import time
 import pytest
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 from test_ui import Run, say, screen
+from textual.events import Key
 
 from lane.core import past
 from lane.ui import history as hs
@@ -939,6 +940,49 @@ async def test_btw(start):  # noqa: F811
         assert "which file" not in str(log[-1])
         app.run_command("/agents btw")
         await until(lambda: app.current == "btw" and "re: which file was it?" in screen(app))
+
+
+async def test_a_copy_does_not_hide_what_it_was_made_from(start):  # noqa: F811
+    sup = await start({"trunk": ["re: 1"], "btw": ["aside"], "other": ["re: 2"]})
+    trunk, other, ui = sup.new("trunk"), sup.new("other"), await Ui.open(sup)
+    for x, text in ((trunk, "grow the tree"), (other, "look at the logs")):
+        ui.send("user", session=x.name, text=text)
+        await until(lambda x=x, text=text: text in texts(x, "user") and x.status == "idle")
+    async with Run(sup) as (app, pilot):
+        app.run_command("/agents trunk")
+        await until(lambda: app.current == "trunk")
+        await say(app, pilot, "/btw which leaf?")
+        await until(lambda: "btw" in sup.sessions and "aside" in texts(sup.sessions["btw"]))
+        for close in (False, True):
+            if close:
+                await say(app, pilot, "/close trunk")
+                await until(lambda: "trunk" not in sup.sessions)
+            await pilot.press("ctrl+r", "tab")
+            await until(lambda: isinstance(app.screen, hs.History) and not app.screen.coming)
+            assert len(app.screen.hits) == 3 and any(r["text"] == "grow the tree" for r in app.screen.hits)
+            await pilot.press(*"tree")
+            await until(lambda: len(app.screen.hits) == 1)  # a search finds the same message once
+            await pilot.press("escape")
+
+
+async def test_a_key_acts_on_what_was_typed_before_it(start):  # noqa: F811
+    """Over ssh, or if you type fast, letters and Enter come at once."""
+    sup = await start()
+    s = sup.new()
+    for i, text in enumerate(("apple pie", "banana bread")):
+        sup.block(s, {"kind": "user", "text": text, "time": 1766000000 + i})
+    async with Run(sup) as (app, pilot):
+        await pilot.press("ctrl+r")
+        for k in (*"apple", "enter"):
+            app.post_message(Key(k, k if len(k) == 1 else None))
+        await until(lambda: app.typing and app.query_one(Prompt).text)
+        assert app.query_one(Prompt).text == "apple pie"
+        app.run_command("/settings")
+        await until(lambda: getattr(app.screen, "rows", None))
+        for k in (*"theme", "enter"):
+            app.post_message(Key(k, k if len(k) == 1 else None))
+        await until(lambda: app.screen.do)
+        assert app.screen.row["id"] == "theme"
 
 
 async def test_all_conversations_have_one_row_each(start):  # noqa: F811

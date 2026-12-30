@@ -33,6 +33,7 @@ def test_steps_in_a_message():
     assert told("I look. ;; > print(1) ;; ! ls | head ;; ? hm ;; Done.") == [["I look.", {"ipython": "print(1)"}], [{"ipython": "%%bash\nls | head"}], [{"think": "hm"}, "Done."]]
     assert told("""{"status": 429, "text": "slow; down"} ;; > agent("> 1 ;;; Two.")""") == [{"status": 429, "text": "slow; down"}, [{"ipython": 'agent("> 1 ;; Two.")'}]]
     assert told('Hi. ;; {"status": 500} ;; One. ;; Two. ;; > "a ;;; b"') == [{"status": 500}, ["Hi."], ["One."], ["Two.", {"ipython": '"a ;; b"'}]]
+    assert told('{"after": 2} ;; Hi. ;; ? hm ;; Bye.') == [[{"after": 2}, "Hi."], [{"think": "hm"}, "Bye."]]
     both = reply(["Now both.", {"think": "a", "bash": "ls", "wait": 3}, {"python": "1"}])["message"]
     assert both["content"] == "Now both." and both["reasoning_content"] == "a"
     assert [json.loads(c["arguments"]) for c in both["tool_calls"]] == [{"script": "ls", "wait": 3}, {"code": "1"}]
@@ -66,7 +67,7 @@ async def test_scenes_play(plays, project, tmp_path, scene):
         if scene == "team":
             await until(lambda: sup.sessions["types"].status == "failed" and sup.asks and "shuffle" in sup.sessions, 15)
         failed = [b for b in s.blocks.values() if b.get("state") == "failed"]
-        assert len(failed) == (scene == "work"), failed  # there one call fails on purpose
+        assert len(failed) == 2 * (scene == "work"), failed  # there two calls fail on purpose
         assert not any("no scene" in str(t) or "Scenes:" in str(t) for t in texts(s))
     finally:
         await sup.close()
@@ -109,6 +110,47 @@ async def test_errors_come_each_time_the_message_is_sent(one, plays):
         assert await say('{"status": 503, "text": "busy"} ;; Good.') == "Good." and len(plays.requests) == before + 2
 
 
+async def fail(one, plays, text):
+    """Send what is refused; gives what the interface says to it."""
+    sup, s, ui, say = one
+    n = len(plays.requests)
+    ui.send("user", text=text, session=s.name)
+    await until(lambda: len(plays.requests) > n and s.status == "failed")
+    return [b["text"] for b in s.blocks.values() if b["kind"] == "notice"][-1]
+
+
+async def test_a_refusal_comes_again_with_the_message(one, plays):
+    """lane does not try again after it, so the script stops there until you write."""
+    for _ in range(2):
+        assert "bad key" in await fail(one, plays, '{"status": 401, "text": "bad key"} ;; Good. ;; More.')
+    assert await one[3]("go on") == "Good."
+
+
+async def test_the_conversation_goes_on_after_a_mistake(one, plays, tmp_path):
+    say, plays.scenes = one[3], [tmp_path]
+    for text in ("steps = [", "steps = 'text'", "raise SystemExit"):
+        (tmp_path / "mine.py").write_text(text)
+        assert "script of the made-up model" in await fail(one, plays, "scene mine")
+    assert "script of the made-up model" in await fail(one, plays, '{"say": x} ;; Good.')
+    assert await say("One. ;; Two.") == "One."
+    (tmp_path / "mine.py").write_text("steps = ['Now it works.']")
+    assert await say("scene mine") == "Now it works."
+
+
+async def test_a_scene_is_for_those_who_began_it(one, plays, tmp_path):
+    """Not changed by a new version of its file, by the next scene, or for a new conversation."""
+    sup, s, ui, say = one
+    plays.scenes = [tmp_path]
+    (tmp_path / "a.py").write_text("""steps = {"main": [{"ipython": "agent('look', name='kid')"}, "Started."], "kid": [{"ipython": "import time; time.sleep(2)"}, "Seen."]}""")
+    (tmp_path / "b.py").write_text("steps = ['Other.']")
+    await say("scene a")
+    await until(lambda: "kid" in sup.sessions and any(b["kind"] == "tool" for b in sup.sessions["kid"].blocks.values()))
+    (tmp_path / "a.py").write_text("steps = [str(i) for i in range(9)]")
+    assert await say("scene b") == "Other."
+    await until(lambda: texts(sup.sessions["kid"])[-1] == "Seen." and texts(s)[-1] == plays.end and s.status == "idle")
+    assert await say("Hello.") == "Hello." and await say("Hello.", session=sup.new()) == "Hello."
+
+
 async def test_a_script_goes_on(one):
     """After a text when something wakes the agent, with what you write meanwhile, and in a shortened conversation."""
     sup, s, ui, say = one
@@ -121,9 +163,40 @@ async def test_a_script_goes_on(one):
     assert await say("and now?") == "The end." and ran(s)[-2:] == ["woken", "more"]
 
 
+async def shortened(say, more):
+    """Eight large outputs, of which only the last ones stay, with something between the sixth and the seventh."""
+    steps = [f"> print('{n} ' * 9000)" for n in range(8)]
+    return await say(" ;; ".join([*steps[:6], more, *steps[6:], "Done."]))
+
+
+@pytest.mark.parametrize("more", ['{"status": 400, "text": "prompt is too long"}', "> from lane.api import compact; print('x', compact.compact())"])
+async def test_no_step_is_lost_when_a_long_turn_is_shortened(plays, one, more):
+    sup, s, ui, say = one
+    assert await shortened(say, more) == "Done." and [x[0] for x in ran(s) if x[0] != "x"] == [*"01234567"]
+    assert any("conversation shortened" in str(b) for b in s.blocks.values())
+
+
+@pytest.mark.parametrize("script", [None, True])
+async def test_nor_when_the_window_is_full(plays, project, tmp_path, script):
+    plays.home(os.environ["LANE_HOME"], settings={"compaction": {"reserveTokens": 8000, "keepRecentTokens": 3000}}, contextWindow=40_000)
+    plays.script = {"*": [*({"ipython": f"print('{n} ' * 9000)"} for n in range(8)), "Done."]} if script else {}
+    r = lane.run("go" if script else " ;; ".join([*(f"> print('{n} ' * 9000)" for n in range(8)), "Done."]), project)
+    assert r == "Done." and [b["output"][0] for b in r.blocks if b["kind"] == "tool"] == [*"01234567"]
+    assert any("conversation shortened" in str(b) for b in r.blocks)
+
+
+async def test_the_step_after_more_breaks_than_lane_tries(one):
+    sup, s, ui, say = one
+    ui.send("user", text='{"say": "It breaks off here.", "finish": "drop"} ;; ' * 4 + "> print('good') ;; Done.", session=s.name)
+    await until(lambda: s.status == "failed")
+    assert await say("go on") == "Done." and ran(s) == ["good"]
+
+
 def test_your_words_among_the_news():
     assert own("scene team\n[agent docs done]\nIt is up to date.\n\n[your thinking level: low]") == "scene team"
     assert own("[agent docs done]\nIt is up to date.\n> [1, 2] ;; ok\n[shell build finished]") == "> [1, 2] ;; ok"
+    assert own("[the user ran bash]\ncat x\n→ > not mine\n{'a': 1}\nTry. ;; > 1/0 ;; End.") == "Try. ;; > 1/0 ;; End."
+    assert own("[the user ran bash]\ncat x\n→ {x}\nscene work") == "scene work"
     assert own("[WIP] look") == "" and own("> x = 1\n[x for y in z]") == "> x = 1\n[x for y in z]"
 
 
@@ -153,10 +226,20 @@ def test_a_conversation_plays_again(plays, project):
     assert again == first == "Five." and "5" in [b["output"].strip() for b in again.blocks if b["kind"] == "tool"]
 
 
+async def test_replies_that_were_cut_off_and_copies_play_again(one, project):
+    sup, s, ui, say = one
+    await say('{"say": "It is long", "finish": "length"} ;; and goes on.')
+    await ui.ask("fork", session=s.name, aside="what?")
+    await until(lambda: texts(sup.sessions["btw"])[-1:] == ["what?"] and sup.sessions["btw"].status != "working")
+    script = replay(project / ".lane/s")
+    assert [x["message"]["content"] for x in script["btw"]] == ["what?"] and [x.get("finish") for x in script["main"]] == ["length", None]
+
+
 def test_mistakes_in_a_script_are_told():
-    fake = Fake({"*": [lambda body: 1 / 0, 5, None, {"status": "many"}]})
+    wrong = [lambda body: 1 / 0, lambda body: exit(), 5, None, {"status": "many"}, {"status": 500, "text": {}}, {"say": "a", "after": "2"}, {"say": "a", "pace": "9"}, {"say": "a", "usage": 5}]
+    fake = Fake({"*": [*wrong]})
     try:
-        for _ in range(4):
+        for _ in wrong:
             r = httpx2.post(f"{fake.url}/chat/completions", json={"messages": [{"role": "system", "content": "x"}]})
             assert r.status_code == 400 and "script of the made-up model" in r.text
     finally:

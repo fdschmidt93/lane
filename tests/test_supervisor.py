@@ -5,6 +5,7 @@ import json
 import os
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -202,13 +203,13 @@ async def test_killed_and_frozen_sessions_come_back(start):
     await until(lambda: [b for b in s.blocks.values() if b.get("output") == "'kept'"])
     assert any("variables, functions and timers from before are gone" in t for t in texts(s, "notice"))
     second = s.proc
-    os.kill(second.pid, 19)  # SIGSTOP: as frozen as a long C call
+    os.kill(second.pid, signal.SIGSTOP)  # as frozen as a long C call
     await until(lambda: s.proc is not second and s.status == "idle", 20)
     assert any("did not answer" in t for t in texts(s, "notice"))
 
 
 async def test_a_session_that_cannot_start_does_not_loop(start):
-    sup = await start(python=["/bin/false"])
+    sup = await start(python=[shutil.which("false")])
     s = sup.new()
     await until(lambda: s.status == "failed")
     assert len(s.starts) == 1 and "does not start" in texts(s, "notice")[0]
@@ -253,20 +254,40 @@ async def test_keys_do_not_reach_a_session(start, monkeypatch, tmp_path):
     assert "sk-secret-" not in json.dumps(ui.got)
 
 
-async def test_questions_go_to_the_user_and_never_default_to_yes(start):
-    sup = await start()
+async def test_only_you_answer_a_question(start):
+    sup = await start({"main": [{"python": "from lane.api import ask; ask('Release?', ['yes', 'no'])"}, "done"]})
     s = sup.new()
-    await until(lambda: s.status == "idle")
-    assert await sup.ask("main", "ok?", ["yes"]) is None  # nobody there
-    ui = await Ui.open(sup)
-    q = asyncio.create_task(sup.ask("main", "ok?", ["yes", "no"]))
+    q = asyncio.create_task(sup.ask("main", "ok?", ["yes"]))
+    await asyncio.sleep(0.2)
+    ui = await Ui.open(sup)  # it was asked while nobody was there
+    assert [a["question"] for a in ui.of("state")[0]["asks"]] == ["ok?"]
+    ui.send("user", text="go")
     await until(lambda: ui.of("ask"))
-    ui.send("answer", id=ui.of("ask")[0]["id"], answer="yes")
-    assert await q == "yes"
-    q = asyncio.create_task(sup.ask("main", "still?", ["yes", "no"]))
-    await until(lambda: len(ui.of("ask")) == 2)
     ui.w.close()
-    assert await asyncio.wait_for(q, 3) is None
+    await asyncio.sleep(0.5)
+    assert not q.done() and s.status == "working"  # you have left, and both still wait
+    ui = await Ui.open(sup)
+    asks = ui.of("state")[0]["asks"]
+    assert [a["question"] for a in asks] == ["ok?", "Release?"]
+    for a in asks:
+        ui.send("answer", id=a["id"], answer="yes")
+    assert await q == "yes"
+    await until(lambda: s.status == "idle" and any("yes" in str(b.get("output")) for b in s.blocks.values()))
+
+
+async def test_nobody_answers_for_a_program_that_has_gone(start):
+    script = "from lane.api import ask; print('GOT', ask('Release?', ['yes', 'no']))"
+    sup = await start({"bot": [{"python": script}, "done"], "dumb": [{"python": script}, "done"]})
+    ui = await Ui.open(sup)
+    for name, answers in ("bot", True), ("dumb", False):
+        await ui.ask("new", name=name, own=True, answers=answers)
+        ui.send("user", session=name, text="go")
+    dumb, bot = sup.sessions["dumb"], sup.sessions["bot"]
+    await until(lambda: "GOT None" in str([b.get("output") for b in dumb.blocks.values()]))  # it takes no questions, and never will
+    await until(lambda: ui.of("ask"))
+    ui.w.close()
+    await until(lambda: "bot" not in sup.sessions)
+    assert not sup.asks and "GOT" not in str([b.get("output") for b in bot.blocks.values()])
 
 
 async def test_spending_cap(start):
@@ -293,9 +314,10 @@ async def test_close_leaves_nothing_running(start):
     s = sup.new()
     ui = await Ui.open(sup)
     await until(lambda: s.status == "idle")
-    ui.send("bash", text="setsid sleep 876543 & echo $!; sleep 876543 & echo $!")
+    ui.send("bash", text=f"{sys.executable} -c 'import os, time; os.setsid(); time.sleep(8765)' & echo $!; sleep 876543 & echo $!")
     await until(lambda: [b for b in s.blocks.values() if b.get("state") == "done"])
     pids = [b for b in s.blocks.values() if b.get("state") == "done"][0]["output"].split()
+    await until(lambda: os.getsid(int(pids[0])) == int(pids[0]))
     await sup.close()
     assert not os.path.exists(f"/proc/{s.proc.pid}") and not sup.socket.exists()
     await asyncio.sleep(0.1)
@@ -457,7 +479,7 @@ async def test_what_you_say_is_not_lost_when_the_session_dies(start):
     ui = await Ui.open(sup)
     ui.send("user", text="a")
     await until(lambda: s.status == "idle" and texts(s) == ["one"])
-    os.kill(s.proc.pid, 19)  # it does not read any more
+    os.kill(s.proc.pid, signal.SIGSTOP)  # it does not read any more
     ui.send("user", text="b")
     await until(lambda: [p["text"] for p in s.pending] == ["b"])
     os.kill(s.proc.pid, 9)

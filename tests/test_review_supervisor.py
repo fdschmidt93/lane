@@ -374,7 +374,7 @@ async def test_a_message_survives_a_killed_session(start):
     ui = await Ui.open(sup)
     await until(lambda: s.status == "idle")
     old = s.proc
-    os.kill(old.pid, 19)  # frozen, as in a long C call
+    os.kill(old.pid, signal.SIGSTOP)  # frozen, as in a long C call
     ui.send("user", text="do not forget me")
     await until(lambda: s.proc is not old and "do not forget me" in log(s))
     await until(lambda: s.status == "idle")
@@ -476,7 +476,7 @@ async def test_restarting_does_not_go_on_after_stop(start):
     ui.send("user", text="go")
     await until(lambda: '"tool_calls"' in log(s))
     old = s.proc
-    os.kill(old.pid, 19)
+    os.kill(old.pid, signal.SIGSTOP)
     ui.send("stop")
     await until(lambda: s.proc is not old and s.status == "idle")
     await asyncio.sleep(1)
@@ -510,7 +510,7 @@ async def test_a_report_to_a_frozen_parent(start):
     ui = await Ui.open(sup)
     ui.send("user", text="go")
     await until(lambda: "started" in texts(s) and s.status == "idle")
-    os.kill(s.proc.pid, 19)
+    os.kill(s.proc.pid, signal.SIGSTOP)
     await until(lambda: "thanks" in texts(s), 20)
     assert log(s).count("the report") == 1
 
@@ -697,7 +697,7 @@ async def test_an_agent_that_froze_after_its_work_is_done_again(start):
     kid = sup.new("kid", "x", "main")
     await until(lambda: kid.status == "done")
     old = kid.proc
-    os.kill(old.pid, 19)
+    os.kill(old.pid, signal.SIGSTOP)
     await until(lambda: kid.proc is not old and kid.status not in ("starting", "frozen"))
     assert kid.status == "done"
 
@@ -1069,7 +1069,7 @@ async def test_only_what_died_with_the_process_is_gone(start):
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
     await until(lambda: len(s.jobs) == 2 and s.timers)
-    sup.settings["python"] = ["/bin/false"]
+    sup.settings["python"] = [shutil.which("false")]
     s.proc.kill()
     await until(lambda: s.status == "failed")
     assert [j["name"] for j in s.jobs] == ["dev"] and not s.timers  # the command runs on

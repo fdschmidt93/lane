@@ -4,6 +4,7 @@ import dataclasses
 import json
 import os
 import re
+import signal
 import subprocess
 import time
 import types
@@ -210,7 +211,7 @@ async def test_stop_right_after_tell(start):  # noqa: F811
     sup = await start({"kid": ["one"] + [slow(30, "never")] * 9})
     s, ui = sup.new(), await Ui.open(sup)
     await cell(ui, s, "a = agent('x', name='kid'); a.wait(9)")
-    os.kill(sup.sessions["kid"].proc.pid, 19)  # it has no time to begin
+    os.kill(sup.sessions["kid"].proc.pid, signal.SIGSTOP)  # it has no time to begin
     out = await cell(ui, s, "a.tell('more'); a.stop()\ntry: a.wait(2)\nexcept TimeoutError as e: r = str(e)\nexcept RuntimeError: r = 'ended'\nr", 20)
     assert out == "'ended'", (out, sup.sessions["kid"].status)
 

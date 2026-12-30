@@ -3,7 +3,6 @@ import re
 import time
 
 from rich.text import Text
-from textual.binding import Binding
 from textual.containers import Container, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static
@@ -12,6 +11,7 @@ from lane.ui.agents import plain, span
 from lane.ui.api import app, command, key
 from lane.ui.choices import Choices, safe
 from lane.ui.code import Marked
+from lane.ui.dialogs import Search
 from lane.ui.find import MOST, Texts, marks, places
 
 SLICE = 0.03  # seconds to search for letters at a time; then you see what there is, and it goes on
@@ -77,7 +77,7 @@ class Found(Choices):
             self.screen.draw()
 
 
-class History(ModalScreen):
+class History(Search):
     """The list with the search box below it, and beside or below that the chosen message with what it answers, or its answer."""
 
     DEFAULT_CSS = """
@@ -96,9 +96,9 @@ class History(ModalScreen):
     History.narrow #preview { align-vertical: top; border-left: none; border-top: solid $surface-lighten-2; }
     """
     AUTO_FOCUS = "Input"
-    BINDINGS = [Binding(k, do, priority=True) for k, do in {
+    BINDINGS = Search.keys_for({
         "up": "step(-1)", "down": "step(1)", "ctrl+up": "step(-1, True)", "ctrl+down": "step(1, True)", "pageup": "page(-1)", "pagedown": "page(1)", "shift+up": "scroll(-3)", "shift+down": "scroll(3)",
-        "ctrl+r": "older", "enter": "do('enter')", "ctrl+g": "do('ctrl+g')", "ctrl+f": "do('ctrl+f')", "ctrl+b": "do('ctrl+b')", "tab": "everywhere", "escape,ctrl+c": "dismiss(None)"}.items()]
+        "ctrl+r": "older", "enter": "do('enter')", "ctrl+g": "do('ctrl+g')", "ctrl+f": "do('ctrl+f')", "ctrl+b": "do('ctrl+b')", "tab": "everywhere", "escape,ctrl+c": "dismiss(None)"})
 
     def __init__(self, query="", everywhere=False):
         super().__init__()
@@ -124,7 +124,7 @@ class History(ModalScreen):
             with Vertical(id="left"):
                 with Vertical(id="list"):
                     yield self.list
-                yield Input(self.words, placeholder="search", select_on_focus=False)
+                yield Input(self.words, id="words", placeholder="search", select_on_focus=False)
             with VerticalScroll(id="preview", can_focus=False):
                 yield Static(id="said", markup=False)
         yield Static(id="keys", markup=False)
@@ -141,8 +141,8 @@ class History(ModalScreen):
         if self not in app.screen_stack:  # closed meanwhile
             return
         seen, all_ = set(), []
-        for c in sorted(got, key=lambda c: (c["name"] != app.current, not c["open"])):  # a copy has the same blocks: they are listed once
-            all_ += [[r for r in said(c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name) if r["id"] not in seen]]
+        for c in sorted(got, key=lambda c: (c["name"] != app.current, not c["open"])):  # a copy has the same blocks: a search finds them once
+            all_ += [[r | {"again": r["id"] in seen} for r in said(c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name)]]
             seen |= {r["id"] for r in all_[-1]}
         rows = [r for x in sorted(filter(None, all_), key=lambda x: (x[0]["name"] == app.current, max(r["when"] for r in x))) for r in x]
         if not name or any(r["cut"] for r in rows):
@@ -165,7 +165,7 @@ class History(ModalScreen):
     def find(self, query, stay=False):
         """List what has these words. The best is chosen, or with `stay` what was chosen before."""
         at, self.words, rows, texts = self.at, query, self.rows.get(self.everywhere, []), self.texts.get(self.everywhere)
-        hits = [rows[~i] for i in reversed(search(texts, query))] if query.strip() and texts else [r for r in rows if not r["agent"]]
+        hits = [r for i in reversed(search(texts, query)) if not (r := rows[~i]).get("again")] if query.strip() and texts else [r for r in rows if not r["agent"]]
         self.titles = {}
         if self.everywhere and not query.strip():
             mine = [r for r in hits if r["mine"] and not r["cut"]]
@@ -302,9 +302,8 @@ class History(ModalScreen):
         self.set_class(self.size.width < 100, "narrow")
         self.call_after_refresh(self.draw)
 
-    def on_input_changed(self, event):
-        if event.value != self.words:
-            self.find(event.value)
+    def typed(self, words):
+        self.find(words)
 
 
 # -- what the keys do ------------------------------------------------------------------------------------------

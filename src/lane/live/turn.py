@@ -64,6 +64,18 @@ BASH = {
 }
 
 
+class Told(str):
+    """What a call has shown, and whether it went well, as with what bash() returns."""
+
+    ok = True
+
+
+def tell(*texts):
+    out = Told("\n".join(x for x in texts if x))
+    out.ok = all(getattr(x, "ok", True) for x in texts)
+    return out
+
+
 SHELL = re.compile(r"(?:\s*#.*\n)*\s*%%(?:bash|sh)\b(.*)\n?")
 
 
@@ -78,7 +90,7 @@ def tool_python(code, wait=None):
     wait = settings["wait"] if wait is None else float(wait)  # an error now, not when the cell runs already
     before = sync()
     text = follow(cells.Cell(code), wait)
-    return "\n".join(x for x in (before, text, sync()) if x)
+    return tell(before, text, sync())
 
 
 def tool_bash(script, wait=None, name=None, timeout=None):
@@ -87,7 +99,7 @@ def tool_bash(script, wait=None, name=None, timeout=None):
     wait, prefix = settings["wait"] if wait is None else float(wait), state.config.get("shellCommandPrefix")
     job = Shell(f"{prefix}\n{script}" if prefix else script, name=name, keep=True, timeout=timeout)
     text = follow(job, wait)
-    return "\n".join(x for x in (text, sync()) if x)
+    return tell(text, sync())
 
 
 tools = {"ipython": tool_python, "bash": tool_bash}  # bash also runs what the user types after "!"
@@ -157,7 +169,9 @@ def follow(job, wait):
         note = "" if text.strip() else "[ok, no output]"
     else:
         note = f"[{job.how}]" if job.kind == "shell" else ""
-    return "\n".join(x for x in (text.rstrip("\n"), note) if x)
+    text = tell(text.rstrip("\n"), note)
+    text.ok = job.backgrounded or not job.running and not job.how
+    return text
 
 
 def view(text, job=None, limit=None):
@@ -225,6 +239,7 @@ def run_tool(call):
     start = time.time()
 
     def work():
+        nonlocal ok
         c = hooks.run("tool.call", {"name": name, "args": call["args"]})
         mine = {t["tool"]["name"]: t["do"] for t in added}
         fn = mine.get(c["name"]) or tools.get(c["name"])
@@ -232,11 +247,13 @@ def run_tool(call):
             text = f"no tool {c['name']!r}; there are: {', '.join({**tools, **mine})}"
         else:
             text = fn(**c["args"])
+            ok = getattr(text, "ok", True)
         text = text if isinstance(text, str) else repr(text)
         return hooks.run("tool.result", text, c)
 
+    ok = False
     text, e = stoppable(work)
-    ok = e is None and not re.search(r"\[(exit -?\d+( before the pipe)?|stopped after [^]\n]*)\]\s*$", text[-60:])
+    ok = ok and e is None
     if isinstance(e, Stop):
         text = "[stopped by the user]"
     elif isinstance(e, hooks.Block):

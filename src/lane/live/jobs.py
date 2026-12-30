@@ -156,7 +156,7 @@ def _commands(script):
 def _judge(code, pipe, script):
     """How a script failed ("" if it did not), and whether that may be a mere "no"."""
     def answer(x, cmd):
-        return x == 1 and not ANSWERS.isdisjoint(cmd[:1]) or x == 123 and cmd[:1] == ["xargs"] and not ANSWERS.isdisjoint(cmd)
+        return x == 1 and not ANSWERS.isdisjoint(cmd[:1]) or x in (1, 123) and cmd[:1] == ["xargs"] and not ANSWERS.isdisjoint(cmd)
 
     cmds = _commands(script)
     # 141 before a pipe: the next command had read enough, as in `yes | head -1`; with pipefail it is the code of the script

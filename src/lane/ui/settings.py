@@ -2,7 +2,6 @@
 import textwrap
 
 from rich.text import Text
-from textual.binding import Binding
 from textual.containers import Container
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static
@@ -13,6 +12,7 @@ from lane.ui.api import app, command
 from lane.ui.app import SIGNS
 from lane.ui.choices import Choices, safe
 from lane.ui.defaults import level_rows, model_rows
+from lane.ui.dialogs import Search
 from lane.ui.find import places
 
 
@@ -23,7 +23,7 @@ class Lines(Choices):
         self.screen.action_step(n) if n else super().move(0)
 
 
-class Rows(ModalScreen):
+class Rows(Search):
     """A quiet list: rows with a value each, in groups. Typing narrows it, and below it stands more about the chosen row.
 
     A class made from it has `async load()`, which fills self.rows and calls draw(), and `async enter(row)`. That can change something and
@@ -42,8 +42,8 @@ class Rows(ModalScreen):
     Rows #field, Rows #field:focus { position: absolute; display: none; padding: 0; background: $surface-lighten-1; }
     """
     AUTO_FOCUS = "#words"
-    BINDINGS = [Binding(k, do, priority=True) for k, do in {
-        "up": "step(-1)", "down": "step(1)", "pageup": "step(-10)", "pagedown": "step(10)", "enter": "enter", "escape,ctrl+c": "back"}.items()]
+    BINDINGS = Search.keys_for({
+        "up": "step(-1)", "down": "step(1)", "pageup": "step(-10)", "pagedown": "step(10)", "enter": "enter", "escape,ctrl+c": "back"})
     head, keys, none = "", (("enter", "open"), ("esc", "close")), ""  # the first line, the last one, and what stands there without rows
 
     def __init__(self):
@@ -95,10 +95,9 @@ class Rows(ModalScreen):
     def action_back(self):
         self.close() if self.do else self.dismiss()
 
-    def on_input_changed(self, event):
-        if event.input.id == "words" and event.value != self.words:
-            self.words, self.at = event.value, None
-            self.draw()
+    def typed(self, words):
+        self.words, self.at = words, None
+        self.draw()
 
     def on_choices_chosen(self, event):
         """Choose a row; a click on the chosen one is Enter."""
@@ -209,7 +208,7 @@ PAST = {"ctrl+r": "the message before; or type to search", "enter": "take it int
 class Help(Rows):
     """All keys and commands, also those of plugins and of the agent."""
 
-    BINDINGS = [Binding("home", "step(-1000)", priority=True), Binding("end", "step(1000)", priority=True)]
+    BINDINGS = Search.keys_for({"home": "step(-1000)", "end": "step(1000)"})
 
     async def load(self):
         keys = {k["key"]: k for k in api.keys}.values()
@@ -248,7 +247,7 @@ def help_(args):
 class Settings(Rows):
     """What a person may want to change. What each setting is stands in lane/core/config.py."""
 
-    BINDINGS = [Binding("tab", "whose", priority=True), Binding("ctrl+r", "reset", priority=True)]
+    BINDINGS = Search.keys_for({"tab": "whose", "ctrl+r": "reset"})
     project = False  # whether what you change counts for this project, or for you
 
     async def load(self, **change):

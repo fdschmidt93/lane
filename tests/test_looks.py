@@ -10,6 +10,22 @@ from lane.ui.code import Marked
 from lane.ui.defaults import diff
 
 
+async def test_the_message_at_the_top_when_the_list_of_agents_opens(ui):  # noqa: F811
+    fake, app, pilot = await ui((100, 30))
+    for i in range(12):
+        fake.add(f"kid{i}", parent="main")
+        fake.block(kind="user", text=f"question {i}", state="done")
+        fake.block(kind="text", md=f"answer {i}\n\nmore", state="done")
+    await settle(pilot)
+    line, was = app.query_one(Asked), app.log_view.size.height
+    await pilot.press("down")
+    await until(lambda: app.log_view.size.height < was)
+    await settle(pilot)
+    said = str(line.render())
+    app.asked_above()  # what it says after another look
+    assert line.visible and str(line.render()) == said
+
+
 async def test_your_message_stays_at_the_top(ui):  # noqa: F811
     fake, app, pilot = await ui((100, 30))
     line, rows = app.query_one(Asked), "\n\n".join(f"R{i}" for i in range(60))

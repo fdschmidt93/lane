@@ -567,6 +567,8 @@ class Log(VerticalScroll):
     def watch_virtual_size(self):  # the text has another height now
         self.call_after_refresh(self.app.asked_above)
 
+    on_resize = watch_virtual_size  # the list of agents has opened below it, or something beside it
+
     def _check_anchor(self):
         if not self.app.below:  # else this is only the end of what is loaded
             super()._check_anchor()
