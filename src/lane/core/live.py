@@ -26,7 +26,7 @@ import time
 import traceback
 import types
 
-from . import adopt, code, project
+from . import adopt, code, project, version
 
 STDLIB = os.path.dirname(os.path.realpath(os.__file__))
 LANE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -493,6 +493,8 @@ class Live:
         if was and text == self.tried[name] and (stamp == was or name not in self.errors):  # only touched
             self.stamps[name] = stamp
             return False
+        if name.startswith("lane.") and version.replaced():
+            return False  # lane was updated: the new modules may need the new fixed part, too
         if not stamp[0] and self.move(name, None):  # one.py is one/__init__.py now
             stamp = self._stamp(self.units[name].path)
         self.stamps[name] = stamp
@@ -505,15 +507,20 @@ class Live:
         """Lane's own modules as they are loaded now."""
         return {n: unit.source for n, unit in list(self.units.items()) if n.startswith("lane.live.")}
 
+    def own_mistake(self, e):
+        """Is `e` a mistake in the code of lane, and not in a hook or tool of the agent, a missing model or a full disk?"""
+        if not isinstance(e, (LookupError, NameError, AttributeError, TypeError, ValueError, AssertionError)):
+            return False
+        units = {unit.path: n for n, unit in list(self.units.items())}
+        files = [f.f_code.co_filename for f, _ in traceback.walk_tb(e.__traceback__)]
+        return ["lane.live.", *(units.get(f, f) for f in files if f in units or f[:1] == "<")][-1].startswith("lane.live.")
+
     def take_back(self, e):
         """Lane's own code has failed with `e`. If it was changed since it last worked, that version counts again until the files change:
         else an agent that makes a mistake there could not repair it. Returns what to tell it, or ""."""
-        if not isinstance(e, (LookupError, NameError, AttributeError, TypeError, ValueError, AssertionError)):
-            return ""  # no model, a full disk: no mistake in the code
-        now, units = self.texts(), {unit.path: n for n, unit in list(self.units.items())}
-        files = [f.f_code.co_filename for f, _ in traceback.walk_tb(e.__traceback__)]
-        if not ["lane.live.", *(units.get(f, f) for f in files if f in units or f[:1] == "<")][-1].startswith("lane.live."):
-            return ""  # a hook or tool of the agent
+        if not self.own_mistake(e):
+            return ""
+        now = self.texts()
         texts = next((t for t in (self.good, self.began) if any(now.get(n, text) != text for n, text in t.items())), None)
         if not texts:
             return ""

@@ -631,6 +631,7 @@ class LaneApp(App):
         self.dirty, self.told, self.asking, self.drafts, self.picked = {}, set(), {}, {}, ""
         self.unsigned = []  # the MCP servers that wait for a sign-in: {"name", "provider"}
         self.start, self.stop = 0, 0  # which blocks are loaded
+        self.updated = False  # lane's files are others by now than those that run
         self.stale, self.rest = False, 0  # whether panels have changed; until when nothing is drawn
         self.folds, self.places = {}, {}  # blocks you folded or opened, and where you were reading in the other agents
         self.spot = 0, (None, 0), 0  # the width of the conversation, where you were reading with it, and the height of that block
@@ -708,6 +709,7 @@ class LaneApp(App):
                 self.blocks[name] = {b["id"]: {"kind": "", **b} for b in bs if "pane" not in b}
                 self.pinned[name] = {b["id"]: b for b in bs if "pane" in b}
             self.values, self.root, self.began, self.unsigned = m["ui"], Path(m["root"]), m.get("began", 0), m.get("unsigned", [])
+            self.updated = m.get("updated")
             self.take_settings(m["settings"])
             if self.home is None:
                 self.take_up()
@@ -747,6 +749,8 @@ class LaneApp(App):
             self.stale = True
         elif op == "settings":
             self.take_settings(m["settings"])
+        elif op == "updated":
+            self.updated = self.stale = True
         elif op == "gone":
             self.sessions.pop(m["name"], None)
             self.values = {k: v for k, v in self.values.items() if not k.startswith(m["name"] + ":")}
@@ -1184,6 +1188,8 @@ class LaneApp(App):
             self.notify(text, severity="error", timeout=10, markup=False)
             if self.client:
                 self.send("event", event="ui.error", fields={"text": text})
+                if not mine:
+                    self.send("fault", text="".join(traceback.format_exception(e)))
 
     def _handle_exception(self, error):
         """What Textual cannot go on after, such as an error in a plugin's own widget; `lane` then starts this again without plugins."""

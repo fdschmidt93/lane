@@ -254,11 +254,11 @@ async def test_git_out_here_runs_nothing_of_the_agent(start, tmp_path, monkeypat
 
 
 async def test_links_that_a_project_brings_along(start, tmp_path):
-    """A pull request can contain .lane/s/supervisor.log as a link to a file of the user."""
+    """A pull request can contain .lane/s/lane.log as a link to a file of the user."""
     folder, victim = tmp_path / "project/.lane/s", tmp_path / "victim"
     folder.mkdir(parents=True), victim.write_text("mine")
-    for name in ("supervisor.log", "../.gitignore"):
-        (folder / name).symlink_to(victim if name[0] == "s" else tmp_path / "made")
+    for name in ("lane.log", "../.gitignore"):
+        (folder / name).symlink_to(victim if name[0] == "l" else tmp_path / "made")
     sup, s, run = await go(start, tmp_path)
     await run("import lane.live.state as state\nstate.send('crash', error='evil')")
     await asyncio.sleep(0.2)

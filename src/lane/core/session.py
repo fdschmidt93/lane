@@ -306,6 +306,8 @@ class Session:
 
     def failed(self, op, e):
         s = self.state
+        if s.live.own_mistake(e):
+            self.wire.send("fault", text="".join(traceback.format_exception(type(e), e, e.__traceback__)))
         self.wire.send("block", block={"id": f"{s.id}-{s.run}-err{next(self.ids)}", "kind": "notice", "level": "error", "text": f"{op}: {type(e).__name__}: {e}\n{s.live.take_back(e)}".rstrip()})
 
     def user(self, text, sender=None, later=False, full=None):

@@ -369,7 +369,7 @@ def parse(call):
 
 
 CUT = "[your reply was cut off at the output limit; go on in smaller parts]"
-AS_TEXT = "[your call came as text, so it did not run; make it as a call of the tool python]"
+AS_TEXT = "[your call came as text, so it did not run; make it as a call of the tool ipython]"
 TEXT_CALL = re.compile(r"(</(\w+:)?(tool_calls?|function_calls?|function|invoke)>|</?[|｜][^<>]*(tool.?calls?|function_calls|invoke)[^<>]*>)\s*$")
 
 
@@ -464,7 +464,7 @@ def turn():
         report = str(e) or type(e).__name__
         for x in first:
             x["wake"] = False  # if it is still there, it would start the next turn at once, for ever
-        block("notice", text=f"turn failed: {explain(e)}", level="error")
+        block("notice", text=f"turn failed: {explain(e)}{fault(e)}", level="error")
         if back := state.live.take_back(e):
             attention.wake(back)
     engine["ended"], end = state.loop.emit("turn.end", report=f"failed: {report}" if status == "failed" else report, stopped=stopped), time.monotonic() + 0.3
@@ -520,6 +520,14 @@ def rest():
     return stopped
 
 
+def fault(e):
+    """If it was a mistake of lane itself, its log gets the traceback, and the user this line."""
+    if not state.live.own_mistake(e):
+        return ""
+    state.send("fault", text="".join(traceback.format_exception(type(e), e, e.__traceback__)))
+    return "\nThis is a fault of lane. /skill report has the agent write a report; if it comes again, /restart first."
+
+
 def run():
     """The conversation thread: sleeps until something wakes it."""
     while True:
@@ -542,7 +550,7 @@ def run():
             with attention.lock:  # all of it: what stayed would wake this again at once, for ever
                 lost = "\n".join(str(x["text"]) for x in attention.inbox)
                 attention.inbox.clear()
-            block("notice", text=f"turn failed: {type(e).__name__}: {e}" + (f"\nnot delivered: {lost}" if lost else ""), level="error")
+            block("notice", text=f"turn failed: {type(e).__name__}: {e}{fault(e)}" + (f"\nnot delivered: {lost}" if lost else ""), level="error")
             state.send("status", status="failed", report=str(e) or type(e).__name__)
 
 

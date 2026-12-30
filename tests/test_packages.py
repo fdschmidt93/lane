@@ -88,3 +88,13 @@ def test_what_it_brings_is_there(lane, repo, tmp_path):
     assert "kube.pods() -> int" in s.py("from lane.live import libs; print(libs.index())") and "who work on the package" not in s.py("from lane.live import prompt; prompt.context_files()")
     assert Registry(user).find("own/m")["provider"] == "own"
     assert [str(Path(d).relative_to(user)) for d in packages.folders(user, "ui")] == ["ui", "packages/lane-kube/ui"]
+
+
+def test_what_you_have_committed_in_a_package_is_not_lost(repo, tmp_path):
+    url, there = f"file://{repo}", tmp_path / "user/packages/lane-kube"
+    assert cli(tmp_path, "add", url, says="y\n")[0] == 0
+    commit(there, "mine", **{"lib/kube.py": "def pods() -> int:\n    return 5\n"})
+    commit(repo, "two", **{"lib/other.py": ""})
+    for args in (("add", url), ("remove", "lane-kube")):
+        code, out = cli(tmp_path, *args, says="y\n")
+        assert code and str(there) in out and "return 5" in (there / "lib/kube.py").read_text()

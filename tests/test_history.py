@@ -537,7 +537,7 @@ async def test_the_cost_of_what_was_cut_stays(start):  # noqa: F811
 async def test_names_in_other_scripts(start):  # noqa: F811
     sup = await start()
     ui = await Ui.open(sup)
-    assert [(await ui.ask("new", name=n))["name"] for n in ("оценка", "データ", "Überblick", "a b")] == ["agent", "agent-2", "berblick", "a-b"]
+    assert [(await ui.ask("new", name=n))["name"] for n in ("оценка", "データ", "Überblick", "a b")] == ["agent", "agent-2", "Uberblick", "a-b"]
 
 
 async def test_a_name_that_an_agent_had_is_not_taken(start):  # noqa: F811

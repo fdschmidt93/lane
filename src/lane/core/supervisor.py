@@ -20,11 +20,14 @@ import shutil
 import signal
 import subprocess
 import sys
+import textwrap
 import time
+import traceback
 import types
+import unicodedata
 from pathlib import Path
 
-from . import box, config, mcp_config, past
+from . import box, config, mcp_config, past, version
 from ..client import LARGEST
 from .box import open_own
 from .connection import Client
@@ -224,6 +227,7 @@ class Supervisor:
         self.given, self.fake_model = {k: v for k, v in (given or {}).items() if v is not None}, ask_model
         (self.settings, self.notes), self.wrong = config.load(self.root, self.given), []  # `wrong`: what is wrong with the model files
         self.sessions, self.clients, self.asks, self.ui = {}, set(), {}, {}
+        self.updated = False  # whether lane's files are others than those that run
         self.run_id = str(time.time_ns() // 10**6)  # block ids start with it, also those that are on disk already
         self.spent, self.reserved = 0.0, 0.0
         self.registry, self.read = None, None  # which state of its files the sessions and clients know
@@ -260,6 +264,7 @@ class Supervisor:
                     raise RuntimeError(f"a lane already runs in {self.root}; `kill {f.read().strip()}` ends it") from None
             self.lock.truncate(0)
             print(os.getpid(), file=self.lock, flush=True)
+        self.log(f"lane {await asyncio.to_thread(version.version)} starts, Python {sys.version.split()[0]}, {sys.platform}")
         self.load_models()
         if not self.settings["python"] and python_for(self.root, self.settings)[1] == box.NO_UV:
             self.notes.append(f"agents run on {box.NO_UV}")
@@ -373,14 +378,26 @@ class Supervisor:
             self.tasks.discard(t)
             if not t.cancelled() and t.exception():
                 e = t.exception()
-                self.log(f"internal error: {type(e).__name__}: {e}")
+                self.log("the supervisor failed", e)
 
         t.add_done_callback(ended)
         return t
 
-    def log(self, text):
-        with contextlib.suppress(OSError), self.file(self.home / "s" / "supervisor.log") as f:
-            f.write(f"{time.strftime('%F %T')} {text}\n")
+    def log(self, text, fault=None):
+        """A line in lane.log; with a fault, an exception or a traceback as text, also that."""
+        if isinstance(fault, BaseException):
+            fault = "".join(traceback.format_exception(fault))
+        if fault:
+            self.look_at_files()
+        with contextlib.suppress(OSError), self.file(self.home / "s" / "lane.log") as f:
+            f.write(f"{time.strftime('%F %T')} {text}\n" + textwrap.indent(fault or "", "    "))
+
+    def look_at_files(self):
+        """Say once that lane was updated while it runs."""
+        if not self.updated and version.replaced():
+            self.updated = True
+            self.log("lane was updated; what runs here goes on as it was")
+            self.tell_clients("updated")
 
     def file(self, path, mode="a"):
         """Open a file in .lane, where agents write too: see open_own."""
@@ -435,7 +452,8 @@ class Supervisor:
 
         if conf.get("thinking"):
             level({}, conf["thinking"])  # says so if there is no such level
-        name, up = re.sub(r"[^A-Za-z0-9_-]+", "-", name) or "agent", self.sessions.get(parent)
+        plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()  # ü → u
+        name, up = re.sub(r"[^A-Za-z0-9_-]+", "-", plain) or "agent", self.sessions.get(parent)
         if root and self.boxed:
             root = box.inside(root, self.root, "folder")
         for k in ("lib", "fork"):  # the new session copies them itself, in its own sandbox
@@ -862,7 +880,7 @@ class Supervisor:
                 try:
                     self._from_session(s, m)
                 except Exception as e:
-                    self.log(f"{s.name}: {m.get('op')}: {type(e).__name__}: {e}")
+                    self.log(f"{s.name}: {m.get('op')}", e)
                     if "rid" in m:
                         s.send("answer", rid=m["rid"], error=f"{type(e).__name__}: {e}")
         finally:
@@ -1029,10 +1047,11 @@ class Supervisor:
         now = time.monotonic()
         while True:
             await asyncio.sleep(PING)
+            self.look_at_files()
             try:
                 self.look_at_mcp()
             except Exception as e:  # a damaged file must not end the pings
-                self.log(f"look_at_mcp: {type(e).__name__}: {e}")
+                self.log("look_at_mcp", e)
             before, now = now, time.monotonic()  # stands still while the computer sleeps
             late = now - before - PING  # if this process itself stood still, their answers are still to be read
             parents = {s.parent for s in self.sessions.values() if s.at_work}
@@ -1112,7 +1131,10 @@ class Supervisor:
 
     def on_crash(self, s, m):
         s.crash = m["error"]
-        self.log(f"{s.name} crashed: {m['error']}")
+        self.log(f"{s.name} crashed", str(m["error"]))
+
+    def on_fault(self, s, m):
+        self.log(f"{s.name} failed", str(m["text"])[:50_000])
 
     def on_pong(self, s, m):
         s.pong = time.monotonic()

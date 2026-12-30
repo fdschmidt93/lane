@@ -460,15 +460,6 @@ def parse(argv):
     return a, what, a.words[1 if what else 0:] + more
 
 
-def version():
-    from importlib import metadata
-
-    try:
-        return metadata.version("lane")
-    except metadata.PackageNotFoundError:
-        return "(not installed, runs from its source)"
-
-
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_serve"]:
@@ -523,6 +514,8 @@ def ahead():
 
 def command(a, what, words):
     if a.help or a.version:
+        from .core.version import version
+
         print(HELP if a.help else f"lane {version()}")
         return 0
     if what == "run":

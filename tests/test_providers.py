@@ -1308,3 +1308,9 @@ def test_servers_that_say_themselves_which_models_they_have(tmp_path, monkeypatc
     (tmp_path / "models.json").unlink()
     models = Registry(tmp_path)
     assert not models.look() and not {"vllm", "ollama"} & models.providers.keys() and not models.problems
+
+
+def test_a_provider_without_its_key_does_not_hide_the_others(tmp_path):
+    """/model lists what there is, also when one server has no key yet."""
+    (tmp_path / "models.json").write_text(json.dumps({"providers": {"mine": {"baseUrl": "http://127.0.0.1:9/v1", "api": "openai-completions", "apiKey": "$NOT_SET_ANYWHERE"}}}))
+    assert Registry(tmp_path).look() is False

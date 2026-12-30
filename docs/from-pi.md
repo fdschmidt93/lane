@@ -31,7 +31,7 @@ MCP servers are set up as in pi: `lane mcp add`, `lane mcp list`, the screen `/m
 Skills (`SKILL.md`) are called with `/skill name words`, in pi `/skill:name words`; `Tab` completes the name. The text comes with your message, also in `@agent /skill …`,
 `agent("/skill … ")` and `lane run "/skill …"`. Unlike in pi the system prompt does not mention skills. Instead `/skill Use "unslop" and
 "ui" to …` sends the list of all with your words, and the agent reads the ones it needs; `/skill` alone shows you the list. They are found in `.agents/skills` and `.claude/skills` of the project, of the folders above
-it up to the repository and of your home folder, in `skills` of `.lane` and `~/.config/lane`, and in the folders of the setting `skills`. lane brings `compose`, `delegate`, `distill` and `ui`. A skill may have a library in its folder `lib/`: it can always be imported, but the agent hears of it, with its signatures, only when you call the skill.
+it up to the repository and of your home folder, in `skills` of `.lane` and `~/.config/lane`, and in the folders of the setting `skills`. lane brings `compose`, `delegate`, `distill`, `report` and `ui`. A skill may have a library in its folder `lib/`: it can always be imported, but the agent hears of it, with its signatures, only when you call the skill.
 
 `/` and `@` in the message box list commands and files as in pi. The `@` of a file you choose goes away, though, and `Shift+Tab`
 puts its absolute path into the message.

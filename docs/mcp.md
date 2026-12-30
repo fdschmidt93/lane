@@ -119,7 +119,7 @@ needs `set -g set-clipboard on`. `logout` forgets the sign-in. The credentials a
 
 `lane mcp list` connects to all servers and shows state, tools and errors; it ends with 1 if one of them does not work.
 lane says once after its start what needs you, and `/mcp` shows why. What servers log is in `~/.config/lane/mcp.log`,
-and what local ones write to stderr in `.lane/s/supervisor.log`.
+and what local ones write to stderr in `.lane/s/lane.log`.
 
 ## Other than in pi
 

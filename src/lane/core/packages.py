@@ -10,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+ADDED = "refs/lane/added"  # the commit that lane has put there; what comes after it is yours
 PARTS = {"plugins": "*.py", "ui": "*.py", "providers": "*.py", "lib": "**/*.py", "skills": "*/SKILL.md"}
 
 
@@ -74,6 +75,7 @@ def add(user, text):
         print(f"{url} at {git('log', '-1', '--format=%h, %cs: %s', at=new)}", *(f"  {x}" for x in its), sep="\n")
         if not yes("This is code that runs as you, with all that you may do. Add it?"):
             raise SystemExit("lane: nothing was added")
+        git("update-ref", ADDED, "HEAD", at=new)
         new.rename(to)
     return done(name, "added")
 
@@ -91,12 +93,14 @@ def update(to, url, ref):
     if not yes(f"These changes run as you. Update {name}?"):
         raise SystemExit("lane: nothing was changed")
     git("reset", "-q", "--hard", "FETCH_HEAD", at=to)
+    git("update-ref", ADDED, "HEAD", at=to)
     return done(name, "updated")
 
 
 def mine(to):
-    if git("status", "--porcelain", at=to):
-        raise SystemExit(f"lane: you have changed files in {to}, which would be lost; commit them somewhere or take them back first")
+    added = git("for-each-ref", "--format=%(objectname)", ADDED, at=to)
+    if git("status", "--porcelain", at=to) or added and added != git("rev-parse", "HEAD", at=to):
+        raise SystemExit(f"lane: {to} has changes of yours, which would be lost; move them somewhere or take them back first")
 
 
 def done(name, how):

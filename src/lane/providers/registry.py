@@ -130,8 +130,15 @@ class Registry:
         keep what they said before."""
         self.follow()
         self.asked = time.monotonic()
+        def ask(name):
+            try:
+                key = self.key({"provider": name})
+            except ProviderError:  # that is said when a model of it is used; the others have models
+                return None
+            return served(self.silent[name], key)
+
         with ThreadPoolExecutor(8) as pool:
-            said = pool.map(lambda name: served(self.silent[name], self.key({"provider": name})), names := list(self.silent))
+            said = pool.map(ask, names := list(self.silent))
             new = {**self.served, **{name: models for name, models in zip(names, said, strict=True) if models}}
         if news := new != self.served:
             self.served = new

@@ -33,7 +33,7 @@ def test_each_is_a_command_also_a_new_one(lane, tmp_path):
     s = lane(["ok", "ok", "ok"])
     names = lambda: next((m["value"] for m in reversed(s.sent) if m["op"] == "ui.set" and m["name"] == "words:main"), {}).get("skill", {})  # noqa: E731
     s.turn("hi")
-    assert sorted(names()) == ["compose", "delegate", "distill", "ui"]  # lane's own
+    assert sorted(names()) == ["compose", "delegate", "distill", "report", "ui"]  # lane's own
     skill(tmp_path)
     s.wire.send("command", line="/skill release now")
     s.wait_for(lambda: s.messages[-1]["role"] == "assistant" and "now" in s.messages[-2]["content"])

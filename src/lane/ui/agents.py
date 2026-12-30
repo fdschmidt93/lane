@@ -796,7 +796,7 @@ async def close(args):
         await app.ask("end", session=name)
     finally:
         closing.discard(name)
-    app.notify(f"{name} is closed; the history (ctrl+↑, tab) opens it again")
+    app.notify(f"{name} is closed; the history (ctrl+r, tab) opens it again")
 
 
 @command("pause", "stop what agents are doing; each goes on when you write to it: /pause [names | #tag | all]", words=others)

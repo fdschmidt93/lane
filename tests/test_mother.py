@@ -97,7 +97,7 @@ async def test_without_a_mother_each_starts_by_itself(start, monkeypatch):  # no
     monkeypatch.setattr(module.Mother, "start", fails)
     sup, main, kids = await several(start, 2)
     assert not any(isinstance(k.proc, Child) for k in kids)
-    assert "PermissionError: no" in (sup.home / "s/supervisor.log").read_text()
+    assert "PermissionError: no" in (sup.home / "s/lane.log").read_text()
 
 
 async def test_another_or_a_changed_venv_makes_another_mother(start, tmp_path):  # noqa: F811

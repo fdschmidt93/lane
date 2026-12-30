@@ -313,6 +313,8 @@ def status():
         out.append(f"  {s['timers']} timer{'s' if s['timers'] > 1 else ''}", "cyan")
     if app.state.get("status"):
         out.append(f"  {app.state['status']}")
+    if app.updated:
+        out.append("  lane was updated: /quit and start it again", "yellow")
     return out
 
 

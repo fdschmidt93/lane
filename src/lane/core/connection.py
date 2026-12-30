@@ -94,7 +94,7 @@ class Client:
         self.send(
             "state", root=str(sup.root), began=int(sup.run_id) / 1000, sessions=[s.public() for s in sup.sessions.values()],
             blocks={s.name: list(s.blocks.values()) for s in sup.sessions.values()}, ui=sup.ui, notes=sup.notes + sup.wrong + (sup.once if self.answers else []),
-            asks=[{k: v for k, v in a.items() if k not in ("answer", "host")} for a in sup.asks.values() if not a["host"]], settings=sup.shown_settings(), unsigned=sup.unsigned,
+            asks=[{k: v for k, v in a.items() if k not in ("answer", "host")} for a in sup.asks.values() if not a["host"]], settings=sup.shown_settings(), unsigned=sup.unsigned, updated=sup.updated,
         )
         sup.clients.add(self)  # now, so that this is the first thing it hears
         sup.once = [] if self.answers else sup.once
@@ -175,6 +175,9 @@ class Client:
         if m["event"] == "ui.wake" and any(c.shows == s.name and c.since < self.since for c in self.sup.clients):
             return  # the same plugin runs in each terminal that shows this conversation; the first of them wakes it
         s.send("event", **kw) or s.once.append(("event", kw))  # its process may still start: a plugin that does not load is told at once
+
+    def do_fault(self, m):
+        self.sup.log("the interface failed", str(m["text"])[:50_000])
 
     def do_answer(self, m):
         a = self.sup.asks.get(m["id"])
