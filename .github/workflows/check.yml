@@ -8,12 +8,19 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]  # each takes every fourth file of the tests
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap ripgrep fd-find
       # the tests run in a network of their own, and the sandbox needs the same right
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: uv sync && uv python install 3.10 3.13
-      - run: uv run tools/check.py
+      - run: uv sync
+      # sessions are tested on these, too; the tests have no internet, so all of it has to be here before
+      - run: for v in 3.10 3.13; do uv run -q --no-project --python $v --with ipython python -V; done
+      - run: uv run ruff check .
+      - run: uv run tools/check.py -vv -n 4 $(ls tests/test_*.py | awk 'NR % 4 == ${{ matrix.part }}')

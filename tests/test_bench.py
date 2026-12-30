@@ -135,7 +135,8 @@ def waits(c):
     c.good("Done.")
 """)
     env = {**os.environ, "PYTHONPATH": str(Path(run.lane.__file__).parents[1])}
-    p = subprocess.Popen([sys.executable, "-m", "lane.cli", "bench", "my.py", "--scripted", "--out", "out"], env=env, stdout=subprocess.PIPE, text=True, start_new_session=True)
+    p = subprocess.Popen([sys.executable, "-m", "lane.cli", "bench", "my.py", "--scripted", "--out", "out"], env=env, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                         preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))  # it is ignored in what a script starts with &
     end = time.time() + 40
     while not list(Path("out").glob("*/work/waits")) and time.time() < end:
         time.sleep(0.1)

@@ -1323,7 +1323,8 @@ async def test_a_sign_in_can_be_cancelled(box, web):
 
 
 async def test_a_question_does_not_use_up_the_timeout(box):
-    box.mine(x={**STDIO, "timeout": 1})
+    box.mine(x=STDIO)
+    (await box.host.connected("x")).timeout = 1
     answers = ["Rome", "3", "no", "first"]
 
     async def ask(question, options, sign=None):

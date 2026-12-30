@@ -1,5 +1,6 @@
 """Keys with the meaning they have in pi, thinking levels, messages for later, and what a folded call shows."""
 import asyncio
+import time
 
 from rich.console import Console
 from test_supervisor import start, texts, until  # noqa: F401
@@ -56,7 +57,7 @@ async def test_thinking_level_and_reasoning(start, monkeypatch):  # noqa: F811
 
 
 async def test_messages_for_later_and_taking_them_back(start):  # noqa: F811
-    sup = await start({"main": [{"bash": "sleep 1.5"}, "first answer", "second answer"]})
+    sup = await start({"main": [{"bash": "until test -e go; do sleep 0.05; done"}, "first answer", "second answer"]})
     s = sup.new()
     async with Run(sup) as (app, pilot):
         box = app.query_one(Prompt)
@@ -70,6 +71,7 @@ async def test_messages_for_later_and_taking_them_back(start):  # noqa: F811
         box.text = "and then this"
         await pilot.press("alt+enter")
         await until(lambda: "waits until it has finished" in screen(app))
+        (sup.root / "go").touch()
         await until(lambda: "second answer" in texts(s))
         log = (s.dir / "messages.jsonl").read_text()
         assert "wrong" not in log and log.index("first answer") < log.index("and then this")
@@ -96,6 +98,7 @@ async def test_leaving_clearing_copying_and_words(start):  # noqa: F811
         await pilot.press("ctrl+c", "ctrl+c")
         await pilot.pause()
         assert app.is_running  # a hint first
+        app.asked = time.monotonic()  # you press it at once, however slow this computer is
         await pilot.press("ctrl+c")
         await until(lambda: not app.is_running)
     assert s.proc.returncode is None  # the agent stays

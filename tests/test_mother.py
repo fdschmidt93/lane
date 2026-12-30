@@ -214,6 +214,8 @@ async def test_uv_can_tidy_up_when_lane_ends(start, tmp_path, monkeypatch):  # n
     if subprocess.run(["uv", "venv", "-q", "--offline", "--python", sys.executable], cwd=root).returncode:
         pytest.skip("no Python")
     (cache / "builds-v0").mkdir(parents=True)
+    if "UV_CACHE_DIR" in os.environ and cache.stat().st_dev != os.stat(os.environ["UV_CACHE_DIR"]).st_dev:
+        pytest.skip("uv cannot move its files from one disk to another")
     for d in Path(os.environ["UV_CACHE_DIR"]).iterdir() if "UV_CACHE_DIR" in os.environ else ():
         if d.name != "builds-v0" and d.name[0] != ".":
             (cache / d.name).symlink_to(d)

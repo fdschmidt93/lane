@@ -333,6 +333,6 @@ def test_the_skill_as_it_is_written(lane, cluster, tmp_path):
     out = s.py(f"import ast, json\nmanifest = {manifest}\n{code}", 40)
     assert "Traceback" not in out and "1 of 1 files to dev:/workspace/app" in out and "dev" in out
     s.wait_for(lambda: {b.get("pane") for b in s.blocks.values()} >= {"gpus", "pods", "usage", "loss"}, 20)
-    s.wait_for(lambda: len((root / "out/loss.jsonl").read_text().splitlines()) == 3, 10)
+    s.wait_for(lambda: (log := root / "out/loss.jsonl").exists() and len(log.read_text().splitlines()) == 3, 20)
     s.wait_for(lambda: any("CUDA out of memory" in str(b) for b in s.blocks.values()), 10)
     assert "begins" in s.py("train.stop(); train.out")

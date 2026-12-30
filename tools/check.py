@@ -30,7 +30,8 @@ def shut(*command):
 
 def tests(*args):
     some = () if any(a.startswith("-n") for a in args) else ("-n", str(max(1, min(8, (os.cpu_count() or 2) * 2 // 3))))
-    return shut(sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", *some, *args)
+    short = 'exec "$@" --basetemp="$TMPDIR/t"'  # without the name of the user: lines wrap at the same place for all, and the path of a socket has at most 107 characters
+    return shut("sh", "-c", short, "sh", sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider", *some, *args)
 
 
 def main(args):

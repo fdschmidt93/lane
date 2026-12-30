@@ -358,6 +358,8 @@ def test_which_lanes_run(model, tmp_path):
     try:
         for p, root, socket in zip(ps, (ending, odd), ("gone", "home")):
             (cli.run_dir() / f"{p.pid}.json").write_text(json.dumps({"root": root, "pid": p.pid, "socket": str(tmp_path / socket)}))
+        while not all(Path(f"/proc/{p.pid}/cmdline").read_bytes() for p in ps):  # not there at once
+            time.sleep(0.01)
         assert {d["root"] for d in cli.running()} == {ending, odd}
         assert cli.find(ending) is None and cli.find(odd) == str(tmp_path / "home")
     finally:

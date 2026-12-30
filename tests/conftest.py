@@ -1,4 +1,5 @@
 import contextlib
+import functools
 import json
 import os
 import queue
@@ -159,13 +160,15 @@ def lane(tmp_path):
             raise d.broken
 
 
+@functools.cache
 def pythons():
     """Commands for the oldest and newest Python at hand that can run a session."""
     out = [pytest.param([sys.executable], id="own")]
     if shutil.which("uv"):
         for v in ("3.10", "3.13"):
-            if subprocess.run(["uv", "python", "find", "--no-project", "--offline", v], capture_output=True).returncode == 0:
-                out.append(pytest.param(["uv", "run", "--no-project", "-q", "--python", v, "--with", "ipython", "python"], id=v))
+            command = ["uv", "run", "--no-project", "-q", "--python", v, "--with", "ipython", "python"]
+            if subprocess.run([*command, "-V"], capture_output=True, env={**os.environ, "UV_OFFLINE": "1"}).returncode == 0:
+                out.append(pytest.param(command, id=v))
     return out
 
 
