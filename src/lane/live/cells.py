@@ -301,6 +301,12 @@ class Cell(Code):
     def _what(self):
         return f" `{_first(self.source)}`"
 
+    def _at(self):
+        lines, at, f = len(self.source.rstrip().splitlines()), 0, sys._current_frames().get(self.thread.ident)
+        while f:  # the outermost one is the cell itself, the others are functions of cells
+            at, f = f.f_lineno if f.f_code.co_filename.startswith("<ipython") else at, f.f_back
+        return f", at line {at} of {lines}" if at and lines > 1 else ""
+
 
 def bang(shell):
     """!cmd and x = !cmd run our bash(). IPython fills in $x and {x}."""

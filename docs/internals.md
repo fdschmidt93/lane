@@ -130,7 +130,7 @@ is saved. The screen is `ui/mcp.py`; it asks for the list twice a second. `login
 ## Client protocol
 
 Client → supervisor: `hello {answers?}` (whether it can answer questions; yes if not said), `user {session, text, later?}`,
-`unqueue {session}` (takes back what the agent has not read yet), `agent.stop {session}`, `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path}`,
+`unqueue {session}` (takes back what the agent has not read yet), `agent.stop {session}`, `now {session}` (the agent reads at once what waits for its next step), `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path}`,
 `command {session, line}`, `answer {id, answer}`, `event {session, event, fields}` (the interface sends `ui.error`, `ui.wake` and `ui.look`, each with a `text`), `set {session, model?, thinking?, cap?, save?, settings?, project?}` (below), `quit {last?}` (last: only if no other client is connected),
 `back {rid, session, block}` → `{text}` (it stops and goes on from this block: before a message of the user, whose text comes back, or after an answer and its calls),
 `fork {rid, session, block?}` → `{name, text}` (another agent of the user goes on from there; `session` may be a conversation that is not open, and does not change),

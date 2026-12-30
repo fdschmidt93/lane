@@ -53,7 +53,7 @@ def user(b):
     out = Text(f"{b['sender']}: ", "cyan") if b.get("sender") else Text()
     text = b.get("text", "")
     out.append(text if len(text) <= LONG else f"{text[:LONG]}\n[… {len(text) - LONG} more characters]", "bold")
-    note = {"queued": "arrives with its next step; alt+up takes it back", "later": "waits until it has finished; alt+up takes it back"}.get(b.get("state"))
+    note = {"queued": "arrives with its next step; enter again: now, alt+up: take it back", "later": "waits until it has finished; alt+up: take it back"}.get(b.get("state"))
     if note:
         out.append(f"\n  {note}", "dim")
     if b.get("state") == "withdrawn":
@@ -401,7 +401,7 @@ def help_(args):
             t.add_row(Text(name, "bold"), Text(what))
         page.extend([*[Text("")] * bool(page), Text(title, "bold yellow"), t])
 
-    part("In the message box", (("enter", "sends it"), ("ctrl+j", "a new line"), ("tab", "completes commands, names and paths"),
+    part("In the message box", (("enter", "sends it; once more, and the agent reads it at once: it stops thinking, and what runs moves to the background"), ("ctrl+j", "a new line"), ("tab", "completes commands, names and paths"),
          ("@", "a file; at the beginning the agent you write to"), ("!command  >python", "run it yourself, in the agent's shell or interpreter; > and a space is a quote"),
          ("↑", "the earlier message you sent"), ("↓", "the later one, and below the last line the list of the agents"), ("ctrl+x", "cuts what is selected"),
          ("ctrl+c", "copies what is selected, or clears the message; if it is empty, twice to leave")))

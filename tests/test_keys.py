@@ -64,7 +64,7 @@ async def test_messages_for_later_and_taking_them_back(start):  # noqa: F811
         await until(lambda: any(b.get("tool") == "bash" for b in s.blocks.values()))
         await pilot.press(*"wrong")
         await pilot.press("enter")
-        await until(lambda: "alt+up takes it back" in screen(app))
+        await until(lambda: "alt+up" in screen(app))
         await pilot.press("alt+up")
         await until(lambda: box.text.strip() == "wrong")
         box.text = "and then this"

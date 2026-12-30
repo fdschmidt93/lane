@@ -41,7 +41,7 @@ def test_turn_with_tools(lane):
 def test_slow_call_goes_to_background_and_wakes(lane):
     s = lane([{"bash": "sleep 1; echo ready", "wait": 0.2}, "waiting", "got it"])
     s.turn("start")
-    assert "still running in the background" in s.messages[-2]["content"]
+    assert "in the background as" in s.messages[-2]["content"]
     s.wait_for(lambda: s.messages[-1]["content"] == "got it", 6)
     assert s.messages[-2]["role"] == "user" and "[shell b1 finished]\nready" in s.messages[-2]["content"]
 

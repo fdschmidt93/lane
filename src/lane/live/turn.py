@@ -23,6 +23,7 @@ engine = {  # how it stands
     "began": 0.0, "cost": 0.0,  # when this turn began, and what it has cost
     "halted": False,  # the user has stopped you: until you get a message nothing starts a turn by itself. None: but a command that runs now may
     "job": None, "guards": [], "asking": False,  # what a stop has to end: a job, code of this thread, a model call
+    "now": threading.Event(),  # you are to read what waits at once, see now()
     "chosen": None,  # who has chosen the level of the next turn, see attention.wake()
     "used": (0, 0),  # so many messages were so many tokens, as the provider has counted
     "resets": 0,  # how often the conversation was replaced
@@ -138,7 +139,7 @@ def follow(job, wait):
             if engine["stop"].is_set():
                 job.stop(quiet=False)
                 break
-            if time.monotonic() >= end or engine.get("background") is job:
+            if time.monotonic() >= end or engine.get("background") is job or engine["now"].is_set() and threading.current_thread() is engine["thread"]:
                 job.backgrounded, job.quiet = True, False
                 if job.done.is_set():  # it ended just now
                     job.backgrounded, job.quiet = False, True
@@ -148,7 +149,8 @@ def follow(job, wait):
         engine["job"] = before if before and before.running else None
     text = view(job.fresh().rstrip("\n"), job)
     if job.backgrounded:
-        note = f"[still running in the background as me.jobs[{job.name!r}]; you will be told when it ends]"
+        what = "the script" if job.kind == "shell" else "the cell"
+        note = f"[{what} runs in the background as me.jobs[{job.name!r}]{job._at()}; you will be told when it ends]"
     elif job.running:
         note = "[stopped by the user]"
     elif not job.how:
@@ -270,13 +272,13 @@ def ask_model():
     bid = block("text", md="", state="running")
     try:
         engine["asking"] = True  # it ends by itself when you stop, and brings what there is
-        reply = state.call("model", block=bid, body=body, _timeout=None, _stop=engine["stop"])
+        reply = state.call("model", block=bid, body=body, _timeout=None, _stop=lambda: engine["stop"].is_set() or engine["now"].is_set())
     except BaseException:
         block("text", id=bid, state="done")  # what came of it stays, but nothing is on its way any more
         raise
     finally:
         engine["asking"] = False
-    if reply.get("finish") == "stopped":  # this answer may overtake the request to stop
+    if reply.get("finish") == "stopped" and not engine["now"].is_set():  # this answer may overtake the request to stop
         engine["stop"].set()
     msg = reply["message"]
     msg["blocks"] = [bid]
@@ -414,6 +416,8 @@ def run_calls(calls):
     for c in calls:
         if engine["stop"].is_set():
             text = "[stopped by the user before this ran]"
+        elif engine["now"].is_set():
+            text = "[not run, as the user has a message for you first]"
         else:
             try:
                 text = run_tool({"id": c["id"], "name": c["name"], "args": parse(c)})
@@ -623,6 +627,13 @@ def go_back(block, id):
             engine["stop"].clear()
             for x in attention.inbox:  # nothing starts a turn by itself, but what the user has said since does
                 x["wake"] = bool(x["wake"] and x["seen"])
+
+
+def now():
+    """The user wants you to read at once what waits for your next step: your reply breaks off, or what runs moves to the background."""
+    with attention.lock:
+        if engine["busy"] and any(x["seen"] and not x["later"] for x in attention.inbox):
+            engine["now"].set()
 
 
 def background():

@@ -956,6 +956,26 @@ async def test_messages_taken_back_do_not_run_into_the_draft(ui):
     await until(lambda: app.query_one(Prompt).text == "draft\nmessage a\nmessage b\n")
 
 
+async def test_enter_again_has_a_waiting_message_read_now(ui):
+    fake, app, pilot = await ui()
+    fake.block(id="a", kind="user", text="when you are done", state="later")
+    await until(lambda: len(app.items()) == 1)
+    await pilot.press("enter")
+    fake.block(id="b", kind="user", text="not that file", state="queued")
+    await until(lambda: len(app.items()) == 2)
+    await pilot.press("alt+enter", *"more")
+    assert not fake.of("now")
+    await pilot.press("enter")  # it sends what is in the box
+    await until(lambda: fake.of("user"))
+    assert not fake.of("now")
+    await pilot.press("enter")
+    await until(lambda: fake.of("now"))
+    fake.block(id="b", state="seen")
+    await until(lambda: "enter again" not in seen(app))
+    await pilot.press("enter")
+    assert len(fake.of("now")) == len(fake.of("user")) == 1
+
+
 async def test_a_message_taken_back_replaces_nothing(ui):
     ui.fake.add("kid", parent="main")
     fake, app, pilot = await ui()

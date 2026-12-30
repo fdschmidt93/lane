@@ -166,7 +166,7 @@ def test_old_code_is_told_the_new_form(lane):
         "bash('echo a').wait().out": "bash() has waited already and returned the output itself; bg(bash, script) gives a job", "bash('echo a').text": "it is the text itself; .stdout is the same with the newline",
         "bash('echo a').code": "use .returncode", "bash('echo a').grep('a')": "for l in x.lines", "bash('echo a').lines()": ".lines is a list, without ()",
         "','.join(bash('echo a'))": "use .lines of the result", "bg(bash, 'echo a').lines": "use .out.lines", "bg(bash, 'echo a').kill()": "use .stop()",
-        "bg(len, 'ab').result": ".wait() for the result", "bg(len, 'ab').wait().result": ".wait() of a job gives the result itself", "sh('ls')": "[use bash(script)]",
+        "bg(len, 'ab').result": ".wait() for the result", "bg(bash, 'echo a').result": ".wait() for the result", "bg(len, 'ab').wait().result": ".wait() of a job gives the result itself", "sh('ls')": "[use bash(script)]",
     }.items():
         assert text in s.py(code), code
 
@@ -182,7 +182,7 @@ def test_nothing_is_left_of_a_command_that_was_waited_for(lane):
 def test_a_cell_that_waits_moves_to_the_background_and_goes_on(lane):
     s = lane([{"python": "r = bash('sleep 0.8; echo built'); print(r, 'done')", "wait": 0.2}, "waiting", "ok"])
     s.turn("go")
-    assert "still running in the background as me.jobs['c1']" in results(s)[0]
+    assert "in the background as me.jobs['c1']" in results(s)[0]
     told(s, "[cell c1 finished]\nbuilt done")
     assert s.py("c = me.jobs['c1'].wait(); str(c), c.lines, c.out == c.stdout == c") == "('built done\\n', ['built done'], True)"
 
@@ -201,7 +201,7 @@ def test_stopping_the_cell_stops_its_command(lane, tmp_path):
 def test_wait_and_timeout_of_the_tool(lane):
     s = lane([{"bash": "echo a; sleep 60", "timeout": 0.3}, {"bash": "echo b; sleep 60", "wait": 0.1, "timeout": 0.8, "name": "slow"}, "waiting", "ok"])
     s.turn("go")
-    assert results(s)[0] == "a\n[stopped after 0.3s]" and "still running in the background as me.jobs['slow']" in results(s)[1]
+    assert results(s)[0] == "a\n[stopped after 0.3s]" and "in the background as me.jobs['slow']" in results(s)[1]
     told(s, "[shell slow was stopped after 0.8s]")
     assert [b["state"] for b in s.blocks.values() if b["kind"] == "tool"][0] == "failed"
 

@@ -505,7 +505,7 @@ def test_a_lane_that_dies(serve, model):
         time.sleep(0.5)
     time.sleep(0.5)
     blocks = v.done(id)["blocks"]
-    assert blocks[-1].get("md") == "back again" and "b1" not in str(blocks[-2])  # its lost command starts no turn
+    assert blocks[-1].get("md") == "back again" and "b1" not in blocks[-2]["text"]  # its lost command starts no turn
     assert sum(t.get_coro().__name__ == "_sweep" for t in asyncio.all_tasks(serve.web.loop)) == 1
 
 

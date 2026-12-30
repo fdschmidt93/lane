@@ -207,7 +207,7 @@ def lane_run(d):
                 run.log.append(call)
         elif role == "tool" and (call := calls.get(m["tool_call_id"])):
             call.output = call.output or text
-            call.background = "[still running in the background as" in call.output[-300:]
+            call.background = " in the background as me.jobs[" in call.output[-300:]
             call.error = error(call)
         elif role == "user":
             run.thinking = m.get("thinking") or run.thinking

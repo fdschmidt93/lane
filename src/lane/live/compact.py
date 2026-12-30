@@ -102,7 +102,7 @@ def _status(msgs, about):
     was, engine["asking"] = engine["asking"], True
     try:
         body = request([*closed(msgs, "[this still runs]"), {"role": "user", "content": ask}])
-        reply = state.call("model", block=None, body=body, _timeout=None, _stop=engine["stop"])
+        reply = state.call("model", block=None, body=body, _timeout=None, _stop=engine["stop"].is_set)
     except RuntimeError:  # too long already, no money left, no network: then without
         return ""
     finally:

@@ -713,7 +713,7 @@ async def test_what_was_unread_before_wait_reaches_it_too(start):  # noqa: F811
     await cell(ui, s, "import time")
     ui.send("user", text="go")
     await until(lambda: "[message from kid]" in log(s), 9)
-    assert "still running in the background" in log(s) and "kid done" not in log(s)
+    assert "in the background as" in log(s) and "kid done" not in log(s)
     await until(lambda: "kid done" in log(s) and s.status == "idle", 20)
 
 

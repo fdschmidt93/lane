@@ -41,7 +41,9 @@ To build agents into a Python program, a web page or GitHub: [docs/embedding.md]
 
 ## Keys
 
-`Enter` sends, `Ctrl+J` starts a new line, `Esc` stops the agent, or moves into the conversation when it is idle. There:
+`Enter` sends, `Ctrl+J` starts a new line, `Esc` stops the agent, or moves into the conversation when it is idle. While the agent works, it reads your
+message with its next step. Press `Enter` again and it reads it now: it stops thinking, and what runs goes on in the background. With `Alt+Enter`
+it reads it when it has finished, and `Alt+↑` takes back what it has not read. In the conversation:
 `j` `k` blocks, `[` `]` turns, `Space` folds a block, `z` a turn, `Z` all turns, `y` copies, `o` opens in your editor,
 `i` returns to the prompt. `Ctrl+O` opens the last tool call, then all, then none, `Ctrl+T` does so with the thinking; `Alt+O` and `Alt+T` hide
 those that are not open, or show a line of each. `Ctrl+B` sends a running call to the

@@ -802,3 +802,39 @@ def test_show_takes_a_place_or_anything_else(lane, tmp_path):
     assert "class A {}" in s.py("show('C#/a.cs')")
     s.py("show(bash('echo a.py'))")  # what it printed, not the file
     assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"][-1] == "```\na.py\n```"
+
+
+def test_read_now_leaves_what_runs_running(lane):
+    """The user presses enter again: the cell goes on beside it, and what was to come after it waits for the message."""
+    s = lane([[{"python": "bash('sleep 1.5')\nprint('built')", "wait": 60}, {"python": "never = 1"}], "I have read it", "it is built"])
+    s.wire.send("user", text="build")
+    s.wait_for(lambda: any(b["kind"] == "tool" for b in s.blocks.values()))
+    s.wire.send("now")  # nothing waits: this does nothing
+    s.wire.send("user", text="in the end", later=True)
+    s.wire.send("now")  # nor for what is meant for later
+    time.sleep(0.3)
+    assert len(s.requests) == 1
+    s.wire.send("user", text="another way")
+    s.wire.send("now")
+    s.wait_for(lambda: len(s.requests) == 2, 1)
+    cell, second, said = s.requests[1]["messages"][-3:]
+    assert "at line 1 of 2" in cell["content"] and "not run" in second["content"] and said["content"] == "another way"
+    s.wait_for(lambda: any("built" in str(m["content"]) and m["role"] == "user" for m in s.messages[2:]))
+    assert s.py("print('never' in globals())") == "False"
+
+
+def test_read_now_keeps_half_a_thought(lane):
+    def thinks(body):
+        s.wait_for(lambda: any(m["op"] == "cancel" for m in s.sent))
+        return {"message": {"role": "assistant", "content": "", "reasoning_content": "first I"}, "finish": "stopped", "usage": {}}
+
+    s = lane([thinks, "I have read it", "and this"])
+    s.wire.send("user", text="think")
+    s.wait_for(lambda: s.requests)
+    s.wire.send("user", text="not that")
+    s.wire.send("now")
+    s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "idle" for m in s.sent))
+    assert [m.get("reasoning_content") or m["content"] for m in s.messages[1:]] == ["think", "first I", "not that", "I have read it"]
+    assert [m["status"] for m in s.sent if m["op"] == "status"][:1] == ["working"] and "stopped" not in [m.get("status") for m in s.sent]
+    s.turn("next")  # nothing is left of it
+    assert s.messages[-1]["content"] == "and this"

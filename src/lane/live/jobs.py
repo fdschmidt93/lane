@@ -406,6 +406,10 @@ class Job:
     def _what(self):
         return ""
 
+    def _at(self):
+        """Where it is, for one that moves to the background."""
+        return ""
+
     def brief(self):
         """What the interface shows of it."""
         return {"name": self.name, "kind": self.kind, "title": self._what().strip(" `"), "since": self.started, "path": str(self.path)}
@@ -438,7 +442,7 @@ def _venv():
 
 
 class Shell(Job):
-    kind, proc, timer, result, yours = "shell", None, None, None, False  # yours: you stopped it
+    kind, proc, timer, _got, yours = "shell", None, None, None, False  # yours: you stopped it
     broken = None  # the exception of input=, if that was why lane stopped it
 
     def __init__(self, script, args=(), name=None, cwd=None, keep=False, input=None, timeout=None, split=False, backgrounded=False):
@@ -640,10 +644,10 @@ class Shell(Job):
     def _result(self):
         if self.broken:
             raise self.broken
-        if self.result is None:  # always the same one, so that looking at it once is enough
-            self.result = self._output()
-            _note(self.result)
-        return self.result
+        if self._got is None:  # always the same one, so that looking at it once is enough
+            self._got = self._output()
+            _note(self._got)
+        return self._got
 
     def drop(self):
         """Forget the command and its files, after stopping it if it still runs."""

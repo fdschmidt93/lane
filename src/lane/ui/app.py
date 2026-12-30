@@ -487,6 +487,8 @@ class Prompt(TextArea):
         if text:
             self.store(text)
             self.app.submit(text, later=later, began=began)
+        elif not later:
+            self.app.now()
 
     def store(self, text):
         """Put what was in the box into the history. If it was from there, what you were writing before comes back."""
@@ -1600,6 +1602,11 @@ class LaneApp(App):
 
     def last(self, kind):
         return next((b["id"] for b in reversed(self.blocks.get(self.current, {}).values()) if is_a(b, kind)), None)
+
+    def now(self):
+        """The agent is to read at once what waits for its next step."""
+        if any(b["kind"] == "user" and b.get("state") == "queued" for b in self.blocks.get(self.current, {}).values()):
+            self.send("now")
 
     def unqueue(self):
         """Take back what the agent has not seen yet, to change it."""

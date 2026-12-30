@@ -139,6 +139,9 @@ class Client:
     async def do_history(self, m):
         return {"conversations": await asyncio.to_thread(self.sup.history, m.get("session"))}
 
+    def do_now(self, m):
+        self.session(m).send("now")
+
     def do_background(self, m):
         self.session(m).send("background")
 

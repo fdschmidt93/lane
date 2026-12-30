@@ -180,7 +180,7 @@ class Session:
 
     # -- requests to the supervisor -------------------------------------------------------------------
     def call(self, op, _timeout=30, _stop=None, **kw):
-        """Send a request and wait for its answer."""
+        """Send a request and wait for its answer. It is called off once `_stop()` is true."""
         rid, r = next(self.ids), None
         q = self.waiting[rid] = queue.SimpleQueue()
         self.wire.send(op, rid=rid, **kw)
@@ -193,7 +193,7 @@ class Session:
                     r = q.get(timeout=0.1)
                     break
                 except queue.Empty:
-                    if _stop is not None and _stop.is_set() and not told:
+                    if _stop is not None and _stop() and not told:
                         self.wire.send("cancel", target=rid)
                         end, told = time.monotonic() + 15, True
                     if end and time.monotonic() > end:
@@ -262,6 +262,8 @@ class Session:
                     turn.back(m["block"], m["id"])
                 elif op == "fork":
                     threading.Thread(target=self.fork, args=(m["id"],), daemon=True, name="lane-fork").start()
+                elif op == "now":
+                    turn.now()
                 elif op == "background":
                     turn.background()
                 elif op == "agent":

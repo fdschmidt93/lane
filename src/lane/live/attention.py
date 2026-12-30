@@ -82,7 +82,10 @@ def earlier(name):
 
 def fetch(later=False):
     """Everything waiting, for turn.told(); what was meant for later only if you say so."""
+    from .turn import engine
+
     with lock:
+        engine["now"].clear()
         items = [x for x in inbox if later or not x["later"]]
         inbox[:] = [x for x in inbox if x["later"] and not later]
     return items
@@ -102,7 +105,10 @@ def release():
 
 def withdraw():
     """The user takes back what you have not seen yet."""
+    from .turn import engine
+
     with lock:
+        engine["now"].clear()
         items = [x for x in inbox if x["seen"]]
         inbox[:] = [x for x in inbox if not x["seen"]]
     for x in items:
