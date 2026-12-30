@@ -152,7 +152,7 @@ class Client:
         self.sup.reach(self.session(m), "python", text=m["text"], quiet=m.get("quiet", False))
 
     def do_show(self, m):
-        self.sup.reach(self.session(m), "show", path=m["path"])
+        self.sup.reach(self.session(m), "show", path=m["path"], name=m.get("name"))
 
     def do_bash(self, m):
         self.sup.reach(self.session(m), "bash", text=m["text"], quiet=m.get("quiet", False))

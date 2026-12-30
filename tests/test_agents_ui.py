@@ -11,7 +11,6 @@ from test_supervisor import Ui, start, texts, until  # noqa: F401
 from test_ui import Run, say, screen
 from textual.events import Key
 
-from lane.ui.agents import job
 from lane.ui.app import Dock, Prompt
 
 SPAWN = {"python": "a = agent('review the login code', name='review')\nb = agent('check the database', name='db')"}
@@ -216,15 +215,75 @@ async def test_every_agent_is_a_full_agent(start):  # noqa: F811
 
 
 async def test_jobs_open_and_stop(start):  # noqa: F811
-    sup = await start({"main": [{"python": "j = bg(bash, 'echo started; sleep 50')"}, "ok", "ok"]})
+    """The output of one opens beside the conversation and follows. What has ended stays with how it ended, until the agent hears from you."""
+    code = "a = bg(bash, 'echo started; sleep 2; echo further; sleep 50', name='train')\nb = bg(bash, 'echo 1 failed; exit 3', name='tests')\nc = bg(bash, 'echo quietly')\nc.wait()"
+    sup = await start({"main": [{"python": code}, "ok", "ok", "ok", "ok"]})
     sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
-        await until(lambda: "sleep 50" in dock(app))
-        await pilot.press("down", "enter")
-        await until(lambda: any("started" in str(w.render()) for w in app.base.query(".shown Static")))
-        await pilot.press("down", "delete")
+        await until(lambda: "exit 3" in dock(app) and "started" in dock(app))
+        assert dock(app).index("tests") < dock(app).index("train") and "quietly" not in dock(app)  # the agent has waited for that one itself
+        await select(app, pilot, ("main", "train"))
+        assert "sleep 50" in dock(app)
+        await pilot.press("enter")
+        await until(lambda: "further" in seen(app).partition("job train")[2].partition("/command")[0])  # above the message box
+        assert app.query_one(Dock).open
+        await pilot.press("delete")
+        await until(lambda: "■ train" in dock(app))
+        assert "delete" not in dock(app)
+        await pilot.press("escape")
+        await say(app, pilot, "thanks")
         await until(lambda: dock(app) == "")
+
+
+async def test_the_newest_lines_of_each_output_are_in_sight(ui):  # noqa: F811
+    fake, app, pilot = await ui((140, 40))
+    for name, n in (("short", 3), ("long", 90), ("longer", 90)):
+        md = "```\n" + "\n".join(f"{name} {i}" for i in range(n)) + "\n```"
+        fake.block(kind="say", md=md, end=True, pane=name, follows=f"{name}.txt")
+        add(fake, f"agent-{name}")
+    for last in ("down", "escape"):  # with the list open there is less room
+        await until(lambda: all(x in seen(app) for x in ("short 0", "short 2", "long 89", "longer 89")))
+        await pilot.press(last)
+        await settle(pilot, 5)
+    await until(lambda: all(x in seen(app) for x in ("short 0", "short 2", "long 89", "longer 89")))
+
+
+async def test_the_output_of_a_job_stays_closed(start):  # noqa: F811
+    sup = await start({"main": [{"python": "a = bg(bash, 'for i in $(seq 99); do echo line $i; sleep 0.2; done', name='train')"}, "ok", "ok"]})
+    sup.new()
+    async with Run(sup) as (app, pilot):
+        await say(app, pilot, "go")
+        await until(lambda: "line" in dock(app))
+        for _ in range(2):  # it comes when you ask for it again
+            await select(app, pilot, ("main", "train"))
+            await pilot.press("enter")
+            await until(lambda: "job train" in seen(app))
+            await pilot.press("ctrl+down", "delete")
+            await until(lambda: "job train" not in seen(app))
+            now = dock(app)
+            await until(lambda: dock(app) != now)
+            await settle(pilot, 15)
+            assert "job train" not in seen(app)
+
+
+async def test_jobs_of_agents_below_and_without_a_name(ui, tmp_path):  # noqa: F811
+    def job(name, title, text=None, file=None, **kw):
+        path = tmp_path / f"{file or name}.txt"
+        if text is not None:
+            path.write_text(text)
+        return {"name": name, "kind": "shell", "title": title, "since": time.time() - 90, "path": str(path), "ended": None, "how": None, **kw}
+
+    ui.fake.sessions["main"]["jobs"] = [job("two\nlines", "sleep 5", "", "b3", since=time.time()), job("b7", "make all", "1%\r40%\r80%\n\n")]
+    add(ui.fake, "kid", jobs=[job("server", "uvicorn app", "\x1b[2Jlistens\n", "b1")], ended=[job("old", "make", "x", "b2", ended=time.time(), how="exit 1")])
+    add(ui.fake, "own", parent=None, jobs=[job("other", "sleep 9", "", "b9")])
+    fake, app, pilot = await ui((70, 24))
+    await until(lambda: "make all" in dock(app))
+    assert "80%" in dock(app) and "40%" not in dock(app) and "2 more" in dock(app)  # one has room
+    await select(app, pilot, ("kid", "server"))
+    assert "kid  listens" in dock(app) and "sleep 9" not in dock(app) and "old" not in dock(app) and "◌ two  " in dock(app)
+    await pilot.press("delete")
+    await until(lambda: any(m["session"] == "kid" and "server" in m["text"] for m in fake.of("python")))
 
 
 async def test_the_made_up_sessions_are_like_real_ones(start, tmp_path):  # noqa: F811
@@ -235,10 +294,11 @@ async def test_the_made_up_sessions_are_like_real_ones(start, tmp_path):  # noqa
 async def test_a_log_gives_the_terminal_colours_and_no_orders(ui, tmp_path):  # noqa: F811
     fake, app, pilot = await ui()
     (tmp_path / "log").write_text("\x1b]8;;http://a.example\x1b]52;c;aGk=\x07click\x1b]8;;\x07 \x1b[2J\x1b[31mred\x1b[0m\n")
-    job({"path": str(tmp_path / "log"), "name": "j", "title": "make"})
-    await until(lambda: "click red" in seen(app))
+    fake.sessions["main"]["jobs"] = [{"path": str(tmp_path / "log"), "name": "j", "title": "make", "kind": "shell", "since": time.time(), "ended": None, "how": None}]
+    fake.send("session", session=fake.sessions["main"])
+    await until(lambda: "click red" in dock(app))
     raw = "".join(strip.render(app.console) for strip in app.screen._compositor.render_strips())
-    assert "52;c" not in raw and "a.example" not in raw and "[2J" not in raw and "\x1b[31;" in raw
+    assert "52;c" not in raw and "a.example" not in raw and "[2J" not in raw and re.search(r"\x1b\[[\d;]*\b31\b", raw)
 
 
 async def test_code_that_is_no_text(ui):  # noqa: F811
@@ -1119,7 +1179,7 @@ async def test_a_team_whose_members_all_work_has_nothing_to_open(ui):  # noqa: F
 async def test_a_long_list_stays_where_it_is_when_the_selected_row_goes(ui):  # noqa: F811
     for i in range(40):
         add(ui.fake, f"p{i:02}")
-    jobs = ui.fake.sessions["main"]["jobs"] = [{"name": f"j{i}", "kind": "bash", "title": f"train {i}", "since": time.time()} for i in range(3)]
+    jobs = ui.fake.sessions["main"]["jobs"] = [{"name": f"j{i}", "kind": "bash", "title": f"train {i}", "since": time.time() + i, "path": f"/none/j{i}.txt", "ended": None, "how": None} for i in range(3)]
     fake, app, pilot = await ui()
     await pilot.press("down", "end", "up")
     assert "train 1" in dock(app)

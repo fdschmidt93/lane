@@ -113,11 +113,12 @@ def shown(value, text):
         print(text)
 
 
-def beside(path):
+def beside(path, name=None):
     """/show of the user, who always means a file: one that is there, or a table or log still to come."""
+    name = name or path
     if path.startswith("gs://") or _file(path) or _expected(path) or _place(path):
-        _printed[id := f"{state.id}-pane-{path}"] = getattr(state.shell, "execution_count", None)  # it is not for the agent, so as if it had it already
-        show(path, path)
+        _printed[id := f"{state.id}-pane-{name}"] = getattr(state.shell, "execution_count", None)  # it is not for the agent, so as if it had it already
+        show(path, name)
         _printed.pop(id, None)
     else:
         block("notice", text=f"there is no file {path}", level="error")

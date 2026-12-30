@@ -7,6 +7,7 @@ import shutil
 import signal
 import sys
 import threading
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
@@ -65,6 +66,7 @@ class Session:
     def __init__(self, conf, wire, out, base=None):
         self.conf, self.wire, self.waiting, self.ids = conf, wire, {}, itertools.count(1)
         self.bad, self.loading = {}, threading.Lock()  # plugin files that do not load, and why; held while they are looked at
+        self.heard = 0  # when the last message came
         self.typed = None  # the thread that hands on the last message
         from pathlib import Path
 
@@ -250,7 +252,7 @@ class Session:
                 if op == "ping":
                     if not turn.engine["busy"]:
                         threading.Thread(target=turn.notice, daemon=True).start()
-                    self.wire.send("pong", busy=turn.engine["busy"], jobs=[j.brief() for j in api.jobs.running() if not j.quiet], quiet=any(j.quiet for j in api.jobs.running()), timers=len(s.loop.timers), rules=len(s.loop.rules), waiting=turn.waiting(), unread=[x["about"] if isinstance(x["about"], str) else "" for x in list(attention.inbox)] + [""] * bool(self.typed and self.typed.is_alive()) + [r["name"] for j in api.jobs.running() for r in j.reports])
+                    self.wire.send("pong", busy=turn.engine["busy"], **self.beside(), quiet=any(j.quiet for j in api.jobs.running()), timers=len(s.loop.timers), rules=len(s.loop.rules), waiting=turn.waiting(), unread=[x["about"] if isinstance(x["about"], str) else "" for x in list(attention.inbox)] + [""] * bool(self.typed and self.typed.is_alive()) + [r["name"] for j in api.jobs.running() for r in j.reports])
                 elif op == "user":
                     self.user(m["text"], later=m.get("later", False), full=m.get("full"))
                 elif op == "unqueue":
@@ -285,7 +287,7 @@ class Session:
                     turn.engine["halted"] = turn.engine["halted"] and None  # it may start a turn
                     jobs.Thread(self.command, (m["line"],), name="command").quiet = True
                 elif op == "show":  # the user opens a file in the pane
-                    jobs.Thread(self.api.display.beside, (m["path"],), name="show").quiet = True
+                    jobs.Thread(self.api.display.beside, (m["path"], m.get("name")), name="show").quiet = True
                 elif op in ("python", "bash"):  # the user drives the session by hand
                     args = {"code" if op == "python" else "script": m["text"]}
                     jobs.Thread(self.by_hand, (op, args, bool(m.get("quiet"))), name="by-hand").quiet = True
@@ -310,6 +312,7 @@ class Session:
         """Hand on a message, in order but beside the rest: a hook may ask you or a model about it."""
         from lane.core.loop import Guard
 
+        self.heard = time.time()
         before = self.typed
 
         def work():
@@ -325,6 +328,12 @@ class Session:
         self.typed = threading.Thread(target=work, daemon=True, name="lane-user")
         self.typed.start()
         self.typed.join(1)
+
+    def beside(self):
+        """What runs in the background, and the last 20 that have ended there since the last message."""
+        every = list(self.api.jobs.values())
+        return {"jobs": [j.brief() for j in every if j.running and (j.backgrounded or not j.quiet)],
+                "ended": [j.brief() for j in every if not j.running and j.backgrounded and not j.quiet and j.ended > self.heard][-20:]}
 
     def fork(self, id):
         """The user wants another agent like this one: what agent(fork=True) takes along, while the work here goes on."""

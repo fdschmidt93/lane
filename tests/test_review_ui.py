@@ -34,7 +34,7 @@ class Fake:
 
     def add(self, name, blocks=(), **kw):
         self.sessions[name] = {"name": name, "status": "idle", "parent": None, "task": "", "model": "demo/m", "thinking": None, "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0},
-                               "context": 0, "window": 1000, "root": str(self.root), "python": "", "jobs": [], "timers": 0, "waiting": 0, "levels": [], "change": None, "earlier": 0.0, "input": ["text"],
+                               "context": 0, "window": 1000, "root": str(self.root), "python": "", "jobs": [], "ended": [], "timers": 0, "waiting": 0, "levels": [], "change": None, "earlier": 0.0, "input": ["text"],
                                "since": time.time(), "tags": [], "report": "", "began": None, "done_at": None, **kw}
         self.blocks[name] = [{"id": f"{name}{i}", **b} for i, b in enumerate(blocks)]
 
@@ -512,7 +512,7 @@ async def test_huge_blocks_do_not_hold_up_the_interface(ui):
 # -- small terminals ----------------------------------------------------------------------------------------------------
 
 async def test_small_terminal(ui):
-    ui.fake.sessions["main"].update(model="provider/a-very-long-model-name-indeed", jobs=["a"], timers=3, context=120000)
+    ui.fake.sessions["main"].update(model="provider/a-very-long-model-name-indeed", timers=3, context=120000)
     fake, app, pilot = await ui((60, 15))
     f = fake.root / ".lane/ui/side.py"
     f.parent.mkdir()

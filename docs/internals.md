@@ -130,7 +130,7 @@ is saved. The screen is `ui/mcp.py`; it asks for the list twice a second. `login
 ## Client protocol
 
 Client → supervisor: `hello {answers?}` (whether it can answer questions; yes if not said), `user {session, text, later?}`,
-`unqueue {session}` (takes back what the agent has not read yet), `agent.stop {session}`, `now {session}` (the agent reads at once what waits for its next step), `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path}`,
+`unqueue {session}` (takes back what the agent has not read yet), `agent.stop {session}`, `now {session}` (the agent reads at once what waits for its next step), `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path, name?}`,
 `command {session, line}`, `answer {id, answer}`, `event {session, event, fields}` (the interface sends `ui.error`, `ui.wake` and `ui.look`, each with a `text`), `set {session, model?, thinking?, cap?, save?, settings?, project?}` (below), `quit {last?}` (last: only if no other client is connected),
 `back {rid, session, block}` → `{text}` (it stops and goes on from this block: before a message of the user, whose text comes back, or after an answer and its calls),
 `fork {rid, session, block?}` → `{name, text}` (another agent of the user goes on from there; `session` may be a conversation that is not open, and does not change),
@@ -152,7 +152,7 @@ With `project: true` both go to `.lane/settings.json`. All that a setting is sta
 the checks and docs/settings.md come from there.
 
 A `session` is `{"name", "status": "waiting|starting|idle|working|failed|stopped|frozen|done", "parent", "task", "model", "thinking",
-"usage": {input, cached, written, output, cost}, "earlier": dollars before lane was started again, "context": tokens, "window": tokens, "input": ["text", "image"?] (what the model reads), "root", "python", "jobs": [{name, title, …}], "timers": n, "waiting": n, "since": when this status began, "tags": [str], "report": the first 300 characters,
+"usage": {input, cached, written, output, cost}, "earlier": dollars before lane was started again, "context": tokens, "window": tokens, "input": ["text", "image"?] (what the model reads), "root", "python", "jobs": [{name, title, kind, since, path, …}], "ended": the same with "ended" and "how" ("" if it went well): the last 20 jobs that have ended since its last message, "timers": n, "waiting": n, "since": when this status began, "tags": [str], "report": the first 300 characters,
 "levels": [level], "change": {"from": level, "tokens": n, "cost": usd|None, "rereads": [level]}|None, "began", "done_at"}`. `status` can also be `paused`. `began` and `done_at` are the times of its
 present work, without pauses. `change` compares with the last request: `rereads` are the levels at which the next turn makes the provider read `tokens` again, for about `cost` more.
 When failed it also has `"error"` and `"trouble"`: the kind of the last failed model call or null. It has nothing more to do when it is

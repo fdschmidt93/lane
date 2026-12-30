@@ -412,7 +412,7 @@ class Job:
 
     def brief(self):
         """What the interface shows of it."""
-        return {"name": self.name, "kind": self.kind, "title": self._what().strip(" `"), "since": self.started, "path": str(self.path)}
+        return {"name": self.name, "kind": self.kind, "title": self._what().strip(" `"), "since": self.started, "path": str(self.path), "ended": self.ended, "how": self.how}
 
 
 def seconds(t):

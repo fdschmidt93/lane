@@ -282,7 +282,11 @@ def spent(s):
 def waits(s):
     """What an agent whose turn is over still waits for."""
     n = sum(1 for x in app.sessions.values() if x.get("parent") == s["name"] and x["status"] not in ENDED)
-    return f"waits for {n} agent{'s' * (n > 1)}" if n else f"waits for {first(s['jobs'][0]['title'], 90) + ', ' + span(time.time() - (s['jobs'][0].get('since') or time.time())) if s.get('jobs') else 'a timer' if s.get('timers') else 'a command'}"
+    if n:
+        return f"waits for {n} agent{'s' * (n > 1)}"
+    if jobs := s.get("jobs"):
+        return f"waits for {first(jobs[0]['name'], 30)}, {span(time.time() - jobs[0]['since'])}" if len(jobs) == 1 else f"waits for {len(jobs)} jobs"
+    return "waits for a timer" if s.get("timers") else "waits for a command"
 
 
 @panel("status", "status")

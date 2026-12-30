@@ -1,5 +1,6 @@
 """Subagents: what each one is doing, a click to look inside, and ways to steer them. A plugin like defaults.py."""
 import asyncio
+import contextlib
 import functools
 import json
 import os
@@ -505,29 +506,74 @@ def agents_line():
 
 @dock("jobs")
 def jobs_line():
-    """What runs in the background of the agent on screen."""
-    s = app.session
-    if not s or not s.get("jobs"):
+    """What runs in the background of the agent on screen and of those below it, with the last that each has printed. What has ended stays
+    until the agent on screen gets its next message; what ends in the others is their business."""
+    s = app.session or {}
+    jobs = [(s, j) for j in sorted(s.get("jobs", []) + s.get("ended", []), key=lambda j: j["since"])] + [(s, j) for s in below(app.current) for j in s.get("jobs", [])]
+    if not jobs:
         return None
-    rows = []
-    for j in s["jobs"]:
-        text = Text().append("◌ ", "cyan").append_text(highlight(first(j["title"], 200) or j["name"], "python" if j["kind"] == "cell" else "bash"))
-        text.append(f"  {j['name']} {span(time.time() - (j.get('since') or time.time()))}", "dim")
-        text.no_wrap, text.overflow = True, "ellipsis"
-        rows.append({"id": j["name"], "text": text, "do": lambda j=j: job(j), "keys": {"delete": ("stop", lambda j=j, a=s["name"]: app.send("python", session=a, text=f"me.jobs[{j['name']!r}].stop(quiet=False)", quiet=True))}})
-    line = Text(no_wrap=True, overflow="ellipsis") + rows[0]["text"]
-    return line + Text(f"  and {len(rows) - 1} more" if len(rows) > 1 else "", "dim"), rows
+    wide, rows, short = min(30, max(called(j).cell_len for _, j in jobs)), [], []
+    for s, j in jobs:
+        sign, colour = ("◌", "cyan") if not j.get("ended") else ("✓", "green") if not j["how"] else ("■", "dim") if j["how"].startswith("stopped") else ("✗", "red")
+        last, name, whose = printed(j), called(j), "" if s is app.session else f"{s['name']}  "
+        now = Text().append(f"{j['how']}  " if j.get("how") else "", colour).append(whose, "cyan").append_text(coloured(last[-1].strip(), "dim") if last else Text("no output" + " yet" * (not j.get("ended")), "dim"))
+        time_ = span((j.get("ended") or time.time()) - j["since"])
+        name.truncate(wide, overflow="ellipsis")
+        short.append((colour == "red", Text().append(f"{sign} ", colour).append_text(name).append(f"  {time_}  ", "dim").append_text(now)))
+        text = Text().append(f"{sign} ", colour).append_text(name)
+        text.pad_right(wide - name.cell_len)
+        rows.append({
+            "id": (s["name"], j["name"]), "text": text.append(f"  {time_:>3}  ", "dim").append_text(now), "stay": True,
+            "do": lambda j=j: beside(j), "more": lambda j=j, last=last: details_of(j, last),
+            "keys": {} if j.get("ended") else {"delete": ("stop", lambda s=s, j=j: app.send("python", session=s["name"], text=f"me.jobs[{j['name']!r}].stop(quiet=False)", quiet=True))},
+        })
+    short = [t for _, t in sorted(short, key=lambda x: not x[0])]  # what has failed comes first
+    some = max(1, min(len(short), app.size.width // 45))
+    rest = f"{len(short) - some} more" if len(short) > some else ""
+    line = Text(no_wrap=True, overflow="ellipsis")
+    for t in short[:some]:
+        t.truncate((app.size.width - len(rest) - 2) // some - 3, overflow="ellipsis", pad=some > 1)
+        line.append_text(t).append("   ")
+    return line.append(rest, "dim"), rows
 
 
-def job(j):
-    """The end of a job's output, for you only."""
+def named(j):
+    """Has somebody given it a name? Else it is called like its file."""
+    return os.path.splitext(os.path.basename(j["path"]))[0] != j["name"]
+
+
+def called(j):
+    """Its name, or its code if it has none."""
+    if named(j):
+        return Text(first(j["name"]))
+    return Text().append_text(highlight(first(j["title"], 200), "python" if j["kind"] == "cell" else "bash")) if j["title"] else Text(j["name"])
+
+
+def printed(j):
+    """The last three lines of its output."""
     try:
         with open(j["path"], "rb") as f:
-            f.seek(max(0, os.path.getsize(j["path"]) - 20000))
-            lines = settled(f.read().decode("utf-8", "replace")).splitlines()[-100:]
-    except OSError as e:
-        lines = [str(e)]
-    app.show(coloured("\n".join(lines) or "no output yet"), f"{j['name']}: {first(j['title'])}")
+            f.seek(max(0, os.path.getsize(j["path"]) - 4000))
+            return [x for x in settled(f.read().decode("utf-8", "replace")).splitlines() if x.strip()][-3:]
+    except OSError:
+        return []
+
+
+def details_of(j, last):
+    """Its code, since when it says nothing, and what it has printed before the last line."""
+    with contextlib.suppress(OSError):
+        silent = time.time() - os.path.getmtime(j["path"])
+        code = Text().append("  " if named(j) else f"  {j['name']}  ", "dim").append_text(highlight(first(j["title"], 200), "python" if j["kind"] == "cell" else "bash"))
+        if not j.get("ended") and silent > QUIET:
+            code = Text().append(f"  quiet {span(silent)}", "yellow").append_text(code)
+        return [code, *(Text("  ").append_text(coloured(x, "dim")) for x in last[:-1])]
+    return [Text("  its output has been deleted", "dim")]
+
+
+def beside(j):
+    """Its output in the pane, where it follows."""
+    app.pane.again(name := f"job {first(j['name'])}")
+    app.send("show", path=j["path"], name=name)
 
 
 # -- a question of the agent on screen --------------------------------------------------------------------------------

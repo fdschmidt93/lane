@@ -120,7 +120,7 @@ class Session:
         self.usage = {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0}
         self.context, self.model, self.thinking = 0, None, None
         self.used = None  # (model, level) of the last request of its conversation
-        self.jobs, self.timers, self.waiting_for = [], 0, 0
+        self.jobs, self.jobs_ended, self.timers, self.waiting_for = [], [], 0, 0  # those that have ended since its last message
         self.blocks, self.calls, self.proc, self.writer = {}, {}, None, None
         self.kind = None  # those of the same kind can share memory, see _forked()
         self.pong, self.busy, self.done_at, self.starts, self.closing, self.reported = 0, False, None, [], None, not task
@@ -167,7 +167,7 @@ class Session:
         return {
             "name": self.name, "status": self.status, "parent": self.parent, "task": (self.task or "")[:200], "root": str(self.root),
             "model": name, "thinking": level(m, self.thinking) if m else self.thinking, "levels": fit, "change": change, "usage": self.usage, "earlier": self.earlier,
-            "context": self.context, "window": (m or {}).get("contextWindow"), "input": (m or {}).get("input") or ["text"], "python": self.python, "jobs": self.jobs, "timers": self.timers, "waiting": self.waiting_for, "since": self.since,
+            "context": self.context, "window": (m or {}).get("contextWindow"), "input": (m or {}).get("input") or ["text"], "python": self.python, "jobs": self.jobs, "ended": self.jobs_ended, "timers": self.timers, "waiting": self.waiting_for, "since": self.since,
             "tags": self.conf.get("tags") or [], "report": (self.report or "")[:300], "began": self.began, "done_at": self.ended,
             **({"error": self.report or "", "trouble": self.trouble} if self.status == "failed" else {}),
         }
@@ -989,7 +989,7 @@ class Supervisor:
                 c.reported = why
                 self._tell_later(s, c)
         if s.closing:
-            s.jobs, s.timers, s.waiting_for = [], 0, 0
+            s.jobs, s.jobs_ended, s.timers, s.waiting_for = [], [], 0, 0
             if s.at_work or s.status == "paused":
                 s.status = "stopped"
             self.tell_clients("session", session=s.public())
@@ -1124,8 +1124,9 @@ class Supervisor:
         self._arrived(s, lambda p: p in dropped)
         if s.done_at and m.get("quiet"):  # you run something in it
             s.done_at = s.pong
-        changed = (s.jobs, s.timers, s.waiting_for) != (m["jobs"], m["timers"], m.get("waiting", 0))
-        s.jobs, s.timers, s.waiting_for = m["jobs"], m["timers"], m.get("waiting", 0)
+        before = s.jobs, s.jobs_ended, s.timers, s.waiting_for
+        s.jobs, s.jobs_ended, s.timers, s.waiting_for = m["jobs"], m.get("ended", []), m["timers"], m.get("waiting", 0)
+        changed = before != (s.jobs, s.jobs_ended, s.timers, s.waiting_for)
         if s.parent and s.status in ("idle", "done") and not m["busy"] and not s.waiting_for and not s.reported and not s.has_message:
             self._finished(s)
         elif changed:

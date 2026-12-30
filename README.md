@@ -90,6 +90,9 @@ Agents with the same tag, `agent("…", tags="review")`, share one line, `#revie
 you; `Enter` shows them all. While more than 12 of them work, only those that need you have a row: they ask, are paused, or have failed and you have not seen it yet.
 `Tab` goes from one agent that needs you to the next, in all teams.
 
+What runs in the background stands in the same place, with the last line that each job has printed: `Enter` opens its output beside the conversation, where
+it follows, `Delete` stops it. A job that has ended stays with how it ended until you write again. What still runs in agents below the one on screen is listed, too.
+
 At the beginning of a message `@tests use python 3.12` writes to an agent from anywhere, `@tests @docs …` to several, and in the conversation you are in `@all …` to
 all that have not finished and `@#review …` to those with the tag `review`.
 `/new [name]` opens another conversation of your own beside this one, `/close` ends it and its agents, and the history (`Ctrl+R`, `Tab`) opens it

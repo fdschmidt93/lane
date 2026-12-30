@@ -40,7 +40,7 @@ from .code import fresh, settled
 from .dialogs import Line, Pick, Reader
 from .lines import Growing, Lines, Page, flat
 from .menu import Menu
-from .pane import Pane, Tile
+from .pane import Beside, Pane, Tile
 
 api.live.anew = (Widget,)
 LEVELS = {"minimal": "ansi_blue", "low": "ansi_blue", "medium": "ansi_cyan", "high": "ansi_magenta", "xhigh": "ansi_bright_magenta", "max": "#fe8019"}  # red is for what has failed
@@ -654,7 +654,7 @@ class LaneApp(App):
                 yield Asked(id="asked", markup=False)
                 with Log(id="log", can_focus=False):
                     yield Static(id="earlier")
-            yield VerticalScroll(id="right", can_focus=False)
+            yield Beside(id="right")
         yield Vertical(id="bottom")
         yield Static(id="hint", markup=False)
         box = Prompt()

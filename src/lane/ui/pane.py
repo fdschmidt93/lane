@@ -23,6 +23,7 @@ from .find import Texts, marks
 from .lines import Page
 
 GAP = 2
+LEAST = 10  # rows of a log or a table that is longer, however many there are
 
 
 def words(x):
@@ -176,6 +177,13 @@ class Rows(Choices):
         self.pick()
 
 
+class Beside(VerticalScroll, can_focus=False):
+    """The column beside the conversation."""
+
+    def on_resize(self):
+        self.app.pane.share()
+
+
 class Tile(Vertical, can_focus=True):
     """A title and what is shown under it."""
 
@@ -271,6 +279,7 @@ class Tile(Vertical, can_focus=True):
 
     def on_resize(self):
         self.name_it()
+        self.app.pane.share()
 
     def on_click(self):
         self.focus()
@@ -338,7 +347,8 @@ class Pane:
         here = self.app.blocks.get(self.app.current, {})
         self.opened = {id: b for id, b in self.opened.items() if id in here}
         now = {**self.opened, **self.app.pinned.get(self.app.current, {})}
-        self.closed = {id: b for id, b in self.closed.items() if now.get(id, b) == b}  # what you have closed comes back when it changes
+        same = lambda b, new: new == b or b.get("follows") and new.get("follows") == b["follows"]  # noqa: E731  (a log that grows is the same)
+        self.closed = {id: b for id, b in self.closed.items() if same(b, now.get(id, b))}  # what you have closed comes back when it changes
         now = {id: b for id, b in now.items() if id not in self.closed}
         for id in [x for x in self.tiles if x not in now]:
             t = self.tiles.pop(id)
@@ -359,6 +369,24 @@ class Pane:
                 self.enlarge(new, True)
             if t and t.has_focus:
                 self.app.call_after_refresh(new.focus)
+
+    def share(self):
+        """Logs and tables get along with the room there is, so that all are in sight: small ones have the height they need, the others the
+        same part of the rest. What makes no sense in part, like a plot, keeps its height."""
+        for t in self.tiles.values():
+            if t.has_class("large") and t.styles.has_rule("max_height"):
+                t.styles.max_height = t.body.styles.max_height = None
+        tiles = [t for t in self.tiles.values() if t.is_attached and (t.table or t.b.get("end")) and t.body.virtual_size.height and not t.has_class("large")]
+        if not tiles or self.app.base.has_class("large"):
+            return
+        box = tiles[0].parent
+        need = {t: 2 + (len(t.table.rows) + 1 if t.table else t.body.virtual_size.height) for t in tiles}  # with its title and the empty line below it
+        room = box.size.height if box.id == "right" else self.app.size.height * 45 // 100 - 1
+        room -= sum(w.outer_size.height + w.styles.margin.height for w in box.children if w not in need)
+        for n, t in enumerate(sorted(tiles, key=need.get)):
+            h = max(min(LEAST, need[t]), min(need[t], room // (len(tiles) - n)))
+            room -= h
+            t.styles.max_height, t.body.styles.max_height = h - 1, h - 2
 
     def places(self):
         """All that can have the keys: tiles, and what plugins have put into a panel."""
@@ -402,6 +430,8 @@ class Pane:
         here = self.app.pinned.get(self.app.current, {})
         self.closed = {id: b for id, b in self.closed.items() if id not in here or b.get("pane") != name}
         self.app.draw_panels()
+        if tile := next((t for t in self.tiles.values() if t.b.get("pane") == name), None):
+            self.app.call_after_refresh(tile.scroll_visible, animate=False)
 
     def close(self, tile):
         if not self.opened.pop(tile.b["id"], None):
@@ -415,3 +445,4 @@ class Pane:
             t.set_class(on and t is tile, "large")
         self.app.base.set_class(on, "large")
         tile.name_it()
+        self.share()
