@@ -8,21 +8,25 @@ import math
 import os
 import re
 import select
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import termios
+import textwrap
 import time
 from pathlib import Path
 
-from lane.client import find, run_dir, running  # noqa: F401
+from lane.client import find, run_dir, running, source  # noqa: F401
 from lane.core import config, procs
 from lane.core.box import KINDS, open_own
 
 RESET = "\x1b[?1049l\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1015l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[0m"
 LARGEST = 2 * 10**6  # bytes of stdin that `lane run` takes
 HUNG = 8  # seconds without a sign of life from the interface
+BESIDE = 5  # seconds in which another lane that started here at the same moment has to listen
 HELP = """lane [message]         work with an agent here, or join the lane that runs here
 lane -c, lane -r       go on with what was open last, or choose from the history
 lane run "task"        do the task, print the answer, end; stdin is material
@@ -35,10 +39,10 @@ lane acp               for editors: Agent Client Protocol on stdin and stdout
 lane bench             how well a model works with lane; see lane bench --help
 
 -C DIR                 start in DIR, not here
--m, --model NAME       provider/id, or a part of it
+-m, --model NAME       provider/id, or a part of the id or name
 -t, --thinking LEVEL   off, minimal, low, medium, high, xhigh or max
 --cap DOLLARS          make no model call that could take the cost above this
---sandbox [KIND]       on: write only in the project; closed: nor see anything
+--sandbox KIND         on: write only in the project; closed: nor see anything
                        else, no network; readonly (serve): also write nothing
 run:    --timeout 10m  -v (show steps)  --json (steps and result as JSON lines)
         -c (go on with the last)  --schema FILE (or JSON; the answer fits it)
@@ -60,6 +64,11 @@ def fail(text, code=1):
     raise SystemExit(code)
 
 
+def visible(path):
+    """The name of a folder as one line. It can have any characters, also such that clear the screen."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(path))
+
+
 def start(root, given, resume=False):
     """Start the background process and return its socket once it listens."""
     notes = config.sessions(root)
@@ -75,7 +84,7 @@ def start(root, given, resume=False):
         socket = f.readline().strip()
     if not socket:
         last = (root / ".lane/s/supervisor.err").read_text(errors="replace").strip().splitlines()[-1:] or ["it ended at once"]
-        for _ in range(50 if "a lane already runs" in last[0] else 0):  # started at the same moment in another window
+        for _ in range(int(BESIDE * 10) if "a lane already runs" in last[0] else 0):  # started at the same moment in another window
             if socket := find(root):
                 return socket
             time.sleep(0.1)
@@ -88,6 +97,12 @@ async def serve(root, opts):
 
     sup = await Supervisor(root, opts["given"]).start()
     sup.notes += opts.get("notes") or []
+    if opts["given"].get("defaultModel"):  # of the command line: it says what is wrong now, not at the first message
+        try:
+            sup.registry.find(sup.default_model())
+        except Exception:
+            await sup.close()
+            raise
     if opts["resume"] is not None:
         sup.reopen() if opts["resume"] else sup.new()
     entry = sup.socket.with_suffix(".json")
@@ -116,55 +131,96 @@ async def serve(root, opts):
             entry.unlink()
 
 
+class Signs:
+    """What the interface tells the process that watches it, in lines: an empty one is a sign of life, "p" says that it will be silent, "+FILE" which
+    plugin it loads, and "!ERROR" why it ends. After that, or when it is asked with SIGUSR1, come the calls it is in, the last one first."""
+
+    def __init__(self, r):
+        self.r, self.rest, self.paused, self.plugins, self.wrong = r, b"", False, {}, []
+        self.seen = time.monotonic() + 20  # it has to start first; monotonic: a suspended computer is not a hung interface
+
+    def hear(self, seconds):
+        """Take in what it says, for which it has so long. False if it has ended."""
+        while select.select([self.r], [], [], seconds)[0]:
+            if not (data := os.read(self.r, 65536)):
+                return False
+            *lines, self.rest = (self.rest + data).split(b"\n")
+            for line in lines:
+                self.seen, self.paused = time.monotonic(), line == b"p"
+                if line[:1] == b"+":
+                    file = os.fsdecode(line[1:])
+                    self.plugins[file.encode("ascii", "backslashreplace").decode()] = file  # as it stands in the calls
+                elif len(line) > 1:
+                    self.wrong.append(line.decode(errors="replace"))
+            seconds = 0
+        return True
+
+    def fault(self, hung):
+        """What went wrong: {"text", "file": the plugin that did it, None if nobody knows, "files": what it depends on, "at": when}."""
+        folders = {os.path.dirname(x): os.path.dirname(f) for x, f in self.plugins.items()}
+        calls = [(*os.path.split(f), n) for f, n in re.findall(r'^ *File "(.+)", line (\d+)', "\n".join(self.wrong), re.M)]
+        calls = [(os.path.join(d, x), x, n) for d, x, n in calls if d in folders]  # those in plugins
+        file = next((self.plugins[f] for f, *_ in calls if f in self.plugins), None)
+        text = "stopped answering" if hung else "failed"
+        text += "".join(f" at {x}:{n}" for _, x, n in calls[:1]) + "".join(f": {x[1:]}" for x in self.wrong[:1] if x[0] == "!")
+        files = {file, *(os.path.join(folders[os.path.dirname(f)], x) for f, x, _ in calls if x[0] == "_")} if file else ()
+        return {"text": text, "file": file, "files": sorted(files), "at": time.time() - (time.monotonic() - self.seen if hung else 0)}
+
+
 def interface(socket, plain=False, session="main", choose=None):
-    """Run the interface in its own process, with this conversation on screen. If a plugin hangs or ends it, start it again without plugins."""
+    """Run the interface in its own process, with this conversation on screen. If it hangs or fails, start it again without the plugin that did it,
+    or without all plugins if nobody knows which one it was."""
     tty = termios.tcgetattr(0)
     signal.signal(signal.SIGINT, lambda *_: None)  # it ends the interface if that does not read the keys yet; then we tidy up here
     code = "import signal; signal.signal(signal.SIGINT, signal.SIG_DFL)\nfrom lane.ui.app import main; main()"
     kept = tempfile.TemporaryFile()  # what you were writing, for the next one
-    hung, asked = False, plain
+    asked, again, faults = plain, plain, []
     while True:
         r, w = os.pipe()
-        ui = subprocess.Popen([sys.executable, "-P", "-c", code, socket, "--beat", str(w), "--kept", str(kept.fileno()), f"--session={session}", *([f"--choose={choose}"] if choose is not None else []), *(["--plain"] if plain else []), *(["--hung"] if hung else [])], pass_fds=[w, kept.fileno()])
+        ui = subprocess.Popen([sys.executable, "-P", "-c", code, socket, "--beat", str(w), "--kept", str(kept.fileno()), f"--session={session}", *([f"--choose={choose}"] if choose is not None else []), *(["--plain"] if plain else []), *([f"--faults={json.dumps(faults)}"] if faults else [])], pass_fds=[w, kept.fileno()])
         os.close(w)
         choose = None  # only the first time
         for sig in (signal.SIGTERM, signal.SIGHUP):  # as with ctrl+c: it ends, and we tidy up
             signal.signal(sig, lambda sig, _: ui.terminate() if ui.poll() is None else sys.exit(-sig))
-        seen, paused, hung = time.monotonic() + 20, False, False  # monotonic: a suspended computer is not a hung interface
+        signs, hung = Signs(r), False
         while ui.poll() is None:
-            if select.select([r], [], [], 0.5)[0]:
-                data = os.read(r, 4096)
-                if not data:
-                    break
-                seen, paused = time.monotonic(), data.endswith(b"p")
+            if not signs.hear(0.5):
+                break
             if not select.select([], [0], [], 0)[1]:  # the terminal takes nothing, so the interface waits for it
-                seen = time.monotonic()
+                signs.seen = time.monotonic()
             if procs.look(ui.pid)[0] == "T":  # stopped by you, with ctrl+z: so do we, else the shell waits for us, or for `uv run`, and nobody has the keyboard
                 os.killpg(0, signal.SIGSTOP)
-                seen = time.monotonic()
-            if not paused and time.monotonic() - seen > HUNG:
-                hung = True
+                signs.seen = time.monotonic()
+            if not signs.paused and time.monotonic() - signs.seen > HUNG:
+                hung, seen = True, signs.seen
+                ui.send_signal(signal.SIGUSR1)
+                signs.hear(2), signs.hear(0.2)
+                signs.seen = seen
                 ui.kill()
         ui.wait()
+        signs.hear(0)
         os.close(r)
         if ui.returncode not in (0, 75):
-            sys.stdout.write(RESET)
+            sys.stdout.write(RESET + "\x1b[999B" * (ui.returncode == 1))  # below what it has said, not in the middle of it
             sys.stdout.flush()
             termios.tcsetattr(0, termios.TCSADRAIN, tty)
-        failed = hung or ui.returncode == 1 and not plain
+        failed = hung or ui.returncode == 1 and bool(signs.plugins or not again)
+        fault = signs.fault(hung) if failed else {"file": None}
+        faults = [x for x in faults if x["file"] not in (None, fault["file"])] + [fault] * failed
         if failed:
-            print(f"The interface {'stopped answering' if hung else 'failed'}, most likely in a plugin. Starting it again without plugins; /reload brings them back.")
+            how = " without this plugin, until its file changes" if fault["file"] else " without plugins; /reload brings them back" if signs.plugins else ""
+            print(config.plain(f"The interface {fault['text']}. Starting it again{how}."))
             time.sleep(1.5)
         elif ui.returncode != 75:
             return 130 if ui.returncode == -signal.SIGINT else ui.returncode
-        plain = failed or asked
+        again, plain = failed or asked, asked or failed and bool(signs.plugins) and not fault["file"]
 
 
 # -- lane run -----------------------------------------------------------------------------------------------------
 
 class Progress:
     """What `lane run` shows while it works: on stdout the answer as it is written if that is a terminal, or JSON lines;
-    on stderr a line for each step, and in a terminal also what goes on now."""
+    on stderr what lane itself has to say, in a terminal or with -v also a line for each step, and in a terminal what goes on now."""
 
     def __init__(self, a):
         self.json, self.task, self.blocks, self.steps = a.json, asyncio.current_task(), {}, 0
@@ -172,7 +228,8 @@ class Progress:
         self.text = self.tty and not a.json and not a.schema
         self.live = sys.stderr.isatty() and not (a.json and self.tty)
         self.log = self.live or a.verbose
-        self.shown, self.pending = "", False
+        self.shown, self.pending, self.gone = "", False, False
+        self.writing, self.held = False, []  # is the agent in the middle of a text? then these lines wait for the end of its line
 
     def write(self, text):
         """To stdout. If nobody reads it any more, the work ends."""
@@ -182,6 +239,7 @@ class Progress:
             os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
             if not isinstance(e, BrokenPipeError):
                 print(f"lane: cannot write the answer: {e.strerror}", file=sys.stderr)
+            self.gone = True
             self.task.cancel()
 
     def clear(self):
@@ -190,12 +248,14 @@ class Progress:
             self.pending = False
 
     def line(self, text, now=False):
-        """A line on stderr; now=True: only until the next one."""
-        if not (self.live if now else self.log):
+        """A line on stderr; now=True: only until the next one, and not beside JSON lines, which the next program may print to the same terminal."""
+        if now and (self.json or not self.live):
             return
-        self.clear()
         if self.shown and not self.shown.endswith("\n"):  # it comes below the text
+            if self.writing:
+                return None if now else self.held.append(text)
             self.answer("\n")
+        self.clear()
         text = config.plain(" ".join(text.split()))
         if self.live:
             from rich.cells import cell_len, chop_cells
@@ -206,51 +266,78 @@ class Progress:
         self.pending = now
 
     def answer(self, piece):
-        if self.text and piece:
-            self.clear()
-            self.shown += piece
-            self.write(piece)
+        if not self.text or not piece:
+            return
+        line, end, rest = piece.rpartition("\n") if self.held else ("", "", piece)
+        self.clear()
+        self.shown += line + end
+        self.write(line + end)
+        if end:
+            self.rest()
+        self.shown += rest
+        self.write(rest)
 
-    def block(self, b):
+    def rest(self):
+        """The lines that have waited."""
+        held, self.held = self.held, []
+        for text in held:
+            self.line(text)
+
+    async def block(self, b):  # async: so it comes after the text that was written before it
         b = self.blocks[b["id"]] = b if "pane" in b else {**self.blocks.get(b["id"], {}), **b}  # in the pane it is replaced as a whole
-        running = b.get("state") in ("running", "queued")
+        running = b.get("state") == "running"
         if self.json and not running:
             self.write(json.dumps(b, ensure_ascii=False) + "\n")
-        text = step(b)
-        if text and running:
+        mine, text = own(b), step(b)
+        self.writing = b["kind"] == "text" and running if mine else self.writing
+        if not self.writing:
+            self.rest()
+        if mine and b["kind"] == "user":
+            self.line("… thinking", now=True)
+        elif text and running:
             self.line(f"… {text}", now=True)
-        elif text:
+        elif text and (self.log or mine and b["kind"] == "notice" and "pane" not in b):
             self.steps += b["kind"] == "tool"
             took = f"  {b['seconds']:.0f} s" if isinstance(b.get("seconds"), int | float) and b["seconds"] >= 1 else ""
             self.line(f"{'✗' if b.get('state') == 'failed' or b.get('level') == 'error' else '✓' if b['kind'] == 'tool' else '·'} {text}{took}")
             self.line("… thinking", now=True)
 
-    def end(self, reply):
-        """The rest of the answer: what was streamed can lack what the agent put in from files."""
-        if self.text and self.shown.rstrip().endswith(reply.rstrip()):
-            self.answer("" if self.shown.endswith("\n") else "\n")
-        else:
+    def end(self, answers):
+        """The rest of the answers: what was streamed can lack what the agent put in from files."""
+        self.writing = False
+        same = lambda text: "".join(text.split())
+        rest = "\n\n".join(x for x in answers if not self.text or same(x) not in same(self.shown))
+        if self.text:
+            self.answer("\n" if self.shown and not self.shown.endswith("\n") else "")
+            self.answer(rest and rest + "\n")
+        elif answers:
             self.clear()
-            self.write(reply + "\n")
+            self.write(rest + "\n")
+        self.rest()
+
+
+def own(b):
+    """Is it of the agent that has the task, not of one below it?"""
+    return bool(re.fullmatch(r"run(-\d+)?", b.get("session") or "run"))
 
 
 def step(b):
     """One line about a block, or "" if it is no step. Agents make blocks as they like, so any field can be of any kind."""
     if b["kind"] == "tool":
-        args, tool = b.get("args") or {}, str(b.get("tool"))
-        code = isinstance(args, dict) and (args.get("code") or args.get("script")) or args
-        code = code if isinstance(code, str) else json.dumps(code, ensure_ascii=False)
-        text = f"{ {'python': '>', 'bash': '$'}.get(tool, tool) } {next((x for x in code.splitlines() if x.strip()), '')}"
+        tool, code = source(b)
+        code = code or (b["args"] if isinstance(b.get("args"), str) else json.dumps(b.get("args") or {}, ensure_ascii=False))
+        text = f"{ {'python': '>', 'bash': '$'}.get(str(tool), tool) } {next((x for x in code.splitlines() if x.strip()), '')}"
+        if b.get("state") == "failed" and (out := str(b.get("output") or "").strip()):  # below what a script says stands how it ended
+            text += f": {' '.join(out.splitlines()[-2 if tool == 'bash' else -1:])}"
     elif b["kind"] == "agent":
         text = f"agent {b.get('name')}: {b.get('task') or ''}"
     elif b["kind"] in ("notice", "diff"):
         text = str(b.get("title") or b.get("text") or "")
     else:
         return ""
-    who = b.get("session") or "run"
-    if re.fullmatch(r"run(-\d+)?", who):
-        return "" if text.startswith("turn failed: ") else text  # that is said at the end
-    return f"{who}: {text}"
+    if own(b):
+        return "" if text == "stopped" or text.startswith("turn failed: ") else text  # that is said at the end
+    return f"{b['session']}: {text}"
 
 
 def last_run(root):
@@ -274,7 +361,14 @@ async def run_task(root, a, task, input, schema):
     """lane run: one task for an agent that ends with this command."""
     from lane.embed import AsyncAgent, Failed, task_text
 
-    show, started = Progress(a), time.time()
+    show, started, interrupted = Progress(a), time.time(), 130
+
+    def ended():
+        nonlocal interrupted
+        interrupted = 143
+        show.task.cancel()
+
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, ended)
     show.line("… starting", now=True)
     session, reply, error, code = last_run(root) if a.resume else None, None, None, 0
 
@@ -285,8 +379,9 @@ async def run_task(root, a, task, input, schema):
                 show.line(f"… waiting for {agent.waits_for}", now=True)
 
     options = {"model": a.model, "thinking": a.thinking, "cap": a.cap, "timeout": a.timeout, "session": session, "sandbox": a.sandbox}
+    agent = AsyncAgent(root, on_block=show.block, **options)
     try:
-        async with AsyncAgent(root, on_block=show.block, **options) as agent:
+        async with agent:
             beside = asyncio.create_task(waits(agent))
             async with contextlib.aclosing(agent.stream(task_text(task, input or None), schema)) as pieces:
                 async for piece in pieces:
@@ -300,16 +395,19 @@ async def run_task(root, a, task, input, schema):
         elif e.kind == "cap":
             error += " (--cap)" if a.cap else ""
     except asyncio.CancelledError:
-        show.clear()
-        raise
+        if show.gone:
+            raise
+        reply, error, code = agent.reply, "interrupted", interrupted
     show.clear()
     data = getattr(reply, "data", None)
     if a.json:
         used = {"cost": reply.cost, "tokens": reply.tokens, "session": reply.session} if reply is not None else {"cost": 0, "tokens": {}, "session": None}
         show.write(json.dumps({"kind": "result", "ok": not code, "answer": str(reply or ""), "data": data, **used, **({"error": error} if code else {})}, ensure_ascii=False) + "\n")
-    elif not code:
-        show.end(json.dumps(data, ensure_ascii=False, indent=2 if sys.stdout.isatty() else None) if schema else str(reply))
-    if reply is not None:
+    elif not schema:
+        show.end(agent.answers)
+    elif not code or data is not None:
+        show.end([json.dumps(data, ensure_ascii=False, indent=2 if sys.stdout.isatty() else None)])
+    if reply is not None and show.log:
         steps = f"{show.steps} step{'s' * (show.steps != 1)}, " if show.steps else ""
         show.line(f"· {steps}{time.time() - started:.0f} s, ${reply.cost:.4f}")
     if code:
@@ -417,10 +515,10 @@ def _seconds(text):
 
 
 def parse(argv):
-    """(options, command or None, words). A command with words that do not fit it is a message: `lane stop the server`."""
+    """(options, command or None, words). A command with words that do not fit it is a message: `lane models are slow today`.
+    Not so stop, attach and acp, whose words are most likely meant for lane: `lane stop PATH`."""
     end = argv.index("--") if "--" in argv else len(argv)
     argv, more = argv[:end], argv[end + 1:]
-    argv = ["--sandbox=on" if x == "--sandbox" and not {*argv[i + 1:i + 2]} & {*KINDS} else x for i, x in enumerate(argv)]
     p = Parser(prog="lane", add_help=False, allow_abbrev=False)
     p.add_argument("words", nargs="*")
     p.add_argument("-h", "--help", action="store_true")
@@ -445,6 +543,8 @@ def parse(argv):
     first, n = a.words[0] if a.words else None, len(a.words) + len(more)
     a.help = a.help or first == "help" and n == 1
     what = first if first == "run" or first in ("models", "add") and n <= 2 or first == "remove" and n == 2 or first in ("ls", "attach", "stop", "acp", "serve") and n == 1 else None
+    if first in ("attach", "stop", "acp") and n > 1:
+        fail(f"`lane {first}` is for this folder and takes no words. For another one: lane -C DIR {first}. As a message: lane -- {first} …", 2)
     for k, v in vars(a).items():
         if v not in (None, False) and k not in ("words", "help", "version", "dir") and k not in OPTIONS[what].split():
             only = [c for c in OPTIONS if c and k in OPTIONS[c].split()]
@@ -525,30 +625,35 @@ def command(a, what, words):
         return getattr(packages, what if words else "show")(config.user_dir(), *words)
     if what == "ls":
         for d in (found := running()):
-            print(f"{d['root']}  (pid {d['pid']})")
+            print(f"{visible(d['root'])}  (pid {d['pid']})")
         if not found:
             print("lane: none is running", file=sys.stderr)
         return 0
-    socket = find(root)
+    socket, here = find(root), visible(root)
     if what in ("stop", "attach") and not socket:
-        fail(f"no lane runs in {root}; `lane ls` shows where some do")
+        fail(f"no lane runs in {here}; `lane ls` shows where some do")
     if what == "stop":
         return asyncio.run(tell(socket, "quit"))
     if what != "acp" and not (sys.stdin and sys.stdin.isatty()):
         fail('the interface needs a terminal; without one use `lane run "task"`', 2)
     if socket and a.sandbox and asyncio.run(sandbox_of(socket)) != a.sandbox:
-        fail(f"the lane that runs in {root} has another sandbox; end it with `lane stop`, then start again", 2)
+        fail(f"the lane that runs in {here} has another sandbox; end it with `lane stop`, then start again", 2)
+    if socket and a.cap:
+        fail(f"a lane already runs in {here}, and --cap only counts when it starts; use /cap there, or end it with `lane stop`", 2)
     given = {"defaultModel": a.model, "defaultThinkingLevel": a.thinking, "spendingCap": a.cap, "sandbox": a.sandbox}
     if a.model:
         given["defaultProvider"], given["defaultModel"] = a.model.split("/", 1) if "/" in a.model else ("", a.model)
     given = {k: v for k, v in given.items() if v is not None}
     if what == "acp":
-        if socket and a.cap:
-            fail("a lane already runs in this project, and --cap only counts when it starts; `lane stop` ends it", 2)
         from lane.acp import serve as acp
         from lane.client import Client
 
-        mine, made = None, []
+        for name, fd in (("input", 0), ("output", 1)):
+            if not os.isatty(fd) and not stat.S_ISFIFO(mode := os.fstat(fd).st_mode) and not stat.S_ISSOCK(mode):
+                fail(f"`lane acp` talks with an editor through pipes, and its standard {name} is none", 2)
+        mine, made, ended = None, [], []
+        for sig in (signal.SIGTERM, signal.SIGHUP):  # while it starts; later work() is told
+            signal.signal(sig, lambda sig, _: ended.append(sig))
 
         def there():
             """The lane here. It may have ended meanwhile: with /quit in a terminal, or because nobody used it."""
@@ -558,8 +663,12 @@ def command(a, what, words):
             return socket
 
         async def work():
+            me = asyncio.current_task()
+            for sig in (signal.SIGTERM, signal.SIGHUP):  # as when the editor closes the pipes
+                asyncio.get_running_loop().add_signal_handler(sig, lambda sig=sig: (ended.append(sig), me.cancel()))
             try:
-                await acp(root, connect)
+                if not ended:
+                    await acp(root, connect)
             finally:
                 for c in made:
                     await c.close()
@@ -570,23 +679,27 @@ def command(a, what, words):
 
         there()  # at once, so that you hear at once if it cannot start
         try:
-            return asyncio.run(work())
+            with contextlib.suppress(asyncio.CancelledError):
+                asyncio.run(work())
+            return 128 + ended[0] if ended else 0
         finally:
             with contextlib.suppress(OSError):  # it has ended already
                 if mine and find(root) == mine:
                     asyncio.run(tell(mine, "quit", last=True))
-    if socket and (a.model or a.thinking or a.cap):
-        print("A lane already runs in this project; attaching to it. Options such as --model do not apply, use /model there.")
+    if socket and (a.model or a.thinking):
+        print("A lane already runs in this project; attaching to it. --model and --thinking do not apply, use /model and /thinking there.")
         time.sleep(1.5)
     if not socket and not config.known(root):
-        print(f"{root}\n\nlane is new in this folder. If you trust it, lane uses what it brings: its Python (.venv), and its settings, plugins,"
-              "\nmodels and MCP servers for lane. All of these can run commands on this computer. If not, agents work here without them.\n")
+        print(f"{here}\n")
+        say("lane is new in this folder. If you trust it, lane uses what it brings: its Python (.venv), and its settings, plugins, "
+                 "models and MCP servers for lane. All of these can run commands on this computer. If not, agents work here without them.")
+        print()
         if yes("Do you trust this folder?"):
             config.trust(root)
         else:
             given["trusted"] = False
     if not socket and config.foreign(root):
-        print(f"The conversations in {root / '.lane/s'} came with the project, or from an older lane. Continuing one runs code from it.")
+        say(f"The conversations in {here}/.lane/s came with the project, or from an older lane. Continuing one runs code from it.")
         if yes("Are they yours?"):
             config.sessions(root, own=True)
     with ahead():
@@ -598,6 +711,11 @@ def command(a, what, words):
         except RuntimeError as e:  # it is just ending
             fail(e)
         return interface(socket, a.plain, name)
+
+
+def say(text):
+    """In lines as wide as the terminal, but not very wide."""
+    print(textwrap.fill(text, min(118, shutil.get_terminal_size().columns - 1), break_long_words=False, break_on_hyphens=False))
 
 
 def yes(question):
@@ -613,7 +731,7 @@ def run(a, task):
         from lane.embed import checker
 
         try:
-            schema = json.loads(a.schema if a.schema.lstrip().startswith("{") else Path(a.schema).read_text())
+            schema = json.loads(a.schema if a.schema.lstrip().startswith(("{", "[")) else Path(a.schema).read_text())
             if not isinstance(schema, dict):
                 raise ValueError("a schema is a JSON object")
             checker(schema)
@@ -621,9 +739,12 @@ def run(a, task):
             fail(f"--schema {' '.join(a.schema.split())[:80]}: {'not JSON: ' if isinstance(e, json.JSONDecodeError) else ''}{getattr(e, 'strerror', None) or e}", 2)
     root = project_root(a.dir)
     if a.resume and not last_run(root):
-        fail(f"there is no run to continue in {root}", 2)
+        fail(f"there is no run to continue in {visible(root)}", 2)
     if a.resume and config.foreign(root):
-        fail(f"the conversations in {root / '.lane/s'} came with the project, or from an older lane; start `lane` once and say whether they are yours", 2)
+        fail(f"the conversations in {visible(root)}/.lane/s came with the project, or from an older lane; start `lane` once and say whether they are yours", 2)
+    with contextlib.suppress(ValueError):  # then lane does not start, and says why
+        for note in config.load(root)[1]:
+            print(f"lane: {note}", file=sys.stderr)
     input = material()
     if not task.strip() and not input.strip():
         fail('nothing to do; say what: lane run "task"', 2)

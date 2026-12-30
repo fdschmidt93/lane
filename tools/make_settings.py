@@ -15,8 +15,8 @@ pi has the same thing. `"retry.enabled"` below stands for `{"retry": {"enabled":
 
 The files may have `//` comments and trailing commas. `/settings` changes only the one value and leaves the rest as it is, also what lane
 does not know. A list of only `"+name"` and `"-name"` in a project changes your list instead of replacing it. A wrong value is not used, and
-lane says so; with one in `sandbox` or `spendingCap` it does not start. What you change in the files counts when you open `/settings`,
-or when lane starts again.
+lane says so; with one in `sandbox` or `spendingCap` it does not start. What you change in the files, or for all
+projects in another one, counts when you come back to a lane that runs, when you open `/settings` there, and when lane starts again.
 
 Those with a * are only for you; a project cannot set them.
 

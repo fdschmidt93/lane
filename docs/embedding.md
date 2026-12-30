@@ -149,6 +149,7 @@ A whole page, without anything else:
   const chat = await lane.chat(sessionStorage.chat).catch(() => lane.chat());   // the one from before, else a new one
 
   function draw(block) {                                        // called again whenever the block has changed
+    if (block.state === "gone") return nodes.get(block.id)?.remove();   // a message that waited, and now comes where it was read
     if (block.kind === "text" && !block.md) return;             // nothing said yet
     if (!nodes.has(block.id)) nodes.set(block.id, log.appendChild(document.createElement("div")));
     if (block.kind === "text") nodes.get(block.id).replaceChildren(markdown(block.md));
@@ -187,9 +188,10 @@ React and others: keep `chat` outside of the component and draw from `chat.block
     lane run --schema findings.json --timeout 10m --cap 1 "Which functions lack tests?" | jq .
     lane run -c "Now write them."
 
-Standard output is the answer and nothing else. `--json` gives one JSON object per line: each step when it is done, and at the end
+Standard output is the answer and nothing else. If the agent answers again, as when a job that it started has ended, that stands below it. An answer
+that is there is printed also when the time is over or you interrupt the command. `--json` gives one JSON object per line: each step when it is done, and at the end
 `{"kind": "result", "ok", "answer", "data", "cost", "tokens", "session", "error"}`. Exit codes: 0 done, 1 failed, 2 wrong use, 3 no model or
-key, 4 cap or timeout, 130 interrupted. If standard input is not a terminal it is read to its end, so a program that has nothing to
+key, 4 cap or timeout, 130 interrupted (143 by SIGTERM). If standard input is not a terminal it is read to its end, so a program that has nothing to
 send there closes it or uses `/dev/null`.
 
 ## GitHub
@@ -263,7 +265,7 @@ review:
 ```
 
 The key is a masked variable of the project. Containers there usually do not allow the sandbox, so there is none in this example: the agent
-can do what the job can, and could find the key. Use it only for people you trust, or add `--sandbox=closed` on a runner that allows it.
+can do what the job can, and could find the key. Use it only for people you trust, or add `--sandbox closed` on a runner that allows it.
 
 ## Safety
 

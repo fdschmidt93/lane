@@ -29,6 +29,9 @@ def main(fds=None, base=None):
     wire.send("began")
     try:
         Session(conf, wire, r, base).run()
+    except OSError as e:  # such as a full disk: where the code stood when it met that helps nobody
+        wire.send("crash", error=traceback.format_exc(), why=f"{e.strerror or e}: {e.filename2 or e.filename or conf['dir']}")
+        sys.exit(1)
     except BaseException:
         wire.send("crash", error=traceback.format_exc())
         raise
@@ -66,8 +69,11 @@ class Session:
     def __init__(self, conf, wire, out, base=None):
         self.conf, self.wire, self.waiting, self.ids = conf, wire, {}, itertools.count(1)
         self.bad, self.loading = {}, threading.Lock()  # plugin files that do not load, and why; held while they are looked at
-        self.heard = 0  # when the last message came
-        self.typed = None  # the thread that hands on the last message
+        self.said = 0  # when the last message came
+        self.heard = self.through = 0  # numbers of requests, see picture()
+        self.doing, self.given, self.telling = [], [], threading.Lock()  # commands that run, and events that not all rules have got yet
+        self.typed = self.queued = None  # the thread that hands on the last message, and the last one that waits with something for later
+        self.hand = threading.local()  # .sent: the id of the message that this thread hands on, until it is shown
         from pathlib import Path
 
         from lane.core.loop import Guard
@@ -96,7 +102,7 @@ class Session:
         state.run, state.parent, state.config = conf["run"], conf.get("parent"), conf.get("config") or {}
         state.python_source = conf.get("python", "")
         state.bash_tool = bool(state.config.get("bashTool"))
-        state.wire, state.send, state.call, state.given = wire, wire.send, self.call, set()
+        state.wire, state.send, state.call, state.given = wire, self.send, self.call, set()
         self.state = state
 
         live.add_root(root)
@@ -204,6 +210,11 @@ class Session:
             self.waiting.pop(rid, None)
             if r is None and not told:  # nobody waits for it any more: close the question, end the model call
                 self.wire.send("cancel", target=rid)
+        if op == "ask" and r.get("error") == "cancelled":  # by a stop, which this answer may have overtaken
+            from lane.core.loop import Stop
+
+            self.api.turn.stop()
+            raise Stop
         if r.get("error"):
             e = RuntimeError(r["error"])
             e.kind = r.get("kind")
@@ -213,11 +224,15 @@ class Session:
     def read(self, todo):
         """Deliver answers at once, so that requests work from the start and from anywhere; the rest is done in order."""
         for m in self.wire.read():
-            if m["op"] != "answer":
+            if m["op"] != "answer" or m.get("finish") == "stopped":  # that comes of a stop, which has to count first
                 todo.put(m)
-            elif q := self.waiting.get(m["rid"]):
-                q.put(m)
+            else:
+                self.answered(m)
         todo.put(None)
+
+    def answered(self, m):
+        if q := self.waiting.get(m["rid"]):
+            q.put(m)
 
     # -- life -----------------------------------------------------------------------------------------------
     def run(self):
@@ -235,9 +250,9 @@ class Session:
         from lane.live import agents, attention, jobs, versions
 
         if why := self.conf.get("restarted"):
-            turn.engine["halted"], lost = bool(self.conf.get("halted")), self.conf.get("lost") or []
+            turn.engine["halted"], lost = bool(self.conf.get("halted")), self.conf.get("lost")
             text = self.cells.anew(why) + (f"\n[ended with the old one: {', '.join(lost)}]" if lost else "")
-            attention.put(text, wake=bool(lost) or self.conf.get("timers", 0) > len(s.loop.timers), about="hold()")  # it may be at rest and wait for one of them
+            attention.put(text, wake=self.conf.get("wake", False) or self.conf.get("timers", 0) > len(s.loop.timers), about="hold()")  # it may be at rest and wait for one of them
         for j in jobs.adopt():
             api.hold(f"[{j.name} kept running through the restart: me.jobs[{j.name!r}]]")
         sys.addaudithook(lambda event, args: event in ("open", "os.rename") and versions.opened(event, args))
@@ -246,20 +261,26 @@ class Session:
         self.wire.send("ready", pid=os.getpid(), python=sys.version.split()[0])
         if self.conf.get("task"):
             self.user(self.conf["task"], self.conf.get("parent"))
+        self.heard = self.conf.get("n", 0)
         while (m := todo.get()) is not None:
             op = m["op"]
             try:
                 if op == "ping":
                     if not turn.engine["busy"]:
                         threading.Thread(target=turn.notice, daemon=True).start()
-                    self.wire.send("pong", busy=turn.engine["busy"], **self.beside(), quiet=any(j.quiet for j in api.jobs.running()), timers=len(s.loop.timers), rules=len(s.loop.rules), waiting=turn.waiting(), unread=[x["about"] if isinstance(x["about"], str) else "" for x in list(attention.inbox)] + [""] * bool(self.typed and self.typed.is_alive()) + [r["name"] for j in api.jobs.running() for r in j.reports])
+                    self.send("pong")
                 elif op == "user":
-                    self.user(m["text"], later=m.get("later", False), full=m.get("full"))
+                    if m.get("later") and self.queued and self.queued.is_alive():
+                        self.apart(True, self.user, m["text"], None, False, m.get("full"), m.get("id"))
+                    else:
+                        self.user(m["text"], later=m.get("later", False), full=m.get("full"), sent=m.get("id"))
                 elif op == "unqueue":
                     attention.withdraw()
+                elif op == "answer":
+                    self.answered(m)
                 elif op == "stop":
                     threading.Thread(target=s.loop._press, args=({"guard": self.guard},), daemon=True).start()
-                    turn.stop()
+                    turn.stop(m.get("hold", False))
                 elif op == "back":
                     turn.back(m["block"], m["id"])
                 elif op == "fork":
@@ -271,7 +292,7 @@ class Session:
                 elif op == "agent":
                     agents.update(m)
                 elif op == "message":
-                    s.loop.emit("message", sender=m["sender"], text=m["text"])
+                    self.given.append(s.loop.emit("message", sender=m["sender"], text=m["text"]))
                 elif op == "event":
                     if m["event"] == "ui.error":
                         (api.wake if turn.engine["busy"] else api.hold)(f"[{m['fields'].get('text')}]")
@@ -279,22 +300,24 @@ class Session:
                         api.wake(m["fields"]["text"])
                     elif m["event"] == "ui.look" and not any(r["on"] == "ui.look" for r in s.loop.rules):  # the user has typed /look
                         api.hold(f"[What the user sees:]\n{m['fields']['text']}")
-                    s.loop.emit(m["event"], **(m.get("fields") or {}))
+                    self.given.append(s.loop.emit(m["event"], **(m.get("fields") or {})))
                 elif op == "config":
                     s.config.update(m["config"])
                     turn.choice.update({k: v for k, v in (m.get("turn") or {}).items() if v is not None})
                 elif op == "command":
-                    turn.engine["halted"] = turn.engine["halted"] and None  # it may start a turn
-                    jobs.Thread(self.command, (m["line"],), name="command").quiet = True
+                    turn.engine["halted"] = False  # it may start a turn, or something that will
+                    self.doing.append(m)
+                    self.apart(m.get("later"), self.command, m)
                 elif op == "show":  # the user opens a file in the pane
-                    jobs.Thread(self.api.display.beside, (m["path"], m.get("name")), name="show").quiet = True
+                    self.apart(False, self.api.display.beside, m["path"], m.get("name"))
                 elif op in ("python", "bash"):  # the user drives the session by hand
                     args = {"code" if op == "python" else "script": m["text"]}
-                    jobs.Thread(self.by_hand, (op, args, bool(m.get("quiet"))), name="by-hand").quiet = True
+                    self.apart(m.get("later"), self.by_hand, op, args, bool(m.get("quiet")), m.get("id"))
                 elif op == "exit":
                     break
             except Exception as e:
                 self.failed(op, e)
+            self.heard = m.get("n", self.heard)
         sys.setswitchinterval(1e-5)  # a cell that computes must not hold this up
         self.wire.lock.acquire()  # nothing is sent any more: the turn would go on when its command ends, and report "done"
         for j in api.jobs.running():
@@ -304,23 +327,45 @@ class Session:
             os.killpg(0, signal.SIGKILL)
         os._exit(0)
 
+    def send(self, op, **kw):
+        if op == "block" and kw["block"].get("kind") == "user" and "text" in kw["block"] and (sent := vars(self.hand).pop("sent", None)):
+            kw["block"]["sent"] = sent  # which of the messages it is
+        if op not in ("status", "pong"):
+            return self.wire.send(op, **kw)
+        with self.telling:  # so that the last one is the newest
+            self.wire.send(op, **{**kw, **self.picture()})
+
+    def picture(self):
+        """How things stand here. `heard`: the last request that nothing here has still to begin with, so what it came to shows in the rest."""
+        from lane.live import attention, turn
+
+        api, loop, heard = self.api, self.state.loop, self.heard  # this first, as what comes meanwhile is not in the rest
+        waiting, self.given = turn.waiting(), [e for e in self.given if not e._given]
+        typed = bool(self.typed and self.typed.is_alive())
+        if not (typed or self.doing or self.given or attention.waking()):
+            self.through = heard
+        return {
+            "busy": turn.engine["busy"], "heard": self.through, "waiting": waiting, **self.beside(), "quiet": any(j.quiet for j in api.jobs.running()), "timers": len(loop.timers), "rules": len(loop.rules),
+            "unread": [x["about"] if isinstance(x["about"], str) else "" for x in list(attention.inbox)] + [""] * (typed or bool(self.queued and self.queued.is_alive())) + [r["name"] for j in api.jobs.running() for r in j.reports],
+        }
+
     def failed(self, op, e):
         s = self.state
         if s.live.own_mistake(e):
             self.wire.send("fault", text="".join(traceback.format_exception(type(e), e, e.__traceback__)))
         self.wire.send("block", block={"id": f"{s.id}-{s.run}-err{next(self.ids)}", "kind": "notice", "level": "error", "text": f"{op}: {type(e).__name__}: {e}\n{s.live.take_back(e)}".rstrip()})
 
-    def user(self, text, sender=None, later=False, full=None):
+    def user(self, text, sender=None, later=False, full=None, sent=None):
         """Hand on a message, in order but beside the rest: a hook may ask you or a model about it."""
         from lane.core.loop import Guard
 
-        self.heard = time.time()
+        self.said = time.time()
         before = self.typed
 
         def work():
             if before:
                 before.join()
-            self.guard = Guard()
+            self.guard, self.hand.sent = Guard(), sent
             _, e = self.guard.run(lambda: self.api.turn.user(text, sender, later, **({"full": full} if full else {})))
             if e is not None:
                 self.failed("this message was not delivered", e)
@@ -331,11 +376,34 @@ class Session:
         self.typed.start()
         self.typed.join(1)
 
+    def apart(self, later, do, *args):
+        """Do what the user asks for beside the rest. `later`: when the agent has finished, one after the other as they were sent."""
+        from lane.live import attention, jobs
+
+        def begin():
+            job = jobs.Thread(do, args, name=do.__name__)
+            job.quiet = True
+            return job
+
+        def wait():
+            for t in filter(None, before):
+                t.join()
+            with attention.cv:
+                while self.api.turn.engine["busy"] or attention.waking():
+                    attention.cv.wait(0.5)
+            begin().done.wait()
+
+        if not later:
+            return begin()
+        before = self.queued, self.typed
+        self.queued = threading.Thread(target=wait, daemon=True, name="lane-queue")
+        self.queued.start()
+
     def beside(self):
-        """What runs in the background, and the last 20 that have ended there since the last message."""
-        every = list(self.api.jobs.values())
+        """What runs in the background, and the last 20 that have ended there since the last message, also those of the process before."""
+        every, before = list(self.api.jobs.values()), [b for b in self.conf.get("ended") or [] if b["ended"] > self.said]
         return {"jobs": [j.brief() for j in every if j.running and (j.backgrounded or not j.quiet)],
-                "ended": [j.brief() for j in every if not j.running and j.backgrounded and not j.quiet and j.ended > self.heard][-20:]}
+                "ended": [*before, *(j.brief() for j in every if not j.running and j.backgrounded and not j.quiet and j.ended > self.said)][-20:]}
 
     def fork(self, id):
         """The user wants another agent like this one: what agent(fork=True) takes along, while the work here goes on."""
@@ -346,39 +414,47 @@ class Session:
         except Exception as e:
             self.wire.send("done", id=id, error=f"{type(e).__name__}: {e}")
 
-    def command(self, line):
-        from lane.live import attention, hooks
+    def taken_back(self, id):
+        """Has the user taken back what he wants to run? If not he no longer can."""
+        return bool(id and self.call("read", ids=[id])["back"])
 
-        engine, before = self.api.turn.engine, self.api.turn.waiting()
+    def command(self, m):
+        from lane.live import hooks
+
+        line = m["line"]
         try:
-            out = hooks.run_command(line)
+            if not self.taken_back(m.get("id")) and (out := hooks.run_command(line)) is not None:
+                self.api.block("notice", text=str(out))
         except (Exception, SystemExit) as e:
-            return self.api.block("notice", level="error", text=f"{line.split()[0]}: {self.cells.explain(e)}")
+            self.api.block("notice", level="error", text=f"{line.split()[0]}: {self.cells.explain(e)}")
         finally:
-            with attention.lock:
-                if engine["halted"] is None:  # no turn has begun: the stop still counts, unless it has started a job or agent
-                    engine["halted"] = self.api.turn.waiting() <= before
-        if out is not None:
-            self.api.block("notice", text=str(out))
+            self.doing.remove(m)
+            self.send("pong")
 
-    def by_hand(self, name, args, quiet):
+    def by_hand(self, name, args, quiet, id=None):
         """The user ran a cell: same path as the agent's, and unless `quiet` the agent sees it with its next step."""
-        self.last = None
+        from lane.live import attention
+
+        if self.taken_back(id):
+            return
+        self.last, call = None, {"id": "user", "name": name, "args": args}
         try:
-            text = self.api.turn.run_tool({"id": "user", "name": name, "args": args})
+            text = self.api.turn.run_tool(call)
             if self.api.display.tables.table(self.last, self.api.display.tables.FEW):  # you asked for it, so you get it as a table
                 self.api.show(self.last)
         except Exception as e:
             return self.failed(name, e)
-        if quiet:
+        block = call.get("block", "hold()")
+        if quiet or block in self.api.turn.engine.get("cut", ()):
             return
         src = next(iter(args.values()))
-        self.api.hold(f"[the user ran {name}]\n{src}\n→ {self.api.turn.view(text, None, 1500)}")
+        attention.put(f"[the user ran {name}]\n{src}\n→ {self.api.turn.view(text, None, 1500)}", about=block)
 
     def restore(self):
         """After a restart: the conversation; nothing of it is run again. In a fork also the definitions and picklable values of the one that works."""
         from pathlib import Path
 
+        from lane.core import past
         from lane.live import versions
 
         s, turn = self.state, self.api.turn
@@ -388,13 +464,15 @@ class Session:
         works = src.parent.name == "fork"  # taken from an agent that works; else it is the folder of a conversation that is not open
         log = (s.dir if source else src) / "messages.jsonl"
         if log.exists() and not self.conf.get("fresh"):
-            turn.messages[:] = turn.load(log, *([f"[no result yet: {source!r} is still running this]"] if self.conf.get("aside") else []))
+            rows, late = list(turn.rows(log)), list(past.rows(self.conf.get("unsaved") or ()))
+            n = next(n for n in range(len(late), -1, -1) if rows[len(rows) - n :] == late[:n])  # so many are in the file by now
+            turn.messages[:] = turn.closed([m for m in past.messages(rows + late[n:]) if turn.good(m)], *([past.RUNS.format(source)] if self.conf.get("runs") else []))
             if fork:
                 for m in () if source else turn.messages:
                     s.send("message", message=m)
                 turn.messages.append({"role": "user", "content": f"[You are now {s.id}, a copy of {source or self.conf.get('parent')!r}{' that the user made' if source else ' made'} at this point, working in {s.root}. "
                                       f"Your folder, me.folder, is now {s.rel(s.dir)}, with a kit.py and libraries of your own. "
-                                      + (f"Files are as they are now; jobs and agents stay with {source!r}.]" if source and works else
+                                      + (f"Files and variables are as they are now, also those that {source!r} changed after this point; jobs and agents stay with it.]" if source and works else
                                          f"The user asks something on the side while {source!r} goes on with the work, its jobs and its agents: just answer. You have none of its variables; its cells are in me.cells.]" if self.conf.get("aside") else
                                          "Jobs and agents did not come along.]" if source else
                                          f"Work on the next message; your last message is your report to {self.conf.get('parent')!r}.]")})
@@ -405,7 +483,7 @@ class Session:
         if fork and not works and not self.conf.get("aside"):
             self.api.hold(self.cells.anew("this is a copy"))
         if not self.conf.get("fresh"):
-            versions.restore(src / "known.jsonl")
+            versions.restore(src / "known.jsonl", self.conf.get("since"))
             if fork and works and (failed := self.cells.rebuild(src / "cells.jsonl")):
                 self.api.hold("[some earlier definitions could not be restored: " + "; ".join(failed) + "]")
         if fork and (src / "values.pickle").exists():
@@ -441,6 +519,20 @@ class Session:
             finally:
                 self.loading.release()
 
+    def unloaded(self, file, e, how="not loaded"):
+        """The user hears at once that a plugin does not load, as it may be a guard. The agent does with its next step, unless it is repaired by then."""
+        from lane.live import attention
+
+        text, about = e and self.cells.explain(e).strip(), f"plugin({file})"
+        if self.bad.get(file) == text:
+            return
+        self.bad[file] = text
+        attention.drop(about)
+        if e:
+            self.api.block("notice", level="error", text=f"plugin {self.state.rel(file)} {how}: {text}")
+            if how == "not loaded":  # else libs.told() says it
+                attention.put(f"[plugin {self.state.rel(file)} not loaded: {text}]", about=about)
+
     def _plugins(self, dirs):
         """Import plugin files that are new; changed ones follow by themselves. Those with an __all__ have something for the agent."""
         import importlib
@@ -454,23 +546,18 @@ class Session:
                     s.live.add_root(os.path.dirname(file), own=True)
                     s.live.move(name, None)
                 s.live.alone(name, file)  # a plugin must not hide a module of the project, nor a helper that of another folder
-                if name.startswith("_"):
-                    self.bad.pop(file, None)
-                    continue
-                if name not in sys.modules:
-                    if s.live.hopeless(name, file):
-                        continue
-                    s.live.add_root(os.path.dirname(file), own=True)
-                    importlib.invalidate_caches()
-                    s.live.import_file(name, file)
-                if getattr(sys.modules[name], "__all__", None):
-                    mine[name] = sys.modules[name]
-                self.bad.pop(file, None)
+                if not name.startswith("_"):
+                    if name not in sys.modules:
+                        if s.live.hopeless(name, file):
+                            continue
+                        s.live.add_root(os.path.dirname(file), own=True)
+                        importlib.invalidate_caches()
+                        s.live.import_file(name, file)
+                    if getattr(sys.modules[name], "__all__", None):
+                        mine[name] = sys.modules[name]
+                self.unloaded(file, s.live.errors.get(name), "not loaded, the previous version stays active")
             except (Exception, SystemExit) as e:
-                text = self.cells.explain(e)
-                if self.bad.get(file) != text:
-                    self.bad[file] = text
-                    self.api.hold(f"[plugin {s.rel(file)} not loaded: {text}]")
+                self.unloaded(file, e)
         for name, m in s.plugins.items() - mine.items():
             if ns.get(name) is m:
                 del ns[name]

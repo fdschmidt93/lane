@@ -7,7 +7,6 @@ import re
 import shlex
 import shutil
 import sys
-import time
 from pathlib import Path
 
 from lane.core import past
@@ -100,14 +99,14 @@ class Lane(Harness):
             "defaultThinkingLevel": self.think, **(self.case.settings if self.case else {}), **dict(map(setting, self.options))})
 
     async def start(self):
-        self.name, self.sessions, self.worked, self.waited, self.still, self.stopped = None, {}, False, False, None, False
+        self.name, self.sessions, self.asked, self.stopped = None, {}, None, False
         await self.open(sys.executable, "-P", "/run/inside.py", "lane")
         self.send(op="new", name="main", own=True, **({"instructions": self.text} if self.text else {}))
         while not self.name and not self.over:
             await asyncio.sleep(0.02)
 
     def say(self, text):
-        self.worked, self.waited, self.still, self.stopped = False, False, None, self.stopped and None  # None: it was, before
+        self.asked, self.stopped = None, self.stopped and None  # None: it was, before
         self.begun = []
         command = text.startswith("/") and not text.startswith("/skill")
         self.send(op="command", session=self.name, line=text) if command else self.send(op="user", session=self.name, text=text)
@@ -118,26 +117,19 @@ class Lane(Harness):
         self.send(op="stop", session=self.name, all=True)
         self.send(op="python", session=self.name, text="for j in [*me.jobs.values()]: j.stop()", quiet=True)
 
-    def happened(self):
-        """Something has changed that may wake it."""
-        self.waited = True
-
     def got(self, m):
         op, me = m["op"], m.get("session") == self.name if m["op"] == "block" else False
         if op == "session":
             s = self.sessions[m["session"]["name"]] = m["session"]
             if s["name"] == self.name:
-                self.worked = self.worked or s["status"] == "working"
-                self.waited = self.waited or bool(s["waiting"])
-                self.still = (self.still or time.monotonic()) if s["status"] == "idle" else None
                 if s["status"] == "failed" or s["status"] == "stopped" and self.stopped is False:
                     self.over = self.over or f"not done: {s.get('error') or s['status']}"
         elif op == "new":
             self.name = m["name"]
+        elif op == "asked":
+            self.asked = m["n"]
         elif op in ("refused", "over"):
             self.over = self.over or f"not done: {m.get('error') or self.ended}"
-        elif me and m["block"]["kind"] == "notice" and m["block"].get("state") != "running":
-            self.worked = True  # a command is done
         elif me and m["block"]["kind"] == "tool":
             self.running.pop(m["block"]["id"], None)
             if m["block"].get("state") == "running":
@@ -149,9 +141,7 @@ class Lane(Harness):
         me = self.sessions.get(self.name)
         if self.stopped:
             return not me or me["status"] != "working"
-        if not me or not self.worked or me["status"] != "idle" or me["waiting"] and not running:
-            return False
-        return not self.waited or time.monotonic() - (self.still or time.monotonic()) >= 1  # news of a job that ended may start another turn in a moment
+        return bool(me and self.asked and me["heard"] >= self.asked and me["status"] == "idle" and (me["rests"] or running))
 
     def logs(self):
         """The Runs of its sessions, one after the other."""
@@ -250,9 +240,6 @@ class Pi(Harness):
 
     def stop(self):
         self.send(type="abort")
-
-    def happened(self):
-        pass  # nothing wakes it
 
     def got(self, m):
         kind = m.get("type")

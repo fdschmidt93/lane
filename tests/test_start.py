@@ -50,6 +50,15 @@ def test_what_the_guide_names_is_there():
     assert pressed <= known, pressed - known
 
 
+async def test_a_new_conversation_names_the_key_for_thinking(ui):  # noqa: F811
+    """Most choose the level once, before they begin; then the line has better use for the room."""
+    ui.fake.sessions["main"].update(thinking="high", levels=["low", "high", "max"])
+    fake, app, pilot = await ui()
+    await until(lambda: "high  alt+t changes it" in seen(app))
+    fake.block(kind="user", text="hello")
+    await until(lambda: "hello" in seen(app) and "alt+t" not in seen(app) and "high" in seen(app))
+
+
 async def test_moving_from_message_to_message(ui):  # noqa: F811
     """Yours and the last answer to each, whatever lies between; from the message box, too, and from what you are reading."""
     ui.fake.add("main", [x for i in range(8) for x in (
@@ -136,18 +145,22 @@ async def test_tab_goes_round(ui):  # noqa: F811
     await until(lambda: "tab pane" in seen(app))
     await pilot.press("tab", "shift+tab")
     assert app.here().data["id"] == "b29"
+    back = []
+    for _ in range(4):
+        await pilot.press("shift+tab")
+        await settle(pilot, 1)
+        back.append("box" if app.typing else app.here().data["id"] if app.here() else app.focused.b["id"])
+    assert back == ["box", "two", "one", "b29"]
 
     await pilot.press("pageup", "pageup", "pageup")
     await settle(pilot)
     y = app.log_view.scroll_y
-    for back in ("escape", "x"):
-        await pilot.press(back)
-        await settle(pilot)
-        assert app.typing and app.log_view.scroll_y == y
-        if back == "escape":
-            assert "ctrl+end latest" in seen(app)
-            await pilot.press("tab")
-            assert app.here() is app.widget(app.top()[0]) and app.here().data["id"] != "b29"
+    await pilot.press("escape")
+    await settle(pilot)
+    assert app.typing and app.log_view.scroll_y == y and "ctrl+end latest" in seen(app)
+    await pilot.press("tab")
+    assert app.here() is app.widget(app.top()[0]) and app.here().data["id"] != "b29"
+    await pilot.press("escape", "x")
     await pilot.press("ctrl+end")
     await settle(pilot)
     assert app.log_view.scroll_y == app.log_view.max_scroll_y and app.query_one("#prompt").text == "x"
@@ -158,13 +171,11 @@ async def test_a_waiting_message_is_not_sent_twice(ui):  # noqa: F811
     box = app.query_one("#prompt")
     await pilot.press(*"wait", "enter")
     await until(lambda: fake.of("user"))
-    fake.block(id="w", kind="user", text="wait", state="queued")
+    fake.unread("wait")
     await until(lambda: "take it back" in seen(app))
     await pilot.press("up")
-    await until(lambda: fake.of("unqueue"))
-    assert box.text == ""  # it comes when the agent has given it back
-    fake.block(id="w", state="withdrawn")
     await until(lambda: box.text == "wait")
+    assert fake.of("unqueue")
 
 
 async def test_what_was_deleted_comes_back(ui):  # noqa: F811
@@ -178,6 +189,8 @@ async def test_what_was_deleted_comes_back(ui):  # noqa: F811
     assert box.text == "xone two three"
     await pilot.press("home", "ctrl+k", "ctrl+x", "ctrl+y")
     assert box.text == "xone two three" and not app.clipboard
+    await pilot.press("ctrl+u", "right", "ctrl+u", "ctrl+w", "right", "ctrl+k", "ctrl+y")  # there is nothing more to delete
+    assert box.text == "xone two three"
 
 
 async def test_copying_what_you_are_in(ui, tmp_path):  # noqa: F811

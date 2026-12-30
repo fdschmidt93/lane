@@ -680,8 +680,9 @@ class View {
 
   _user(b) {
     const text = el("div.words"), note = el("small");
-    this.#put(el("div.user", { part: "user" }, b.sender && el("small", {}, b.sender), text, note));
+    const node = this.#put(el("div.user", { part: "user" }, b.sender && el("small", {}, b.sender), text, note));
     return (b) => {
+      if (!b.kind) return node.remove();  // it has been read, and stands there now
       text.textContent = b.text ?? "";
       note.textContent = { queued: LaneChat.words.queued, withdrawn: LaneChat.words.unread }[b.state] ?? "";
     };

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from lane.core import config, packages
 
-from .common import APIS, ProviderError, cost, register
+from .common import APIS, ProviderError, cost, file, register
 
 AUTH_HEADERS = {"authorization", "x-api-key", "x-goog-api-key", "api-key", "cf-aig-authorization"}
 FIELDS = {"baseUrl": str, "api": str, "apiKey": str, "name": str, "authHeader": bool, "headers": dict, "compat": dict, "models": list, "modelOverrides": dict}
@@ -28,6 +28,7 @@ MODEL_FIELDS = {
     "id": str, "name": str, "api": str, "baseUrl": str, "reasoning": bool, "input": list, "cost": dict, "headers": dict, "compat": dict,
     "thinkingLevelMap": dict, "samplingParams": dict, "samplingParamsByThinkingLevel": dict, "contextWindow": (int, float), "maxTokens": (int, float),
 }  # fmt: skip
+AFRESH = "end lane with /quit and start it again."  # leaving is not enough: what runs on has the variables of its start
 FREE = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
 LOCAL = {"vllm": ("vLLM", 8000), "ollama": ("Ollama", 11434), "lmstudio": ("LM Studio", 1234)}  # servers that are found if they run here, at their usual ports
 COMPAT = {
@@ -61,7 +62,7 @@ class Registry:
     def __init__(self, user_dir, project_dir=None, trusted=False):
         self.user_dir, self.project_dir, self.trusted = Path(user_dir), project_dir and Path(project_dir), trusted
         self.good, self.known, self.apis = {}, set(), dict(APIS)
-        self.whole = None, {}  # (models, the same by "provider/id")
+        self.whole = None, {}, {}  # (models, the same by "provider/id", {id: its providers})
         self.asked, self.served = 0, {}  # when servers were asked for their models, and what they said: {provider: entries}
         self.reload()
 
@@ -299,7 +300,10 @@ class Registry:
         wanted = text.strip().lower()
         provider, _, rest = wanted.partition("/")
         if self.models is not self.whole[0]:  # this is asked twice for each step of an agent, and there are thousands of models
-            self.whole = self.models, {f"{m['provider']}/{m['id']}".lower(): m for m in reversed(self.models)}
+            whose = {}
+            for m in self.models:
+                whose.setdefault(m["id"], []).append(m["provider"])
+            self.whole = self.models, {f"{m['provider']}/{m['id']}".lower(): m for m in reversed(self.models)}, whose
         if whole := self.whole[1].get(wanted):
             self.known.add(wanted)
             return whole
@@ -311,7 +315,7 @@ class Registry:
             known = dict.fromkeys(f"{m['provider']}/{m['id']}" if "/" in wanted else m["id"] for m in self.models)
             near = difflib.get_close_matches(wanted, known, 3)
             hint = f"Did you mean {' or '.join(near)}?" if near else "Give it as provider/id."
-            raise ProviderError(f"There is no model {text!r}. {hint}")
+            raise ProviderError(f"There is no model {text!r}. {hint}", kind="model")
         usable = {p for p in {m["provider"] for m in found} if self.has_key(p)}
         found = [m for m in found if m["provider"] in usable] or found
         rank, ids = min(m.get("rank", 0) for m in found), {m["id"] for m in found}
@@ -321,11 +325,15 @@ class Registry:
         newest = {kind(m["id"]): m for m in sorted(undated[::-1], key=lambda m: m["id"].replace("~", " "))}  # ~x is OpenRouter's name for the newest x
         if len(newest) > 1:
             names = sorted((f"{m['provider']}/{m['id']}" for m in newest.values()), key=len)
-            raise ProviderError(f"{text!r} fits several models. Say which: {', '.join(names[:6])}{', …' if len(names) > 6 else '.'}")
+            raise ProviderError(f"{text!r} fits several models. Say which: {', '.join(names[:6])}{', …' if len(names) > 6 else '.'}", kind="model")
         best = [m for m in undated if m["id"] == next(iter(newest.values()))["id"]]
         if len(best) > 1:
-            raise ProviderError(f"Several providers have {best[0]['id']}. Say which: {', '.join(m['provider'] + '/' + m['id'] for m in best)}.")
+            raise ProviderError(f"Several providers have {best[0]['id']}. Say which: {', '.join(m['provider'] + '/' + m['id'] for m in best)}.", kind="model")
         return best[0]
+
+    def alone(self, model):
+        """Is it the only model of this name that has a key? Else the name does not say whose it is."""
+        return not any(p != model["provider"] and self.has_key(p) for p in self.whole[2].get(model["id"], ()))
 
     # -- keys -------------------------------------------------------------------------------------------------
 
@@ -381,12 +389,12 @@ def ready(model, key):
         head["Authorization"] = f"Bearer {key}"
     if not key and not AUTH_HEADERS & {k.lower() for k in head}:
         names = " or ".join(model.get("env") or [])
-        place = f"Set {names}, or store" if names else "Store"
-        raise ProviderError(f"There is no API key for {name}. {place} a key for it. If the server needs none, set apiKey to any word in models.json.", kind="auth")
+        place = f", or set {names}, {AFRESH}" if names else "."
+        raise ProviderError(f"There is no API key for {name}. Store one with /login {name}{place} If the server needs none, set apiKey to any word in {file()}.", kind="auth")
     url = model["baseUrl"]
     for variable in re.findall(r"\{([A-Z_]+)\}", url):  # Cloudflare has the account in the address
         if not os.environ.get(variable):
-            raise ProviderError(f"Provider {name} needs the environment variable {variable}. Set it and start lane again.", kind="auth")
+            raise ProviderError(f"Provider {name} needs the environment variable {variable}. Set it, {AFRESH}", kind="auth")
         url = url.replace(f"{{{variable}}}", os.environ[variable])
     hidden = [v for k, v in head.items() if k in secret or k == "Authorization"]
     hidden += [x.partition("=")[2] for x in url.partition("?")[2].split("&")]
@@ -421,7 +429,7 @@ def resolve(value, what, limit=10):
     if None in parts:
         names = [n for pair in re.findall(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", value.replace("$$", ""), re.A) for n in pair if n]
         missing = [n for n in dict.fromkeys(names) if not os.environ.get(n)]
-        raise ProviderError(f"{what} needs the environment variable {' and '.join(missing)}. Set it and start lane again.", kind="auth")
+        raise ProviderError(f"{what} needs the environment variable {' and '.join(missing)}. Set it, {AFRESH}", kind="auth")
     return "".join(parts).strip()
 
 
@@ -494,6 +502,12 @@ def read_auth(user_dir):
     except ValueError:
         why = "is not valid JSON"
     raise ProviderError(f"{path} {why}, so stored keys cannot be used. Correct it, or delete it and store your keys again.", kind="auth")
+
+
+def no_provider(name, known):
+    """What to say if `name` is not one of the known."""
+    near = difflib.get_close_matches(name.lower(), known, 1)
+    return f"there is no provider {name!r}" + (f"; did you mean {near[0]}?" if near else "")
 
 
 def store_key(user_dir, provider, key):

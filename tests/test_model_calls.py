@@ -62,7 +62,21 @@ async def test_a_reply_that_needs_several_tries(lane):
     assert texts(s) == ["one", "two", "end"] and s.report == "end" and len(server.requests) == 6
     sent = server.requests[-1]["body"]["messages"][2:]
     assert [m["content"] for m in sent if m["role"] == "tool"] == ["[ok, no output]", "1"] and "half" not in str(sent)
-    assert all("Trying again in 0 s." in m["note"] for m in ui.of("delta") if m.get("note"))
+    told = [m for m in ui.of("delta") if m.get("note")]
+    assert len(told) == 3 and all(m["note"].endswith("Trying again") and "send the message" not in m["note"] and abs(m["again"] - time.time()) < 60 for m in told)
+
+
+async def test_you_see_that_the_notes_need_several_tries(lane):
+    sup, s, ui, server = await lane()
+    for x in "abcd":
+        server.reply(delta("stop", content=x))
+        await say(ui, s, "word " * 12000)
+    server.refuse(500, {"error": {"message": "server is down"}})
+    server.reply(delta("stop", content="Goal"))
+    ui.send("command", session=s.name, line="/compact")
+    await until(lambda: "Goal" in texts(s, "notice"))
+    notes = [m for m in ui.of("delta") if m["block"] == next(b["id"] for b in s.blocks.values() if b["kind"] == "notice")]
+    assert "server is down" in notes[0]["note"] and [*notes[1]] == ["op", "session", "block"] and len(notes) == 2  # it answers, so the note goes
 
 
 async def test_what_came_of_an_answer_that_broke_off_stays(lane):
@@ -123,10 +137,24 @@ async def test_stop_in_a_stream_and_while_waiting(lane):
     server.refuse(429, {"error": {"message": "x"}}, retry_after="30")
     ui.send("user", session=s.name, text="go")
     await until(lambda: any(m.get("note") for m in ui.of("delta")))
+    why = lambda ui: [(b["note"], b["again"]) for b in ui.of("state")[0]["blocks"]["main"] if "note" in b]  # noqa: E731
+    [(note, again)] = why(await Ui.open(sup))  # who comes back meanwhile sees it, too
+    assert "too many requests" in note and 25 < again - time.time() <= 60
     begun = time.time()
     ui.send("stop", session=s.name)
     await until(lambda: s.status == "stopped")
+    assert not why(await Ui.open(sup)) and "Trying again" not in (s.dir / "blocks.jsonl").read_text()
     assert time.time() - begun < 2 and len(server.requests) == 2
+
+
+async def test_a_message_that_a_restart_leaves_without_an_answer(lane):
+    sup, s, ui, server = await lane()
+    server.refuse(503, {"error": {"message": "busy"}}, retry_after="30")
+    ui.send("user", text="go")
+    await until(lambda: any(m.get("note") for m in ui.of("delta")))
+    ui.send("restart")
+    await until(lambda: any("restarted" in x for x in texts(s, "notice")) and s.status == "idle")
+    assert "stopped" in texts(s, "notice")
 
 
 async def test_a_corrected_models_json_counts_at_once(lane, tmp_path):
@@ -309,12 +337,12 @@ def notes(app):
 async def test_another_model_while_the_provider_is_busy(lane, tmp_path):
     sup, s, ui, server = await lane("one/a")
     put(tmp_path, server)
-    sup.settings["retry"]["baseDelayMs"], sup.settings["spendingCap"] = 300, 50
-    server.refuse(529, {"error": {"type": "overloaded_error", "message": "Overloaded"}})
+    sup.settings["spendingCap"] = 50
+    server.refuse(529, {"error": {"type": "overloaded_error", "message": "Overloaded"}}, retry_after="40")
     server.reply(delta("stop", content="hi"), {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}})
     ui.send("user", text="go")
-    await until(lambda: any("choose another model" in (m.get("note") or "") for m in ui.of("delta")))
-    await ui.ask("set", model="own/free")
+    await until(lambda: any(m.get("note") for m in ui.of("delta")))
+    await ui.ask("set", model="own/free")  # now, not after the 40 s
     await until(lambda: "hi" in texts(s) and s.status == "idle")
     assert [r["body"]["model"] for r in server.requests] == ["a", "free"] and s.used[0] == "own/free"
     assert sup.spent == sup.reserved == sup.top(s).held == 0  # at the price of the new one, which costs nothing and so needs no room under the cap
@@ -361,21 +389,39 @@ async def test_ctrl_p_and_names_with_a_colon(lane, tmp_path, wanted, first):
     """Only a level at the end is pi's name:level."""
     sup, s, ui, server = await lane("one/a")
     put(tmp_path, server)
-    sup.settings["enabledModels"] = wanted
+    await ui.ask("set", settings={"enabledModels": wanted})
     async with Run(sup) as (app, pilot):
         await pilot.press("ctrl+p")
         await until(lambda: notes(app))
         assert s.model == first
+        await ui.ask("set", settings={"enabledModels": ["nosuch/*"]})
+        await until(lambda: app.settings["enabledModels"] == ["nosuch/*"])
+        await pilot.press("ctrl+p")
+        await until(lambda: any("nosuch/*" in x for x in notes(app)))
+        assert s.model == first
+
+
+async def test_the_same_model_of_two_providers(lane, tmp_path):
+    """The status line says whose it is, but only if there is a choice."""
+    sup, s, ui, server = await lane("one/a")
+    base = {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY}
+    write(tmp_path / "home/models.json", {"one": {**base, "models": [{"id": "a"}, {"id": "b"}]}, "two": {**base, "models": [{"id": "a"}]}, "three": {**base, "apiKey": "$NO_SUCH_KEY", "models": [{"id": "b"}]}})
+    async with Run(sup) as (app, pilot):
+        await until(lambda: " one/a" in status(app))
+        await type_(app, pilot, "/model two/a")
+        await until(lambda: " two/a" in status(app))
+        await type_(app, pilot, "/model one/b")
+        await until(lambda: " b" in status(app) and "one/b" not in status(app))
 
 
 async def test_levels_that_models_json_has_got_since(lane, tmp_path):
     sup, s, ui, server = await lane("one/plain")
     put(tmp_path, server)
     async with Run(sup) as (app, pilot):
-        await pilot.press("shift+tab")
+        await pilot.press("alt+t")
         await until(lambda: notes(app) == ["this model has no thinking levels"])
         put(tmp_path, server, **THINKS)
-        await pilot.press("shift+tab")
+        await pilot.press("alt+t")
         await until(lambda: "plain • high" in status(app))
         put(tmp_path, server)
         sup.find_model("one/a")  # as any agent does with its next step
@@ -410,7 +456,7 @@ async def test_commands_say_what_is_wrong_before_they_ask(lane, tmp_path):
     sup, s, ui, server = await lane("one/a")
     put(tmp_path, server)
     async with Run(sup) as (app, pilot):
-        for line, text in ("/login opnai", "no provider 'opnai'"), ("/logout", "Usage: /logout provider"), ("/cap inf", "not an amount: inf"), ("/cap -inf", "not an amount: -inf"), ("/cap nan", "not an amount: nan"):
+        for line, text in ("/login OpenAI", "there is no provider 'OpenAI'; did you mean openai?"), ("/logout OpenAI", "there is no provider 'OpenAI'; did you mean openai?"), ("/logout", "Usage: /logout provider"), ("/cap inf", "not an amount: inf"), ("/cap -inf", "not an amount: -inf"), ("/cap nan", "not an amount: nan"), ("/cap -5", "not an amount: -5"):
             await type_(app, pilot, line)
             await until(lambda: text in notes(app))  # noqa: B023
         assert len(app.screen_stack) == 1 and sup.settings["spendingCap"] is None
@@ -432,6 +478,16 @@ async def test_a_default_that_the_project_covers(lane, tmp_path):
         config.trust(sup.root)
         await type_(app, pilot, "/model one/b!")
         await until(lambda: "model one/b; new conversations here begin with the default of this project" in notes(app))
+
+
+async def test_a_model_without_an_answer_is_there_again(lane, tmp_path):
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server)
+    await ui.ask("set", model="one/b")
+    ui.send("bash", session="main", text="echo hand")
+    await until(lambda: any(b.get("output") == "hand" for b in s.blocks.values()))
+    await ui.ask("end", session="main")
+    assert sup.new(resume=True).model == "one/b"
 
 
 async def test_a_conversation_whose_model_is_gone(lane, tmp_path):

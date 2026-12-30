@@ -655,7 +655,7 @@ def test_a_module_whose_load_was_stopped_is_still_followed(lane, tmp_path, folde
     f = tmp_path / f"{folder}pxslow.py"
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text("import time\nX = 1\n")
-    s = lane([{"python": f"open({str(f)!r}, 'w').write('import time\\nopen(\"began\", \"w\").close()\\ntime.sleep(3)\\nX = 2\\n')\n5"}])
+    s = lane([{"python": f"open({str(f)!r}, 'w').write('import time\\nopen(\"began\", \"w\").close()\\nwhile True: time.sleep(0.01)\\nX = 2\\n')\n5"}])
     s.py("import pxslow")
     s.wire.send("user", text="go")
     s.wait_for((tmp_path / "began").exists)

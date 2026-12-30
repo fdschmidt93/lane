@@ -9,6 +9,7 @@ import itertools
 import re
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from rich.box import Box
 from rich.cells import cell_len
 from rich.markdown import CodeBlock, Markdown, TableElement
@@ -273,6 +274,19 @@ class _Table(TableElement):
             yield Text(f"{len(columns) - n} more columns", "dim")
 
 
+def _named(tokens):
+    """Pictures as text, each with its name where it stands; Rich puts them all before the paragraph."""
+    linked = False  # then it leads where the link around it does
+    for t in tokens:
+        linked = t.type == "link_open" or linked and t.type != "link_close"
+        if t.type == "image":
+            src = str(t.attrs.get("src", ""))
+            name = Token("text", "", 0, content=f"🌆 {t.content or src.strip('/').rsplit('/', 1)[-1]}")
+            yield from [name] if linked else [Token("link_open", "a", 1, attrs={"href": src}), name, Token("link_close", "a", -1)]
+        else:
+            yield t
+
+
 class Marked(Markdown):
     """Markdown whose code blocks have the same colours."""
 
@@ -281,3 +295,5 @@ class Marked(Markdown):
     def __init__(self, text, **kw):
         super().__init__("", code_theme="ansi_dark", **kw)
         self.markup, self.parsed = text, MarkdownIt("commonmark", {"html": False, "maxNesting": 100}).enable(["strikethrough", "table"]).parse(text)  # Rich leaves out what looks like HTML
+        for t in self.parsed:
+            t.children = t.children and [*_named(t.children)]

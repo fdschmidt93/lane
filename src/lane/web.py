@@ -68,6 +68,7 @@ CONVERSATION = ("model", "thinking", "instructions")  # options of one conversat
 WORDS = ("user", "text", "say", "table", "curves", "picture", "notice")  # kinds of blocks that visitors get with steps=False
 LARGEST = 2**20  # characters of a block that a browser gets
 DAY = 86400
+SWEEP = 1  # seconds after which it looks again for chats that nobody uses, or that take too long
 
 
 class No(Exception):
@@ -85,8 +86,9 @@ class Chat:
         self.id, self.about = id, about  # about: what is kept in web.jsonl
         self.items, self.n, self.epoch, self.changed = {}, 0, secrets.token_hex(3), asyncio.Event()
         self.lock, self.open, self.watchers, self.seen = asyncio.Lock(), False, 0, time.time()
-        self.status, self.turn, self.began, self.ending = "idle", 0, 0, None
-        self.state, self.waiting, self.pending, self.halt = None, False, False, False
+        self.status, self.turn, self.began = "idle", 0, 0
+        self.state, self.sent, self.halt = {}, 0, False  # as its session says; the number of what the visitor said last, None: on its way
+        self.unread = []  # ids of what it has not read yet
         self.asked = False  # is it at work for its visitor, or only because of a timer?
         self.before, self.costs = about["cost"], {}
 
@@ -214,9 +216,6 @@ class Web:
                 chat.put("question", m["id"], {"id": m["id"], "text": str(m["question"]), "options": [str(x) for x in m["options"]], "free": bool(m.get("free")), **self._whose(chat, m["session"])})
             elif op == "notify":
                 self._block(chat, m["session"], {"id": f"notify-{chat.n}", "kind": "notice", "text": m["text"]})
-            elif op == "dropped":  # a hook has kept the message
-                chat.pending = False
-                self._judge(chat)
 
     def _whose(self, chat, name):
         return {} if name == chat.id else {"agent": name}
@@ -230,31 +229,35 @@ class Web:
             chat.put("agent", a["name"], a)
 
     def _main(self, chat, s):
-        chat.state, chat.waiting = s["status"], bool(s["waiting"]) and s["status"] != "stopped"
-        if chat.state == "working" and chat.halt:
+        chat.state = s
+        was, chat.unread = chat.unread, [b["id"] for b in s["unread"]]
+        for b in [b for b in s["unread"] if b["id"] not in was and s["status"] in ("working", "frozen")]:  # else it reads it at once
+            self._block(chat, chat.id, b)
+        for i in [i for i in was if i not in chat.unread]:  # read or taken back
+            self._block(chat, chat.id, {"id": i, "state": "gone"})
+        if s["status"] == "working" and chat.halt:
             chat.halt = False
             self.client.send("stop", session=chat.id, all=True)
-        elif chat.state == "failed":
-            chat.pending = False
         self._judge(chat)
 
     def _judge(self, chat):
-        """Is the chat at work? It is over only when that has been so for a moment: between two turns it looks idle too."""
-        works = chat.pending or chat.state in ("working", "frozen")
-        if works or chat.waiting:
-            if chat.ending:
-                chat.ending.cancel()
-                chat.ending = None
-            self._set(chat, "working" if works else "waiting")
-        elif chat.busy and not chat.ending:
-            chat.ending = asyncio.get_running_loop().call_later(1 if chat.status == "waiting" else 0.3, self._over, chat)
+        """Is the chat at work, or only something that it has started, or is it over?"""
+        s = chat.state
+        if chat.sent is None or s and (s["heard"] < chat.sent or s["status"] in ("working", "frozen")):
+            self._set(chat, "working")
+        elif s and s["waiting"]:
+            self._set(chat, "waiting")
+        elif s and chat.busy and s["rests"]:
+            self._over(chat)
 
     def _over(self, chat):
         if chat.asked or chat.watchers:
             chat.seen = time.time()
-        chat.ending, chat.asked = None, False
-        self._set(chat, chat.state if chat.state in ("failed", "stopped") else "idle")
+        chat.asked = False
+        self._set(chat, chat.state["status"] if chat.state["status"] in ("failed", "stopped") else "idle")
         self._save(chat)
+        if chat.open and self._alone(chat):  # a timer can wake it so often that _sweep() always finds it at work
+            self._task(f"end {chat.id}", self._shut(chat))
 
     def _set(self, chat, status):
         if status != chat.status:
@@ -277,13 +280,12 @@ class Web:
         old = chat.get("block", (name, id))
         if new.get("state") == "gone":
             return old and chat.put("block", (name, id), {"id": id, "kind": "", "state": "gone", **self._whose(chat, name)})
+        if new.get("kind") == "notice" and new.get("cut"):  # _chat() says that in its own words
+            return
         if "pane" in new:  # there it is replaced as a whole
             old = {}
-        if name == chat.id and new.get("kind") == "user" and not new.get("sender"):
-            chat.pending = chat.pending and new.get("state") == "queued"
-            self._judge(chat)
-            if not old and "text" not in new:
-                return
+        if new.get("kind") == "user" and not old and "text" not in new:
+            return
         b = {**{k: v for k, v in old.items() if k not in ("writing", "note") or new.get("state") == "running"}, **new, "id": id, **self._whose(chat, name)}
         b.pop("usage", None)
         if self.allow and isinstance(b.get("took"), dict):
@@ -346,6 +348,8 @@ class Web:
             with contextlib.suppress(OSError), open_own(path, "rb", folder) as f:
                 f.seek(max(0, os.fstat(f.fileno()).st_size - 2**24))  # the newest part is what counts
                 out |= past.blocks(past.rows(f.read(2**24).splitlines()))[0]
+        with contextlib.suppress(OSError, ValueError, TypeError, LookupError, RecursionError), open_own(folder / "unread.json", "r", folder) as f:
+            out |= {x["id"]: {"id": x["id"], "kind": "user", "text": x["text"], "state": "queued"} for x in json.load(f)}
         return [b for b in out.values() if isinstance(b.get("kind"), str)]
 
     async def _chat(self, request, who):
@@ -367,7 +371,7 @@ class Web:
                 self._cut(chat)
                 said = [b for b in past[0][1] if "pane" not in b]
                 said = said[max((i for i, b in enumerate(said) if b["kind"] == "user" and not b.get("sender")), default=len(said)):]
-                if said and not any(b["kind"] == "notice" or b["kind"] == "text" and b.get("final") for b in said):
+                if said and not any(b["kind"] == "notice" and not b.get("cut") or b["kind"] == "text" and b.get("final") for b in said):
                     self._block(chat, id, {"id": "interrupted", "kind": "notice", "text": "This was interrupted. Write again to go on."})
                 self.chats[id] = chat
         return self.chats[id]
@@ -387,7 +391,7 @@ class Web:
                 if not free:
                     raise No(429, why, "busy")
                 await self._shut(free)
-        chat.open, chat.before, chat.costs, chat.state = True, chat.about["cost"], {}, None
+        chat.open, chat.before, chat.costs, chat.state = True, chat.about["cost"], {}, {}
         self.family[chat.id] = chat  # before it is made, to hear everything about it
         try:
             await self.connect()
@@ -405,7 +409,10 @@ class Web:
 
     def _left(self, chat):
         """Only a job of it still runs, and nobody has been there for long."""
-        return chat.status == "waiting" and not chat.watchers and time.time() - chat.seen > self.idle
+        return chat.status == "waiting" and self._alone(chat)
+
+    def _alone(self, chat):
+        return not chat.watchers and time.time() - chat.seen > self.idle
 
     async def _shut(self, chat):
         async with chat.lock:
@@ -416,8 +423,8 @@ class Web:
 
     def _ended(self, chat, status="idle"):
         """Its session is gone; the next message starts it again."""
-        chat.open = chat.pending = chat.halt = chat.waiting = False
-        chat.state = None
+        chat.open = chat.halt = False
+        chat.unread, chat.state, chat.sent = [], {}, 0
         self.family = {n: c for n, c in self.family.items() if c is not chat}
         for i in [i for i, c in self.asks.items() if c is chat]:
             self.asks.pop(i).put("question", i, {"id": i, "over": True})
@@ -443,21 +450,22 @@ class Web:
                 await self._open(chat)
             if not chat.busy:
                 chat.turn += 1
-            chat.pending, chat.asked, chat.halt = True, True, False
+            chat.sent, chat.asked, chat.halt = None, True, False
             chat.began = chat.seen = time.time()
             self._judge(chat)
             self._show(chat)
             try:
-                await self.client.ask("user", session=chat.id, text=text)
+                chat.sent = (await self.client.ask("user", session=chat.id, text=text))["n"]
             except (RuntimeError, OSError, AttributeError) as e:
                 self._ended(chat)
                 raise self._trouble(e) from e
+            self._judge(chat)
         return {"id": chat.id, "turn": chat.turn}
 
     async def _sweep(self):
         """End chats that nobody uses, stop those that take too long."""
         while True:
-            await asyncio.sleep(1)
+            await asyncio.sleep(SWEEP)
             now = time.time()
             for chat in list(self.chats.values()):
                 if chat.busy and self.timeout and now - chat.began > self.timeout:
@@ -474,7 +482,7 @@ class Web:
 
     async def _halt(self, chat):
         if chat.open and self.client:
-            chat.halt = chat.pending and chat.state != "working"  # then again when it has begun
+            chat.halt = chat.sent is None or chat.state["heard"] < chat.sent and chat.state["status"] != "working"  # then again when it has begun
             for i in [i for i, c in self.asks.items() if c is chat]:
                 self.client.send("answer", id=i, answer=None)
             with contextlib.suppress(RuntimeError):

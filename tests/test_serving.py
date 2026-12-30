@@ -84,7 +84,7 @@ def test_bench(server, tmp_path):
     from serving import bench
 
     server.refuses = 3
-    rows = bench(server.url, rates=(10, 20), seconds=1.5, tokens=5, out=str(tmp_path / "b.jsonl"))
+    rows = bench(server.url, rates=(20, 60), seconds=0.6, tokens=5, out=str(tmp_path / "b.jsonl"))
     assert [json.loads(x) for x in (tmp_path / "b.jsonl").read_text().splitlines()] == rows
     slow, fast = rows
     assert slow["failed"] == 1 and "too long" in slow["error"] and fast["failed"] == 0 and fast["requests"] > slow["requests"] > 4

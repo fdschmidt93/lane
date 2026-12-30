@@ -293,7 +293,11 @@ def _count(text):
 # -- the lines that are new ----------------------------------------------------------------------------------------------
 
 def _trim(a, b, i, k, j, m):
-    """Without equal lines at both ends."""
+    """Without equal lines at both ends. An empty text has no line, though split() finds one in it."""
+    if a == [""]:
+        return 0, 0, 0, len(b) - (not b[-1])
+    if b == [""]:
+        return 0, len(a) - (not a[-1]), 0, 0
     while i < k and j < m and a[i] == b[j]:
         i, j = i + 1, j + 1
     while i < k and j < m and a[k - 1] == b[m - 1]:

@@ -7,8 +7,8 @@ import time
 from xml.etree import ElementTree
 
 import pytest
-from test_review_ui import seen, settle, ui  # noqa: F401
-from test_supervisor import start, until  # noqa: F401
+from test_review_ui import burst, seen, settle, ui  # noqa: F401
+from test_supervisor import start, texts, until  # noqa: F401
 from test_ui import Run, say
 
 from lane.live import tables
@@ -126,13 +126,13 @@ class Array(list):
 
 
 def test_cells_that_do_not_compare():
-    assert tables.table([{"n": 1, "a": Array([1, 2])}, {"n": NAType(), "a": 2}])["rows"] == [[1, "[1, 2]"], [None, 2]]
+    assert tables.table([{"n": 1, "a": Array([1, 2])}, {"n": NAType(), "a": 2}, {"n": float("nan")}])["rows"] == [[1, "[1, 2]"], [None, 2], ["nan", None]]
 
 
 @pytest.mark.parametrize(("text", "rows"), [
     ("python,commit,v\n3.9,1234e5,1.0\n3.10,7,0.25\n", [["3.9", "1234e5", 1.0], ["3.10", "7", 0.25]]),  # versions and hashes stay as they are
     ("\ufeffa,b\n0.50,1e-05\n0.25,2.5E3\n", [[0.5, 1e-05], [0.25, 2500.0]]),
-    ("a,b\n1,x\n,2\nnan,3\n", [[1, "x"], [None, "2"], [None, "3"]]),
+    ("a,b\n1,x\n,2\nnan,3\n", [[1, "x"], [None, "2"], ["nan", "3"]]),  # a run that has diverged is not one without a value
     ("a, b\n1, 2.5\n2, 10.5\n", [[1, 2.5], [2, 10.5]]),
     ("a,b\n1, x\n", [[1, " x"]]),
     ("p\n0.25\n1.5e-10\n0.031\n", [[0.25], [1.5e-10], [0.031]]),
@@ -202,6 +202,10 @@ def test_curves_of_runs_that_do_not_go_smoothly(tmp_path):
     line, md = one([{"step": i, "loss": 0.5 if i < 4 else nan} for i in range(50)])
     assert line["nan"] == 4 and "0.5 at 3 (last); no number any more (nan or infinite) from 4 on" in md
     assert "nan" not in one([{"loss": x} for x in (1, nan, 2)])[0]  # only for a moment
+    c = tables.curves([{"run": r, "step": i, "loss": nan if r == "lr10" else i} for i in range(3) for r in ("lr10", "base")], "loss", by="run")
+    assert [(o["name"], len(o["points"]), o.get("nan")) for o in c["lines"]] == [("base", 3, None), ("lr10", 0, 0)] and "- lr10: no number" in c["md"]
+    with pytest.raises(ValueError, match="there are no numbers in loss"):
+        tables.curves([{"loss": nan}], "loss")
     (tmp_path / "a.csv").write_text("epoch,loss\n1,3\n2,2\n,9\n10,1\ninf,7\n11,inf\n")
     line = tables.read_curves(tmp_path / "a.csv", y="loss", x="epoch")[0]["lines"][0]
     assert line["points"] == [(1, 3), (2, 2), (10, 1)] and line["nan"] == 11
@@ -305,7 +309,7 @@ def test_a_pipe_holds_no_other_file_up(lane, tmp_path):
     os.mkfifo(tmp_path / "pipe.csv")
     (tmp_path / "a.csv").write_text("a\n1\n")
     s = lane()
-    assert "there is no pipe.csv yet" in s.py("show('pipe.csv', 'p')") and "a\n1\n" in s.py("show('a.csv')")
+    assert "pipe.csv yet" in s.py("show('pipe.csv', 'p')") and "a\n1\n" in s.py("show('a.csv')")
 
 
 def test_of_a_progress_bar_only_how_it_stands(lane, tmp_path):
@@ -379,6 +383,11 @@ def test_half_a_file(tmp_path, name, text, why):
         tables.read(tmp_path / name)
 
 
+def looked(s):
+    """Wait until the thread that follows files has looked at all of them once more; by itself it does so each second."""
+    s.py("import time\nd = __import__('lane.live.display').live.display\nfor _ in range(2):\n    for r in d.readers.values(): r['at'] = 0\n    d._turn.set()\n    while d._turn.is_set(): time.sleep(0.01)")
+
+
 def test_the_pane_follows_the_file(lane, tmp_path):
     f = tmp_path / "r.json"
     f.write_text('[{"n": 1}]')
@@ -387,18 +396,21 @@ def test_the_pane_follows_the_file(lane, tmp_path):
     s.py("show('r.json', 'r')")
     s.wait_for(lambda: shown(s) and now().get("rows") == [[1]])
     f.write_text('[{"n": 1}, {"n"')  # half of it
-    time.sleep(1.5)
-    assert now()["kind"] == "table" and now()["rows"] == [[1]]
+    looked(s)
+    assert now()["kind"] == "table" and now()["rows"] == [[1]] and "trouble" not in now()
+    s.py("__import__('lane.live.display').live.display.STUCK = 0")  # nobody goes on writing it
+    s.wait_for(lambda: now().get("trouble") == "the file cannot be read" and now()["rows"] == [[1]])
     f.write_text('[{"n": 1}, {"n": 2}]')
-    s.wait_for(lambda: now().get("rows") == [[1], [2]])
-    f.unlink()
-    time.sleep(1.2)
-    assert now()["rows"] == [[1], [2]]
+    s.wait_for(lambda: now().get("rows") == [[1], [2]] and "trouble" not in now())
+    f.rename(tmp_path / "away")
+    s.wait_for(lambda: now().get("trouble") == "the file is gone" and now()["rows"] == [[1], [2]])
+    (tmp_path / "away").rename(f)  # as it was
+    s.wait_for(lambda: "trouble" not in now())
     f.write_text('[{"n": 3}]')
     s.wait_for(lambda: now().get("rows") == [[3]])
     s.py("show([{'n': 4}], 'r')")  # no longer the file
     f.write_text('[{"n": 5}]')
-    time.sleep(1.5)
+    looked(s)
     assert now()["rows"] == [[4]]
 
 
@@ -441,7 +453,7 @@ def test_written_and_shown_in_one_cell(lane):
 
 def test_a_file_that_is_not_there_yet(lane, tmp_path):
     s = lane()
-    assert "there is no r.jsonl yet" in s.py("show('r.jsonl', 'r')")
+    assert f"there is no {tmp_path / 'r.jsonl'} yet" in s.py("import os; os.mkdir('exp'); os.chdir('exp'); show('r.jsonl', 'r')")  # where it is looked for, as you may be elsewhere
     assert "FileNotFoundError" in s.py("show('r.jsonl')") and "see r.jsonl" in s.py("show('see r.jsonl')")
     with open(tmp_path / "r.jsonl", "w") as f:
         f.write('{"n": 1}\n{"n"')
@@ -452,20 +464,20 @@ def test_a_file_that_is_not_there_yet(lane, tmp_path):
     s.wait_for(lambda: any(b["kind"] == "curves" and b["pane"] == "loss" for b in s.blocks.values()))
 
 
-SLOW = "import time\nclass F:\n    columns, index = ['who'], type('RangeIndex', (), {})()\n    def __len__(s): return 60\n    def head(s, n): return s\n    def itertuples(s, **k): return iter([('file',)] * 60)\ndef read_parquet(p):\n    time.sleep(%s)\n    return F()\n"
+SLOW = "import time\nclass F:\n    columns, index = ['who'], type('RangeIndex', (), {})()\n    def __len__(s): return 60\n    def head(s, n): return s\n    def itertuples(s, **k): return iter([('file',)] * 60)\ndef read_parquet(p):\n    if open(p).read() != '1':\n        open('reading', 'w').close()\n        while not __import__('os').path.exists('go'): time.sleep(0.02)\n    return F()\n"
 
 
 def test_what_is_shown_last_counts(lane, tmp_path):
-    (tmp_path / "polars.py").write_text(SLOW % 2)
+    (tmp_path / "polars.py").write_text(SLOW)
     (tmp_path / "a.parquet").write_text("1")
     s = lane()
     env = f"import os; os.environ['PYTHONPATH'] = {str(tmp_path)!r}; "
     assert "file\nfile" in s.py(env + "show('a.parquet', 'r')")
     (tmp_path / "a.parquet").write_text("22")
-    time.sleep(1.2)
-    s.py("r = __import__('lane.live.display').live.display.readers['main-pane-r']; r['at'] = 0; __import__('time').sleep(1.5)")  # it is being read now
+    s.wait_for((tmp_path / "reading").exists)
     s.py("show([{'value': i} for i in range(70)], 'r')")
-    time.sleep(3)
+    (tmp_path / "go").touch()
+    looked(s)
     b = next(b for b in reversed(shown(s)) if b.get("pane"))
     assert b["columns"] == ["value"] and json.loads((s.dir / "tables" / b["all"]).read_text())[1] == [1] and len(list((s.dir / "tables").iterdir())) == 1
 
@@ -502,7 +514,7 @@ def test_a_log_shows_its_end(lane, tmp_path):
     s = lane()
     s.py("show('train.log', 'log')")
     s.wait_for(lambda: shown(s) and "step 4999" in shown(s)[0]["md"])
-    assert "step 4000\n" not in shown(s)[0]["md"] and shown(s)[0]["end"]
+    assert "step 4000\n" not in shown(s)[0]["md"] and shown(s)[0]["end"] and shown(s)[0]["last"] == 200
     with open(tmp_path / "train.log", "a") as f:
         f.write("step 5000\n")
     s.wait_for(lambda: "step 5000" in shown(s)[-1]["md"])
@@ -537,10 +549,16 @@ async def test_the_pane(ui):  # noqa: F811
     assert first(app) == ["train-2", "train"] and "2 of 4 rows" in seen(app)
     fake.block(**table([*JOBS, ["train-3", 50]], id="p1", pane="jobs"))
     await until(lambda: "3 of 5 rows" in seen(app))
-    assert first(app) == ["train-2", "train-3", "train"] and app.focused.table.at == 1  # sorted, searched and chosen as before
+    assert first(app) == ["train-2", "train-3", "train"] and app.focused.table.row == ["train", 3]  # sorted, searched and chosen as before
     await pilot.press("enter")
     await settle(pilot)
-    assert "the conversation" not in seen(app) and "n    50" in seen(app)  # large, with all of the row
+    assert "the conversation" not in seen(app) and re.search(r"n +3 *$", seen(app), re.MULTILINE)  # large, with all of the row
+    await pilot.press("up", "up")
+    fake.block(**table([["train-4", 200], ["train-3", 50], *JOBS], id="p1", pane="jobs"))
+    await until(lambda: "4 of 6 rows" in seen(app))
+    assert app.focused.table.row == ["train-2", 100] and first(app)[0] == "train-4"  # you still read the same one
+    fake.block(**table([*JOBS, ["train-3", 50]], id="p1", pane="jobs"))
+    await until(lambda: "3 of 5 rows" in seen(app))
     await pilot.press("ctrl+x")
     assert app.clipboard == "job,n\ntrain-2,100\ntrain-3,50\ntrain,3\n"
     await pilot.press("escape", "escape", "escape")
@@ -557,9 +575,9 @@ async def test_tiles_come_go_and_change_their_kind(ui):  # noqa: F811
     await until(lambda: "3 of 9" in seen(app) and "4 rows" in seen(app))
     fake.block(kind="say", md="no jobs", id="p1", pane="jobs")
     await until(lambda: "no jobs" in seen(app) and "4 rows" not in seen(app))
-    await pilot.press("ctrl+down", "tab", "delete")
+    await pilot.press("ctrl+down", "delete")
     await settle(pilot)
-    assert app.typing and len(app.pane.tiles) == 1
+    assert [app.focused] == [*app.pane.tiles.values()]
     gone = ({"p1", "p2"} - set(app.pane.tiles)).pop()
     fake.block(kind="say", md="back again", id=gone, pane="x")  # it has changed
     await until(lambda: "back again" in seen(app))
@@ -586,17 +604,19 @@ async def test_a_closed_tile_goes_at_once_and_show_brings_it_back(ui):  # noqa: 
 
 async def test_what_is_closed_stays_closed_until_something_is_new(start):  # noqa: F811
     """Also in the next lane; and what a job has printed does not come back there at all, as the job has ended."""
-    steps = [{"python": "show([{'n': 1}], 'shut'); show([{'n': 1}], 'open'); j = bg(bash, 'echo hi; sleep 60')"}, "ok"]
-    more = [{"python": "show([{'n': 1}], 'shut'); show([{'n': 2}], 'open')"}, "ok", {"python": "show([{'n': 2}], 'shut')"}, "ok"]
+    steps = [{"python": "show([{'n': 1}], 'shut'); open('r.jsonl', 'w').write('{\"n\": 1}\\n'); show('r.jsonl', 'file'); show([{'n': 1}], 'open'); j = bg(bash, 'echo hi; sleep 60')"}, "ok"]
+    more = [{"python": "show([{'n': 2}], 'open')"}, "ok", {"python": "show([{'n': 1}], 'shut'); show('r.jsonl', 'file', y='n')"}, "ok"]
     sup = await start({"main": steps})
     s = sup.new()
     sup.steer(s, "go")
     await until(lambda: s.status == "idle" and s.jobs, 15)
     sup.reach(s, "show", path=s.jobs[0]["path"], name="job")
     panes = lambda s: {b["pane"] for b in s.blocks.values() if "pane" in b and not b.get("closed")}  # noqa: E731
-    await until(lambda: panes(s) == {"shut", "open", "job"}, 15)
-    sup.close_pane(s, "main-pane-shut")
-    assert panes(s) == {"open", "job"}
+    await until(lambda: panes(s) == {"shut", "open", "job", "file"}, 15)
+    sup.close_pane(s, "main-pane-shut"), sup.close_pane(s, "main-pane-file")
+    (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 2}\n')
+    await until(lambda: s.blocks["main-pane-file"]["rows"] == [[1], [2]], 15)
+    assert panes(s) == {"open", "job"}  # that its file grows is no reason to open it
     await sup.close()
     sup = await start({"main": more})
     s = sup.sessions[sup.reopen()]
@@ -605,7 +625,38 @@ async def test_what_is_closed_stays_closed_until_something_is_new(start):  # noq
     await until(lambda: s.blocks["main-pane-open"]["rows"] == [[2]] and s.status == "idle", 15)
     assert panes(s) == {"open"}
     sup.steer(s, "and now")
-    await until(lambda: panes(s) == {"open", "shut"}, 15)
+    await until(lambda: panes(s) == {"open", "shut", "file"}, 15)  # the agent shows it
+
+
+async def test_what_you_have_closed_follows_its_file_again(start):  # noqa: F811
+    sup = await start({"main": [{"python": "open('r.jsonl', 'w').write('{\"n\": 1}\\n'); show('r.jsonl', 'loss', y='n')"}, "ok"]})
+    s = sup.new()
+    sup.steer(s, "go")
+    await until(lambda: s.blocks.get("main-pane-loss", {}).get("kind") == "curves" and s.status == "idle", 15)
+    sup.close_pane(s, "main-pane-loss")
+    await sup.close()
+    sup = await start({})
+    s = sup.sessions[sup.reopen()]
+    async with Run(sup) as (app, pilot):
+        await say(app, pilot, "/show loss")
+        await until(lambda: app.pane.tiles)
+        (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 7}\n')
+        await until(lambda: "n 7" in seen(app), 15)
+        assert not [b for b in s.blocks.values() if b.get("level") == "error"]
+
+
+async def test_the_tiles_keep_their_order(start):  # noqa: F811
+    names = ["t1", "t2", "t3", "t4", "c5", "a6"]
+    sup = await start({"main": [{"python": f"for x in {names}: show('hi', x)\nshow('again', 't2')"}, "ok"]})
+    s = sup.new()
+    sup.steer(s, "go")
+    order = lambda s: [b["pane"] for b in s.blocks.values() if "pane" in b]  # noqa: E731
+    await until(lambda: len(order(s)) == 6 and s.status == "idle", 15)
+    a, _ = await sup.fork("main")
+    assert order(s) == order(a) == names
+    await sup.close()
+    sup = await start({})
+    assert order(sup.sessions[sup.reopen()]) == names
 
 
 def test_a_long_table_says_whether_its_rows_are_new(tmp_path):
@@ -660,12 +711,55 @@ async def test_curves_on_the_screen(ui):  # noqa: F811
     await pilot.press("ctrl+down", "enter")
     await settle(pilot)
     assert "━ loss 0" in seen(app) and not app.told
-    fake.block(kind="curves", id="p1", pane="run 7", lines=[{"name": "a", "points": [[0, 2.30001], [1, 2.30002]], "nan": 4}], more=8, x="n", ends=["2026-12-28T10:00:00+01:00"] * 2, md="")
-    await until(lambda: "nan from 4" in seen(app) and "… 8 more" in seen(app) and "2.30001 │" in seen(app) and "2.30002 │" in seen(app))
+    fake.block(kind="curves", id="p1", pane="run 7", lines=[{"name": "a", "points": [[0, 2.30001], [1, 2.30002]], "nan": 4}, {"name": "b", "points": [], "nan": 0}], more=8, later=["acc"], x="n", ends=["2026-12-28T10:00:00+01:00"] * 2, md="")
+    await until(lambda: "━ a 2.3, nan from 4  ━ b nan from 0  … 8 more  no column so far: acc" in seen(app) and "2.30001 │" in seen(app) and "2.30002 │" in seen(app))
     for lines in ([{"name": "a", "points": [[3, 5]]}], [{"name": f"run \x1b[31m{i}", "points": [[0, i], [1, -i]]} for i in range(12)]):
         fake.block(kind="curves", id="p1", pane="run 7", lines=lines, x="n", ends=None, md="")
         await settle(pilot)
         assert "━" in seen(app) and "\x1b" not in seen(app) and not app.told
+
+
+@pytest.mark.parametrize("name", ["学習率-実験-{}", "a very long name of a run with lr=0.002 and warmup {} eval_loss"])
+async def test_the_values_of_curves_with_long_names(ui, name):  # noqa: F811
+    fake, app, pilot = await ui(size=(130, 40))
+    fake.block(kind="curves", id="p1", pane="sweep", lines=[{"name": name.format(i), "points": [[0, 1], [1, i + 0.1234]]} for i in range(12)], more=3, x="ステップ", ends=None, md="")
+    await until(lambda: "… 3 more" in seen(app))
+    ends = [re.escape(name.format(i)[-3:]) + rf" {i}\.{'1234'[: 4 - len(str(i)) + (i == 0)]}(?!\d)" for i in range(12)]
+    assert not [x for x in ends if not re.search(x, seen(app))]
+
+
+@pytest.mark.parametrize("size", [(79, 23), (90, 45), (160, 45)])
+async def test_curves_are_as_high_as_the_room(ui, size):  # noqa: F811
+    fake, app, pilot = await ui(size=size)
+    fake.block(kind="curves", id="p1", pane="run", **tables.curves(log(50), "loss"))
+    await until(lambda: "└0" in seen(app))
+    await settle(pilot)
+    body = app.pane.tiles["p1"].body
+    assert "━ loss" in seen(app) and "└0" in seen(app) and not body.max_scroll_y and not body.parent.parent.max_scroll_y
+    await pilot.press("ctrl+down", "enter")
+    await settle(pilot)
+    assert not body.max_scroll_y and body.size.height > size[1] * 0.5 and "└0" in seen(app).splitlines()[body.region.bottom - 1]
+
+
+@pytest.mark.parametrize("size", [(80, 24), (60, 16), (40, 12)])
+async def test_a_tile_is_not_higher_than_the_pane(ui, size):  # noqa: F811
+    """Else the end of a log or of a curve, and with it what is new, would be below the edge."""
+    fake, app, pilot = await ui(size=size)
+    lines = "\n".join(f"line {i}" for i in range(100))
+    fake.block(kind="say", md=f"```\n{lines}\n```", end=True, id="p1", pane="log")
+    await until(lambda: "line 99" in seen(app))
+    fake.block(kind="curves", id="p2", pane="run", **tables.curves(log(50), "loss"))
+    fake.block(**table(JOBS * 9, id="p3", pane="jobs"))
+    fake.block(kind="say", md="\n\n".join(f"word {i}" for i in range(30)), id="p4", pane="text")
+    await until(lambda: len(app.pane.tiles) == 4)
+    await settle(pilot, 5)
+    box = app.query_one("#bottom")
+    assert all(t.outer_size.height <= box.size.height for t in app.pane.tiles.values()) and box.region.height < size[1] / 2 and not app.base.max_scroll_y
+    if size[1] == 24:
+        app.pane.tiles["p2"].focus()
+        await until(lambda: "└0" in seen(app) and "━ loss" in seen(app))  # all of the curve, its names and the ends of x
+    app.pane.tiles["p1"].focus()
+    await until(lambda: "line 99" in seen(app))
 
 
 async def test_orders_to_the_terminal_are_shown_not_sent(ui):  # noqa: F811
@@ -683,11 +777,13 @@ async def test_wide_tables(ui):  # noqa: F811
     await until(lambda: "more columns, 8 more rows; enter opens it" in seen(app) and "wide" in seen(app))
     text = seen(app)
     assert "col0" in text and "0.1234" in text and "col25" not in text
-    await pilot.press("ctrl+down", *["right"] * 25, "shift+down")
+    await pilot.press("ctrl+down")
+    burst(app, *["right"] * 25)
+    await pilot.press("shift+down")
     await settle(pilot)
     assert "col25↓" in seen(app) and "col0 " not in seen(app).split("wide")[-1]
     assert round(app.focused.table.rows[0][25], 4) == 44.1234
-    await pilot.press(*["left"] * 25)
+    burst(app, *["left"] * 25)
     await settle(pilot)
     assert app.focused.table.first == 0 and not app.told
 
@@ -702,9 +798,10 @@ async def test_cells(ui):  # noqa: F811
     await settle(pilot)
     rows = [x for x in seen(app).splitlines() if "日本語" in x or "12,345" in x or "n9999" in x]
     assert len(rows) == 3 and "9999" in rows[0].split()[-1]
+    await pilot.press("escape")
     fake.block(**table([["a", "inf"], ["b", 10.4], ["c", 9.1]], id="p2", pane="two"))
     await until(lambda: "two" in seen(app))
-    await pilot.press("escape", "ctrl+down", "right", "shift+up")
+    await pilot.press("ctrl+down", "right", "shift+up")
     assert first(app) == ["c", "b", "a"] and not app.told
 
 
@@ -721,6 +818,64 @@ async def test_a_large_tile_stays_large(ui):  # noqa: F811
     await pilot.press("escape")
     await settle(pilot)
     assert "the conversation" in seen(app) and "4 rows" in seen(app)
+
+
+@pytest.mark.parametrize("key", ["enter", "delete"])
+async def test_a_large_tile_leaves_you_where_you_were(ui, key):  # noqa: F811
+    fake, app, pilot = await ui(size=(130, 40))
+    fake.block(kind="text", md="\n\n".join(f"line {i}." for i in range(200)), state="done")
+    for i in range(4):
+        fake.block(**table([[f"job{i}-{k}", k] for k in range(30)], id=f"p{i}", pane=f"tile{i}"))
+    await until(lambda: len(app.pane.tiles) == 4 and "line 199." in seen(app))
+    await settle(pilot)
+    app.log_view.scroll_to(y=100, animate=False)
+    await settle(pilot)
+    assert "line 60." in seen(app)
+    await pilot.press("ctrl+down", "enter")
+    await settle(pilot)
+    assert "line 60." not in seen(app)
+    await pilot.press(key)
+    await settle(pilot)
+    assert "line 60." in seen(app) and app.log_view.scroll_y == 100
+    if key == "enter":
+        assert app.focused.b["pane"] == "tile3" and "job3-0" in seen(app)  # in sight, though others are above it
+    else:  # you are in the next one, and after the last one in your message
+        assert app.focused.b["pane"] == "tile2" and "job2-0" in seen(app)
+        await pilot.press("delete", "delete", "delete")
+        assert app.typing and not app.pane.tiles and len(fake.of("unshow")) == 4
+
+
+async def test_a_large_tile_does_not_cover_what_you_send(ui):  # noqa: F811
+    fake, app, pilot = await ui(size=(130, 40))
+    fake.block(**table(JOBS, id="p1", pane="jobs"))
+    await until(lambda: "p1" in app.pane.tiles)
+    await settle(pilot)
+    await pilot.press("ctrl+down", "enter", "tab", *"why?", "enter")
+    fake.block(kind="user", text="why?")
+    fake.block(kind="text", md="the reason", state="done")
+    await until(lambda: "the reason" in seen(app) and "4 rows" in seen(app))
+
+
+async def test_letters_do_nothing_outside_the_message_box(ui):  # noqa: F811
+    """In a tile that is no table, in the conversation, and in the list below the message."""
+    fake, app, pilot = await ui(size=(130, 40))
+    fake.block(**growing(1000))
+    await until(lambda: "p1" in app.pane.tiles)
+    await settle(pilot)
+    await pilot.press("ctrl+down", "question_mark")
+    await until(lambda: "In the message box" in seen(app))  # all keys, as the line below says
+    await pilot.press("escape")
+    assert app.focused is app.pane.tiles["p1"]
+    await pilot.press("x", "y")
+    assert app.focused is app.pane.tiles["p1"]
+    fake.block(kind="user", text="hello", id="u1", state="done")
+    await until(lambda: "u1" in app.blocks["main"])
+    await pilot.press("escape", "tab", "x", "y")
+    assert not app.typing
+    await pilot.press("escape", "down", "x", "y")
+    assert not app.typing and app.query_one("#prompt").text == ""
+    await pilot.press("escape", "x")
+    assert app.query_one("#prompt").text == "x"
 
 
 async def test_a_large_table_gives_way(ui):  # noqa: F811
@@ -799,11 +954,15 @@ def test_it_follows_again_after_a_restart(lane, tmp_path):
     (d / "a.json").write_text(json.dumps({"id": "main-pane-r", "pane": "r", "follows": "r.json"}))
     s.py("from lane.live import display; display.resume()")
     s.wait_for(lambda: shown(s) and shown(s)[-1].get("rows") == [[1]] and shown(s)[-1]["follows"] == "r.json")
+    (d / "b.json").write_text(json.dumps({"id": "main-pane-q", "pane": "q", "follows": "q.json", "kind": "table", "rows": [[2]]}))
+    (tmp_path / "q.json").write_text('[{"n"')  # broken meanwhile
+    s.py("display.STUCK = 0; display.resume()")
+    s.wait_for(lambda: shown(s)[-1].get("trouble") == "the file cannot be read" and shown(s)[-1]["rows"] == [[2]])
 
 
 def growing(n, id="p1"):
     lines = "\n".join(f"step {i}" for i in range(max(0, n - 200), n))
-    return {"kind": "say", "id": id, "pane": "t.log", "end": True, "follows": "t.log", "md": f"```\n{lines}\n```"}
+    return {"kind": "say", "id": id, "pane": "t.log", "end": True, "follows": "t.log", "last": 200, "md": f"```\n{lines}\n```"}
 
 
 async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
@@ -817,17 +976,27 @@ async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
     tile = app.focused
     for n, width in enumerate((90, 130, 90), 1001):
         await pilot.resize_terminal(width, 40)
-        await settle(pilot, 12)
         fake.block(**growing(n))
-        await until(lambda n=n: f"step {n - 1}" in str(app.pane.tiles["p1"].inside.content.markup))
+        await until(lambda n=n: f"step {n - 1}" in str(app.pane.tiles["p1"].inside.data["md"]) and app.size.width == width)
         await settle(pilot)
         assert app.focused is tile and "train-2" in seen(app)
     await pilot.press("tab", "tab")  # over the message box
-    await settle(pilot)
-    assert "step 1002" in seen(app)
+    await until(lambda: "step 1002" in seen(app))
     await pilot.press("tab")
-    await settle(pilot)
-    assert "━ loss" in seen(app)
+    await until(lambda: "━ loss" in seen(app))
+
+
+async def test_what_grows_gets_room_and_what_goes_gives_it(ui):  # noqa: F811
+    fake, app, pilot = await ui(size=(130, 40))
+    fake.block(kind="curves", id="p2", pane="run", **tables.curves(log(50), "loss"))
+    high = lambda id: app.pane.tiles[id].body.size.height  # noqa: E731
+    for n in (300, 1, 300):  # the run begins anew
+        fake.block(**growing(n))
+        fake.block(**table([[f"job {i}", i] for i in range(n)], id="p3", pane="jobs"))
+        await until(lambda n=n: len(app.pane.tiles) == 3 and (high("p1") >= 7 and high("p3") >= 7 if n > 1 else high("p1") == 1 and high("p3") == 2))
+    before = high("p1")
+    app.pane.close(app.pane.tiles["p2"])
+    await until(lambda: high("p1") > before + 4 and high("p3") > before + 4)
 
 
 async def test_a_log_grows_while_you_read_it(ui):  # noqa: F811
@@ -839,9 +1008,18 @@ async def test_a_log_grows_while_you_read_it(ui):  # noqa: F811
     fake.block(**growing(1001))
     await settle(pilot, 5)
     assert "step 805" in seen(app) and "step 1000" not in seen(app)
+    fake.block(**growing(1500))  # none of these lines is among the last ones any more
+    await until(lambda: "new lines below" in seen(app))
+    await settle(pilot)
+    assert "step 805" in seen(app) and "the last 200 lines" in seen(app)
+    await pilot.press("ctrl+x")
+    assert app.clipboard.startswith("step 80") and app.clipboard.endswith("\nstep 999")  # what you read
     await pilot.press("end")
+    await until(lambda: "step 1499" in seen(app) and "new lines below" not in seen(app))
     fake.block(**growing(1002))
     await until(lambda: "step 1001" in seen(app))
+    await pilot.press("ctrl+x")
+    assert app.clipboard.startswith("step 802\n") and app.clipboard.endswith("\nstep 1001")
     fake.block(**table(JOBS, id="p2", pane="jobs"))
     await until(lambda: len(app.pane.tiles) == 2)
     await settle(pilot)
@@ -899,6 +1077,15 @@ async def test_every_tile_can_be_seen_in_a_narrow_window(ui):  # noqa: F811
     await pilot.press("ctrl+down")
     await settle(pilot, 5)
     assert app.focused.b["pane"] in seen(app)
+
+
+async def test_numbers_as_they_were_written(ui):  # noqa: F811
+    """Those of a CSV file that would lose something as numbers, such as 3.10, are sorted as such; what has no value comes last."""
+    fake, app, pilot = await ui(size=(130, 40))
+    fake.block(**table([["a", "12.50"], ["b", ""], ["c", "9.10"], ["d", "nan"], ["e", "100"], ["f", "2.40"]], id="p1", pane="costs", trouble="the file is gone"))
+    await until(lambda: "costs  the file is gone  6 rows" in seen(app))
+    await pilot.press("ctrl+down", "right", "shift+down")
+    assert first(app) == ["e", "a", "c", "f", "b", "d"] and "12.50" in seen(app)
 
 
 async def test_a_new_column_keeps_the_order(ui):  # noqa: F811
@@ -996,3 +1183,68 @@ async def test_a_widget_of_a_plugin_is_shown_as_text(ui):  # noqa: F811
         await until(lambda: "three of 9" in seen(app))
     finally:
         api.renderers.pop()
+
+
+async def test_your_place_in_a_tile_is_yours(ui):  # noqa: F811
+    fake, app, pilot = await ui(size=(130, 40))
+    fake.block(**table(JOBS, id="p1", pane="jobs"))
+    text = [f"line {i}." for i in range(100)]
+    fake.block(kind="say", id="p2", pane="notes", md="\n\n".join(text), state="done")
+    await until(lambda: len(app.pane.tiles) == 2)
+    await settle(pilot)
+    app.pane.tiles["p1"].focus()
+    await pilot.press("down")
+    fake.block(**table([["new", 1], ["copy", 21], ["train", 4], ["eval", None]], id="p1", pane="jobs"))  # it stands elsewhere, and its number is another one
+    await until(lambda: "4 rows" in seen(app) and "21" in seen(app))
+    assert app.focused.table.row == ["copy", 21]
+    app.pane.tiles["p2"].focus()
+    await pilot.press("pagedown", "pagedown")
+    await settle(pilot)
+    top = re.search(r"line \d+\.", seen(app))[0]
+    fake.block(kind="say", id="p2", pane="notes", md="\n\n".join([*(f"before {i}." for i in range(30)), *text]), state="done")
+    await settle(pilot, 5)
+    assert top != "line 0." and re.search(r"(line|before) \d+\.", seen(app))[0] == top
+
+
+async def test_only_what_is_shown_moves_the_pane(ui):  # noqa: F811
+    fake, app, pilot = await ui(size=(130, 24))
+    show = lambda i, n=0, **kw: fake.block(kind="say", id=f"p{i}", pane=f"tile {i}", md=f"text {i} {n}\n\n" + "more\n\n" * 7, state="done", **kw)  # noqa: E731
+    for i in range(5):
+        show(i, closed=False)
+    await until(lambda: len(app.pane.tiles) == 5 and "text 4 0" in seen(app))  # the one that came last is in sight
+    show(0, 1)  # something in it has changed
+    await settle(pilot, 5)
+    assert "text 4 0" in seen(app) and "text 0" not in seen(app)
+    show(0, 2, closed=False)
+    await until(lambda: "text 0 2" in seen(app))
+    await pilot.press("ctrl+down")
+    assert app.focused.b["id"] == "p0"
+    await pilot.press("ctrl+down")
+    show(3, 1), await settle(pilot, 5)
+    await pilot.press("ctrl+down")
+    assert app.focused.b["id"] == "p0"  # where you were
+    show(4, 1, closed=False), await settle(pilot, 5)
+    assert app.focused.b["id"] == "p0" and "text 0 2" in seen(app)  # you are in it, so nothing moves
+    fake.block(id="p0", pane="tile 0", state="gone")
+    await until(lambda: "p0" not in app.pane.tiles)
+    await settle(pilot)
+    assert app.focused.b["id"] == "p1"
+    await pilot.press("ctrl+down")
+    show(3, 2, closed=False), await settle(pilot, 5)
+    await pilot.press("ctrl+down")
+    assert app.focused.b["id"] == "p3"
+
+
+async def test_a_job_that_updates_a_tile_does_not_open_it_again(start):  # noqa: F811
+    loop = "@bg\ndef watch():\n    import time\n    for i in range(400):\n        show([{'n': i}], 'n')\n        time.sleep(0.05)"
+    sup = await start({"main": [{"python": loop}, "ok", {"python": "print(1)"}, "ok", {"python": "show([{'n': 'new'}], 'n')"}, "ok"]})
+    s, now = sup.new(), lambda: s.blocks["main-pane-n"]
+    for text in ("go", "another cell"):  # which changes nothing about it
+        sup.steer(s, text)
+        await until(lambda: "main-pane-n" in s.blocks and s.status == "idle" and list(texts(s)).count("ok") == 1 + (text != "go"), 15)
+        sup.close_pane(s, "main-pane-n")
+        was = now()["rows"][0][0]
+        await until(lambda n=was: now()["rows"][0][0] > n + 5, 15)
+        assert now()["closed"]
+    sup.steer(s, "show it")
+    await until(lambda: not now()["closed"], 15)

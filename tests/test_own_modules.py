@@ -119,10 +119,9 @@ def test_a_copy_counts_also_when_lane_is_installed(lane, tmp_path, monkeypatch):
 def test_a_library_that_takes_long_holds_up_nobody(lane, tmp_path):
     (tmp_path / ".lane/lib").mkdir(parents=True)
     (tmp_path / ".lane/lib/slow.py").write_text("import time\nX = 1\n")
-    s = lane([{"python": "import slow; edit('.lane/lib/slow.py', 'X = 1', 'X = 2\\ntime.sleep(8)')", "wait": 0.3}, "goes on"])
-    t = time.time()
+    s = lane([{"python": "import slow; edit('.lane/lib/slow.py', 'X = 1', 'X = 2\\nwhile True: time.sleep(0.02)')", "wait": 0.3}, "goes on"])  # it is never there
     s.turn("go")
-    assert "goes on" == s.messages[-1]["content"] and s.py("6 * 7") == "42" and time.time() - t < 6
+    assert "goes on" == s.messages[-1]["content"] and s.py("6 * 7") == "42"
 
 
 def test_events_go_on_beside_a_library_that_takes_long(lane, tmp_path):
@@ -215,6 +214,17 @@ def test_a_mistake_in_lane_s_own_code_can_be_repaired(lane, tmp_path, monkeypatc
     seen = [m["content"] for m in s.messages if m["role"] == "tool"]
     assert "the last version that worked counts again" in str(s.messages) and (not out or any(x.startswith(out) for x in seen))
     assert "42" in seen and seen[-1] == "48"
+
+
+def test_a_mistake_that_was_taken_back_does_not_come_again(lane, tmp_path, monkeypatch):
+    shutil.copytree(SRC, tmp_path / "lane", ignore=shutil.ignore_patterns("__pycache__"))
+    monkeypatch.setattr("conftest.SRC", tmp_path / "lane")
+    s, file = lane(), tmp_path / "lane/live/turn.py"
+    file.write_text(file.read_text().replace("    before = sync()\n", "    before = synk()\n"))
+    s.py("0")  # it loads the mistake
+    assert "the last version that worked counts again" in s.py("6 * 7")
+    file.touch()  # the same text is no new try
+    assert [s.py("6 * 7"), s.py("6 * 8")] == ["42", "48"]
 
 
 def test_a_copy_that_does_not_fit_this_lane_gives_way_to_lane_s_own(lane, tmp_path):

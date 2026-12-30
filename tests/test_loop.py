@@ -338,6 +338,15 @@ async def test_an_agent_whose_handler_still_works_has_not_reported_yet(start, tm
     assert seen == ["[agent sub done]\nrepaired"]
 
 
+async def test_an_agent_that_says_nothing(start):  # noqa: F811
+    seen = []
+    sup = await start({"main": [{"python": "agent('go', name='sub')"}, "started", lambda b: seen.append(b["messages"][-1]["content"]) or "heard"], "sub": [{"python": "1"}, ""]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until_(lambda: "heard" in texts(s))
+    assert seen == ["[agent sub done, without an answer]"]
+
+
 async def test_an_agent_that_waits_for_a_timer_has_not_reported_yet(start):  # noqa: F811
     seen = []
     sup = await start({"main": [{"python": "agent('go', name='sub')"}, "started", lambda b: seen.append(b["messages"][-1]["content"]) or "heard"],
@@ -414,11 +423,11 @@ def f(script):
 @pytest.mark.parametrize("name", ["input", "answer", "compact"])
 def test_stop_ends_a_hook_that_hangs(lane, name):
     s = lane([{"python": "1"}, "fine", "later"])
-    s.py(ALL + f"stuck = True\n@hook({name!r})\ndef hang(x):\n    while stuck: pass")
+    s.py(ALL + f"stuck = True\n@hook({name!r})\ndef hang(x):\n    open('begun', 'w').close()\n    {'time.sleep(60 * stuck)' if name == 'input' else 'while stuck: pass'}")
     if name == "compact":
         s.py("compact.limits = lambda: {'on': True, 'at': 1, 'keep': 1}")
     s.wire.send("user", text="go")
-    time.sleep(1.2)
+    s.wait_for((s.tmp / "begun").exists)
     s.wire.send("stop")
     s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent) or "not delivered" in str(s.blocks), 8)
     s.py("stuck = False")
@@ -429,10 +438,12 @@ def test_stop_ends_a_hook_that_hangs(lane, name):
 
 def test_a_hook_may_ask_the_user_about_a_message(lane):
     s = lane(["fine", "ok"])
-    s.handlers["ask"] = lambda m: time.sleep(2) or {"answer": "no"}
+    answer = threading.Event()
+    s.handlers["ask"] = lambda m: answer.wait(20) and {"answer": "no"}
     s.py(ALL + "@hook('input')\ndef f(text): return f'{text} {ask(text)}'")
     s.wire.send("user", text="one"), s.wire.send("user", text="two"), s.wire.send("ping")
-    s.wait_for(lambda: any(m["op"] == "pong" for m in s.sent), 3)
+    s.wait_for(lambda: any(m["op"] == "ask" for m in s.sent) and any(m["op"] == "pong" for m in s.sent))
+    answer.set()
     told(s, "two no")
     assert [t for m in s.messages for t in ("one no", "two no") if t in m["content"]] == ["one no", "two no"]
 

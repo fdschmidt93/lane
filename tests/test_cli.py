@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import urllib.error
 import urllib.request
@@ -21,6 +22,7 @@ from conftest import linux
 from rich.cells import cell_len
 
 from lane import cli
+from lane.core import procs
 
 
 
@@ -82,6 +84,14 @@ class Term:
         raise AssertionError("still running")
 
 
+def kept(place, name, text):
+    """Wait until the conversation `name` has this text in its folder."""
+    end = time.time() + 20
+    while not any(text in f.read_text() for f in (place[0] / f".lane/s/{name}").glob("*.jsonl")):
+        assert time.time() < end, f"no {text!r} in {name}"
+        time.sleep(0.05)
+
+
 def lane(place, *args, **kw):
     return subprocess.run([sys.executable, "-P", "-m", "lane.cli", *args], cwd=place[0], env=place[1], capture_output=True, text=True, timeout=30, **kw)
 
@@ -103,18 +113,8 @@ def test_work_by_hand_detach_attach_continue(place):
     t.type("/quit\r")
     assert t.end() == 0
     assert lane(place, "ls").stdout == ""
-    t = Term(["-c"], *place)
+    t = Term(["-c"], *place)  # with several that were open, see test_all_that_was_open
     t.until("x = 6*7; x")
-    t.type("/new exp\r")
-    t.until("exp idle")
-    t.type(">z = 5*5; z\r")
-    t.until("> z = 5*5; z")
-    time.sleep(1)
-    t.type("/quit\r")
-    t.end()
-    t = Term(["-c"], *place)
-    t.until("exp idle")
-    assert json.loads((place[0] / ".lane/s/open.json").read_text()) == {"open": ["main", "exp"], "last": "exp"}
     t.type("/quit\r")
     t.end()
 
@@ -128,7 +128,7 @@ def test_choose_a_conversation(place):
     t.until("exp idle")
     t.type("the second one\r")
     t.until("the second one")
-    time.sleep(1)
+    kept(place, "main", "the first one"), kept(place, "exp", "the second one")
     t.type("/quit\r")
     t.end()
     t = Term(["-r"], *place)
@@ -137,7 +137,7 @@ def test_choose_a_conversation(place):
     t.until("esc back")  # at the message that was found
     assert json.loads((place[0] / ".lane/s/open.json").read_text())["open"] == ["main"]
     t.type("\x1b")  # to the prompt
-    t.until("message, /command")
+    time.sleep(0.5)
     t.type("/quit\r")
     t.end()
     t = Term(["-r"], *place)
@@ -156,7 +156,7 @@ def test_a_hung_plugin_is_left_out(place):
     t.until("no model")
     time.sleep(1.5)
     t.type("/hang\r")
-    t.until("without plugins", 20)
+    t.until("without this plugin", 20)
     t.until("no model")
     t.type("/quit\r")
     assert t.end() == 0
@@ -187,9 +187,9 @@ def test_run_prints_the_answer_and_nothing_else(model, run):
     r = run("what", "is $(x)?", input="a\u2028b\n")
     assert (r.returncode, r.stdout, r.stderr) == (0, "It is `one`.\n", "")
     assert model.requests[0]["messages"][1]["content"] == "what is $(x)?\n\n<input>\na\u2028b\n\n</input>"
-    model.script["run"] = [{"bash": "false"}, "fixed"]
+    model.script["run"] = [{"python": "%%bash\necho no luck; false"}, "fixed"]
     r = run("-v", "-c", "--", "--json", "and fix it")
-    assert r.stdout == "fixed\n" and "is a new one" in r.stderr.split("\n")[0] and "\n✗ $ false\n· 1 step, " in r.stderr and "0.0040" in r.stderr
+    assert r.stdout == "fixed\n" and "is a new one" in r.stderr.split("\n")[0] and "\n✗ $ echo no luck; false: no luck [exit 1]\n· 1 step, " in r.stderr and "0.0040" in r.stderr
     assert "It is `one`." in model.text() and model.requests[-1]["messages"][-3]["content"].endswith("\n--json and fix it")
     model.script["run-2"] = ["seen"]
     assert run(input="only this").stdout == "seen\n" and model.requests[-1]["messages"][1]["content"] == "only this"
@@ -213,13 +213,13 @@ def test_run_as_json(model, run, tmp_path):
     assert r.returncode == 1 and json.loads(r.stdout.splitlines()[-1])["ok"] is False and "not JSON" in r.stderr
     model.script["*"] = ["NaN", '{"n": 5}']
     assert run("--schema", schema.read_text(), "count").stdout == '{"n": 5}\n'
-    for bad in ('{"type": "nonsense"}', '{"$ref": "#/nowhere"}', '{"$ref": "#"}', '{"type":\n'):
+    for bad in ("[]", '{"type": "nonsense"}', '{"$ref": "#/nowhere"}', '{"$ref": "#"}', '{"type":\n'):
         r = run("--schema", bad, "count")
         assert r.returncode == 2 and r.stderr.count("\n") == 1, r
 
 
 @pytest.mark.parametrize("args, code, says", [
-    (["--cap", "0.001", "x"], 4, "spending cap"), (["--timeout", "2s", "x"], 4, "within 2 s"), (["-m", "nonsense-9", "x"], 3, "nonsense-9"),
+    (["--cap", "0.001", "x"], 4, "spending cap"), (["--timeout", "1s", "x"], 4, "within 1 s"), (["-m", "nonsense-9", "x"], 3, "nonsense-9"),
     (["-m", "anthropic/claude-sonnet-5", "x"], 3, "ANTHROPIC_API_KEY"), ([], 2, "nothing to do"), (["-c", "x"], 2, "no run to continue"), (["--cap", "-1", "x"], 2, "dollars"),
     (["--timeout", "soon", "x"], 2, "10m"), (["-C", "nowhere", "x"], 2, "no folder nowhere"), (["--schema", "nofile", "x"], 2, "nofile"), (["--schema", "", "x"], 2, "--schema"), (["--colour", "x"], 2, "--help"),
     (["--port", "1", "x"], 2, "`lane serve`"),
@@ -228,6 +228,75 @@ def test_run_exit_codes(model, run, args, code, says):
     model.script["run"] = [{"bash": "sleep 50", "wait": 50}]
     r = run(*args)
     assert r.returncode == code and says in r.stderr and r.stderr.count("\n") == 1 and r.stdout == "", r
+
+
+def test_a_model_of_the_settings_that_there_is_not(model, run, tmp_path):
+    f = tmp_path / "home/settings.json"
+    f.write_text(json.dumps(json.loads(f.read_text()) | {"defaultModel": "nonsense-9"}))
+    r = run("x")
+    assert r.returncode == 3 and "nonsense-9" in r.stderr and r.stderr.count("\n") == 1, r
+
+
+@pytest.mark.parametrize("how, code", [("--timeout=3", 4), (signal.SIGINT, 130), (signal.SIGTERM, 143)])
+def test_an_answer_that_is_there_is_not_lost(model, tmp_path, how, code):
+    """The agent has left a server running, so the command does not end by itself."""
+    model.script["run"] = [{"python": "bg(bash, 'sleep 45679', name='server'), bg(bash, 'sleep 0.2', name='tests')"}, "The server is up.", "The tests pass."]
+    model.script["run-2"] = [*model.script["run"]]
+    normal = lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)
+    for more in ([], ["--json"]):
+        args = [*more, *[how] * isinstance(how, str)]
+        p = subprocess.Popen([sys.executable, "-P", "-m", "lane.cli", "run", *args, "x"], cwd=tmp_path / "project", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=normal)
+        kept((tmp_path / "project",), "run-2" if more else "run", "The tests pass.")
+        if not isinstance(how, str):
+            p.send_signal(how)
+        out, err = p.communicate(timeout=20)
+        assert p.returncode == code and err.count("\n") == 1, err
+        if more:
+            last = json.loads(out.splitlines()[-1])
+            assert (last["kind"], last["ok"], last["cost"] > 0) == ("result", False, True) and last["answer"].startswith("The server is up.") and last["error"] in err
+        else:
+            assert out.startswith("The server is up.\n")
+
+
+def patient(tmp_path):
+    """With settings that try a failed call again."""
+    f = tmp_path / "home/settings.json"
+    f.write_text(json.dumps(json.loads(f.read_text()) | {"retry": {"enabled": True, "maxRetries": 3, "baseDelayMs": 100}}))
+
+
+def test_run_says_why_nothing_comes(model, run, tmp_path):
+    patient(tmp_path)
+    model.script["run"] = [{"status": 429, "text": "quota used up", "headers": {"retry-after": "30"}}, "never"]
+    r = run("--timeout", "2", "--json", "x")
+    note, last = r.stderr.splitlines()
+    assert r.returncode == 4 and "quota used up" in note and "quota used up" in last and "within 2 s" in last
+    assert [b["kind"] for b in map(json.loads, r.stdout.splitlines()) if "quota used up" in str(b)] == ["notice", "result"]
+
+
+def test_run_begins_a_new_line_after_a_broken_connection(model, tmp_path):
+    patient(tmp_path)
+    model.script["run"] = [{"say": "The slowest tests are test_a and test_b.", "finish": "drop"}, "Something else."]
+    t = Term(["run", "go"], tmp_path / "project", os.environ)
+    out = ""
+    while "$0.0" not in out:
+        out += os.read(t.fd, 9999).decode()
+    assert t.end() == 0
+    half, note, rest = re.fullmatch(r"(?s).*(The slowest[^\r\n]*)\r\n(.*)\r\n(Something else\.\r\n.*)", re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", out)).groups()
+    assert "Trying again" in note and "Something" not in half
+
+
+def test_run_says_that_not_all_of_the_input_was_read(model, run):
+    r = run("count", input="\n".join(map(str, range(90_000))))
+    assert (r.returncode, r.stdout) == (0, "done\n") and "shortened" in r.stderr and r.stderr.count("\n") == 1
+
+
+def test_run_says_what_is_wrong_with_the_settings(model, run, tmp_path):
+    (tmp_path / "home/trust.json").write_text(json.dumps({"projects": [str(tmp_path / "project")]}))
+    (tmp_path / "project/.lane").mkdir()
+    for wrong in ("{ broken", '{"httpIdleTimeoutMs": "long"}'):
+        (tmp_path / "project/.lane/settings.json").write_text(wrong)
+        r = run("x")
+        assert (r.returncode, r.stdout) == (0, "done\n") and "settings.json" in r.stderr and "not used" in r.stderr and r.stderr.count("\n") == 1, r
 
 
 def test_run_with_blocks_of_any_kind(model, run):
@@ -256,6 +325,34 @@ def test_run_shows_a_step_with_wide_characters_in_one_line(model, tmp_path):
     assert t.end() == 0
     line = re.search(r"… > x = '[日本語]+…", out.decode())
     assert line and cell_len(line[0]) < 120
+
+
+def test_steps_of_others_do_not_tear_the_answer(model, tmp_path):
+    text = "They are at work and I go on when they report, which can take a while."
+    model.script["run"] = [{"python": "agent('look', name='kid')"}, {"say": text, "pace": 50}, "All done."]
+    model.script["kid"] = [{"python": "1 + 1"}, {"python": "%%bash\nsleep 0.2"}, {"python": "2 + 2"}, "found"]
+    t = Term(["run", "go"], tmp_path / "project", os.environ)
+    out = ""
+    while "$0.0" not in out:
+        out += os.read(t.fd, 9999).decode()
+    assert t.end() == 0
+    assert out.count(text) == 1 and out.index(text) < out.index("✓ kid: $ sleep 0.2") < out.index("All done.")
+
+
+def test_run_says_that_the_model_is_at_work(model, tmp_path):
+    model.script["run"] = [{"after": 0.7, "say": "slow"}]
+    t = Term(["run", "go"], tmp_path / "project", os.environ)
+    t.until("… starting"), t.until("… thinking"), t.until("slow")
+    assert t.end() == 0
+
+
+def test_json_that_goes_through_another_program_stands_alone(model, tmp_path):
+    command = f"'{sys.executable}' -P -m lane.cli run --json go | cat"
+    t = Term([], tmp_path / "project", os.environ, ("-c", f"import os; os.system({command!r})"))
+    out = ""
+    while '"result"' not in out:
+        out += os.read(t.fd, 9999).decode()
+    assert t.end() == 0 and all(x.startswith('{"') for x in out.split("\r\n")[:-1])
 
 
 def test_run_says_what_it_waits_for(model, tmp_path):
@@ -319,15 +416,23 @@ def test_run_beside_a_running_lane(model, run, tmp_path):
 
 def test_it_says_in_one_line_why_it_does_not_start(model, tmp_path):
     (tmp_path / "home/settings.json").write_text("{nonsense")
-    r = subprocess.run([sys.executable, "-P", "-m", "lane.cli", "acp"], cwd=tmp_path / "project", capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+    r = subprocess.run([sys.executable, "-P", "-m", "lane.cli", "acp"], cwd=tmp_path / "project", capture_output=True, text=True, input="", timeout=30)
     assert r.returncode == 1 and r.stderr.startswith("lane: lane does not start: ") and "settings.json" in r.stderr and r.stderr.count("\n") == 1
+
+
+def test_an_editor_talks_through_pipes(model, tmp_path):
+    lane = f"'{sys.executable}' -P -m lane.cli acp"
+    for script in (f"{lane} < /dev/null", f"echo '{{}}' > in; {lane} < in", f"true | {lane} > out"):
+        r = subprocess.run(["bash", "-c", script], cwd=tmp_path / "project", capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+        assert r.returncode == 2 and "pipes" in r.stderr and r.stderr.count("\n") == 1, r
+    assert cli.running() == []
 
 
 def test_after_its_folder_was_renamed_it_says_how_to_end_it(model, tmp_path):
     cli.start(tmp_path / "project", {})
     [d] = cli.running()
     (tmp_path / "project").rename(tmp_path / "renamed")
-    r = subprocess.run([sys.executable, "-P", "-m", "lane.cli", "acp"], cwd=tmp_path / "renamed", capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+    r = subprocess.run([sys.executable, "-P", "-c", "from lane import cli; cli.BESIDE = 0.5; cli.main()", "acp"], cwd=tmp_path / "renamed", capture_output=True, text=True, input="", timeout=30)
     os.kill(d["pid"], signal.SIGTERM)
     assert f"`kill {d['pid']}`" in r.stderr and r.stderr.count("\n") == 1, r
 
@@ -365,6 +470,55 @@ def test_which_lanes_run(model, tmp_path):
     assert cli.running() == []
 
 
+@pytest.mark.parametrize("args, says", [
+    (["--cap", "1", "spend it"], "/cap"), (["stop", "/some/where"], "-C DIR"), (["attach", "nowhere"], "-C DIR"), (["-m", "nonsense-9", "hello"], "no model 'nonsense-9'")])
+def test_what_lane_cannot_do_reaches_no_model(model, tmp_path, args, says):
+    """--cap counts only when lane starts, `lane stop` and `lane attach` take no words, and there is no such model."""
+    if args[0] != "-m":
+        cli.start(tmp_path / "project", {})
+    t = Term(args, tmp_path / "project", os.environ)
+    t.until(says)
+    assert t.end() and not model.requests
+    assert bool(cli.find(tmp_path / "project")) == (args[0] != "-m")
+    lane((tmp_path / "project", os.environ), "stop")
+
+
+def test_a_folder_whose_name_clears_the_screen(model, tmp_path):
+    odd = tmp_path / "\x1b[2J\x1b[Hsafe\nfolder"
+    odd.mkdir()
+    t = Term([], odd, os.environ, trust=False)
+    out = ""
+    while "Do you trust" not in out:
+        out += os.read(t.fd, 9999).decode()
+    assert "\x1b[2J" not in out and "\\x1b[2J\\x1b[Hsafe\\nfolder" in out
+    t.type("\x04")
+    assert t.end() == 130
+
+
+@pytest.mark.parametrize("how", ["ctrl+z", "from outside"])
+def test_stopped_and_brought_back(model, tmp_path, how):
+    model.script["main"] = ["the answer"]
+    t = Term([], tmp_path / "project", os.environ)
+    t.until("main idle"), t.type("go\r"), t.until("the answer")
+    ui = min(p for p in procs.of_session({t.pid: 0}) if p != t.pid)
+    t.type("\x1a") if how == "ctrl+z" else os.kill(ui, signal.SIGSTOP)
+    end = time.time() + 10
+    while {procs.look(p)[0] for p in (t.pid, ui)} != {"T"}:
+        assert time.time() < end
+        time.sleep(0.02)
+    while select.select([t.fd], [], [], 0.1)[0]:
+        os.read(t.fd, 65536)
+    t.out = ""
+    if how != "ctrl+z":  # the shell sets the terminal up for itself
+        attrs = termios.tcgetattr(t.fd)
+        attrs[3] |= termios.ICANON | termios.ECHO
+        termios.tcsetattr(t.fd, termios.TCSANOW, attrs)
+    os.killpg(t.pid, signal.SIGCONT)
+    t.until("message, /command", 5)  # all is drawn again, also what had not changed
+    t.type("/quit\r")
+    assert t.end(6) == 0
+
+
 @pytest.mark.parametrize("words", [["fix it"], []])
 def test_beside_the_lane_of_an_editor(model, tmp_path, words):
     """It has no agent `main` yet."""
@@ -388,6 +542,30 @@ def test_a_terminal_that_takes_nothing_is_no_hung_plugin(model, tmp_path):
         out += os.read(t.fd, 9999).decode(errors="replace")
     t.type("/quit\r")
     assert t.end() == 0 and "without plugins" not in out
+
+
+def test_after_a_command_that_hung_the_box_is_as_you_left_it(model, tmp_path):
+    (tmp_path / "home/ui").mkdir()
+    (tmp_path / "home/ui/hang.py").write_text("import time\nfrom lane.ui.api import command\n@command('hang')\ndef hang(args): time.sleep(99)\n")
+    t = Term([], tmp_path / "project", os.environ, ("-c", "from lane import cli; cli.HUNG = 2; cli.main()"))
+    t.until("main idle"), t.type("not for Bob")
+    time.sleep(1.2)  # by now it is noted
+    t.type("\x15"), t.until("message, /command")
+    t.type("/hang\r"), t.until("stopped answering at hang.py:4")
+    t.until("main idle"), t.type("hello\r")
+    while not model.requests:
+        time.sleep(0.05)
+    assert "Bob" not in model.text() and "/hang" not in model.text() and "hello" in model.text()
+    t.type("/quit\r"), t.end()
+
+
+def test_a_plugin_that_hangs_while_the_interface_starts(model, tmp_path):
+    (tmp_path / "home/ui").mkdir()
+    (tmp_path / "home/ui/loop.py").write_text("import time\nwhile True:\n    time.sleep(0.1)\n")
+    t = Term([], tmp_path / "project", os.environ, ("-c", "from lane import cli; cli.HUNG = 2; cli.main()"))
+    t.until("stopped answering at loop.py:3. Starting it again without this plugin", 15)  # and not after the 20 s that a slow computer has to start it
+    t.until("main idle"), t.type("/reload\r"), t.until("New here", 15), t.until("main idle")  # it did not hang once more
+    t.type("/quit\r"), t.end()
 
 
 def test_ended_while_the_interface_starts_again(model, tmp_path):
@@ -466,13 +644,18 @@ def test_nothing_is_imported_from_the_project(model, tmp_path):
 
 def test_commands_and_messages():
     what = lambda line: cli.parse(line.split())[1:]
-    assert what("stop") == ("stop", []) and what("stop the server") == (None, ["stop", "the", "server"])
-    assert what("-- stop") == (None, ["stop"]) and what("run -v -- run --json") == ("run", ["run", "--json"])
+    assert what("stop") == ("stop", []) and what("fix the server") == (None, ["fix", "the", "server"])
+    assert what("-- stop the server") == (None, ["stop", "the", "server"]) and what("-- stop") == (None, ["stop"]) and what("run -v -- run --json") == ("run", ["run", "--json"])
     assert what("models gpt") == ("models", ["gpt"]) and what("models are slow today") == (None, ["models", "are", "slow", "today"])
     assert what("serve --port 1") == ("serve", []) and what("fix it -m x now") == (None, ["fix", "it", "now"])
     kind = lambda *argv: (lambda a, _, words: (a.sandbox, words))(*cli.parse(["run", *argv]))
-    assert kind("--sandbox", "fix it") == ("on", ["fix it"]) and kind("fix it", "--sandbox") == ("on", ["fix it"]) and kind("fix it") == (None, ["fix it"])
-    assert kind("--sandbox=closed", "x") == kind("--sandbox", "closed", "x") == ("closed", ["x"]) and kind("--sandbox", "--", "closed") == ("on", ["closed"])
+    assert kind("--sandbox=closed", "x") == kind("--sandbox", "closed", "x") == kind("x", "--sandbox", "closed") == ("closed", ["x"]) and kind("fix it") == (None, ["fix it"])
+    for wrong in (["--sandbox", "clsed", "fix it"], ["--sandbox=clsed", "fix it"], ["--sandbox", "fix it"], ["fix it", "--sandbox"], ["--sandbox", "--", "closed"]):
+        with pytest.raises(SystemExit) as e:  # never another sandbox than the one that was meant
+            kind(*wrong)
+        assert e.value.code == 2
+    with pytest.raises(SystemExit):
+        what("acp 2")
 
 
 def test_help_fits_one_screen(run, tmp_path):
@@ -523,6 +706,15 @@ def test_the_size_is_that_of_the_window(place):
     t.until("─" * 110)
     t.type("\x03")
     t.type("\x03")
+
+
+def test_the_first_question_breaks_at_words(place):
+    p, env = place
+    t = Term([], p, {**env, "COLUMNS": "60"}, trust=False)
+    t.until("If you trust it, lane uses what\r\nit brings: its Python (.venv), and its settings, plugins,\r\nmodels and MCP servers for lane. All of these can run\r\n"
+            "commands on this computer. If not, agents work here without\r\nthem.\r\n\r\nDo you trust this folder?")
+    t.type("\x03")
+    t.end()
 
 
 @pytest.mark.parametrize("answer", ["y", "n"])

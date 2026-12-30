@@ -325,7 +325,11 @@ async def test_resume_goes_on_with_model_and_level(thinker):
     assert (s.public()["model"], s.public()["thinking"]) == ("demo/other", "max")
     await ui.ask("end", session="main")
     with open(s.dir / "messages.jsonl", "a") as f:
-        f.write('nonsense\n[1]\n{"reset": [{"role": "user", "content": "x", "thinking": "low"}]}\n{"role": "user", "content": "y", "thinking": "junk"}\n')
+        f.write('nonsense\n[1]\n{"reset": [{"role": "user", "content": "x", "thinking": "high"}]}\n{"role": "user", "content": "y", "thinking": "junk"}\n')
+    s = sup.new(resume=True)
+    assert (s.public()["model"], s.public()["thinking"]) == ("demo/other", "max")
+    assert (await ui.ask("set", thinking="low"))["thinking"] == "low"  # and nothing is said after it
+    await ui.ask("end", session="main")
     s = sup.new(resume=True)
     assert (s.public()["model"], s.public()["thinking"]) == ("demo/other", "low")
     await ui.ask("end", session="main")
@@ -453,18 +457,18 @@ async def test_status_line_and_picker(thinker):
         await until(lambda: "thinker • low" in status(app))
         await say(app, pilot, "go")
         await until(lambda: "one" in texts(s) and s.status == "idle")
-        await pilot.press("shift+tab")
+        await pilot.press("alt+t")
         await until(lambda: "thinker • low → high, reads about 84k again" in status(app))
         await say(app, pilot, "/thinking")
         await until(lambda: app.screen.query(Choices))
         rows = [label for _, label in app.screen.rows]
         assert rows == ["low", "high   now   reads about 84k again, $0.08", "max   reads about 84k again, $0.08"]
         await pilot.press("escape")
-        await pilot.press("shift+tab", "shift+tab")
+        await pilot.press("alt+t", "alt+t")
         await until(lambda: "→" not in status(app) and "again" not in status(app))  # taken back
         await say(app, pilot, "work")
         await until(lambda: s.status == "working")
-        await pilot.press("shift+tab")
+        await pilot.press("alt+t")
         await until(lambda: any("from the next turn. Esc stops" in n.message for n in app._notifications))
         await until(lambda: "low → high" in status(app))
         await until(lambda: "two" in texts(s) and s.status == "idle")

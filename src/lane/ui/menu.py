@@ -2,6 +2,7 @@
 
 Nothing waits for what comes after it. What you type is drawn at once, and soon() notes that there is something to look for. look()
 then searches for what is in the box by now, a short time at once, and hands over the rows that it has. Choices draws those you see.
+Only Enter and Tab wait, and what you type after them, until the folder that you mean has been read: whole().
 """
 import asyncio
 import contextlib
@@ -10,10 +11,12 @@ import re
 import shlex
 import stat
 import subprocess
+import unicodedata
 from pathlib import Path
 
 from rich.cells import cell_len
 from rich.text import Text
+from textual.worker import WorkerError
 
 from ..live.tables import FILES, LOGS
 from .api import commands
@@ -24,11 +27,11 @@ MOST = 20_000  # entries that are read in a folder without git
 SLICE = 0.006  # seconds that it searches at a time, so that a letter you type never waits long
 SKIP = {"node_modules", "__pycache__"}
 ODD = re.compile("[\0-\x1f\x7f-\x9f\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]")  # what changes lines or the direction of the text, or is no text
-AT = re.compile(r"""(?:^|(?<=[\s("'`\[{<=,:]))@(\S*)$""")  # not in name@example.org
+AT = re.compile(r"""(?:^|(?<=[\s("'`\[{<=,:]))(?:(@")([^"]*)|(@)(\S*))$""")  # not in name@example.org; in quotes also with spaces
 
 
 def files(folder, browse=False, data=False):
-    """What is in a folder and below it, without what git ignores; folders end with a slash.
+    """(what is in a folder and below it, without what git ignores, whether that is all); folders end with a slash.
 
     The last changed comes first, or when you browse what is directly in it, and then also what git ignores, as the last.
     data: tables and logs before all else, also those that git ignores.
@@ -39,14 +42,15 @@ def files(folder, browse=False, data=False):
     except (OSError, subprocess.SubprocessError):
         names = set()
     names |= {f"{p}/" for n in names for p in map(str, Path(n).parents) if p != "."}
-    known, when = names, {}
+    known, when, all_ = names, {}, True
     table = lambda n: data and n.lower().endswith((*FILES, *LOGS))  # noqa: E731
     if browse or data or not names:
-        names = names | {n for n in walk(folder) if browse or not known or table(n)}
+        more, all_ = walk(folder)
+        names = names | {n for n in more if browse or not known or table(n)}
     try:
         base = os.open(folder, os.O_RDONLY)  # from an open folder the system finds each entry in a third of the time
     except OSError:
-        return []
+        return [], True
     for n in names:
         try:
             if not ODD.search(n):  # it goes into your message
@@ -57,17 +61,17 @@ def files(folder, browse=False, data=False):
             pass  # deleted, but git still has it
     os.close(base)
     if browse:
-        return sorted(when, key=lambda n: (bool(known) and not data and not {n, n.rstrip("/")} & known, n.rstrip("/").count("/"), n.startswith("."), n.lower()))
-    return sorted(when, key=lambda n: (n.endswith("/"), not table(n), -when[n]))
+        return sorted(when, key=lambda n: (bool(known) and not data and not {n, n.rstrip("/")} & known, n.rstrip("/").count("/"), n.startswith("."), n.lower())), all_
+    return sorted(when, key=lambda n: (n.endswith("/"), not table(n), -when[n])), all_
 
 
 def walk(folder):
-    """The nearest entries first, on this file system only, and not what is in hidden folders."""
+    """(the nearest entries, whether these are all), on this file system only, and not what is in hidden folders."""
     out, todo = set(), [""]
     try:
         disk = os.stat(folder).st_dev
     except OSError:
-        return out
+        return out, True
     for at in todo:
         try:
             with os.scandir(os.path.join(folder, at)) as entries:
@@ -81,8 +85,8 @@ def walk(folder):
         except OSError:
             pass
         if len(out) > MOST:
-            break
-    return out
+            return out, at == todo[-1]
+    return out, True
 
 
 def best(query, names):
@@ -99,6 +103,7 @@ class Menu(Choices):
         self.start, self.lead, self.word = None, "", ""  # where the word begins, whether with an @, and the rest of it
         self.seen = self.quiet = self.asked = None  # what it last looked at; a word you closed it for; one you pressed Tab at
         self.lists, self.wait, self.fresh = {}, None, None  # {folder: names}; the folder that is being read; the word it was read for
+        self.reads, self.part = None, False  # what reads it; whether not all of the folder was searched
 
     @property
     def open(self):
@@ -107,6 +112,30 @@ class Menu(Choices):
     def shut(self, quiet=False):
         self.quiet = self.start if quiet else self.quiet
         self.rows, self.display, self.asked, self.fresh = [], False, None, None
+
+    @property
+    def reading(self):
+        """Whether the folder for this word is still being read, so that the list may be an old one."""
+        return self.fresh is not None and self.fresh == (self.start, self.wait)
+
+    async def whole(self):
+        """What you typed is looked up, in the folder as it is now."""
+        self.look()
+        if self.reading:
+            with contextlib.suppress(WorkerError):  # you leave
+                await self.reads.wait()
+
+    @property
+    def shell(self):
+        return self.box.text[:1] == "!"
+
+    @property
+    def here(self):
+        """The folder where paths begin: the agent's, and in a line for its shell the one that this is in."""
+        at = self.app.home / "s" / self.app.current / "cwd" if self.shell and self.app.home else None
+        if at and at.exists():
+            return Path(os.fsdecode(at.read_bytes()).strip())
+        return Path((self.app.session or {}).get("root") or self.app.root)
 
     def soon(self):
         """Look when what you typed is on the screen, and only once if you type faster than that."""
@@ -125,9 +154,9 @@ class Menu(Choices):
         if shown := re.fullmatch(r"/show (@?)(.*)", before):  # all of the rest is one path
             lead, word = shown.groups()
         else:
-            word = re.split(r"\s", before[before.rfind("\n") + 1 :])[-1]
-            at = AT.search(word)
-            lead, word = "@" if at else "", at[1] if at else word
+            line = before[before.rfind("\n") + 1 :]
+            at = AT.search(line)
+            lead, word = [x for x in at.groups() if x is not None] if at else ("", re.sub("""^["'`]""", "", re.split(r"\s", line)[-1]))
         start = len(before) - len(word) - len(lead)
         if start != self.quiet or not lead + word:
             self.quiet = None
@@ -139,14 +168,15 @@ class Menu(Choices):
             return self.shut()
         self.start, self.lead, self.word = start, lead, word
         self.kind, rows = self.find(before, word, lead)
-        if tab and len(rows) == 1:
-            self.fill(rows)
-            return self.take()
+        if tab and self.reading:
+            rows = []  # it looks again when the folder has been read
         self.fill(rows)
+        if tab and len(rows) == 1 and (word or self.kind != "files"):  # else there is nothing to complete, and you only see what there is
+            self.take()
 
     def find(self, before, word, lead):
         """(kind, [(what is inserted, what is shown, what it is)]) for the word that ends what is before the cursor."""
-        app, first = self.app, before.split(" ")[0]
+        app, first, self.part = self.app, before.split(" ")[0], False
         if re.fullmatch(r"/[^\s/]*", before):
             helps = app.commands()
             rows = [(f"/{n}", f"/{n}", helps[n]) for n in best(word[1:], sorted(helps))]
@@ -162,11 +192,11 @@ class Menu(Choices):
         if not lead and (words := next((c["words"] for c in reversed(commands) if "/" + c["name"] == first), None)) and " " in before:
             words = words(before[: self.start].split()[1:])
             return first[1:], [(x, x, words[x]) for x in best(word, [*words])]
-        return "files", [(quoted(p, before[:1] == "!"), p, "") for p in self.paths("~/" if word == "~" else word)]
+        return "files", [(quoted(p, self.shell), p, "") for p in self.paths("~/" if word == "~" else word)]
 
     def paths(self, want, data=False):
         """Files that fit, written as you began: from the project, ~/ or /. With data one that has just this name is the first."""
-        root = Path((self.app.session or {}).get("root") or self.app.root)
+        root = self.here
         head, slash, part = want.rpartition("/")
         head += slash
         folder = root / os.path.expanduser(head)
@@ -180,7 +210,8 @@ class Menu(Choices):
         if self.fresh != (self.start, what):  # what it has is shown until it has read the folder again
             self.fresh = self.start, what
             self.read(*what)
-        names, found = self.lists.get(what, ([], None))
+        names, found, all_ = self.lists.get(what, ([], None, True))
+        self.part = not all_
         out = [head + names[i] for i in found.best(part, *[] if part or not browse else [len(names)], seconds=SLICE)] if names else []
         if data and part and (folder / part).is_file():
             out = [want, *(p for p in out if p != want)]
@@ -191,26 +222,27 @@ class Menu(Choices):
 
     @staticmethod
     def ready(*what):
-        names = files(*what)
-        return names, Names(names)
+        names, all_ = files(*what)
+        return names, Names(names), all_
 
     def read(self, *what):
         self.wait = what
 
         async def go():
-            names, found = await asyncio.to_thread(self.ready, *what)
+            names, found, all_ = await asyncio.to_thread(self.ready, *what)
             if self.wait != what:  # you went on to another folder
                 return
-            new, self.wait = self.lists.get(what, [None])[0] != names, None
-            self.lists = {k: v for k, v in self.lists.items() if not k[1]} | {what: (names, found)}  # the project stays, and the folder you are in
+            asked = self.asked is not None and not self.open
+            new, self.wait = asked or self.lists.get(what, [None])[0] != names, None
+            self.lists = {k: v for k, v in self.lists.items() if not k[1]} | {what: (names, found, all_)}  # the project stays, and the folder you are in
             if new and self.start is not None and self.fresh == (self.start, what) and self.seen == (self.box.text, self.box.cursor_location):
                 self.seen = None
-                self.look(tab=self.asked is not None and not self.open)
-        self.app.call(go, what="files")
+                self.look(tab=asked)
+        self.reads = self.app.call(go, what="files")
 
     def fill(self, rows):
         at = self.row[0] if self.open and self.at else None  # the one you went to stays
-        self.display = bool(rows)
+        self.display = bool(rows or self.part)
         self.styles.max_height = max(3, min(11, self.box.region.y))  # it stands above the box, in a short window with less room
         self.show(rows, next((i for i, r in enumerate(rows) if r[0] == at), 0))
         self.words = re.findall(r"[^\s/@:]+:?", self.word.lower())
@@ -218,7 +250,7 @@ class Menu(Choices):
 
     def line(self, row, chosen, width):
         _, name, what = row
-        name = cut(name, width, end=True)
+        name = cut(unicodedata.normalize("NFC", name), width, end=True)
         out = Text(name, "reverse" if chosen else "")
         for a, b in marks(name, self.words):
             out.stylize("bold yellow", a, b)
@@ -229,14 +261,14 @@ class Menu(Choices):
     def move(self, n):
         super().move(n)
         if not self.rows:
-            return
-        if self.kind in ("commands", "words") or self.kind == "show" and not self.folder:
+            keys = []
+        elif self.kind in ("commands", "words") or self.kind == "show" and not self.folder:
             keys = [("tab", "complete"), ("enter", "run")] if self.runs else [("enter", "complete")]
         else:
             keys = [("enter", "open")] if self.kind == "show" else [("tab", "open"), ("enter", "insert")] if self.folder else [("tab", "insert")]
             keys += [("shift+tab", "absolute path")] * self.path
-        keys.append(("esc", "keep what you typed"))
-        title = "  ".join(f"[b]{k}[/b] {what}" for k, what in keys)
+        keys += [("esc", "keep what you typed")] * bool(keys)
+        title = "  ".join([*(f"[b]{k}[/b] {what}" for k, what in keys), *[f"only the nearest {MOST:,} files were searched"] * self.part])
         if title != self.title:
             self.title = self.border_title = title
 
@@ -259,7 +291,7 @@ class Menu(Choices):
 
     @property
     def folder(self):
-        return self.path and self.row[1].endswith("/") and (self.kind == "show" or not re.search(r"\s", self.row[1]))  # a space would end the word
+        return self.path and self.row[1].endswith("/")
 
     def key(self, k):
         """What a key does while the list is open. False if it is a key like any other."""
@@ -271,7 +303,7 @@ class Menu(Choices):
         elif k == "escape":
             self.shut(quiet=True)
         elif self.folder and (k == "tab" or k == "enter" and self.kind == "show"):
-            self.put(self.lead + self.row[1])
+            self.put(('@"' if self.kind == "files" and re.search(r"\s", self.row[1]) else self.lead) + self.row[1])
         elif k in ("tab", "enter"):
             run = self.runs
             self.take()
@@ -285,33 +317,39 @@ class Menu(Choices):
 
     @property
     def place(self):
-        """The location in the message box where the word begins."""
+        """The location in the message box where the word begins, or of a path with spaces all that you typed of it."""
         row, column = self.box.cursor_location
-        before = self.box.get_text_range((0, 0), (row, column))
-        return row, column - (len(before) - self.start)
+        line = self.box.document.get_line(row)[:column]
+        n = len(self.box.get_text_range((0, 0), (row, column))) - self.start
+        if self.kind == "files" and self.path and not self.lead:
+            for name in (self.row[1], self.row[1].replace(" ", "\\ ")):
+                n = next((i for i in range(min(len(name), column), n, -1) if line[-i:].lower() == name[:i].lower() and not re.search(r"[\w./~\\-]$", line[:-i])), n)
+        return row, column - n
 
     def put(self, text):
         self.box.move_cursor(self.box.replace(text, self.place, self.box.cursor_location, maintain_selection_offset=False).end_location)
 
     def take(self, absolute=False):
-        """Put the chosen one into the message, with a space behind it."""
+        """Put the chosen one into the message, with a space behind it. In quotes that you opened there is none, and you close them."""
         value, name, _ = self.row
+        row, column = self.place
+        opened = self.path and self.box.document.get_line(row)[:column][-1:] in ('"', "'", "`")
         if absolute:
-            root = (self.app.session or {}).get("root") or self.app.root
-            value = os.path.abspath(os.path.join(root, os.path.expanduser(name))) + "/" * name.endswith("/")
-            value = value if self.kind == "show" else quoted(value, self.box.text[:1] == "!")
+            name = os.path.abspath(os.path.join(self.here, os.path.expanduser(name))) + "/" * name.endswith("/")
+        if self.path:
+            value = name if self.kind == "show" else quoted(name, self.shell, opened)
         if self.kind == "show":
             self.put(value)
-            return self.shut(quiet=True)
+            self.box.given = self.box.text
+            return self.shut()
         row, column = self.box.cursor_location
         after = self.box.document.get_line(row)[column:]
         rest = re.match(r"\S*", after)[0]
         if value.endswith(rest):  # you are inside of its name
             self.box.move_cursor((row, column + len(rest)))
             after = after[len(rest) :]
-        space = after[:1] == " "
-        self.put(value if space else value + " ")
-        if space:
+        self.put(value + " " * (not opened and bool(re.match(r"\w|$", after))))
+        if after[:1] == " " and not opened:
             self.box.move_cursor_relative(columns=1)
         self.shut()
 
@@ -319,7 +357,8 @@ class Menu(Choices):
         self.take()
 
 
-def quoted(path, shell):
-    """One word, for a shell with quotes around all that it would read; ~/ means nothing inside of them."""
+def quoted(path, shell, opened=False):
+    """One word, for a shell with quotes around all that it would read, if there are none yet; ~/ means nothing inside of them."""
+    path = "./" * (shell and path[0] == "-") + path  # it is no option
     home = "~/" * path.startswith("~/")
-    return home + shlex.quote(path[len(home) :]) if re.search(r"[^\w@%+=:,./-]" if shell else r"\s", path) else path
+    return home + shlex.quote(path[len(home) :]) if not opened and re.search(r"[^\w@%+=:,./-]" if shell else r"\s", path) else path

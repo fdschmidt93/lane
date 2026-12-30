@@ -174,13 +174,13 @@ async def test_what_the_supervisor_writes_stays_in_the_project(start, tmp_path):
     await run("\n".join(f"(me.folder / {n!r}).unlink(missing_ok=True); (me.folder / {n!r}).symlink_to({str(victim)!r})" for n in names))
     sup.block(s, {"kind": "notice", "text": "x"})
     sup.on_message(s, {"message": {}})
-    assert "cannot be saved" in list(s.blocks.values())[-1]["text"]
+    assert "cannot be saved" in str(s.blocks)
     sup.restart(s)
     await until(lambda: s.status == "failed", 30)  # its log cannot be opened
     assert victim.read_text() == "mine"
     (s.dir / "messages.jsonl").unlink()
     os.mkfifo(s.dir / "messages.jsonl")
-    s.unsaved = b""
+    s.unsaved, s.warned = {}, None
     sup.on_message(s, {"message": {}})  # and does not wait for a reader
     assert s.unsaved and "cannot be saved" in list(s.blocks.values())[-1]["text"]
 

@@ -13,6 +13,7 @@ import termios
 import time
 
 from .. import measure, shell
+from ..harness import Lane
 from ..report import lines
 from ..wall import children, used
 
@@ -23,6 +24,7 @@ STEPS = shell("cat calc.py test_calc.py; ls"), shell("python3 test_calc.py"), sh
 @measure
 def start(h):
     """from the command until a letter you type stands on the screen"""
+    known(h)
     return opened(h, h.interface)
 
 
@@ -38,12 +40,19 @@ def long_conversation(h):
         blocks += [{"id": f"main-1.1-{2 * i + 1}", "kind": "user", "text": question, "state": "done"}, {"id": f"main-1.1-{2 * i + 2}", "kind": "text", "md": answer, "state": "done"}]
     for name, rows in ("messages", messages), ("blocks", blocks):
         (s / f"{name}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    known = "from pathlib import Path; from lane.core import config; config.sessions(Path.cwd(), own=True)"  # else lane asks whether it is yours
-    subprocess.run(h.behind([sys.executable, "-P", "-c", known]), env={}, check=True)
+    known(h)
     return opened(h, [*h.interface, "-c"])
 
 
 long_conversation.only = "lane"
+
+
+def known(h):
+    """Else lane asks first whether you trust the folder, and whether the conversations are yours."""
+    if not isinstance(h, Lane):
+        return
+    do = "from pathlib import Path; from lane.core import config; config.trust(Path.cwd()); config.sessions(Path.cwd(), own=True)"
+    subprocess.run(h.behind([sys.executable, "-P", "-c", do]), env={}, check=True)
 
 
 def opened(h, command):

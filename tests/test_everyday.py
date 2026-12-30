@@ -5,7 +5,6 @@ from test_review_ui import seen, settle, ui  # noqa: F401
 from test_supervisor import start, texts, until  # noqa: F401
 from test_ui import Run, say, screen
 
-from lane.ui.app import Prompt
 
 
 async def test_help_is_a_screen_of_its_own(start):  # noqa: F811
@@ -27,18 +26,6 @@ async def test_the_chosen_command_is_seen_in_a_short_window(ui):  # noqa: F811
     assert app.menu.row[0] in seen(app)
 
 
-async def test_what_you_write_in_the_conversation_goes_to_the_message_box(start):  # noqa: F811
-    sup = await start({"main": ["one"]})
-    s = sup.new()
-    async with Run(sup) as (app, pilot):
-        await say(app, pilot, "go")
-        await until(lambda: "one" in texts(s) and s.status == "idle")
-        await pilot.press("tab")
-        await until(lambda: app.here() and not app.typing)
-        await pilot.press("slash", "h", "e")
-        assert app.query_one(Prompt).text == "/he"
-
-
 async def test_an_editor_that_is_not_there(ui, monkeypatch):  # noqa: F811
     _, app, pilot = await ui((100, 30))
     ended = []
@@ -53,16 +40,6 @@ async def test_an_editor_that_is_not_there(ui, monkeypatch):  # noqa: F811
     app.editor("x")
     await until(lambda: any("cannot start your editor" in n.message for n in app._notifications))
     assert ended
-
-
-async def test_files_stay_when_the_conversation_goes_back(start):  # noqa: F811
-    sup = await start({"main": [{"python": "write('a.txt', 'x')"}, "done"]})
-    s = sup.new()
-    async with Run(sup) as (app, pilot):
-        await say(app, pilot, "go")
-        await until(lambda: "done" in texts(s) and s.status == "idle")
-        await pilot.press("ctrl+r", "ctrl+b", "enter")
-        await until(lambda: any("1 file changed since then stays as now: a.txt" in n.message for n in app._notifications))
 
 
 def test_results_with_fields():

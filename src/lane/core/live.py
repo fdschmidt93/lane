@@ -195,6 +195,14 @@ class Live:
         times = self.failed.get(name, {})
         return path in times and all(self._stamp(f) == t for f, t in times.items())
 
+    def leave_out(self, name, files, since):
+        """Do not load a plugin again before one of these files changes. False if one has, after `since`."""
+        times = {f: self._stamp(f) for f in files}
+        if any(t[0] > since * 1e9 for t in times.values()):
+            return False
+        self.failed[name] = times
+        return True
+
     def find_spec(self, name, path=None, target=None):
         """Python asks this last. importlib.reload(kit) needs it, as kit.py is in no folder where Python looks."""
         if name in self.units:
@@ -267,7 +275,9 @@ class Live:
 
     def _loaded(self, name, path, source, stamp):
         """Only the text is kept: the syntax trees of a big project would take gigabytes."""
-        self.units[name], self.tried[name], self.stamps[name] = types.SimpleNamespace(path=path, source=source), source, stamp
+        self.units[name] = types.SimpleNamespace(path=path, source=source)
+        if stamp:
+            self.tried[name], self.stamps[name] = source, stamp
         self.errors.pop(name, None), self.news.pop(name, None)
 
     @staticmethod
@@ -335,7 +345,10 @@ class Live:
             module, unit, news = sys.modules[name], self.units[name], {}
             path, ns = self._path(name), module.__dict__
             stamp = self._stamp(path)
-            source = self.tried[name] = self._read(path) if source is None else source
+            if source is None:
+                source = self.tried[name] = self._read(path)
+            else:  # it goes back to a text that worked: what was seen of the file stays, else the mistake in it would count as new
+                stamp = None
             tree = ast.parse(unit.source)
             for other, names in self.news.get(name, {}).items():
                 news |= code.imported_as(tree, module.__package__ or "", other, names)

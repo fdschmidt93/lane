@@ -1,0 +1,96 @@
+"""On a light terminal: grey text that can be read, and bars that fit. lane draws on the terminal's own background, so it asks what that is."""
+
+import os
+import re
+import select
+import termios
+import time
+import tty
+from dataclasses import replace
+from functools import lru_cache
+
+from rich.segment import Segment
+from rich.style import Style
+from textual._xterm_parser import XTermParser
+from textual.color import Color
+from textual.drivers.linux_driver import LinuxDriver
+from textual.filter import LineFilter
+from textual.theme import BUILTIN_THEMES
+
+READABLE = 4.5  # what WCAG asks of running text
+
+
+def ask(fd=0, out=1, wait=1):
+    """(text, background, what was typed meanwhile) of the terminal; None for a colour that it does not tell."""
+    try:
+        was = termios.tcgetattr(fd)
+    except termios.error:  # no terminal
+        return None, None, b""
+    got, end = b"", time.monotonic() + wait
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        os.write(out, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c")  # each terminal answers the last one, so nobody waits for one that knows no colours
+        while not (done := re.search(rb"\x1b\[\?[\d;]*c", got)) and select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
+            if not (more := os.read(fd, 4096)):
+                break
+            got += more
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, was)
+    told = {}
+    for n, *rgb in re.findall(rb"\x1b\](1[01]);rgba?:([\da-fA-F]+)/([\da-fA-F]+)/([\da-fA-F]+)", got):
+        told[n] = Color(*(round(int(x, 16) / (16 ** len(x) - 1) * 255) for x in rgb))
+    typed = re.sub(rb"\x1b\]1[01];[^\x07\x1b]*(\x07|\x1b\\)", b"", got.replace(done[0], b"", 1) if done else got)
+    return told.get(b"10"), told.get(b"11"), typed
+
+
+def driver(typed):
+    """Textual's own, which gets first what was typed before it was there."""
+
+    class Driver(LinuxDriver):
+        def run_input_thread(self):
+            nonlocal typed
+            text, typed = typed.decode(errors="ignore"), b""
+            for event in XTermParser().feed(text) if text else ():
+                self.process_message(event)
+            super().run_input_thread()
+
+    return Driver
+
+
+def contrast(a, b):
+    """From 1, the same, to 21, black on white."""
+    light = [sum(w * (v / 12.92 if v <= 0.04 else ((v + 0.055) / 1.055) ** 2.4) for w, v in zip((0.2126, 0.7152, 0.0722), c.normalized, strict=True)) + 0.05 for c in (a, b)]
+    return max(light) / min(light)
+
+
+class Ground:
+    """The colours of this terminal. On a dark one, or one that says nothing, all is as Textual and the terminal have it."""
+
+    def __init__(self, text=None, back=None):
+        self.light = bool(back) and contrast(back, Color(0, 0, 0)) > contrast(back, Color(255, 255, 255))
+        self.theme = replace(BUILTIN_THEMES["textual-dark"], name="terminal")
+        if self.light:
+            text = text or Color(0, 0, 0)
+            bar = back.blend(text, 0.1)
+            self.grey = next((c for n in range(50, 100, 5) if contrast(c := back.blend(text, n / 100), bar) >= READABLE), text)
+            self.theme = replace(BUILTIN_THEMES["textual-light"], name="terminal", foreground=text.hex, background=back.hex, surface=back.hex, panel=bar.hex, variables={"surface-lighten-2": bar.hex, "text-muted": self.grey.hex})
+
+    def filters(self):
+        return [Grey(self.grey)] if self.light else []
+
+
+@lru_cache(1024)
+def clear(style, colour):
+    """This style without `dim`, in this colour if it has none."""
+    return style + (Style(color=colour, dim=False) if style.color is None or style.color.is_default else Style(dim=False))
+
+
+class Grey(LineFilter):
+    """`dim` text in this colour: how pale the terminal would make it nobody knows, on a light one often too pale to read."""
+
+    def __init__(self, colour):
+        super().__init__()
+        self.colour = colour.rich_color
+
+    def apply(self, segments, background):
+        return [Segment(x.text, clear(x.style, self.colour), x.control) if x.style and x.style.dim else x for x in segments]

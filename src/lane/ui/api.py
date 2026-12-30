@@ -2,8 +2,10 @@
 import inspect
 import os
 import re
+import sys
 
 from lane.core.live import Live, Registry
+from lane.core.packages import command_name
 
 live = Live()
 live.add_root(os.path.dirname(__file__))  # all that is imported from here on follows its file, also what app.py uses
@@ -73,6 +75,8 @@ def key(name, help="", typing=False, short=""):
         raise ValueError(f"there is no key {name!r}; names are such as ctrl+k, alt+left, shift+tab, f5, pageup and ?")
     if name not in usual:  # there "?" is question_mark, but ctrl+@ is ctrl+@
         name = "+".join([*sorted(held), _character_to_key(last) if len(last) == 1 else NAMES.get(last, last)])
+    if _App.now and any(b.priority for b in _App.now._bindings.key_to_bindings.get(name, ())):
+        raise ValueError(f"lane itself has the key {name}; take another one")
     typing = typing or name.startswith(("ctrl+", "alt+", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9"))
     return lambda fn: _put(keys, ("key",), key=name, help=help or (fn.__doc__ or "").strip(), typing=typing, short=short, do=fn)
 
@@ -92,12 +96,15 @@ def dock(name):
     "here" or "first": True, it is selected when the list opens ("first" wins); "stay": True, the list stays open after Enter;
     "more": a function that returns up to three lines about the row, shown while it is selected; "paste": a function that gets what is pasted then.
     """
+    if not (isinstance(name, str) and name.isprintable()):
+        raise ValueError(f"the name of a dock is one line of text, not {name!r}")
     return lambda fn: _put(docks, ("name",), name=name, do=fn)
 
 
 def command(name, help="", words=None):
     """@command("name", "what it does") def f(args): … for /name args. May be async. What Tab offers after the name: words(those that are there
     already) gives {word: what it is}; without `words` it is files."""
+    command_name(name, {"skill"})  # the others of the interface can be replaced
     return lambda fn: _put(commands, ("name",), name=name, help=help or (fn.__doc__ or "").strip().split("\n")[0], do=fn, words=words)
 
 
@@ -108,7 +115,8 @@ def on(op):
 
 def css(text):
     """Add Textual CSS. The same call edited later replaces it."""
-    styles.add({"css": text})
+    caller = sys._getframe(1)
+    styles.add({"css": text, "at": (caller.f_code.co_filename, caller.f_lineno)})
 
 
 def link(text, line):

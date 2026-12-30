@@ -8,7 +8,7 @@ out each time. Each library costs every session tokens for its signatures, so fe
 
 # 1. Where the sessions are
 
-- lane: `.lane/s/*/messages.jsonl` in each project; one dict per line, a cell is in `tool_calls`; skip lines with `reset`, they repeat what is above
+- lane: `.lane/s/*/messages.jsonl` in each project; one dict per line, a cell is in `tool_calls`; skip lines without a `role`
 - pi: `~/.pi/agent/sessions/**/*.jsonl`; Claude Code: `~/.claude/projects/**/*.jsonl`
 
 Never open files with keys, such as `auth.json`, `models.json` and `.env`. Logs can contain keys, too: copy none into a library, a note or

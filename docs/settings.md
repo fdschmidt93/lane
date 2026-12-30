@@ -6,8 +6,8 @@ pi has the same thing. `"retry.enabled"` below stands for `{"retry": {"enabled":
 
 The files may have `//` comments and trailing commas. `/settings` changes only the one value and leaves the rest as it is, also what lane
 does not know. A list of only `"+name"` and `"-name"` in a project changes your list instead of replacing it. A wrong value is not used, and
-lane says so; with one in `sandbox` or `spendingCap` it does not start. What you change in the files counts when you open `/settings`,
-or when lane starts again.
+lane says so; with one in `sandbox` or `spendingCap` it does not start. What you change in the files, or for all
+projects in another one, counts when you come back to a lane that runs, when you open `/settings` there, and when lane starts again.
 
 Those with a * are only for you; a project cannot set them.
 
@@ -27,14 +27,14 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 | Setting | Value | Default | |
 |---|---|---|---|
 | `compaction.enabled` | true or false | `true` | Before the model's memory is full, old turns move to a file and a digest stays. |
-| `compaction.reserveTokens` | a whole number from 0 on |  | So many tokens stay free; the default is 16384. |
+| `compaction.reserveTokens` | a whole number from 0 on |  | So many tokens stay free; the default is 16384, or a quarter of the context window if that is less. |
 | `compaction.keepRecentTokens` | a whole number from 0 on |  | About so many of the last tokens stay as they are; the default is 20000. |
 | `compaction.modelOverrides` | an object, {…} |  | The same for single models: `{"deepseek/deepseek-flash": {"reserveTokens": 100000}}`. |
 | `contextFiles` | true or false | `true` | Agents get AGENTS.md or CLAUDE.md of the project and of your settings folder. Counts in new conversations. |
 | `retry.enabled` | true or false | `true` | When the provider is busy or the connection breaks. |
-| `retry.maxRetries` | a whole number from 0 on | `3` | How often a model call is tried again. |
+| `retry.maxRetries` | a whole number from 0 on | `10` | How often a model call is tried again. |
 | `retry.baseDelayMs` | a whole number from 0 on | `2000` | The wait before the first of these tries; it doubles each time. |
-| `retry.maxAgentDelayMs` | a whole number from 0 on | `60000` | The wait grows up to this; each may take up to twice as long, so that agents do not all come back at once. If the provider wants more, lane does not try again. |
+| `retry.maxAgentDelayMs` | a whole number from 0 on | `10000` | The wait grows up to this; each may take up to twice as long, so that agents do not all come back at once. With the defaults lane tries for about two minutes. If the provider names a time, that counts instead, but if it is more than a minute and more than this, lane does not try again. |
 | `httpIdleTimeoutMs` | a whole number from 1 on | `600000` | A model call that sends nothing for so long has failed. |
 
 ## Agents
@@ -51,14 +51,14 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 | Setting | Value | Default | |
 |---|---|---|---|
 | `sandbox`\* | "off" or "on" or "closed" or "readonly" | `"off"` | What agents can reach. Needs bwrap. `"off"`: all that you can. `"on"`: write only in the project. `"closed"`: also see nothing else, no network. `"readonly"`: closed, and write nothing. Counts when lane starts again. |
-| `spendingCap`\* | a number of dollars | none | For each run of lane; calls that could pass it wait for those that run, or are refused. /cap changes only this run. |
+| `spendingCap`\* | a number of dollars from 0 on | none | For each run of lane; calls that could pass it wait for those that run, or are refused. /cap changes only this run. |
 | `passEnv`\* | a list of texts, ["…"] | `[]` | Names of variables with model keys, such as OPENAI_API_KEY. Counts after /restart. |
 
 ## Display
 
 | Setting | Value | Default | |
 |---|---|---|---|
-| `theme` | a text | `"textual-dark"` | The colours of the interface. |
+| `theme` | a text | `"terminal"` | The colours of the interface. `terminal` fits a dark and a light one. |
 | `hideThinkingBlock` | true or false | `false` | Unless you open it with ctrl+t; else each thought is one line. |
 | `copyOnSelect` | true or false | `true` | Text that you select with the mouse is in the clipboard at once. |
 | `externalEditor`\* | a text | $VISUAL, $EDITOR or vi | The command that ctrl+g and o start. |

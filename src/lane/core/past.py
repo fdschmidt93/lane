@@ -3,6 +3,7 @@ some line, they are what it was then. A line {"reset": […]} says what is left 
 import json
 import re
 
+RUNS = "[no result yet: {!r} is still running this]"  # in a copy, for a call of the conversation that it was made from
 UNREAD = "queued", "later", "withdrawn"  # states of a message of the user that the agent has not in its conversation
 
 
@@ -22,7 +23,7 @@ def messages(rows):
     for m in rows:
         if isinstance(m.get("reset"), list):
             out = list(m["reset"])
-        else:
+        elif "role" in m:  # else it says which model was chosen
             out.append(m)
     return out
 
@@ -50,11 +51,20 @@ def begun(blocks):
         if not m:  # by the supervisor, such as the card of an agent: below all that had begun by then, also the call that ends next
             waiting.append(id)
             continue
-        place[id] = at = runs.setdefault(m[1], len(runs)), int(m[2])
+        at = runs.setdefault(m[1], len(runs)), int(m[2])
+        place[id] = (*max(last, at), 1) if b.get("kind") == "user" else at  # a message came before it was read, and stands where it was read
         place |= dict.fromkeys(waiting, (*(max(last, at) if b.get("kind") == "tool" else last), 1))
         waiting, last = [], max(last, at)
     place |= dict.fromkeys(waiting, (*last, 1))
     return {id: blocks[id] for id in sorted(blocks, key=place.get)}
+
+
+def since(every, kept):
+    """(when the last message of these blocks began, when what came after them did, also if that was cut before); None if there is none."""
+    said = [(id, b.get("time")) for id, b in every.items() if b.get("kind") in ("user", "text")]  # others may have a time of their own
+    last = max((n for n, (id, _) in enumerate(said) if id in kept), default=-1)
+    time = lambda rows: next((t for _, t in rows if isinstance(t, (int, float))), None)  # noqa: E731
+    return time(said[: last + 1][::-1]), time(said[last + 1 :])
 
 
 def upto(said, shown, at=None):
@@ -74,7 +84,7 @@ def upto(said, shown, at=None):
             for i in range(n, len(said)):
                 if said[i].get("role") == "tool":
                     n = i + 1
-                elif "reset" not in said[i]:  # a call may have shortened the conversation
+                elif "role" in said[i]:  # a call may have shortened the conversation or chosen a model
                     break
             while calls and k < len(shown) and not _next(shown[k]):
                 k += 1

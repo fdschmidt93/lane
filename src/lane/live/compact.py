@@ -1,6 +1,7 @@
 """When the conversation gets long: a digest by fixed rules takes the place of its old part, and a status that you write yourself."""
 import json
 import re
+import threading
 from contextlib import suppress
 
 from . import hooks, state
@@ -15,6 +16,8 @@ names, paths, commands, numbers and error texts:
 - what you have built to use again, such as functions, modules, hooks and monitors, each with what it is for and when to use it
 - a map: the files, folders and functions worth reading first to go on, each with what is there and why it matters; leave out the others
 Answer with text only, no tool call.]"""
+CUT_OFF = "[cut off at the output limit]"
+asking = threading.Lock()  # held while the model writes a status: one at a time
 
 
 def tokens(msgs):
@@ -25,14 +28,31 @@ def tokens(msgs):
 
 
 def window():
-    return (state.config.get("limits") or {}).get("context") or 128_000
+    from .turn import engine
+
+    known, (of, refused) = state.config.get("limits") or {}, engine.get("refused") or (None, 0)
+    return min(known.get("context") or 128_000, refused if of == known else 1 << 60)
+
+
+def refused():
+    """The provider does not take a conversation of this length, so the window is smaller than lane knew. Shorten it, without a status, which
+    would have to be asked in the same conversation. Returns whether that helped."""
+    from .turn import engine
+
+    engine["refused"] = state.config.get("limits") or {}, used()
+    if limits()["on"]:
+        if "→" in compact():
+            return True
+        engine["refused"] = None  # the length is not what is wrong, or nothing helps
+    return False
 
 
 def limits():
-    """As in pi: for each number the entry of this model in modelOverrides counts first, then the ordinary one, then the default."""
+    """As in pi: for each number the entry of this model in modelOverrides counts first, then the ordinary one, then the default,
+    which leaves most of a small window for the conversation."""
     c, model = state.config.get("compaction") or {}, (state.config.get("limits") or {}).get("model")
     try:
-        c = {"reserveTokens": 16384, "keepRecentTokens": 20000, **c, **(c.get("modelOverrides") or {}).get(model, {})}
+        c = {"reserveTokens": min(16384, window() // 4), "keepRecentTokens": 20000, **c, **(c.get("modelOverrides") or {}).get(model, {})}
         reserve, keep = int(c["reserveTokens"]), int(c["keepRecentTokens"])
         if min(reserve, keep) < 0:
             raise ValueError
@@ -51,8 +71,13 @@ def used(msgs=None):
     from . import turn
 
     msgs = turn.messages if msgs is None else msgs
-    n, count = turn.engine["used"]
+    n, count = _counted(msgs)
     return count + tokens(msgs[n:])
+
+
+def _counted(msgs):
+    """(so many of these messages, were so many tokens for the provider)"""
+    return next(((n, msgs[n - 1]["tokens"]) for n in range(len(msgs), 0, -1) if msgs[n - 1].get("tokens")), (0, 0))
 
 
 def maybe():
@@ -62,64 +87,86 @@ def maybe():
 
 
 def compact(keep=None, about=None):
-    """Shorten the conversation now; me.history keeps all of it. With `about`, also "", the model first writes a status, with an eye on that."""
+    """Shorten the conversation now; me.history keeps all of it. With `about`, also "", the model first writes a status, with an eye on that;
+    if it cannot, nothing is changed. Returns how it went."""
+    if about is None:
+        return _compact(keep)
+    if not asking.acquire(blocking=False):
+        return "the conversation is being shortened already"
+    try:
+        return _compact(keep, about)
+    finally:
+        asking.release()
+
+
+def _compact(keep, about=None):
     from . import turn
     from .display import block
 
-    msgs, status, bid = list(turn.messages), "", None  # a turn may go on meanwhile
+    msgs, status, more, shown = list(turn.messages), "", "", {}  # a turn may go on meanwhile
+
+    def end(text, **fields):
+        block("notice", text=text, state="done", **shown, **fields)
+        return text
+
     custom = hooks.run("compact", msgs)
     new = _valid(custom, msgs) if custom != msgs else _shorter(msgs, limits()["keep"] if keep is None else keep)
     before = tokens(msgs)
     if tokens(new) > before * 0.9:
         return "nothing to shorten"
-    if about is not None and custom == msgs:
-        bid = block("notice", text="shortening the conversation …", state="running")
-        try:
-            status = _status(msgs, about)
-        except BaseException:
-            block("notice", id=bid, text="not shortened", state="done")
-            raise
-        if status is None:
-            block("notice", id=bid, text="not shortened: stopped", state="done")
-            return "stopped"
-    failed = bid and not status
-    if custom == msgs and (status := hooks.run("compact.notes", _cut(status, window()))):
-        i = next(i for i, m in enumerate(new) if m["role"] == "user")
-        new[i] = {**new[i], "content": f"{_apart(new[i]['content'])[0]}\n{NOTED}\n{status}"}
-    out, how = f"{before:,} → {tokens(new):,} tokens{', without new notes, as the model gave none' if failed else ''}", {"id": bid} if bid else {}
+    if custom == msgs:
+        if about is not None:
+            shown["id"] = block("notice", text="shortening the conversation …", state="running")
+            try:
+                status, why = _status(msgs, about, shown["id"])
+            except BaseException:
+                end("not shortened")
+                raise
+            if why:
+                return end(f"not shortened: {why}")
+        more = ", without new notes" if not status else ", but its notes were cut off" if status.endswith(CUT_OFF) else ""
+        if status := hooks.run("compact.notes", _cut(status, window())):
+            i = next(i for i, m in enumerate(new) if m["role"] == "user")
+            new[i] = {**new[i], "content": f"{_apart(new[i]['content'])[0]}\n{NOTED}\n{status}"}
     with turn.changing:
         if same := turn.messages[: len(msgs)] == msgs:
             turn.reset([*new, *turn.messages[len(msgs) :]])
-    block("notice", text=f"conversation shortened: {out}" if same else "not shortened: the conversation was replaced meanwhile", md=status if same else "", state="done", **how)
-    return out if same else "nothing shortened: the conversation was replaced meanwhile"
+    if not same:
+        return end("not shortened: the conversation was replaced meanwhile")
+    return end(f"conversation shortened: {before:,} → {tokens(new):,} tokens{more}", md=status, context=used())
 
 
-def _status(msgs, about):
-    """What you write down for yourself, in the conversation as it is, which the provider has cached. "": it failed; None: stopped."""
+def _status(msgs, about, shown):
+    """(what you write down for yourself, in the conversation as it is, which the provider has cached; why all has to stay as it is).
+    Neither if the conversation is too long already for that. `shown`: the block that says how it goes."""
     from .turn import closed, engine, request
 
     ask = hooks.run("compact.ask", ASK) + (f"\nThe user wants you to mind above all: {about}" if about else "")
+    first = lambda: threading.current_thread() is engine["thread"] and engine["now"].is_set()  # the turn waits, and the user has something to read for you
     was, engine["asking"] = engine["asking"], True
     try:
         body = request([*closed(msgs, "[this still runs]"), {"role": "user", "content": ask}])
-        reply = state.call("model", block=None, body=body, _timeout=None, _stop=engine["stop"].is_set)
-    except RuntimeError:  # too long already, no money left, no network: then without
-        return ""
+        reply = state.call("model", block=None, note=shown, body=body, _timeout=None, _stop=lambda: engine["stop"].is_set() or first())
+    except RuntimeError as e:
+        return "", "" if getattr(e, "kind", None) == "context" else str(e) or type(e).__name__
     finally:
         engine["asking"] = was
     if engine["busy"]:
         engine["cost"] += (reply.get("usage") or {}).get("cost") or 0
     if reply.get("finish") == "stopped":
+        if first():
+            return "", "your message comes first"
         if engine["busy"]:
             engine["stop"].set()
-        return None
-    return (reply["message"].get("content") or "").strip()
+        return "", "stopped"
+    text = (reply["message"].get("content") or "").strip()
+    return f"{text}\n{CUT_OFF}" if text and reply.get("finish") == "length" else text, "" if text else "the model wrote no notes"
 
 
 @hooks.command("compact", "shorten the conversation now; with words: what to mind above all")
 def by_hand(args):
     out = compact(about=args)
-    return None if "→" in out or out == "stopped" else out
+    return None if "shortened: " in out else out  # that is on the screen
 
 
 def history(path, until=None):
@@ -141,20 +188,23 @@ def history(path, until=None):
 
 
 def _shorter(msgs, keep):
-    """A digest of the old messages, and the last ones, about `keep` tokens, as they are. Never more than half of what fits, or it
-    would soon be full again: that counts all that is sent, `keep` only words, as in pi."""
+    """A digest of the old messages, and the last ones, about `keep` tokens, as they are. Never more than half of what fits beside the system
+    prompt, or it would soon be full again: that counts all that is sent, `keep` only words, as in pi."""
     from . import prompt
 
     head = 1 if msgs and msgs[0]["role"] == "system" else 0
     system = [{"role": "system", "content": prompt.build()}] * head  # kit.py and the libraries as they are now
-    most = max(limits()["at"], window() // 2) // 2
+    fits = max(limits()["at"], window() // 2)
+    n, count = _counted(msgs)
+    dense = min(4, max(1, count / max(1, tokens(msgs[:n]))))  # such as many numbers: the provider counts more than tokens()
+    most = int(max(fits / dense - tokens(system), fits / dense / 2) / 2)
     cut, words, sent = len(msgs), 0, 0
     while cut > head and (cut == len(msgs) or words < 4 * keep and sent < most):
         cut -= 1
         words += _length(msgs[cut])
         sent += tokens([msgs[cut]])
-    while cut < len(msgs) and msgs[cut]["role"] == "tool":
-        cut += 1
+    if [m["role"] == "tool" for m in msgs[cut - 1 : cut + 2]] in ([False, True], [False, True, False]):
+        cut += 1  # the only result of its call: both go
     while cut > head and (cut == len(msgs) or msgs[cut - 1].get("tool_calls") or msgs[cut]["role"] == "tool"):
         cut -= 1  # never separate a call from its results, also not from one that is still to come
     size = most * sum(map(_length, msgs[cut:])) // max(1, tokens(msgs[cut:]))  # `most` in characters of these messages

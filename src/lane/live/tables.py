@@ -28,6 +28,8 @@ def table(value, most=MOST):
         if not got or not got[0]:
             return None
         columns, rows = _narrow(*got[:2])
+        if got[3:]:
+            rows = ([None if isinstance(x, float) and x != x else x for x in r] for r in rows)
         return {"columns": [str(c) for c in columns], "rows": [[_cell(x) for x in r] for r in rows], "total": got[2]}
     except (AttributeError, TypeError, ValueError):  # it only looked like one
         return None
@@ -55,7 +57,7 @@ def curves(value, y, x=None, by=None):
             x = "step"
         seen.update(row)
         at = _cell(row.get(x)) if x else n
-        if at in (None, "") or at in INFINITE:
+        if at in (None, "", "nan") or at in INFINITE:
             continue
         for k in ys:
             v = _cell(row.get(k))
@@ -69,12 +71,13 @@ def curves(value, y, x=None, by=None):
                     line[:] = _thin(line, 20 * POINTS)
             elif str(row.get(k)).lower() in ("nan", *INFINITE):
                 broke.setdefault(name, at)
+                lines[name] = line
     if not seen:
         raise Half("it is empty")
-    later = [k for k in ys if k not in seen]
-    if missing := [k for k in (x, by, *(() if lines else later)) if k and k not in seen]:
+    later, drawn = [k for k in ys if k not in seen], any(lines.values())
+    if missing := [k for k in (x, by, *(() if drawn else later)) if k and k not in seen]:
         raise ValueError(f"there is no column {missing[0]!r}, but {', '.join(map(str, seen))}")
-    if not lines:
+    if not drawn:
         raise ValueError(f"there are no numbers in {', '.join(ys)}")
     names = None
     if any(isinstance(at, str) for line in lines.values() for at, _ in line):  # dates and names have no distance: one after the other
@@ -83,11 +86,11 @@ def curves(value, y, x=None, by=None):
         lines = {k: [(order[at], v) for at, v in line] for k, line in lines.items()}
     if str(x).endswith("step"):
         lines = {k: _resumed(line) for k, line in lines.items()}
-    few = dict(itertools.islice(lines.items(), LINES))
+    few = dict(sorted(lines.items(), key=lambda o: not o[1])[:LINES])  # those that never had a number last
     out = [{"name": k, "points": _thin(sorted(line, key=lambda p: p[0]), max(20, POINTS // len(few))), **({"nan": broke[k]} if k in broke else {})} for k, line in few.items()]
     more = len(lines) - len(few)
     md = "\n".join(f"- {_said(o, names)}" for o in out) + (f"\n\n… {more} more" if more else "") + (f"\n\nno column so far: {', '.join(later)}" if later else "")
-    return {"lines": out, "more": more, "x": x or "row", "ends": names and [names[0], names[-1]], "md": md}
+    return {"lines": out, "more": more, "later": later, "x": x or "row", "ends": names and [names[0], names[-1]], "md": md}
 
 
 INFINITE = ("inf", "-inf", "infinity", "-infinity")
@@ -140,6 +143,8 @@ def _thin(points, most):
 def _said(line, names=None, some=8):
     """A curve in words: a few points, evenly, then the lowest and the highest."""
     p = line["points"]
+    if not p:
+        return f"{line['name']}: no number (nan or infinite) from {line['nan']} on"
     pick = [p[round(i * (len(p) - 1) / (some - 1))] for i in range(some)] if len(p) > some else p
     word = lambda q: f"{q[1]:.4g} at {names[q[0]] if names else format(q[0], '.10g')}"  # noqa: E731
     low, high = (f(p, key=lambda q: q[1]) for f in (min, max))
@@ -302,7 +307,7 @@ def _frame(v, most=MOST, wide=WIDE):
     names, rows = [] if numbered else ["" if n is None else n for n in v.index.names], top.itertuples(index=not numbered, name=None)
     if len(names) > 1:
         rows = ((*r[0], *r[1:]) for r in rows)
-    return [*names, *(" ".join(map(str, c)) if isinstance(c, tuple) else c for c in v.columns)], rows, len(v)
+    return [*names, *(" ".join(map(str, c)) if isinstance(c, tuple) else c for c in v.columns)], rows, len(v), True  # nan is what pandas has for a missing value
 
 
 def _records(v, most=MOST):
@@ -335,7 +340,7 @@ def _flat(d, before=""):
 def _cell(x):
     if type(x) is not float and hasattr(x, "item") and getattr(x, "ndim", 1) == 0:  # a number of numpy
         x = x.item()
-    if x is None or isinstance(x, float) and x != x or type(x).__name__ in ("NAType", "NaTType"):  # the last two are what pandas has for it
+    if x is None or type(x).__name__ in ("NAType", "NaTType"):  # these are what pandas has for it
         return None
     if type(x) in (int, float) and abs(x) < 1e300:
         return x
@@ -360,7 +365,7 @@ def _numbers(column):
     after = [x.partition(".")[2] for x in given if "e" not in x.lower()]
     if not given or any(isinstance(_number(x), str) for x in given) or len({len(d) for d in after}) > 1 and any(d.endswith("0") and d != "0" for d in after):
         return column
-    return [None if not x or x.lower() == "nan" else _number(x) for x in column]
+    return [_number(x) if x else None for x in column]
 
 
 if __name__ == "__main__":  # reading a large file would hold up the interpreter of the agent, so this is a process of its own

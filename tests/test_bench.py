@@ -352,9 +352,10 @@ def test_whose_fault_it_was(cases, model, harness, capsys):
     """What the provider does wrong is left out; what the harness did not manage is not passed, whatever its files look like."""
     Path("my.py").write_text(ONE)
     write = WRITE if harness == "lane" else {"message": {"content": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": '{"command": "echo 1 > a.txt"}'}]}}
-    for i, (step, status) in enumerate([({"status": 402, "text": "no credit: Bearer REAL-KEY-123"}, "broken"), ({"status": 400, "text": "maximum context length"}, "not done"), ({"status": 200, "text": "data: {}\n\n"}, "broken")]):
+    spec = 'lane \'retry={"enabled": false}\'' if harness == "lane" else "pi"
+    for i, (step, status) in enumerate([({"status": 402, "text": "no credit: Bearer REAL-KEY-123"}, "broken"), ({"status": 400, "text": "maximum context length"}, "not done"), ({"status": 200, "text": "data: {}\n\n"}, "broken")][: 3 if harness == "lane" else 2]):  # pi would try the last one again and again
         model.script = {"main": [write] + [step] * 20, "*": [write] + [step] * 20}
-        bench("my.py", "-n", "1", "-t", "high", "--with", harness, "--out", f"out{i}")
+        bench("my.py", "-n", "1", "-t", "high", "--with", spec, "--out", f"out{i}")
         said = capsys.readouterr().out
         row, = rows(f"out{i}")
         assert row["status"].startswith(status), row

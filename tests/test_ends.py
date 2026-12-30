@@ -22,6 +22,23 @@ def test_a_job_ends_when_its_output_cannot_be_merged(lane):
     assert s.py("j.running") == "False"
 
 
+def test_a_command_that_fills_the_disk(lane):
+    """You hear what is missing; the folder and the variables stay as they were, and the next command runs."""
+    s = lane()
+    s.run("bash", "export A=1; mkdir sub; cd sub")
+    s.py(BREAK + """from pathlib import Path
+real, opened = {n: getattr(Path, n) for n in ("write_text", "write_bytes")}, J.open_own
+for n in real: setattr(Path, n, lambda p, *a, n=n, **k: full() if p.name[0] == "b" else real[n](p, *a, **k))
+J.open_own = full""")
+    out = s.run("bash", "trap '' XFSZ; ulimit -f 0; export A=2; cd ..; echo RESULT 42")
+    assert "output may be missing: No space left" in out and "folder and variables stay as they were before it" in out
+    assert "No space left" in s.py("print(bash(\"trap '' XFSZ; ulimit -f 0; echo RESULT 42\").shown())")
+    assert s.run("bash", 'touch ../x; rm ../x; echo "$A ${PWD##*/} ${HOME:+home}"') == "1 sub home"  # the script itself had no file
+    s.py("for n in real: setattr(Path, n, real[n])\nJ.open_own = opened")
+    assert s.run("bash", "cd ..; export A=3") == "[ok, no output]" and s.run("bash", 'echo "$A ${PWD##*/}"') == f"3 {s.tmp.name}"
+    assert (s.dir / "jobs.jsonl").read_text().count("RESULT 42") == 2  # so that lane can end what they have left behind
+
+
 def test_a_function_ends_when_its_output_has_no_file(lane):
     s = lane()
     out = s.py("""

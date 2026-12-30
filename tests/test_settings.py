@@ -11,7 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_review_ui import seen
+from test_review_ui import seen, typed
 from test_supervisor import LOAD, Ui, start, texts, until  # noqa: F401
 from test_ui import Run, say
 from textual.events import MouseScrollDown, MouseScrollUp
@@ -146,6 +146,10 @@ async def test_a_change_counts_at_once_and_says_where_it_comes_from(start, home,
     assert (await put())["settings"]["spendingCap"] == {"value": 1, "from": "this run", "yours": 4, "late": ""}
     await ui.ask("set", cap=None)
     assert (await put())["settings"]["spendingCap"]["value"] is None and sup.settings["spendingCap"] is None
+    await ui.ask("set", cap=1)
+    await put(settings={"spendingCap": None})  # nothing is saved any more, but what you said for this run stays
+    assert sup.settings["spendingCap"] == 1 and "from 0 on" in (await ui.ask("set", cap=-5))["error"]
+    await put(settings={"spendingCap": 4})
     assert "must be a whole number" in (await put(settings={"maxAgents": 0}))["error"] and "no setting" in (await put(settings={"x": 0}))["error"]
 
     # for the project
@@ -155,7 +159,7 @@ async def test_a_change_counts_at_once_and_says_where_it_comes_from(start, home,
     assert got["compaction.enabled"] == {"value": True, "from": "this project", "yours": False, "late": ""} and config.trusted(tmp_path / "project")
     assert config.read_json(file) == {"compaction": {"enabled": True}} and config.read_json(home)["compaction"] == {"enabled": False}
     assert [m["text"] for m in ui.of("notify")] == ["this project is trusted from now on; /trust off takes it back"]
-    sup.registry = SimpleNamespace(find=lambda name: {"provider": "demo", "id": name}, providers={}, seen=None, variables=set)
+    sup.registry = SimpleNamespace(alone=lambda m: True, find=lambda name: {"provider": "demo", "id": name}, providers={}, seen=None, variables=set)
     got = (await put(model="big", save=True, project=True))["settings"]
     assert got["defaultModel"] == {"value": "demo/big", "from": "this project", "yours": None, "late": ""} and s.model == sup.default_model() == "demo/big"
     await ui.ask("trust", yes=False)
@@ -174,7 +178,7 @@ async def test_the_screen(start, home, tmp_path):  # noqa: F811
 
         app.run_command("/settings")
         await see("model and thinking", "MCP servers", "Spending cap", "type to narrow", "for you")
-        await pilot.press(*"tool bash")
+        await typed(app, pilot, *"tool bash")
         await see("A tool for bash", "beside python")
         assert "Spending cap" not in seen(app)
         await pilot.press("enter")  # yes and no change at once
@@ -184,12 +188,12 @@ async def test_the_screen(start, home, tmp_path):  # noqa: F811
         await see("no", line="A tool for bash")
         await until(lambda: file() == {})
 
-        await pilot.press(*["backspace"] * 20, *"cap", "enter")  # a number, in its place
+        await typed(app, pilot, *["backspace"] * 20, *"cap", "enter")  # a number, in its place
         await see("enter save")
-        await pilot.press(*"much", "enter")
-        await until(lambda: any("must be a number of dollars" in n.message for n in app._notifications))
+        await typed(app, pilot, *"much", "enter")
+        await until(lambda: any("must be a number of dollars from 0 on" in n.message for n in app._notifications))
         assert "enter save" in seen(app) and file() == {}
-        await pilot.press(*["backspace"] * 4, *"2.5", "enter")
+        await typed(app, pilot, *["backspace"] * 4, *"2.5", "enter")
         await see("$2.50", "you", line="Spending cap")
         await until(lambda: sup.settings["spendingCap"] == 2.5 and "enter change" in seen(app))
         assert app.screen.query_one("#words").value == "cap"  # as before
@@ -198,26 +202,29 @@ async def test_the_screen(start, home, tmp_path):  # noqa: F811
         await see("for this project", "Only for you")
         await pilot.press("enter")
         await until(lambda: any("tab goes there" in n.message for n in app._notifications))
-        await pilot.press(*["backspace"] * 3, *"theme", "enter")
-        await see("textual-dark", "enter choose")
-        await pilot.press(*"nord", "enter")
+        await typed(app, pilot, *["backspace"] * 3, *"theme", "enter")
+        await see("terminal", "enter choose")
+        await typed(app, pilot, *"nord", "enter")
         await see("nord", "this project", line="Theme")
         await until(lambda: app.theme == "nord" and config.read_json(tmp_path / "project/.lane/settings.json") == {"theme": "nord"})
         await pilot.press("tab")
         await see("in all projects")
-        await pilot.press("enter", *"dracula", "enter")
+        await typed(app, pilot, "enter", *"dracula", "enter")
         await see("dracula", "this project: nord", line="Theme")
         assert file().get("theme") == "dracula"
         await see("enter change")
         assert app.theme == "nord"
 
-        await pilot.press(*["backspace"] * 5, *"thinking level", "enter")
+        await typed(app, pilot, *["backspace"] * 5, *"thinking level", "enter")
         await see("enter choose", "minimal")
         await pilot.press("escape")  # back to the list, with what you had typed
         await see("enter change")
-        await pilot.press("enter", *"xhigh", "enter")
+        await typed(app, pilot, "enter", *"xhigh", "enter")
         await see("xhigh", "you", line="Thinking level")
-        await until(lambda: s.thinking == "off" and file()["defaultThinkingLevel"] == "xhigh")  # this model has only "off"
+        await until(lambda: s.thinking == "xhigh" and file()["defaultThinkingLevel"] == "xhigh")
+        assert s.public()["thinking"] == "off"  # this model has only that; the next one may have more
+        await pilot.press("ctrl+r")
+        await until(lambda: "defaultThinkingLevel" not in file() and s.thinking == sup.settings["defaultThinkingLevel"] is None)
 
         await pilot.press("escape")
         await until(lambda: app.typing and len(app.screen_stack) == 1)
@@ -301,7 +308,7 @@ async def test_what_you_type_chooses_the_row_and_enter_without_a_change_stores_n
         await until(lambda: "enter change" in seen(app))
         for words, name in (("prefix", "Before each command"), ("thinking", "Thinking level"), ("tool bash", "A tool for bash"), ("more folders", "More folders with skills")):
             app.screen.query_one("#words").value = ""
-            await pilot.press(*words)
+            await typed(app, pilot, *words)
             await until(lambda: f"▌{name}" in seen(app))  # noqa: B023
         await pilot.press("enter")
         await until(lambda: "enter save" in seen(app))
@@ -362,7 +369,7 @@ def test_files(home, tmp_path):
     config.save({"theme": "dracula"})
     assert home.is_symlink() and "dracula" in real.read_text() and real.stat().st_mode & 0o777 == 0o600
     full = "import resource, signal; signal.signal(signal.SIGXFSZ, signal.SIG_IGN); resource.setrlimit(resource.RLIMIT_FSIZE, (10, 10))\nfrom lane.core import config; config.save({'theme': 'x'})"
-    assert "File too large" in subprocess.run([sys.executable, "-c", full], capture_output=True, text=True).stderr
+    assert f"File too large: '{real}'" in subprocess.run([sys.executable, "-c", full], capture_output=True, text=True).stderr  # and which one
     assert "dracula" in real.read_text() and len(list(tmp_path.glob("dot.json*"))) == 1
 
 
@@ -462,6 +469,22 @@ async def test_a_default_model_with_two_slashes(real, home):
     await until(lambda: "▌openrouter/anthropic/claude-fable-5 " in seen(app))
 
 
+async def test_what_was_saved_elsewhere_counts_when_you_come_back(start, home):  # noqa: F811
+    sup = await start()
+    sup.new()
+    home.write_text('{"spendingCap": 0.01}')  # in the lane of another project
+    assert sup.settings["spendingCap"] is None
+    ui = await Ui.open(sup)
+    assert sup.settings["spendingCap"] == ui.of("state")[0]["settings"]["spendingCap"] == 0.01
+
+
+async def test_a_python_that_is_not_there(start, home):  # noqa: F811
+    sup = await start(python=["/no/such"])
+    s = sup.new()
+    await until(lambda: s.status == "failed")
+    assert "/no/such" in s.report and '"Python of the agents" in /settings' in s.report
+
+
 async def test_python_as_a_text(start, home, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "py").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n'), (tmp_path / "py").chmod(0o755)
@@ -491,9 +514,10 @@ async def test_a_change_while_an_agent_starts(start, home):  # noqa: F811
 
 
 async def test_trust(start, home, tmp_path):  # noqa: F811
-    (tmp_path / "project/.lane/settings.json").write_text('{"bashTool": true}')
+    (tmp_path / "project/.lane/settings.json").write_text('{"bashTool": true, "defaultProvider": "its", "defaultModel": "model"}')
     sup = await start()
-    sup.new()
+    s, other = sup.new(), sup.new("other", model="my/own")
+    assert s.model is None
     async with Run(sup) as (app, pilot):
         for word in "no", "Off":
             app.run_command(f"/trust {word}")
@@ -502,6 +526,8 @@ async def test_trust(start, home, tmp_path):  # noqa: F811
         assert not config.trusted(tmp_path / "project")
         app.run_command("/trust")
         await until(lambda: config.trusted(tmp_path / "project") and sup.settings["bashTool"])
+        await until(lambda: s.model and app.session["model"] == s.public()["model"])  # it had none
+        assert "model" in s.model and "own" in other.model
 
 
 async def test_a_list_that_changes_yours_stays_one(start, home, tmp_path):  # noqa: F811

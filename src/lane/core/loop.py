@@ -7,11 +7,13 @@ import fnmatch
 import inspect
 import itertools
 import os
+import signal
 import sys
 import threading
 import time
 import traceback
 
+from . import procs
 from .live import Registry
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__))) + os.sep
@@ -208,6 +210,37 @@ class Guard:
         how = {1: force.once, 2: force.interrupt, 3: force.interrupt, 4: force.add}.get(self.tries)
         if how and self.active:
             how(self.ident, lambda: self.active)
+
+
+def aside(fn):
+    """fn() on a thread of its own, so that a Stop ends the waiting for it also while it sits in one long call. Then it and its processes are ended, too."""
+    guard, done, out = Guard(), threading.Event(), []
+
+    def work():
+        out.extend(guard.run(fn))
+        done.set()
+
+    def end():
+        for _ in range(4):
+            force.interrupt(thread.ident, lambda: guard.active)
+            for pid in procs.below(thread.native_id, False):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM)
+            if done.wait(0.3):
+                return
+
+    thread = threading.Thread(target=work, daemon=True, name=threading.current_thread().name)
+    try:
+        thread.start()
+        while not done.wait(0.05):
+            pass
+    except BaseException:
+        threading.Thread(target=end, daemon=True).start()
+        raise
+    value, error = out
+    if error is not None:
+        raise error
+    return value
 
 
 class Log(list):

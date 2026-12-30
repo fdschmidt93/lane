@@ -7,14 +7,15 @@ from pathlib import Path
 
 import pytest
 from test_agents_ui import add
-from test_review_ui import seen, settle, ui  # noqa: F401
+from test_review_ui import burst, seen, settle, typed, ui  # noqa: F401
 from test_supervisor import start, until  # noqa: F401
 from test_ui import Run, screen
 
 from lane.ui import api
 from lane.ui.app import Prompt
 from lane.ui.find import Names, marks
-from lane.ui.menu import files, quoted
+from lane.ui import menu as completion
+from lane.ui.menu import quoted
 
 FILES = ["src/lane/ui/app.py", "src/lane/ui/api.py", "src/app/main.py", "docs/application.md", "tests/test_ui.py", "README.md"]
 
@@ -46,6 +47,10 @@ def test_letter_by_letter_it_finds_the_same():
             assert set(kept.best(query[:n], 2000)) == set(Names(names).best(query[:n], 2000)), query[:n]
             few, every = kept.best(query[:n]), Names(names).best(query[:n], 2000)
             assert len(few) == min(30, len(every)) and set(few) <= set(every)
+
+
+def files(*what, **more):
+    return completion.files(*what, **more)[0]
 
 
 def make(root, *names):
@@ -101,19 +106,19 @@ async def test_commands(start):  # noqa: F811
         await until(lambda: [r[0] for r in menu.rows] == ["/model"])
         await pilot.press("tab")
         assert box.text == "/model " and not menu.open
-        await pilot.press("ctrl+u", "slash", *"hel", "enter")  # enter runs it, as in pi
+        await typed(app, pilot, "ctrl+u", *"/hel", "enter")  # enter runs it, as in pi
         await until(lambda: type(app.screen).__name__ == "Help")
         assert box.text == ""
         await pilot.press("escape")
         await pilot.press("up")  # what comes back from the history opens no list, so up goes on
         await pilot.pause(0.05)
         assert box.text == "/help" and not menu.open
-        await pilot.press("ctrl+u", *"/etc/hosts")
+        await typed(app, pilot, "ctrl+u", *"/etc/hosts")
         menu.look()
         assert not menu.open
         app.commands = lambda: {"theme": "", "skill": "", "my-theme": "", "tidy": ""}
-        for typed, want in (("theme", ["/theme", "/my-theme"]), ("sk", ["/skill"]), ("ti", ["/tidy"])):
-            await pilot.press("ctrl+u", "slash", *(("colon" if c == ":" else c) for c in typed))
+        for text, want in (("theme", ["/theme", "/my-theme"]), ("sk", ["/skill"]), ("ti", ["/tidy"])):
+            await typed(app, pilot, "ctrl+u", "/", *text)
             menu.look()
             assert [r[0] for r in menu.rows] == want
 
@@ -127,7 +132,7 @@ async def test_files(start):  # noqa: F811
         box, menu = app.query_one(Prompt), app.menu
 
         async def type_(*keys, shows=None):
-            await pilot.press(*keys)
+            await typed(app, pilot, *("@" if k == "at" else k for k in keys))
             if shows:
                 await until(lambda: menu.open and shows in [r[1] for r in menu.rows])
 
@@ -149,8 +154,11 @@ async def test_files(start):  # noqa: F811
         await type_("enter")
         assert box.text == "src/app/main.py "
         await type_("ctrl+u", "at", *"docs/my", shows="docs/my dir/")
-        await type_("up", "up", "tab")
-        assert box.text in ("'docs/my dir/' ", "'docs/my notes.md' ")
+        while menu.row[1] != "docs/my dir/":
+            await type_("down")
+        await type_("tab", shows="docs/my dir/x.md")  # also with a space in its name
+        await type_("x", "tab")
+        assert box.text == "'docs/my dir/x.md' "
         make(root / "../outside", "far.txt")
         await type_("ctrl+u", "at", *"../outside/", shows="../outside/far.txt")
         await type_("shift+tab")
@@ -173,12 +181,12 @@ async def test_an_at_sign_that_means_nothing(start):  # noqa: F811
         said = lambda: [b["text"] for b in s.blocks.values() if b["kind"] == "user"]  # noqa: E731
         await pilot.press("at")
         await until(lambda: menu.open)
-        await pilot.press("ctrl+u", *"mail bob", "at", *"example")
+        await typed(app, pilot, "ctrl+u", *"mail bob@example")
         menu.look()
         assert not menu.open  # inside a word it is an address
         await pilot.press("enter")
         await until(lambda: said() == ["mail bob@example"] and app.session["status"] == "idle")
-        await pilot.press(*"hi ", "at", *"bo")
+        await typed(app, pilot, *"hi @bo")
         await until(lambda: menu.open)
         await pilot.press("escape")
         assert not menu.open and app.typing
@@ -187,9 +195,9 @@ async def test_an_at_sign_that_means_nothing(start):  # noqa: F811
         assert not menu.open  # it stays closed for this word
         await pilot.press("enter")
         await until(lambda: said()[1:] == ["hi @bob"] and app.session["status"] == "idle")
-        await pilot.press("at", *"bob")
+        await typed(app, pilot, *"@bob")
         await until(lambda: menu.open)  # but not for the next one, in the same place
-        await pilot.press("ctrl+u", "greater_than_sign", "at", *"bob")
+        await typed(app, pilot, "ctrl+u", *">@bob")
         menu.look()
         assert not menu.open  # Python
         await pilot.press("ctrl+u")
@@ -276,27 +284,27 @@ async def test_show_lists_files(start):  # noqa: F811
         async def lists(*names):
             await until(lambda: menu.open and [r[1] for r in menu.rows][: len(names)] == list(names))
 
-        await pilot.press(*"/show", "enter")  # alone it asks for the file
+        await typed(app, pilot, *"/show", "enter")  # alone it asks for the file
         await until(lambda: box.text == "/show " and menu.open and "src/app.py" in [r[1] for r in menu.rows])
         assert {r[1] for r in menu.rows[:2]} == {"runs/old results.json", "runs/new.json"} and "run" in menu.title
-        await pilot.press(*"old res")  # the rest is one path, also with a space
+        await typed(app, pilot, *"old res")  # the rest is one path, also with a space
         await lists("runs/old results.json")
         await pilot.press("tab")
         assert box.text == "/show runs/old results.json" and not menu.open
         await pilot.press("enter")
         await until(lambda: any(t.b["pane"] == "runs/old results.json" and "0.5" in str(t.b) for t in app.pane.tiles.values()) and "0.5" not in screen(app))
-        await pilot.press(*"/show run")
+        await typed(app, pilot, *"/show run")
         await until(lambda: menu.open and "runs/" in [r[1] for r in menu.rows])
         while menu.row[1] != "runs/":
             await pilot.press("down")
         await pilot.press("enter")  # into the folder
         assert box.text == "/show runs/"
-        await pilot.press("ctrl+u", *"/show runs/new.json.bak")  # a file with just this name comes before all that fit
+        await typed(app, pilot, "ctrl+u", *"/show runs/new.json.bak")  # a file with just this name comes before all that fit
         await lists("runs/new.json.bak")
-        await pilot.press("ctrl+u", *"/show src/ap.py", "escape", "enter")
+        await typed(app, pilot, "ctrl+u", *"/show src/ap.py", "escape", "enter")
         await until(lambda: "there is no file src/ap.py" in screen(app))
         assert not any(t.b["pane"] == "src/ap.py" for t in app.pane.tiles.values())
-        await pilot.press(*"/show later.csv", "enter")  # a table may still come
+        await typed(app, pilot, *"/show later.csv", "enter")  # a table may still come
         await until(lambda: any(t.b["pane"] == "later.csv" for t in app.pane.tiles.values()))
 
 
@@ -308,18 +316,16 @@ async def test_what_mcp_can_do(start):  # noqa: F811
         await until(lambda: app.query_one(Prompt).text.rstrip() == "/mcp reconnect")
 
 
-SIGNS = {" ": "space", "@": "at", "/": "slash", ":": "colon", ".": "full_stop", "\n": "ctrl+j", "!": "exclamation_mark"}
-
 
 async def types(app, pilot, text):
-    await pilot.press("ctrl+u", *(SIGNS.get(c, c) for c in text))
+    await typed(app, pilot, "ctrl+u", *("ctrl+j" if c == "\n" else c for c in text))
     app.menu.look()
 
 
 @pytest.mark.parametrize(("text", "at", "key", "want"), [("/thinkng high", 6, "i", "/thinking high"), ("/model", 4, "left", "/model"), ("fix it", 0, "/", "/help fix it"), ("/thinkng", 6, "i", "/thinking")])
 async def test_a_command_corrected_inside_its_name(ui, text, at, key, want):  # noqa: F811
     fake, app, pilot = await ui()
-    ran, app.run_command = [], lambda line: ran.append(line)
+    ran, app.run_command = [], lambda line, *_: ran.append(line)
     app.commands = lambda: {"help": "", "model": "", "thinking": ""}
     box = app.query_one(Prompt)
     box.text = text
@@ -333,18 +339,18 @@ async def test_a_command_corrected_inside_its_name(ui, text, at, key, want):  # 
 
 async def test_enter_does_not_run_what_only_resembles_your_word(ui):  # noqa: F811
     fake, app, pilot = await ui()
-    ran, app.run_command = [], lambda line: ran.append(line)
+    ran, app.run_command = [], lambda line, *_: ran.append(line)
     app.commands = lambda: {"restart": "", "team:distill": "", "model": ""}
     box = app.query_one(Prompt)
-    for typed, chosen, runs in (("/start", "/restart", False), ("/mdel", "/model", False), ("/rest", "/restart", True), ("/dist", "/team:distill", True), ("/team:d", "/team:distill", True)):
+    for text, chosen, runs in (("/start", "/restart", False), ("/mdel", "/model", False), ("/rest", "/restart", True), ("/dist", "/team:distill", True), ("/team:d", "/team:distill", True)):
         ran.clear()
         box.clear()
-        await pilot.press(*("slash" if c == "/" else "colon" if c == ":" else c for c in typed))
+        await pilot.press(*("slash" if c == "/" else "colon" if c == ":" else c for c in text))
         await until(lambda: app.menu.open)
         assert ("enter[/b] run" in app.menu.title) == runs
         await pilot.press("enter")
         await settle(pilot, 1)
-        assert (ran == [chosen]) if runs else (not ran and box.text == chosen + " "), typed
+        assert (ran == [chosen]) if runs else (not ran and box.text == chosen + " "), text
 
 
 async def test_going_through_a_text_opens_no_list(ui):  # noqa: F811
@@ -379,7 +385,8 @@ async def test_what_tab_completes(ui):  # noqa: F811
     await until(lambda: menu.open or box.text.startswith("/etc/"))
     await types(app, pilot, "@runs/")
     await until(lambda: menu.open)
-    await pilot.press(*["down"] * 44)
+    burst(app, *["down"] * 44)
+    await pilot.pause()
     assert menu.row[1] == "runs/run-044/"
     await types(app, pilot, "@types")
     await until(lambda: menu.open and menu.row[1] == "@types/")  # a folder, no agent
@@ -393,9 +400,93 @@ async def test_what_tab_completes(ui):  # noqa: F811
     app.insert("a pasted text")
     await pilot.press("ctrl+u", "g", "tab")
     await settle(pilot, 1)
-    await pilot.press("ctrl+u", *"gpt")
+    await typed(app, pilot, "ctrl+u", *"gpt")
     await settle(pilot, 1)
     assert not menu.open  # tab was for what you have deleted
+
+
+@pytest.mark.parametrize(("typed", "then", "want"), [
+    ('>print(open("@top', '").read())', '>print(open("top.txt").read())'), ('!cat "@top', '"', '!cat "top.txt"'), ("look at @top", "and", "look at top.txt and"),
+    ("see docs/my notes/me", "", "see 'docs/my notes/meeting one.md' "), ("see 'docs/my notes/me", "'", "see 'docs/my notes/meeting one.md'"),
+    ("!cat docs/my\\ notes/me", "", "!cat 'docs/my notes/meeting one.md' "), ("see re\u0301sume\u0301", "", "see re\u0301sume\u0301.md "), ("see @résumé", "", "see re\u0301sume\u0301.md "),
+    ("!cat @-dash", "", "!cat ./-dash.txt ")])
+async def test_a_completed_path_can_be_used_as_it_is(ui, typed, then, want):  # noqa: F811
+    fake, app, pilot = await ui()
+    make(fake.root, "top.txt", "docs/my notes/meeting one.md", "re\u0301sume\u0301.md", "-dash.txt")
+    box = app.query_one(Prompt)
+    app.insert(typed)
+    await pilot.press("tab")
+    await until(lambda: box.text != typed)
+    await settle(pilot, 1)
+    app.insert(then)
+    assert box.text == want
+
+
+async def test_no_space_before_a_comma(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    make(fake.root, "top.txt")
+    box = app.query_one(Prompt)
+    box.text = "see @top, then"
+    box.move_cursor((0, 8))
+    await pilot.press("tab")
+    await until(lambda: box.text == "see top.txt, then")
+
+
+async def test_the_list_is_of_the_folder_as_it_is_now(ui, monkeypatch):  # noqa: F811
+    """Also if reading it takes a while: what you press meanwhile waits for it."""
+    fake, app, pilot = await ui()
+    box, files = app.query_one(Prompt), completion.files
+    make(fake.root, "notes_three.md")
+    await types(app, pilot, "@notes")
+    await until(lambda: app.menu.open)
+    monkeypatch.setattr(completion, "files", lambda *a: time.sleep(0.2) or files(*a))
+    (fake.root / "notes_three.md").rename(fake.root / "notes_four.md")
+    await pilot.press("ctrl+u", *"see notes", "tab", "enter")
+    await until(lambda: fake.of("user"))
+    assert fake.of("user")[-1]["text"] == "see notes_four.md"
+    make(fake.root, "other.csv")
+    await pilot.press(*"see @othe", "enter", *"now", "enter")
+    await until(lambda: len(fake.of("user")) == 2)
+    assert fake.of("user")[-1]["text"] == "see other.csv now"
+    make(fake.root, "notes_five.md")
+    await pilot.press(*"see notes", "tab")
+    await until(lambda: app.menu.open)
+    assert box.text == "see notes" and {r[1] for r in app.menu.rows} == {"notes_four.md", "notes_five.md"}
+
+
+async def test_paths_of_the_shell_begin_where_it_is(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    make(fake.root, "docs/plan.md", ".lane/s/main/cwd")
+    (fake.root / ".lane/s/main/cwd").write_text(f"{fake.root}/docs\n")
+    box = app.query_one(Prompt)
+    for line, want in (("!cat @pla", "!cat plan.md "), ("cat @pla", "cat docs/plan.md ")):
+        await types(app, pilot, line)
+        await pilot.press("tab")
+        assert box.text == want
+
+
+async def test_it_says_that_not_all_was_searched(ui, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(completion, "MOST", 5)
+    make(ui.fake.root, *(f"run/{i}" for i in range(9)), "zz/deep/down/needle.csv")
+    fake, app, pilot = await ui()
+    await types(app, pilot, "see @needle")
+    await until(lambda: "only the nearest 5 files were searched" in seen(app))
+    await pilot.press("enter")  # there is nothing to choose
+    await until(lambda: fake.of("user"))
+
+
+async def test_show_after_a_correction_and_in_quotes(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    make(fake.root, "results/run1.json", "results/run2.json", "my notes/a.md")
+    await types(app, pilot, "/show run1")
+    await pilot.press("tab")
+    assert app.query_one(Prompt).text == "/show results/run1.json" and not app.menu.open
+    await pilot.press(*["backspace"] * 9, "2")
+    await until(lambda: app.menu.open and [r[1] for r in app.menu.rows] == ["results/run2.json"])
+    for text in ("/show 'my notes/a.md'", '/show "results/run1.json"', "/show my notes/a.md"):
+        app.submit(text)
+    await until(lambda: len(fake.of("show")) == 3)
+    assert [m["path"] for m in fake.of("show")] == ["my notes/a.md", "results/run1.json", "my notes/a.md"]
 
 
 @pytest.mark.parametrize(("path", "word", "shell"), [("a.py", "a.py", True), ("d/it's;$x.txt", "'d/it'\"'\"'s;$x.txt'", True), ("app/(group)/[id].tsx", "app/(group)/[id].tsx", False),
@@ -468,8 +559,17 @@ async def test_what_follows_a_command(ui):  # noqa: F811
     @api.command("deploy", "", words=lambda before: {"now": "", "later": ""} if not before else {"please": ""})
     def deploy(args): pass
 
-    for typed, want in (("/close se", "/close second "), ("/trust of", "/trust off "), ("/deploy la", "/deploy later "), ("/deploy now pl", "/deploy now please "), ("/btw offer", "/btw offer.txt ")):
+    for text, want in (("/close se", "/close second "), ("/trust of", "/trust off "), ("/deploy la", "/deploy later "), ("/deploy now pl", "/deploy now please "), ("/btw offer", "/btw offer.txt ")):
         await pilot.press("ctrl+u")
-        await types(app, pilot, typed)
+        await types(app, pilot, text)
         await pilot.press("tab")
         await until(lambda want=want: app.query_one(Prompt).text == want)
+
+
+async def test_a_server_does_not_take_a_command_of_lane(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    fake.send("ui.set", session="main", name="words:main", value={"mcp": {"standup": {"takes": "", "help": "What changed"}}})
+    fake.send("ui.set", session="main", name="commands:main", value={"mcp": "prompts of the MCP server: standup"})
+    await until(lambda: "mcp" in app.state.get("words:main", {}))
+    await pilot.press(*"/mcp", "enter")
+    await until(lambda: type(app.screen).__name__ == "Servers")

@@ -7,10 +7,9 @@ import time
 from pathlib import Path
 
 import pytest
-from test_review_ui import Fake, put, seen, settle, ui  # noqa: F401
+from test_review_ui import Fake, burst, put, seen, settle, ui  # noqa: F401
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 from test_ui import Run, say, screen
-from textual.events import Key
 
 from lane.ui.app import Dock, Prompt
 
@@ -40,6 +39,9 @@ def dock(app):
     return "\n".join(w.render_line(y).text for y in range(w.size.height)) if w.display else ""
 
 
+WAIT = "until [ -e go ]; do sleep 0.05; done"  # for a file that the test makes
+
+
 async def select(app, pilot, id):
     """Go to a row of the list."""
     box = app.query_one(Dock)
@@ -51,18 +53,12 @@ async def select(app, pilot, id):
     raise AssertionError([r["id"] for r in box.rows])
 
 
-def burst(app, *keys):
-    """Keys that arrive together, as when the interface was busy for a moment."""
-    for k in keys:
-        app.post_message(Key(k if len(k) > 1 else "space" if k == " " else k, k if len(k) == 1 else None))
-
-
 def written(fake):
     return sorted((m["session"], m["text"]) for m in fake.of("user"))
 
 
 async def test_click_into_an_agent_steer_it_and_go_back(start):  # noqa: F811
-    slow = {"bash": "echo looking; sleep 4; echo found it"}
+    slow = {"bash": f"{WAIT}; echo found it"}
     sup = await start({"main": [SPAWN, "both started", "thanks", "thanks"], "review": [slow, "the login is fine"], "db": [{"bash": "sleep 30"}, "db ok"]})
     main = sup.new()
     async with Run(sup) as (app, pilot):
@@ -72,14 +68,14 @@ async def test_click_into_an_agent_steer_it_and_go_back(start):  # noqa: F811
         assert len(dock(app).splitlines()) == 1 and "sleep" not in dock(app)  # one quiet line
         app.query_one(Prompt).text = "half a thought"
         await pilot.press("down")
-        await until(lambda: "sleep 4" in dock(app) and "sleep 30" in dock(app))
-        assert "enter open" in dock(app)
+        await until(lambda: "[ -e go ]" in dock(app) and "sleep 30" in dock(app) and "enter open" in dock(app))
         await pilot.press("down", "enter")
         await until(lambda: app.current == "review")
         assert "main: review the login code" in screen(app)
         assert app.query_one(Prompt).text == "" and "review" in app.query_one(Prompt).placeholder
         await say(app, pilot, "look at sessions too")
         await until(lambda: "arrives with its next step" in screen(app))
+        (sup.root / "go").touch()
         await until(lambda: "the login is fine" in screen(app))
         assert "arrives with" not in screen(app)
         assert '"content": "look at sessions too"' in log(sup.sessions["review"])
@@ -215,9 +211,31 @@ async def test_every_agent_is_a_full_agent(start):  # noqa: F811
         assert len(set(ids)) == len({(b["id"], b["kind"]) for b in kid.blocks.values() if b["kind"] in ("user", "tool")})
 
 
+async def test_a_paused_conversation_says_so_until_you_write(start):  # noqa: F811
+    """Also in a new process. A command of yours that starts something wakes it, as that is what you want."""
+    plugin = "from lane.api import bash, bg, command\n@command('again')\ndef again(args): bg(bash, 'echo the second', name='second')"
+    code = f"(me.folder / 'plugins').mkdir(exist_ok=True)\n(me.folder / 'plugins/again.py').write_text({plugin!r})\na = bg(bash, 'until [ -e go ]; do sleep 0.05; done', name='first')"
+    sup = await start({"main": [{"python": code}, "I wait", "it woke me", "and by you"]})
+    main = sup.new()
+    async with Run(sup) as (app, pilot):
+        await say(app, pilot, "go")
+        await until(lambda: "main waits for first" in seen(app))
+        await say(app, pilot, "/pause main")
+        await until(lambda: "main paused" in seen(app))
+        (sup.root / "go").touch()
+        await until(lambda: "✓ first" in dock(app))
+        await say(app, pilot, "/restart")
+        await until(lambda: len(main.starts) == 2 and main.status == "paused")
+        assert "it woke me" not in texts(main)
+        await say(app, pilot, "/again")
+        await until(lambda: "it woke me" in texts(main) and main.status == "idle")
+        await say(app, pilot, "go on")
+        await until(lambda: "and by you" in texts(main))
+
+
 async def test_jobs_open_and_stop(start):  # noqa: F811
     """The output of one opens beside the conversation and follows. What has ended stays with how it ended, until the agent hears from you."""
-    code = "a = bg(bash, 'echo started; sleep 2; echo further; sleep 50', name='train')\nb = bg(bash, 'echo 1 failed; exit 3', name='tests')\nc = bg(bash, 'echo quietly')\nc.wait()"
+    code = f"a = bg(bash, 'echo started; {WAIT}; echo further; sleep 50', name='train')\nb = bg(bash, 'echo 1 failed; exit 3', name='tests')\nc = bg(bash, 'echo quietly')\nc.wait()"
     sup = await start({"main": [{"python": code}, "ok", "ok", "ok", "ok"]})
     sup.new()
     async with Run(sup) as (app, pilot):
@@ -225,13 +243,17 @@ async def test_jobs_open_and_stop(start):  # noqa: F811
         await until(lambda: "exit 3" in dock(app) and "started" in dock(app))
         assert dock(app).index("tests") < dock(app).index("train") and "quietly" not in dock(app)  # the agent has waited for that one itself
         await select(app, pilot, ("main", "train"))
-        assert "sleep 50" in dock(app)
+        assert "[ -e go ]" in dock(app)
         await pilot.press("enter")
+        await until(lambda: "started" in seen(app).partition("job train")[2])
+        (sup.root / "go").touch()
         await until(lambda: "further" in seen(app).partition("job train")[2].partition("/command")[0])  # above the message box
         assert app.query_one(Dock).open
+        assert "job train  ended" not in seen(app)
         await pilot.press("delete")
         await until(lambda: "■ train" in dock(app))
         assert "delete" not in dock(app)
+        await until(lambda: "job train  ended" in seen(app))
         await pilot.press("escape")
         await say(app, pilot, "thanks")
         await until(lambda: dock(app) == "")
@@ -248,6 +270,18 @@ async def test_the_newest_lines_of_each_output_are_in_sight(ui):  # noqa: F811
         await pilot.press(last)
         await settle(pilot, 5)
     await until(lambda: all(x in seen(app) for x in ("short 0", "short 2", "long 89", "longer 89")))
+
+
+async def test_a_job_that_you_open_comes_into_sight(ui, tmp_path):  # noqa: F811
+    jobs = [{"name": f"job{i}", "kind": "shell", "title": "make", "since": time.time(), "path": str(tmp_path / f"b{i}.txt"), "ended": None, "how": None} for i in range(5)]
+    ui.fake.sessions["main"]["jobs"] = jobs
+    fake, app, pilot = await ui((80, 24))
+    for n, j in enumerate(jobs):
+        await select(app, pilot, ("main", j["name"]))
+        await pilot.press("enter")
+        await until(lambda n=n: len(fake.of("show")) > n)
+        fake.block(kind="say", md="```\n" + "\n".join(f"line {i} of {n}" for i in range(50)) + "\n```", end=True, pane=f"job {j['name']}", follows=j["path"])
+        await until(lambda n=n: f"line 49 of {n}" in seen(app))
 
 
 async def test_the_output_of_a_job_stays_closed(start):  # noqa: F811
@@ -276,12 +310,18 @@ async def test_jobs_of_agents_below_and_without_a_name(ui, tmp_path):  # noqa: F
         return {"name": name, "kind": "shell", "title": title, "since": time.time() - 90, "path": str(path), "ended": None, "how": None, **kw}
 
     ui.fake.sessions["main"]["jobs"] = [job("two\nlines", "sleep 5", "", "b3", since=time.time()), job("b7", "make all", "1%\r40%\r80%\n\n")]
+    ui.fake.sessions["main"]["ended"] = [job("odd", "exec x", "", ended=time.time(), how="an exit code that is not known")]
     add(ui.fake, "kid", jobs=[job("server", "uvicorn app", "\x1b[2Jlistens\n", "b1")], ended=[job("old", "make", "x", "b2", ended=time.time(), how="exit 1")])
     add(ui.fake, "own", parent=None, jobs=[job("other", "sleep 9", "", "b9")])
     fake, app, pilot = await ui((70, 24))
     await until(lambda: "make all" in dock(app))
-    assert "80%" in dock(app) and "40%" not in dock(app) and "2 more" in dock(app)  # one has room
+    assert "80%" in dock(app) and "40%" not in dock(app) and "3 more" in dock(app)  # one has room
+    await select(app, pilot, ("main", "odd"))
+    assert "■ exec x" in dock(app)  # nobody knows that it failed
     await select(app, pilot, ("kid", "server"))
+    await pilot.press("enter")
+    await until(lambda: fake.of("show"))
+    assert fake.of("show")[0]["name"] == "job kid: server"  # one of yours may have the same name
     assert "kid  listens" in dock(app) and "sleep 9" not in dock(app) and "old" not in dock(app) and "◌ two  " in dock(app)
     await pilot.press("delete")
     await until(lambda: any(m["session"] == "kid" and "server" in m["text"] for m in fake.of("python")))
@@ -391,8 +431,8 @@ async def test_tags_group_agents(start):  # noqa: F811
         assert "#port" in dock(app) and " d " not in dock(app) and len(app.query_one(Dock).rows) == 1
         await pilot.press("escape")
         await say(app, pilot, "@#careful-look use python 3.12")
-        await until(lambda: all(any(b.get("text") == "use python 3.12" for b in sup.sessions[n].blocks.values()) for n in "abc"))
-        assert not any(b.get("text") == "use python 3.12" for n in ("main", "d") for b in sup.sessions[n].blocks.values())
+        await until(lambda: all([b["text"] for b in app.unread(n)] == ["use python 3.12"] for n in "abc"))
+        assert not app.unread("main") and not app.unread("d")
         await say(app, pilot, "/stop #careful-look")
         await until(lambda: all(app.sessions[n]["status"] == "stopped" for n in "abc"))
         assert app.sessions["d"]["status"] == "working"
@@ -403,8 +443,8 @@ async def test_tags_group_agents(start):  # noqa: F811
 async def test_paused_means_until_you_write(start):  # noqa: F811
     """Also for agents that have not begun yet, and whatever ends in the meantime."""
     sup = await start({"main": [{"python": "xs = [agent(f'part {i}', name=f'p{i}') for i in range(3)]"}, *["ok"] * 9],
-                       "p0": [{"python": "a = agent('x', name='sub')"}, "I wait", "it said so"], "sub": [{"bash": "sleep 2"}, "sub is done"],
-                       "p1": [{"bash": "sleep 9"}, "ok"], "p2": [{"bash": "sleep 9"}, "ok"]}, maxAgents=2)
+                       "p0": [{"python": "a = agent('x', name='sub')"}, "I wait", "it said so"], "sub": [{"bash": WAIT}, "sub is done"],
+                       "p1": [{"bash": WAIT}, "ok"], "p2": [{"bash": WAIT}, "ok"]}, maxAgents=2)
     sup.new()
     kids = lambda: {n: s.status for n, s in sup.sessions.items() if n[0] == "p"}
     async with Run(sup) as (app, pilot):
@@ -413,8 +453,10 @@ async def test_paused_means_until_you_write(start):  # noqa: F811
         await say(app, pilot, "/pause p1 p2")
         await until(lambda: "sub" in sup.sessions and sup.sessions["p0"].status == "idle")  # waits for its agent
         await say(app, pilot, "/pause p0")
+        await until(lambda: sup.sessions["p0"].status == "paused")
+        (sup.root / "go").touch()
         await until(lambda: sup.sessions["sub"].status == "done")
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(0.5)
         assert kids() == dict.fromkeys(["p0", "p1", "p2"], "paused") and "it said so" not in texts(sup.sessions["p0"])
         await say(app, pilot, "@p0 @p2 go on")
         await until(lambda: kids() == {"p0": "done", "p1": "paused", "p2": "done"})
@@ -469,15 +511,14 @@ async def test_stop_all_wakes_nobody_and_loses_nothing(start):  # noqa: F811
         await say(app, pilot, "go")
         await until(lambda: "sub2" in sup.sessions and sup.sessions["sub2"].status == "working" and sup.sessions["kid"].status == "idle")
         await say(app, pilot, "@sub2 too late")
-        await until(lambda: any(b.get("text") == "too late" for b in app.blocks["sub2"].values()))
+        await until(lambda: any(b["text"] == "too late" for b in app.unread("sub2")))
         await say(app, pilot, "/pause sub")
         await until(lambda: sup.sessions["sub"].status == "paused")
         await say(app, pilot, "/stop all")
         await until(lambda: all(s.status == "stopped" for s in sup.sessions.values() if s.parent))
         await asyncio.sleep(0.5)
         assert "woke up" not in texts(sup.sessions["kid"])
-        late = [b for b in app.blocks["sub2"].values() if b.get("text") == "too late"]
-        assert late[0].get("state") == "withdrawn"  # and no longer "arrives with its next step"
+        assert not app.unread("sub2")  # and no longer "arrives with its next step"
         app.client.send("agent.stop", session="kid")
         app.client.send("user", session="kid", text="one more thing")  # in the same moment
         await until(lambda: "one more thing" in log(sup.sessions["kid"]))
@@ -553,6 +594,53 @@ async def test_fifty_agents_in_seventy_columns(ui):  # noqa: F811
     await pilot.press("escape")
     await say(app, pilot, "/fold agent")
     await until(lambda: "port 49" in "\n".join(str(app.text_of(w.data)) for w in app.items()))
+
+
+async def test_a_team_that_asks(ui):  # noqa: F811
+    """You see the questions as soon as you come; nobody of the team works, so nothing says that it does."""
+    for name in "ab":
+        add(ui.fake, name, tags=["port"])
+    ui.fake.blocks["main"] = [{"id": f"m{x}", "kind": "agent", "name": x, "task": "x"} for x in "ab"]
+    ui.fake.asks = [{"id": f"q{x}", "session": x, "question": f"May {x} go?", "options": ["8", "4", "1"], "free": True} for x in "ab"]
+    fake, app, pilot = await ui((60, 24))
+    assert "May a go?" in screen(app) and "May b go?" in screen(app)
+    assert "? a: May a go?" in dock(app) and "#port" not in dock(app)
+    await select(app, pilot, "a")
+    assert "1 8" in dock(app) and "delete stop" in dock(app) and "esc back" in dock(app)  # in a narrow window, too
+    await pilot.pause(0.6)
+    await pilot.press("1")  # the first one, as it says
+    await until(lambda: fake.of("answer"))
+    await app.show_session("b")
+    await until(lambda: "May b go?" in seen(app))
+    assert "1 8" not in seen(app)  # here you write, so "1" is the choice of this name
+    await pilot.pause(0.6)
+    await say(app, pilot, "1")
+    await until(lambda: len(fake.of("answer")) == 2)
+    assert [m["answer"] for m in fake.of("answer")] == ["8", "1"]
+    fake.send("ask", id="q", session="b", question="And now?", options=["8", "1"], free=True)
+    await until(lambda: "And now?" in seen(app))
+    app.run_command("/answer #q 1")  # a click on the first
+    await until(lambda: len(fake.of("answer")) == 3)
+    assert fake.of("answer")[2]["answer"] == "8"
+
+
+async def test_an_agent_that_waits_for_its_job(ui):  # noqa: F811
+    """Its time goes on in the conversation, too. Esc has no turn to stop there; your own conversation goes on waiting."""
+    ui.fake.sessions["main"].update(waiting=1)
+    add(ui.fake, "kid", "idle", waiting=1, jobs=[{"name": "b1", "kind": "shell", "title": "make", "since": time.time(), "path": "/none", "ended": None, "how": None}])
+    ui.fake.blocks["main"] = [{"id": "c", "kind": "agent", "name": "kid", "task": "x"}]
+    fake, app, pilot = await ui()
+    assert "○ kid  1m  waits for b1" in screen(app)
+    app.sessions["kid"]["began"] -= 7200
+    await until(lambda: "○ kid  2h  waits for b1" in screen(app))
+    await pilot.press("escape")
+    await app.show_session("kid")
+    await pilot.press("escape")
+    fake.status("kid", "working")
+    await settle(pilot)
+    await pilot.press("escape")
+    await until(lambda: fake.of("stop"))
+    assert [m["session"] for m in fake.of("stop")] == ["kid"]
 
 
 async def test_long_names_in_few_columns(ui):  # noqa: F811
@@ -702,11 +790,9 @@ async def test_who_gets_a_message(ui):  # noqa: F811
     for text in ("@Tests", "@tests,@docs"):  # nothing but names
         assert await to(text) == [] and box.text == text + " "
     assert await to("@all use it") == [("tests", "use it"), ("docs", "use it"), ("held", "use it")]  # not those that have finished
-    assert await to("@#port use it") == [("tests", "use it")]
-    fake.status("tests", "done")
-    assert await to("@#port use it") == [("tests", "use it"), ("old", "use it")]  # all have finished
+    assert await to("@#port use it") == [("tests", "use it"), ("old", "use it")]  # all that have it
     fake.status("tests", "failed")
-    assert await to("@#port go on") == [("tests", "go on")]  # one that failed has not finished
+    assert ("tests", "go on") in await to("@all go on")  # one that failed has not finished
     fake.status("tests", "working")
     assert await to("@src/x.py look") == [("main", "@src/x.py look")]
     said = lambda: [n.message for n in app._notifications]  # noqa: E731
@@ -1041,7 +1127,7 @@ async def test_the_tag_is_the_team(ui):  # noqa: F811
     await until(lambda: len(ids()) == 12 and "3 done" in dock(app))  # you have unfolded it, so it stays
 
 
-async def test_letters_in_the_list_are_a_message(ui):  # noqa: F811
+async def test_letters_in_the_list_do_nothing(ui):  # noqa: F811
     add(ui.fake, "kid")
     fake, app, pilot = await ui()
     app.query_one(Prompt).text = "a draft: "
@@ -1049,7 +1135,11 @@ async def test_letters_in_the_list_are_a_message(ui):  # noqa: F811
     await pilot.press("down", "down")
     await until(lambda: "delete stop" in dock(app))
     await pilot.press(*"xp next", "space", "x")
-    assert app.query_one(Prompt).text == "a draft: xp next x" and app.typing
+    assert app.query_one(Prompt).text == "a draft: " and not app.typing
+    await pilot.press("?")
+    await until(lambda: "In the message box" in seen(app))  # all keys, as everywhere
+    await pilot.press("escape")
+    assert app.query_one(Prompt).text == "a draft: "
     assert not [m for m in fake.got if m["op"] in ("end", "stop", "close", "pause", "user")]
 
 
@@ -1058,7 +1148,7 @@ async def test_the_parent_hears_of_an_agent_you_started_again(start):  # noqa: F
     main = sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
-        await until(lambda: "started" in texts(main) and sup.sessions["kid"].status == "working")
+        await until(lambda: "started" in texts(main) and any(b["kind"] == "tool" for b in sup.sessions["kid"].blocks.values()))
         await say(app, pilot, "/stop kid")
         await until(lambda: "stopped by the user" in log(main) and main.status == "idle")
         await say(app, pilot, "@kid go on")
@@ -1085,10 +1175,14 @@ async def test_commands_say_whom_they_reach(ui):  # noqa: F811
     fake.status("lead", "working")
     await settle(pilot, 1)
     assert [*app.known()][:2] == ["main", "lead"]
+    add(fake, "side", "idle", parent=None)
+    await until(lambda: "side" in app.sessions)
+    await app.show_session("side")
+    assert await run("/stop all", "agent.stop") == [] and "side has no agents" in [n.message for n in app._notifications]
 
 
 async def test_a_message_waits_in_the_row(ui):  # noqa: F811
-    add(ui.fake, "kid", "working", [{"kind": "user", "text": "use the new API", "state": "queued"}])
+    add(ui.fake, "kid", "working", unread=[{"id": "u", "kind": "user", "text": "use the new API", "state": "queued"}])
     fake, app, pilot = await ui()
     await pilot.press("down")
     await until(lambda: "› use the new API" in dock(app))
@@ -1143,7 +1237,7 @@ async def test_keys_that_arrive_together(ui):  # noqa: F811
     await until(lambda: app.asking)
     await pilot.pause(0.6)
     box.put("")
-    await select(app, pilot, "kid")
+    app.type()
     burst(app, *"v1 of them")
     await until(lambda: box.text == "v1 of them")
     assert not fake.of("answer")
@@ -1295,10 +1389,70 @@ async def test_the_line_above_the_message_shows_the_keys_of_where_you_are(ui):  
     await until(lambda: "shift+↑↓ message" in line() and "? keys" in line() and "mine" not in line())
 
 
+def whole(app):
+    """Nothing is below the edge of the window."""
+    return not app.base.max_scroll_y and app.base.query_one(Dock).region.bottom <= app.size.height
+
+
+@pytest.mark.parametrize("size", [(80, 24), (40, 12)])
+async def test_the_list_beside_a_pane_in_a_low_window(ui, size, tmp_path):  # noqa: F811
+    (out := tmp_path / "out.txt").write_text("one\ntwo\nthree\n")
+    ui.fake.sessions["main"]["jobs"] = [{"name": "make", "kind": "shell", "title": "make all", "since": time.time(), "path": str(out), "ended": None, "how": None}]
+    ui.fake.sessions["main"].update(context=500, usage={"input": 90, "cached": 10, "written": 0, "output": 9, "cost": 0.5}, hit=0.9, thinking="high")  # its line is broken in the smaller one
+    for i in range(6):
+        add(ui.fake, f"agent{i}", status="working", tags=["review"] * (i > 3))
+    ui.fake.asks = [{"id": "q", "session": "agent3", "question": "Release 1.2 now?", "options": ["yes", "no", "tomorrow"], "free": True}]
+    fake, app, pilot = await ui(size)
+    lines = "\n".join(f"line {i}" for i in range(50))
+    fake.block(kind="say", md=f"```\n{lines}\n```", end=True, pane="log")
+    await until(lambda: "line 49" in seen(app))
+    await pilot.press("down")
+    for row in app.query_one(Dock).rows:
+        await settle(pilot)
+        name = row["id"][1].split("#")[-1] if isinstance(row["id"][1], str) else row["id"][1][1]
+        assert whole(app) and "esc back" in seen(app) and re.search(rf"▌.*{name}", seen(app)), name
+        assert name != "agent3" or "Release 1.2 now?" in seen(app) and "1 yes   2 no   3 tomorrow" in seen(app)
+        await pilot.press("down")
+    await pilot.press("escape")
+    await until(lambda: "line 49" in seen(app))  # the pane has its place again
+    assert whole(app)
+
+
+OPTIONS = ["Do it online, table after table, which takes nine hours but nobody notices", "Stop everything for twenty minutes at night, when hardly anybody is there",
+           "Copy to a new database", "Drop the old table", "Not at all"]
+
+
+@pytest.mark.parametrize("words", ["How shall I migrate the table?", "The migration touches 14 tables. " * 12])
+async def test_all_choices_of_a_question_in_a_low_window(ui, words):  # noqa: F811
+    fake, app, pilot = await ui((80, 24))
+    fake.block(kind="say", md="```\n" + "a line\n" * 50 + "```", end=True, pane="log")
+    await until(lambda: "a line" in seen(app))
+    fake.ask("q", words, OPTIONS)
+    await until(lambda: words[:30] in seen(app))
+    await settle(pilot)
+    assert all(re.search(rf"\b{i + 1} {o[:15]}", seen(app)) for i, o in enumerate(OPTIONS)) and ("/answer" in seen(app)) == (len(words) > 99) and whole(app)
+    await pilot.resize_terminal(40, 9)  # too low for that, and it says so
+    await settle(pilot)
+    await until(lambda: "1 Do it online" in seen(app) and "/answer" in seen(app) and whole(app))
+
+
+async def test_hints_are_whole_or_not_there(ui):  # noqa: F811
+    add(ui.fake, "kid")
+    ui.fake.blocks["main"] = [{"id": "m", "kind": "text", "md": "hello"}]
+    fake, app, pilot = await ui((80, 24))
+    await until(lambda: "? keys, ↓ agents, tab conversation" in seen(app))
+    await pilot.resize_terminal(60, 20)
+    await until(lambda: re.search(r"↓ agents +\n", seen(app) + "\n"))
+    fake.send("ask", id="q", session="kid", question="Which one?", options=["日本語日本語日本語", "データベース", "全部のテーブルを一度に"])
+    await pilot.press("down", "tab")
+    await until(lambda: "esc back" in seen(app))
+
+
 async def test_help_can_be_searched(ui):  # noqa: F811
     fake, app, pilot = await ui((130, 50))
     app.run_command("/help")
     await until(lambda: "In the message box" in seen(app))
+    assert "if it is empty, twice to leave" in seen(app)  # a line is as long as there is room for
     await pilot.press(*"quote")
     await until(lambda: "alt+q" in seen(app) and "ctrl+t" not in seen(app))
     await pilot.press(*["backspace"] * 5, *"/model", "enter")

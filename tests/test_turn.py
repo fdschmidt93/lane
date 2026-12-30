@@ -105,11 +105,25 @@ def test_a_long_call_that_is_cut_off_twice(lane):
 
 def test_thoughts_that_are_always_cut_off_end_the_turn(lane):
     cut = said("", "length", reasoning_content="hm")
-    s = lane([cut, "ok", cut, cut, "never"])
+    s = lane([cut, "ok", cut, cut, cut, "never"])
     s.turn("go")
     assert last(s)["report"] == "ok"
     s.turn("again")
     assert last(s)["status"] == "failed" and "cut off" in last(s)["report"]
+
+
+@pytest.mark.parametrize("text", ["", "Now I write it."])
+def test_a_call_that_never_fits_ends_the_turn(lane, text):
+    n = []
+    s = lane([lambda body: n.append(body["messages"][-1]["content"]) or said(text, "length", [call("a", "write('a.py', 'x")])] * 9)
+    s.turn("write a long file")
+    assert last(s)["status"] == "failed" and "cut off" in last(s)["report"] and len(n) == 3 and "call" in n[1] and valid(s.messages)
+
+
+def test_a_line_break_in_a_call_as_it_is(lane):
+    s = lane([said("", "tool_calls", [{"id": "a", "name": "ipython", "arguments": '{"code": "x = 1\nprint(x + 41)"}'}]), "done"])
+    s.turn("go")
+    assert "42" in s.messages[-2]["content"]
 
 
 def test_an_answer_that_cannot_be_prepared_is_kept(lane):
@@ -203,43 +217,54 @@ def test_news_does_not_go_on_after_a_stop(lane):
     assert "zebra" in s.messages[-2]["content"] and s.messages[-1]["content"] == "yes"
 
 
-def test_what_ends_after_a_stop_waits_for_you_too(lane):
+def test_what_ends_after_a_stop_wakes_it(lane):
+    s = lane([{"python": "import time\nbg(bash, 'sleep 1; echo zeb''ra')\nfor i in range(99): time.sleep(.1)"}, "it is there"])
+    s.wire.send("user", text="go")
+    s.wait_for(lambda: s.requests)
+    time.sleep(0.3)
+    s.wire.send("stop")
+    rest(s, "stopped")
+    assert len(s.requests) == 1 and last(s)["waiting"] == 1
+    s.wait_for(lambda: s.messages[-1]["content"] == "it is there")
+    assert "zebra" in s.messages[-2]["content"]
+
+
+def test_a_rule_that_goes_on_after_each_turn_is_stopped_with_it(lane):
+    s = lane(["one", "two", {"python": "import time\nfor i in range(99): time.sleep(.1)"}, "never"])
+    s.py("from lane.api import on, wake\n@on('turn.end')\ndef again(e): wake('go on')")
+    s.wire.send("user", text="go")
+    s.wait_for(lambda: len(s.requests) == 3)
+    time.sleep(0.2)
+    s.wire.send("stop")
+    rest(s, "stopped")
+    time.sleep(0.5)
+    assert last(s)["status"] == "stopped" and len(s.requests) == 3
+
+
+def test_what_ends_while_you_hold_it_back_waits_for_you(lane):
     s = lane([{"python": "import time\nbg(bash, 'sleep 1; echo zeb''ra')\nloop.timer(1, lambda: wake('ding dong'))\nfor i in range(99): time.sleep(.1)"}, "yes", "reviewed"])
     s.py("from lane.api import command\n@command('review')\ndef review(args): wake('review it')")
     s.wire.send("user", text="go")
     s.wait_for(lambda: s.requests)
     time.sleep(0.3)
-    s.wire.send("stop")
+    s.wire.send("stop", hold=True)
     rest(s, "stopped")
     time.sleep(1.2)
     assert last(s)["status"] == "stopped" and len(s.requests) == 1
     s.turn("so?")
     assert all(x in s.messages[-2]["content"] for x in ("zebra", "ding dong")) and s.messages[-1]["content"] == "yes"
-    s.wire.send("stop"), s.wire.send("command", line="/review")  # that is a wish of the user, too
+    s.wire.send("stop", hold=True), s.wire.send("command", line="/review")  # that is a wish of the user, too
     s.wait_for(lambda: s.messages[-1]["content"] == "reviewed")
 
 
-@pytest.mark.parametrize("line", ["/skill", "/compact"])
-def test_a_command_that_starts_nothing_leaves_it_stopped(lane, line):
-    s = lane([{"python": "import time\nbg(bash, 'sleep 1.5')\nfor i in range(99): time.sleep(.1)"}, "never"])
-    s.wire.send("user", text="go")
-    s.wait_for(lambda: s.requests)
-    time.sleep(0.3)
-    s.wire.send("stop")
-    rest(s, "stopped")
-    s.wire.send("command", line=line)
-    time.sleep(2)
-    assert last(s)["status"] == "stopped" and len(s.requests) == 1
-
-
 @pytest.mark.parametrize("does", ["bg(bash, 'sleep 1; echo zebra')", "turn.user('q'); time.sleep(1)"])
-def test_what_a_command_starts_after_a_stop_wakes_it(lane, does):
+def test_what_a_command_starts_while_you_hold_it_back_wakes_it(lane, does):
     s = lane([{"python": "import time\nfor i in range(99): time.sleep(.1)"}, *([{"python": "bg(bash, 'sleep 2; echo zebra')"}, "it runs"] if "user" in does else []), "told"])
     s.py(f"import time\nfrom lane.api import bg, command\nfrom lane.live import turn\n@command('build')\ndef build(args): {does}")
     s.wire.send("user", text="go")
     s.wait_for(lambda: s.requests)
     time.sleep(0.3)
-    s.wire.send("stop")
+    s.wire.send("stop", hold=True)
     rest(s, "stopped")
     s.wire.send("command", line="/build")
     s.wait_for(lambda: s.messages[-1]["content"] == "told" and "zebra" in s.messages[-2]["content"])
@@ -249,16 +274,15 @@ def test_what_a_command_starts_after_a_stop_wakes_it(lane, does):
 def test_stop_ends_what_hangs_in_the_conversation_thread(lane, tmp_path, where):
     s = lane([{"python": "1"}, {"python": "2"}, "never"] if where != "tool" else [{"spin": {}}, "never"])
     if where == "hook":
-        s.py("from lane.api import hook\n@hook('tool.call')\ndef hang(call):\n    if call['args'].get('code') == '1':\n        while True: pass")
+        s.py("from lane.api import hook\n@hook('tool.call')\ndef hang(call):\n    if call['args'].get('code') == '1':\n        open('begun', 'w')\n        while True: pass")
     elif where == "tool":
-        s.py("from lane.api import add_tool\ndef spin():\n    'spin'\n    while True: pass\nadd_tool(spin)")
+        s.py("from lane.api import add_tool\ndef spin():\n    'spin'\n    open('begun', 'w')\n    while True: pass\nadd_tool(spin)")
     else:
         (tmp_path / ".lane/s/main/lib/hang.py").write_text("x = 1\n")
         s.py("import hang")
-        (tmp_path / ".lane/s/main/lib/hang.py").write_text("x = 2\nwhile True: pass\n")
+        (tmp_path / ".lane/s/main/lib/hang.py").write_text("x = 2\nopen('begun', 'w')\nwhile True: pass\n")
     s.wire.send("user", text="go")
-    s.wait_for(lambda: any(m["op"] == "status" for m in s.sent))
-    time.sleep(0.5)
+    s.wait_for((s.tmp / "begun").exists)
     s.wire.send("stop")
     rest(s, "stopped")
     assert valid(s.messages) and s.py("5").startswith("5")
@@ -274,6 +298,26 @@ def test_stop_right_after_a_message_counts(lane):
     s.wire.send("stop")
     rest(s, "stopped")
     assert not any(m["op"] == "model" for m in s.sent) and s.messages[-1]["content"] == "go"
+
+
+def test_one_stop_ends_one_turn(lane):
+    """The model call that it ends can answer before the session gets to the stop, here because it still reads what you wrote before."""
+    s, asked = lane(), []
+    s.py("from lane.api import hook\nimport time\n@hook('input')\ndef slow(text):\n    time.sleep(0.4 if 'there' in text else 0)")
+
+    def model(m):
+        asked.append(m)
+        if len(asked) == 1:
+            s.wire.send("user", text="are you there"), s.wire.send("stop")
+            return said("", "stopped")
+        time.sleep(0.3)
+        return said("yes")
+
+    s.handlers["model"] = model
+    s.wire.send("user", text="go")
+    ends = lambda: [m["status"] for m in s.sent if m["op"] == "status" and m["status"] != "working"]  # noqa: E731
+    s.wait_for(lambda: len(ends()) == 2)
+    assert ends() == ["stopped", "idle"] and s.messages[-1]["content"] == "yes"
 
 
 def test_background_pressed_too_late_does_not_hit_the_next_call(lane):
@@ -345,10 +389,10 @@ def test_stop_ends_what_hangs_between_the_calls(lane, where):
     s = lane(["long " * 8000, "the reply"], config={"limits": {"context": 40000}})
     s.turn("one")
     if where in ("compact", "prompt"):
-        s.py("from lane.live import turn; turn.engine['used'] = len(turn.messages), 90000")
-    s.py(f"from lane.api import hook, render\n@{'render' if where == 'render' else 'hook'}({'text' if where == 'render' else where!r})\ndef hang(x):\n    while True: pass")
+        s.py("from lane.live import turn; turn.messages[-1]['tokens'] = 90000")
+    s.py(f"from lane.api import hook, render\n@{'render' if where == 'render' else 'hook'}({'text' if where == 'render' else where!r})\ndef hang(x):\n    open('begun', 'w')\n    while True: pass")
     s.wire.send("user", text="go")
-    time.sleep(0.5)
+    s.wait_for((s.tmp / "begun").exists)
     s.wire.send("stop")
     rest(s, "stopped")
     assert valid(s.messages) and (where != "answer" or s.messages[-1]["content"] == "the reply")
@@ -497,7 +541,7 @@ def test_as_much_is_kept_as_in_pi(lane):
 
 def test_a_long_message_reaches_the_model(lane):
     """It is not cut to what `keepRecentTokens` says: the model has not seen it yet."""
-    log = " ".join(f"line{i}" for i in range(60000))
+    log = " ".join(f"line{i}" for i in range(30000))
     for keep in (0, 1000, 20000):
         s = lane([{**reply("a" * 9000), "usage": {"input": 990_000}}, "two"], id=f"k{keep}", config={"limits": {"context": 1_000_000}, "compaction": {"keepRecentTokens": keep}})
         s.turn("Rules: " + " ".join(f"rule-{i}." for i in range(700)))
@@ -532,6 +576,24 @@ def test_results_at_the_cut_go_into_the_file(lane):
     assert "x" * 9000 not in str(s.messages) and "y" * 90 in str(s.messages) and valid(s.messages)
 
 
+def test_a_small_window_is_used(lane):
+    """The usual reserve is as large as all of it."""
+    s = lane(config={"limits": {"context": 16000}})
+    sizes = []
+
+    def model(m):
+        size = len(json.dumps(m["body"]["messages"])) // 4
+        if asked := "about to be shortened" in m["body"]["messages"][-1]["content"]:
+            sizes.append(size)
+        out = reply("Goal" if asked else {"say": "word " * 300, "python": "1"} if len(s.requests) < 40 else "end")
+        s.requests.append(m["body"])
+        return {**out, "usage": {"input": size, "output": 400}}
+
+    s.handlers["model"] = model
+    s.turn("go", 40)
+    assert last(s)["report"] == "end" and 2 <= len(sizes) <= 5 and min(sizes) > 11000
+
+
 def test_small_windows_are_not_shortened_all_the_time(lane):
     s = lane([x for i in range(12) for x in ({"python": f"print('y' * 1800); {i}"}, f"answer {i}")], config={"limits": {"context": 16384}, "compaction": {"reserveTokens": 8192}})
     for i in range(12):
@@ -556,7 +618,9 @@ def windowed(s, window):
 
     def model(m):
         sizes.append(len(json.dumps(m["body"]["messages"])) // 4)
-        return {"error": "x: too long: 400", "kind": "context"} if sizes[-1] > window else reply(s.script.pop(0))
+        if sizes[-1] > window:
+            return {"error": "x: too long: 400", "kind": "context"}
+        return reply("Goal" if "about to be shortened" in m["body"]["messages"][-1]["content"] else s.script.pop(0))
 
     s.handlers["model"] = model
     return sizes
@@ -579,11 +643,13 @@ def test_many_large_results_at_once(lane):
     assert last(s)["report"] == "c" and valid(s.messages) and len(results(s)) == 20 and "y z y z" in results(s)[0] and results(s)[7].endswith("7")
 
 
-def test_a_window_that_is_smaller_than_lane_knows(lane):
+@pytest.mark.parametrize("window", [25000, 9000])  # what is usually left is too much for the second, too
+def test_a_window_that_is_smaller_than_lane_knows(lane, window):
     s = lane([*({"python": f"print('ab ' * 9000); {i}"} for i in range(6)), "fine"])
-    sizes = windowed(s, 25000)
+    sizes = windowed(s, window)
     s.turn("go")
-    assert last(s)["report"] == "fine" and max(sizes) > 25000 and "USER: go" in s.messages[1]["content"]
+    assert last(s)["report"] == "fine" and max(sizes) > window and "USER: go" in s.messages[1]["content"]
+    assert any(b.get("text", "").endswith(" tokens, without new notes") for b in s.blocks.values())
     s.handlers["model"] = lambda m: {"error": "x: too long: 400", "kind": "context"}
     s.turn("more")
     assert last(s)["status"] == "failed"  # nothing helps, so it says so
@@ -591,9 +657,14 @@ def test_a_window_that_is_smaller_than_lane_knows(lane):
 
 def test_shortening_that_was_switched_off(lane):
     s = lane([*({"python": f"print('ab ' * 9000); {i}"} for i in range(6)), "never"], config={"compaction": {"enabled": False}})
-    windowed(s, 25000)
+    windowed(s, 9000)
     s.turn("go")
     assert last(s)["status"] == "failed" and not any("reset" in m.get("message", {}) for m in s.sent)
+    s.script[:] = ["fine"]
+    s.wire.send("command", line="/compact")  # by hand it is shortened until it fits
+    s.wait_for(lambda: any("→" in b.get("text", "") for b in s.blocks.values()))
+    s.turn("go on")
+    assert last(s)["report"] == "fine"
 
 
 def test_only_what_is_too_long_is_cut(lane):

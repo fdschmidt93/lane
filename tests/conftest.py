@@ -50,7 +50,7 @@ class Driver:
             with self.cond:
                 self.sent.append(m)
                 if m["op"] == "block":
-                    self.blocks[m["block"]["id"]] = {**self.blocks.get(m["block"]["id"], {}), **m["block"]}
+                    self.blocks[m["block"]["id"]] = m["block"] if "pane" in m["block"] else {**self.blocks.get(m["block"]["id"], {}), **m["block"]}
                 if m["op"] == "message":
                     msg = m["message"]
                     with open(self.dir / "messages.jsonl", "a") as f:

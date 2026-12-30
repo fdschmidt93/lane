@@ -1,9 +1,11 @@
 """Pictures for the user, and for a model that reads them."""
+import re
 import struct
 import sys
 import zlib
 
 import pytest
+from rich.color import ColorSystem
 from test_review_ui import seen, settle, ui  # noqa: F401
 from test_supervisor import start, until  # noqa: F401
 
@@ -63,7 +65,7 @@ def test_a_model_that_reads_no_pictures_is_told(lane):
 
 def test_a_picture_in_the_pane_follows_its_file(lane, tmp_path):
     s = lane()
-    assert "there is no a.png yet" in s.py("show('a.png', 'loss')")
+    assert "a.png yet" in s.py("show('a.png', 'loss')")
     (tmp_path / "a.png").write_bytes(png(40))
     s.wait_for(lambda: any(b.get("width") == 40 and b["pane"] == "loss" for b in s.blocks.values()))
     (tmp_path / "a.png").write_bytes(png(50))
@@ -172,7 +174,10 @@ async def test_it_is_drawn_where_the_terminal_can(ui, tmp_path):  # noqa: F811
     await until(lambda: seen(app).count(HOLDER + MARKS[4] + MARKS[9]) == 2)  # 10 columns, 5 lines
     assert HOLDER + MARKS[5] not in seen(app) and HOLDER + MARKS[0] + MARKS[10] not in seen(app)
     assert len(sent) == 1 and "a=T,U=1,q=2,f=100," in sent[0] and "c=10,r=5," in sent[0]  # the terminal gets it once
-    app.screen.get_selected_text = lambda: "\n".join(["above", *("".join(HOLDER + MARKS[y] + MARKS[x] for x in range(10)) for y in range(5)), "below"])
+    color = next(s.style.color for line in app.screen._compositor.render_strips() for s in line if HOLDER in s.text)
+    id = int(re.search(r"i=(\d+),", sent[0])[1])
+    assert color.downgrade(ColorSystem.EIGHT_BIT) == color and color.number == id % 256 and f"{HOLDER}{MARKS[4]}{MARKS[9]}{MARKS[id >> 24]}" in seen(app)  # also with 256 colours it is this one
+    app.screen.get_selected_text = lambda: "\n".join(["above", *("".join(HOLDER + MARKS[y] + MARKS[x] + MARKS[9] for x in range(10)) for y in range(5)), "below"])
     app.on_text_selected(None)
     assert app.picked == "above\nbelow"
     fake.block(**{**b, "path": str(tmp_path / "gone.png")})

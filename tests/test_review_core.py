@@ -407,16 +407,13 @@ def test_shown_values_are_not_kept_for_ever(lane):
 
 
 @pytest.mark.parametrize("python", pythons())
-def test_stop_on_each_python(lane, python):
-    body = "import time\nwhile True:\n    try:\n        time.sleep(0.01)\n        x = 1\n    except BaseException: pass"
+def test_stop_on_each_python(lane, python, tmp_path):
+    """Also of a cell that catches everything; for a handler that does, see test_cancel_stops_a_running_handler."""
+    body = "import time\ny = 5\nopen('begun', 'w').close()\nwhile True:\n    try:\n        time.sleep(0.01)\n        x = 1\n    except BaseException: pass"
     s = lane([{"python": body}, "never"], python=python)
     s.wire.send("user", text="go")
-    s.wait_for(lambda: any(b["kind"] == "tool" for b in s.blocks.values()))
-    time.sleep(0.4)
+    s.wait_for((tmp_path / "begun").exists, 20)
     s.wire.send("stop")
     stopped(s)
-    assert s.messages[-1]["content"] == "[stopped by the user]"
-    s.py("""from lane.api import emit, on\ngot = []\n@on("a")\ndef stuck(e):\n    while True:\n        try:\n            while True: pass\n        except BaseException: pass\n@on("b")\ndef fine(e): got.append(1)\nemit("a"); emit("b")""")
-    s.wait_for(lambda: s.py("got") == "[1]", 8)
-    s.py("loop.rules.drop(lambda r: r['on'] == 'a')")
-    s.wait_for(lambda: s.py("import threading; 'lane-handler' in [t.name for t in threading.enumerate()]") == "False", 8)
+    assert s.messages[-1]["content"] == "[stopped by the user]" and s.py("y") == "5"
+    s.wait_for(lambda: s.py("me.jobs['c1'].running") == "False")  # it has really ended

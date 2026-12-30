@@ -1,7 +1,6 @@
 """The screen /mcp, made of the list of /settings: the servers, and with Enter one of them with its tools and what can be done. A plugin like defaults.py."""
 import os
 from pathlib import Path
-from textwrap import wrap
 
 from rich.text import Text
 from textual.screen import ModalScreen
@@ -11,8 +10,7 @@ from lane.ui.agents import plain
 from lane.ui.app import Prompt
 from lane.ui.settings import Rows
 
-EXPOSURES = [("codemode", "codemode   agents call the tools in Python"), ("deferred", "deferred   the same in lane"), ("direct", "direct     the same in lane"),
-             ("hidden", "hidden     agents do not get the tools")]
+EXPOSURES = [("codemode", "codemode   agents call the tools in Python"), ("hidden", "hidden     agents do not get the tools")]
 begun = set()  # the servers that you sign in to from here
 NEED = "needs-auth", "needs-permission", "failed"  # the states in which a server waits for you
 
@@ -56,7 +54,7 @@ class Servers(Rows):
             self.rows, self.head = self.all(), Text.assemble(("MCP servers", "bold"), ("  add one in a shell: lane mcp add" if self.servers else "", "dim"))
             self.keys = Rows.keys
         file = short(f"{app.settings.get('userDir')}/mcp.json")
-        self.none = f" None yet. In a shell: lane mcp add NAME -- COMMAND, or --url URL\n Or write them into {file} or .lane/mcp.json; docs/mcp.md shows how"
+        self.none = f"None yet. In a shell: lane mcp add NAME -- COMMAND, or --url URL; lane mcp --help says more\nThose of this project are in .mcp.json or .lane/mcp.json, yours in {file}"
         self.draw()
 
     def all(self):
@@ -122,8 +120,14 @@ class Servers(Rows):
             self.narrow("", row["id"])
         if x and not self.open:
             self.go(x["name"])
+        elif do and (a := waiting(do["what"], x["name"])):  # you are asked already
+            self.dismiss()
+            if a.get("sign"):
+                copy(a)
+            elif a["session"] != app.current:
+                await app.show_session(a["session"])
         elif do and do["what"] == "exposure":
-            self.choose(EXPOSURES, lambda value: self.act(exposure=value, **do), at=x["exposure"])
+            self.choose(EXPOSURES, lambda value: self.act(exposure=value, **do), at="hidden" if x["exposure"] == "hidden" else "codemode")
         elif do and do["what"] == "login" and x["provider"]:
             self.dismiss()
             app.run_command(f"/login {x['provider']}")
@@ -158,7 +162,7 @@ async def run(what, name, **more):
     if what == "login":
         begun.update([name] if name else [x["name"] for x in app.unsigned])
     try:
-        return (await app.ask("mcp", what=what, name=name, **more))["result"]
+        return (await app.ask("mcp", session=app.current, what=what, name=name, **more))["result"]
     finally:
         begun.clear()
 
@@ -168,10 +172,23 @@ def signing(name=None):
     return [a for a in app.asking.values() if a.get("sign") and not a["sign"].get("page") and name in (None, a["sign"]["server"])]
 
 
+def waiting(what, name):
+    """The question that is open already for what you want to do with a server: its sign-in, or whether it may be connected."""
+    if what == "login":
+        return next(iter(signing(name)), None)
+    return next((a for a in app.asking.values() if what == "reconnect" and a.get("server") == name), None)
+
+
 def copy(a):
     app.copy_to_clipboard(a["sign"]["url"])
     a["copied"] = True
     app.draw_panels()
+
+
+def address(url):
+    """All of it, in lines."""
+    wide = max(20, app.size.width - 10)
+    return [Text(f"    {url[i : i + wide]}", "dim") for i in range(0, len(url), wide)]
 
 
 def field():
@@ -198,8 +215,7 @@ def page(a):
     if not x["page"].isascii() or "xn--" in x["page"]:
         text.append(" (unusual letters: is it the right place?)", "yellow")
     text.append(f": {' '.join(plain(x['why']).split())}", "dim")
-    lines = [text, *(Text(f"    {y}", "dim") for y in wrap(x["url"], max(20, app.size.width - 10)))]
-    return [{"id": f"page {a['id']} {i}", "text": t, "do": lambda: open_page(a), "keys": keys, "first": not i} for i, t in enumerate(lines)]
+    return [{"id": f"page {a['id']} {i}", "text": t, "do": lambda: open_page(a), "keys": keys, "first": not i} for i, t in enumerate([text, *address(x["url"])])]
 
 
 @dock("mcp")
@@ -216,8 +232,9 @@ def unsigned():
         else:
             text.append("address copied: " if a.get("copied") else "", "green").append("open it" if a.get("copied") else "open the sign-in page", f"underline link {x['url']}")
             text.append(" in your browser, then paste the address it ends at", "dim")
-        rows.append({"id": f"mcp {x['server']}", "text": text, "first": True, "more": field, "paste": lambda text, a=a: pasted(a, text),
-                     "keys": {"ctrl+x": ("copy the address", lambda a=a: copy(a)), "delete": ("cancel", lambda a=a: app.reply(a, "cancel"))}})
+        rows += [{"id": f"mcp {x['server']}" + f" {i}" * bool(i), "text": t, "first": not i, "paste": lambda text, a=a: pasted(a, text),
+                  "keys": {"ctrl+x": ("copy the address", lambda a=a: copy(a)), "delete": ("cancel", lambda a=a: app.reply(a, "cancel"))}}
+                 for i, t in enumerate([text, *address(x["url"]), *field()])]
     for x in app.unsigned:
         if not signing(x["name"]):
             do = f"/login {x['provider']}" if x["provider"] else f"/mcp login {x['name']}"
@@ -237,16 +254,16 @@ def asked(m):
     """What lane asks because of something you did here, such as to sign in, stands in the conversation."""
     if m.get("sign") and not m["sign"].get("page") and m["sign"]["server"] in begun and ("SSH_CONNECTION" in os.environ or not m["sign"]["opened"]):
         copy(m)
-    if isinstance(app.screen, Servers) and app.screen.doing and not m.get("session"):
+    if isinstance(app.screen, Servers) and app.screen.doing and m.get("session") in (None, app.current) and not m.get("free"):
         app.screen.asked = True
         app.screen.dismiss()
 
 
 def following(before):
-    return {} if before else {"login": "sign in", "logout": "forget the sign-in", "reconnect": "connect again"}
+    return {} if before else {"login": "sign in", "logout": "forget the sign-in", "reconnect": "connect again", "enable": "turn it on", "disable": "turn it off"}
 
 
-@command("mcp", "see MCP servers, sign in, turn them on and off; or /mcp login, logout or reconnect [server]; `lane mcp add` in a shell adds one", words=following)
+@command("mcp", "see MCP servers, sign in, turn them on and off; or /mcp login, logout, reconnect, enable or disable [server]; `lane mcp add` in a shell adds one", words=following)
 async def mcp(args):
     what, _, name = args.partition(" ")
     if what == "login" and (a := next(iter(signing(name.strip() or None)), None)):  # it waits already

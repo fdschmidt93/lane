@@ -628,7 +628,7 @@ async def test_a_wrong_key_sent_as_400(server, models):
     server.refuse(400, {"error": {"message": "no", "type": "authentication_error"}})
     for model in (google, xai, models.find("deepseek-flash")):
         e = await failing(model)
-        assert e.kind == "auth" and "Check its key" in str(e)
+        assert e.kind == "auth" and "Check its key" in str(e) and "/login" in str(e)
 
 
 async def test_odd_retry_hint_and_overflow_words(server, models):
@@ -660,10 +660,23 @@ async def test_wrong_address(server, models):
     model = models.find("deepseek-flash")
     server.reply("<html>Welcome</html>", content_type="text/html; charset=utf-8")
     e = await failing(model)
-    assert "Correct baseUrl" in str(e) and not e.retry
+    assert "correct baseUrl" in str(e) and "lane/models.json" in str(e) and not e.retry
     model["baseUrl"] = "api.deepseek.com"
     e = await failing(model)
     assert "Correct baseUrl" in str(e) and not e.retry
+
+
+async def test_the_sign_in_page_of_a_network(server, models):
+    """A train or hotel answers in place of the provider. Neither the key nor models.json is wrong then."""
+    model, page = models.find("deepseek-flash"), "<html><head><title>Login to Train WiFi</title></head></html>"
+    server.reply(page, content_type="text/html")
+    server.reply(page, status=403, content_type="text/html")
+    server.reply(status=302, location="http://login.train.example/")
+    for sign in "web page", "Train WiFi", "login.train.example":
+        e = await failing(model)
+        assert "sign in" in str(e) and sign in str(e) and "key" not in str(e) and e.kind == "bad"
+    server.reply("<html>Request Entity Too Large</html>", status=413, content_type="text/html")
+    assert (await failing(model)).kind == "context"  # this one is of the provider
 
 
 async def test_gateway_that_leaves_fields_out(server, models):

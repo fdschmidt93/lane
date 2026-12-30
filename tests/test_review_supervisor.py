@@ -268,7 +268,7 @@ async def test_replies_that_break_off_are_paid_for(start, monkeypatch, whose):
     monkeypatch.setattr(providers, "stream", stream)
     sup = await start(**({"spendingCap": 0.035} if whose == "lane" else {}))
     s = sup.new(cap=None if whose == "lane" else 0.035)
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     with pytest.raises(Exception, match="broke off"):
         await sup.on_model(s, {"body": {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}})
@@ -286,7 +286,7 @@ async def test_stopped_calls_count_tool_arguments(start, monkeypatch):
     monkeypatch.setattr(providers, "stream", stream)
     sup = await start(spendingCap=5)
     s = sup.new()
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     t = asyncio.create_task(sup.on_model(s, {"body": {"messages": [], "tools": [{"description": "x" * 40_000}]}}))
     await asyncio.sleep(0.2)
@@ -305,7 +305,7 @@ async def test_calls_wait_for_what_is_set_aside(start, monkeypatch):
     monkeypatch.setattr(providers, "stream", stream)
     sup = await start(spendingCap=0.025)  # room for two at once
     s = sup.new()
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     got = await asyncio.gather(*(sup.on_model(s, {"body": {"messages": [], "max_tokens": 1000}}) for _ in range(6)))
     assert [x["finish"] for x in got] == ["stop"] * 6 and sup.spent == pytest.approx(0.0006) and sup.reserved == pytest.approx(0)
@@ -324,7 +324,7 @@ async def test_a_call_that_waits_for_room_under_the_cap_says_so(start, monkeypat
     sup = await start(spendingCap=0.015)  # room for one
     s, told = sup.new(), []
     monkeypatch.setattr(sup, "tell_clients", lambda op, only=None, **kw: told.append((kw["block"], kw["note"])) if kw.get("note") else None)
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     calls = [asyncio.create_task(sup.on_model(s, {"block": b, "body": {"messages": [], "max_tokens": 1000}})) for b in ("one", "two")]
     await asyncio.sleep(0.7)
@@ -342,7 +342,7 @@ async def test_stopping_the_wait_for_the_next_try_costs_nothing(start, monkeypat
     monkeypatch.setattr(providers, "stream", stream)
     sup = await start(spendingCap=5)
     s = sup.new()
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     t = asyncio.create_task(sup.on_model(s, {"body": {"messages": [{"role": "user", "content": "x" * 40_000}]}}))
     await asyncio.sleep(0.2)
@@ -394,7 +394,7 @@ async def test_a_message_that_waits_while_the_session_starts_again(start, monkey
     ui.send("user", text="go")
     await until(lambda: any(b.get("tool") == "bash" and b.get("state") == "running" for b in s.blocks.values()))
     ui.send("user", text=text)
-    mine = lambda: [b.get("state") for b in s.blocks.values() if b.get("text") == text]  # noqa: E731
+    mine = lambda: [b.get("state") for b in (*s.blocks.values(), *s.unread) if b.get("text") == text]  # noqa: E731
     await until(lambda: mine() == ["queued"])
     command = sup._command
     monkeypatch.setattr(sup, "_command", lambda s: (time.sleep(0.5), command(s))[1])
@@ -402,10 +402,9 @@ async def test_a_message_that_waits_while_the_session_starts_again(start, monkey
     ui.send("restart")
     await until(lambda: old.returncode is not None and s.writer.is_closing())
     if back:
-        ui.send("unqueue")
-        await until(lambda: mine() == ["withdrawn"])
+        assert (await ui.ask("unqueue"))["text"] == text and mine() == []
     await until(lambda: s.proc is not old and s.status == "idle" and (back or '"content": "after"' in log(s)))
-    assert mine() == (["withdrawn"] if back else ["withdrawn", None]) and ("THE END" in log(s)) != back
+    assert mine() == ([] if back else [None]) and ("THE END" in log(s)) != back
     assert not s.pending
 
 
@@ -417,15 +416,14 @@ async def test_a_message_taken_back_from_a_process_that_hangs(start):
     ui.send("user", text="go")
     await until(lambda: any(b.get("tool") == "bash" and b.get("state") == "running" for b in s.blocks.values()))
     ui.send("user", text="take me back")
-    mine = lambda: [b.get("state") for b in s.blocks.values() if b.get("text") == "take me back"]  # noqa: E731
+    mine = lambda: [b.get("state") for b in (*s.blocks.values(), *s.unread) if b.get("text") == "take me back"]  # noqa: E731
     await until(lambda: mine() == ["queued"])
     old = s.proc
     os.kill(old.pid, signal.SIGSTOP)
-    ui.send("unqueue")
-    await until(lambda: s.pending[0].get("back"))
+    assert (await ui.ask("unqueue"))["text"] == "take me back"
     os.kill(old.pid, signal.SIGKILL)
     await until(lambda: s.proc is not old and s.status == "idle" and '"content": "after"' in log(s))
-    assert mine() == ["withdrawn"] and "take me back" not in log(s) and not s.pending
+    assert mine() == [] and "take me back" not in log(s) and not s.pending
 
 
 async def test_a_message_an_agent_ignores_is_not_repeated(start):
@@ -478,7 +476,7 @@ async def test_restarting_does_not_go_on_after_stop(start):
     old = s.proc
     os.kill(old.pid, signal.SIGSTOP)
     ui.send("stop")
-    await until(lambda: s.proc is not old and s.status == "idle")
+    await until(lambda: s.proc is not old and s.status == "paused")
     await asyncio.sleep(1)
     assert len(calls) == 1
 
@@ -550,20 +548,148 @@ async def test_tell_while_an_agent_goes_to_sleep(start):
 
 
 async def test_an_agent_does_not_sleep_while_you_work_in_it(start):
-    sup = await start(idleAgentSeconds=2)
+    sup = await start(idleAgentSeconds=0)
     main = sup.new()
     kid = sup.new("kid", "x", "main")
     await until(lambda: kid.closing == "asleep" and not kid.running)
-    ui = await Ui.open(sup)
-    assert "over" in await cell(ui, kid, "n = 1; import time; time.sleep(7); print('over')")
+    ui = await Ui.open(sup)  # which reads the settings again
+    sup.settings["idleAgentSeconds"] = 1.5
+    assert "over" in await cell(ui, kid, "n = 1; import time; time.sleep(2.2); print('over')")
     for _ in range(4):
         await cell(ui, kid, "n += 1")
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.5)
     assert await cell(ui, kid, "n") == "5" and main
+    sup.settings["idleAgentSeconds"] = 0
     await until(lambda: kid.closing == "asleep")
 
 
-async def test_what_was_not_read_when_lane_ended_is_shown(start):
+@pytest.mark.parametrize("quit", [False, True])
+async def test_what_you_send_while_nothing_can_start(start, monkeypatch, quit):
+    """It waits, for all to see, and runs in its order once it can. After lane was ended only your messages do."""
+    command = sv.Supervisor._command
+    monkeypatch.setattr(sv.Supervisor, "_command", lambda *a: (_ for _ in ()).throw(OSError("no such Python")))
+    sup = await start({"main": ["hello"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    await until(lambda: s.status == "failed")
+    ui.send("bash", text="echo one >> byhand"), ui.send("user", text="hi"), ui.send("python", text="open('byhand', 'a').write('two')"), ui.send("user", text="not this")
+    waits = ["!echo one >> byhand", "hi", ">open('byhand', 'a').write('two')", "not this"]
+    await until(lambda: any(m["session"]["status"] == "failed" and [b["text"] for b in m["session"]["unread"]] == waits for m in ui.of("session")))
+    assert (await ui.ask("unqueue"))["text"].split("\n") == waits and not s.unread
+    ui.send("bash", text="echo one >> byhand"), ui.send("user", text="hi")
+    await until(lambda: len(s.unread) == 2 and s.status == "failed" and not s.running)
+    monkeypatch.setattr(sv.Supervisor, "_command", command)
+    if quit:
+        await sup.close()
+        sup = await start({"main": ["hello"]})
+        assert sup.reopen() == "main"
+        s = sup.sessions["main"]
+        assert [b["text"] for b in s.unread] == ["hi"]
+    else:
+        sup.restart(s)
+    await until(lambda: texts(s) == ["hello"] and s.status == "idle" and not s.unread)
+    assert (sup.root / "byhand").exists() != quit
+    assert [(b["text"], b.get("state")) for b in s.blocks.values() if b["kind"] == "user"] == [("!echo one >> byhand", "withdrawn")] * quit + [("hi", None)]
+    await sup.close()
+    sup = await start()
+    sup.new(resume=True)
+    assert not sup.sessions["main"].unread  # it came once
+
+
+async def test_what_you_send_while_a_call_holds_python(start):
+    """It is shown at once and you can take it back; then nothing of it is in the conversation, whatever the process has got by then."""
+    sup = await start({"main": [{"python": "import time; time.sleep(1)"}, "done", "ok"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until(lambda: any(b["kind"] == "tool" for b in s.blocks.values()))
+    os.kill(s.proc.pid, signal.SIGSTOP)
+    ui.send("user", text="delete it"), ui.send("bash", text="touch deleted")
+    await until(lambda: [b["text"] for b in s.unread] == ["delete it", "!touch deleted"])
+    assert (await ui.ask("unqueue"))["text"] == "delete it\n!touch deleted" and not s.unread
+    ui.send("user", text="delete it not")
+    await until(lambda: s.unread)
+    os.kill(s.proc.pid, signal.SIGCONT)
+    await until(lambda: s.status == "idle" and "delete it not" in log(s) and not s.pending)
+    assert texts(s, "user") == ["go", "delete it not"] and '"delete it"' not in log(s) and not (sup.root / "deleted").exists()
+
+
+@pytest.mark.parametrize("copy", [False, True])
+async def test_a_message_stands_where_it_was_read(start, copy):
+    """Also with a copy of live/turn.py from before, which shows it itself when it comes; and after lane was ended."""
+    asked, go = asyncio.Event(), asyncio.Event()
+
+    async def first(body):
+        asked.set()
+        await go.wait()
+        return {"python": "print('three')"}
+
+    sup = await start({"main": [first, "answer A", "answer B"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    if copy:
+        await until(lambda: s.status == "idle")
+        old = """from lane.live import turn, attention, display
+def user(text, sender=None, later=False, full=None):
+    waits = {"state": "later" if later else "queued"} if turn.engine["busy"] else {}
+    bid = display.block("user", text=text, **waits)
+    seen = lambda how: display.block("user", id=bid, state=how) if waits or how == "withdrawn" else None
+    attention.put(text, wake=True, seen=seen, later=later and turn.engine["busy"], said=text, block=bid)
+told = turn.told
+def told_(items, lvl=None):
+    told(items, lvl)
+    for x in items:
+        if x["seen"]: x["seen"]("seen")
+turn.user, turn.told = user, told_"""
+        ui.send("python", text=old, quiet=True)
+        await until(lambda: any(b["kind"] == "tool" and b["state"] == "done" for b in s.blocks.values()))
+    ui.send("user", text="A")
+    await until(asked.is_set)
+    ui.send("user", text="not this")
+    await until(lambda: any(p.get("shown") for p in s.pending if p["text"] == "not this"))
+    assert (await ui.ask("unqueue"))["text"] == "not this"
+    ui.send("user", text="B", later=True)
+    await until(lambda: [(b["text"], b["state"]) for b in s.unread] == [("B", "later")])
+    go.set()
+    await until(lambda: "answer B" in texts(s) and s.status == "idle")
+    said = lambda s: [b.get("text") or b.get("md") for b in s.blocks.values() if b["kind"] in ("user", "text") and (b.get("text") or b.get("md"))]  # noqa: E731
+    assert said(s) == ["A", "answer A", "B", "answer B"]
+    await sup.close()
+    sup = await start()
+    assert said(sup.new(resume=True)) == ["A", "answer A", "B", "answer B"]
+
+
+async def test_an_agent_keeps_its_task_until_it_has_it(start, monkeypatch):
+    """Stopped just when it takes the task, before that is in its conversation."""
+    read, taken = sv.Supervisor.on_read, []
+
+    def then_nothing(self, s, m):
+        if s.name == "kid" and not taken:
+            taken.append(os.kill(s.proc.pid, signal.SIGSTOP))
+        return read(self, s, m)
+
+    monkeypatch.setattr(sv.Supervisor, "on_read", then_nothing)
+    sup = await start({"kid": ["done"]})
+    sup.new()
+    kid, ui = sup.new("kid", "port the parser", "main"), await Ui.open(sup)
+    await until(lambda: taken)
+    await ui.ask("agent.stop", session="kid")
+    ui.send("user", session="kid", text="go on")
+    await until(lambda: "done" in texts(kid))
+    assert texts(kid, "user") == ["port the parser", "go on"] and log(kid).count("port the parser\\ngo on") == 2  # what was said, and as it reads it
+
+
+async def test_an_agent_that_was_paused_before_it_began_waits_again_when_you_write(start):
+    sup = await start({"a": [lambda b: asyncio.sleep(30, "never")]}, maxAgents=1)
+    main, ui = sup.new(), await Ui.open(sup)
+    sup.new("a", "x", "main")
+    sup.on_spawn(main, {"name": "b", "task": "the task"})
+    ui.send("stop", session="b")
+    now = lambda: next((m["session"] for m in reversed(ui.of("session")) if m["session"]["name"] == "b"), {})  # noqa: E731
+    await until(lambda: now().get("status") == "paused")
+    ui.send("user", session="b", text="mind the docs")
+    await until(lambda: now()["status"] == "waiting")
+    assert [(b["text"], b.get("sender")) for b in now()["unread"]] == [("the task", "main"), ("mind the docs", None)]
+
+
+async def test_what_was_not_read_when_lane_ended_is_read_when_it_goes_on(start):
     sup = await start({"a": [lambda b: asyncio.sleep(30, "never")]}, maxAgents=1)
     main = sup.new()
     sup.new("a", "x", "main")
@@ -575,15 +701,16 @@ async def test_what_was_not_read_when_lane_ended_is_shown(start):
     sup = await start()
     sup.new(resume=True)
     b = sup.sessions["b"]
-    assert [(x["text"], x["state"]) for x in b.blocks.values() if x["kind"] == "user"] == [("also mind the tests", "withdrawn")]
+    assert [x["text"] for x in b.unread] == ["the task", "also mind the tests"]  # it sleeps until you write to it
     sup.steer(b, "go on")
     await until(lambda: b.status == "done")
-    assert "the task" in log(b)
+    assert "the task" in log(b) and "also mind the tests" in log(b) and not b.unread
 
 
 async def test_after_shortening_the_size_is_the_new_one(start):
-    big = {**reply("one"), "usage": {"input": 90_000, "output": 10}}
-    sup = await start({"main": [*[{"python": "print('y' * 49000)"}] * 3, big, "GOAL"]})
+    """Also when the conversation goes on later, and then what it has cost has the request for the notes in it."""
+    big, notes = ({**reply(x), "usage": {"input": 90_000, "output": 10, "cost": 0.5}} for x in ("one", "GOAL"))
+    sup = await start({"main": [*[{"python": "print('y' * 49000)"}] * 3, big, notes]})
     s = sup.new()
     ui = await Ui.open(sup)
     ui.send("user", text="go")
@@ -592,6 +719,9 @@ async def test_after_shortening_the_size_is_the_new_one(start):
     ui.send("command", line="/compact")
     await until(lambda: "GOAL" in texts(s, "notice"))
     await until(lambda: ui.of("session")[-1]["session"]["context"] == s.context < 40_000)
+    await sup.close()
+    again = (await start()).new(resume=True)
+    assert again.context == pytest.approx(s.context, rel=0.02) and again.earlier["cost"] == s.usage["cost"] == 1 and "GOAL" in texts(again, "notice")
 
 
 async def test_a_finished_agent_whose_process_died_can_be_told(start):
@@ -1010,8 +1140,9 @@ async def test_stopped_while_its_session_starts_again(start, monkeypatch):
 async def test_taking_back_one_of_two_equal_messages(start):
     sup = await start()
     s = sup.new()
-    s.pending = [{"op": "user", "text": "continue", "shown": "a", "kw": {}}, {"op": "user", "text": "continue", "kw": {}}]
-    sup.on_block(s, {"block": {"id": "a", "state": "withdrawn"}})
+    s.keep("user", "continue"), s.keep("user", "continue")
+    s.pending[0] |= {"shown": "a", "back": True}
+    sup.on_block(s, {"block": {"id": "a", "kind": "user", "state": "withdrawn"}})
     assert [p.get("shown") for p in s.pending] == [None]
 
 
@@ -1038,20 +1169,20 @@ async def test_a_function_that_died_with_its_process_wakes_the_agent(start, monk
     assert kid.report == "it was lost" and "with the old one: train]" in log(kid) and log(s).count("[agent kid done]") == 1 and not kid.jobs
 
 
-async def test_a_stop_counts_in_the_next_processes_too(start):
+async def test_an_agent_that_is_held_back_is_so_in_the_next_processes_too(start):
     calls = []
     sup = await start({"main": [{"python": "loop.timer(300, lambda: None)\nj = bg(__import__('time').sleep, 60)"}, "wait for it", lambda b: calls.append(b["messages"][-1]["content"]) or "on it"]})
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
     await until(lambda: s.status == "idle" and s.jobs and s.timers)
-    ui.send("stop")
-    await until(lambda: s.stopped)
+    ui.send("stop", hold=True)
+    await until(lambda: s.status == "paused")
     for _ in range(2):
         await killed(s)
         assert await cell(ui, s, "from lane.live import attention, turn\nturn.engine['halted'], attention.waking()") == "(True, False)"
     ui.send("user", text="now go on")
     await until(lambda: "on it" in texts(s))
-    assert len(calls) == 1 and "now go on" in calls[0] and not s.stopped
+    assert len(calls) == 1 and "now go on" in calls[0] and not s.halt
 
 
 async def test_a_stopped_agent_has_no_jobs_and_timers(start):
@@ -1169,20 +1300,20 @@ async def test_a_message_has_not_arrived_when_a_command_prints_the_same(start):
     ui.send("user", text="go")
     await until(lambda: s.busy)
     ui.send("user", text="ok", later=True)
-    await until(lambda: any(b.get("state") == "later" for b in s.blocks.values()))
+    await until(lambda: any(b["state"] == "later" for b in s.unread))
     print_.set()
     await until(lambda: sum(b["kind"] == "tool" for b in s.blocks.values()) == 2)
     assert [p["text"] for p in s.pending] == ["ok"]
     await killed(s)
     await until(lambda: not s.pending and s.status == "idle")
-    assert [b.get("state") for b in s.blocks.values() if b.get("text") == "ok"][0] == "withdrawn" and any("ok" in m["content"].split("\n") for m in map(json.loads, log(s).splitlines()) if m["role"] == "user")
+    assert [b.get("state") for b in s.blocks.values() if b.get("text") == "ok"] == [None] and any("ok" in m["content"].split("\n") for m in map(json.loads, log(s).splitlines()) if m["role"] == "user")
 
 
 # -- hooks and calls beside the turn ---------------------------------------------------------------------------------------
 
 async def test_a_message_that_a_hook_looks_at_is_not_dropped(start):
     """A hook may ask the user or a model, which takes longer than some pings."""
-    hook = "import time\nfrom lane.api import hook\n@hook('input')\ndef f(text):\n    time.sleep(3)\n    return text"
+    hook = "import time\nfrom lane.api import hook\n@hook('input')\ndef f(text):\n    time.sleep(2.2)\n    return text"  # after 1.5 s it would count as dropped
     sup = await start({"main": ["the answer"]})
     s, ui = sup.new(), await Ui.open(sup)
     await until(lambda: s.status == "idle")
@@ -1213,12 +1344,13 @@ async def test_a_stop_does_not_end_the_calls_of_background_work(start):
     ui.send("user", text="go")
     await until(lambda: len(s.calls) == 2)
     ui.send("stop")
-    await until(lambda: s.status == "stopped" and ended)
+    await until(lambda: s.status == "idle" and ended)
     rate.set()
     assert await cell(ui, s, "j.wait(9)") == "'10'"
 
 
-async def test_a_stop_ends_the_shortening_of_an_idle_agent(start):
+async def test_what_ends_the_shortening_of_an_idle_agent(start):
+    """A stop, or the end of its process."""
     sup, ended = await start(), []
 
     async def model(s, body, emit):
@@ -1238,6 +1370,10 @@ async def test_a_stop_ends_the_shortening_of_an_idle_agent(start):
     await until(lambda: s.calls)
     ui.send("stop")
     await until(lambda: ended and "not shortened: stopped" in texts(s, "notice"))
+    ui.send("command", line="/compact")
+    await until(lambda: s.calls)
+    s.proc.kill()
+    await until(lambda: "shortening the conversation … not done: its process has ended" in texts(s, "notice"))
 
 
 async def test_a_stopped_call_costs_what_a_cached_conversation_costs(start, monkeypatch):
@@ -1250,7 +1386,7 @@ async def test_a_stopped_call_costs_what_a_cached_conversation_costs(start, monk
     sup = await start()
     s = sup.new()
     model = {**PRICED, "contextWindow": 1_000_000, "cost": {"input": 10, "cacheRead": 1, "output": 10}}
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", find=lambda n: model, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: model, providers={}, seen=None)
     s.model, s.context = "p/m", 90_000
     for word, dollars in ("word", 1.0), ("слов", 0.09 + 1.1):  # it is new; it was read before, and has two bytes for each letter
         t = asyncio.create_task(sup.on_model(s, {"block": "b", "body": {"messages": [{"role": "user", "content": word * 100_000}]}}))

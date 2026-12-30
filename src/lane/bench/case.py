@@ -274,7 +274,7 @@ class Run:
         """The blocks that the user of lane saw besides his messages and the tool calls: answers, and what show() gave, also in the pane."""
         pane = sorted(p.name for p in (self.folder / ".lane/s/main/pane").glob("*.json"))
         rows = [*self.text(".lane/s/main/blocks.jsonl").splitlines(), *filter(None, (self.text(f".lane/s/main/pane/{n}") for n in pane))]
-        return [b for b in map(json.loads, rows) if b["kind"] not in ("tool", "user")]
+        return [b for b in map(json.loads, rows) if b.get("kind", "tool") not in ("tool", "user")]
 
     def differs(self, name, want):
         """How a file differs from what it should be: a text, bytes, or a value for a JSON file. None: it should be gone."""

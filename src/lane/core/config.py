@@ -57,7 +57,7 @@ class Setting(NamedTuple):
     def allowed(self):
         """What a file may have here, in words."""
         return {"yes/no": "true or false", "number": f"a whole number from {self.least} on", "seconds": f"a number of seconds from {self.least} on",
-                "dollars": "a number of dollars", "list": 'a list of texts, ["…"]', "command": 'a text or a list of texts, ["…"]', "object": "an object, {…}",
+                "dollars": f"a number of dollars from {self.least} on", "list": 'a list of texts, ["…"]', "command": 'a text or a list of texts, ["…"]', "object": "an object, {…}",
                 "choice": " or ".join(f'"{x}"' for x in self.choices)}.get(self.kind, "a text")
 
     def fits(self, v):
@@ -110,14 +110,14 @@ GROUPS = {
     ],
     "conversation": [
         Setting("compaction.enabled", "yes/no", True, "Shorten long conversations", "Before the model's memory is full, old turns move to a file and a digest stays."),
-        Setting("compaction.reserveTokens", "number", None, "", "So many tokens stay free; the default is 16384."),
+        Setting("compaction.reserveTokens", "number", None, "", "So many tokens stay free; the default is 16384, or a quarter of the context window if that is less."),
         Setting("compaction.keepRecentTokens", "number", None, "", "About so many of the last tokens stay as they are; the default is 20000."),
         Setting("compaction.modelOverrides", "object", None, "", 'The same for single models: `{"deepseek/deepseek-flash": {"reserveTokens": 100000}}`.'),
         Setting("contextFiles", "yes/no", True, "Read AGENTS.md", "Agents get AGENTS.md or CLAUDE.md of the project and of your settings folder.", counts=NEW),
         Setting("retry.enabled", "yes/no", True, "Try failed calls again", "When the provider is busy or the connection breaks."),
-        Setting("retry.maxRetries", "number", 3, "Tries after a failure", "How often a model call is tried again."),
+        Setting("retry.maxRetries", "number", 10, "Tries after a failure", "How often a model call is tried again."),
         Setting("retry.baseDelayMs", "number", 2000, "", "The wait before the first of these tries; it doubles each time."),
-        Setting("retry.maxAgentDelayMs", "number", 60000, "", "The wait grows up to this; each may take up to twice as long, so that agents do not all come back at once. If the provider wants more, lane does not try again."),
+        Setting("retry.maxAgentDelayMs", "number", 10000, "", "The wait grows up to this; each may take up to twice as long, so that agents do not all come back at once. With the defaults lane tries for about two minutes. If the provider names a time, that counts instead, but if it is more than a minute and more than this, lane does not try again."),
         Setting("httpIdleTimeoutMs", "number", 600000, "", "A model call that sends nothing for so long has failed.", least=1),
     ],
     "agents": [
@@ -133,7 +133,7 @@ GROUPS = {
         Setting("passEnv", "list", [], "Keys that agents may see", "Names of variables with model keys, such as OPENAI_API_KEY.", "none", user_only=True, counts=RESTART),
     ],
     "display": [
-        Setting("theme", "theme", "textual-dark", "Theme", "The colours of the interface."),
+        Setting("theme", "theme", "terminal", "Theme", "The colours of the interface. `terminal` fits a dark and a light one."),
         Setting("hideThinkingBlock", "yes/no", False, "Hide the thinking", "Unless you open it with ctrl+t; else each thought is one line."),
         Setting("copyOnSelect", "yes/no", True, "Copy what you select", "Text that you select with the mouse is in the clipboard at once."),
         Setting("externalEditor", "text", None, "Editor", "The command that ctrl+g and o start.", "$VISUAL, $EDITOR or vi", user_only=True),
@@ -177,7 +177,7 @@ def names(path, key):
 
 
 def parse(text):
-    text = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or "", text, flags=re.S)
+    text = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', lambda m: m[1] or "\n" * m[0].count("\n"), text, flags=re.S)
     text = re.sub(r'("(?:\\.|[^"\\])*")|,(?=\s*[}\]])', lambda m: m[1] or "", text)
     data = json.loads(text if text.strip() else "{}")
     if not isinstance(data, dict):
@@ -324,6 +324,15 @@ def write_private(path, data):
         raise
 
 
+@contextlib.contextmanager
+def _names(file):
+    """An error in this block says which file it is about; one in the middle of writing, as on a full disk, does not by itself."""
+    try:
+        yield
+    except OSError as e:
+        raise OSError(e.errno, e.strerror, str(file)) if e.errno else e from None
+
+
 def rewrite(file, change, mode=0o666):
     """Replace the text of a JSON file with change(text), while no other lane can. mode: of a new file.
     The old file stays if this fails, as on a full disk. A link to a file elsewhere stays a link."""
@@ -337,9 +346,10 @@ def rewrite(file, change, mode=0o666):
         real = file.resolve()
         new = real.with_name(f"{real.name}.{secrets.token_hex(4)}")
         try:
-            new.touch(real.stat().st_mode & 0o777 if real.exists() else mode)
-            new.write_text(text, newline="")
-            os.replace(new, real)
+            with _names(real):
+                new.touch(real.stat().st_mode & 0o777 if real.exists() else mode)
+                new.write_text(text, newline="")
+                os.replace(new, real)
         finally:
             new.unlink(missing_ok=True)
     finally:
@@ -352,10 +362,12 @@ def _mark():
     if not f.exists():
         f.parent.mkdir(parents=True, exist_ok=True)
         new = f.with_name(f"mark.{secrets.token_hex(4)}")
-        new.write_text(secrets.token_hex(16))
-        with contextlib.suppress(FileExistsError):  # another lane was faster
-            os.link(new, f)
-        new.unlink()
+        try:
+            with _names(f), contextlib.suppress(FileExistsError):  # another lane was faster
+                new.write_text(secrets.token_hex(16))
+                os.link(new, f)
+        finally:
+            new.unlink(missing_ok=True)
     return f.read_text()
 
 
@@ -385,7 +397,7 @@ def sessions(root, own=False):
         s.mkdir(exist_ok=True)
         if own or not (s / ".mark").exists():
             (s / ".mark").unlink(missing_ok=True)  # if it is a link, what it leads to stays as it is
-            with open_own(s / ".mark", "x") as f:
+            with _names(s / ".mark"), open_own(s / ".mark", "x") as f:
                 f.write(_mark())
     finally:
         os.close(lock)

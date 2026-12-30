@@ -98,7 +98,7 @@ def t(): hits.append(1)
 async def shout(args): app.send("user", text=args.upper())
 css(".text { color: red; }")
 """)
-        await until(lambda: "MINE hello there" in screen(app), 5)
+        await until(lambda: "MINE hello there" in screen(app), 5)  # by itself, within a second
         assert not app.query_one("#right").display
         app.send("python", text="from lane.api import ui; ui.set('todo', 'write tests')")
         await until(lambda: app.query_one("#right").display)
@@ -106,17 +106,21 @@ css(".text { color: red; }")
         module = next(m for n, m in __import__("sys").modules.items() if n.startswith("lane_ui_") and n.endswith("_look"))
         assert module.hits == [1]
         f.write_text(f.read_text().replace('"MINE "', '"YOURS "'))
+        app.tick()
         await until(lambda: "YOURS hello there" in screen(app), 5)
         assert module.hits == [1]  # state kept
         await say(app, pilot, "/shout yes")
         await until(lambda: "YES" in screen(app))
         good = f.read_text()
         f.write_text(good.replace('Text("YOURS " + b.get("md", ""))', "1/0"))
+        app.tick()
         await until(lambda: "YOURS" not in screen(app) and "hello there" in screen(app), 5)  # default look again
         f.write_text("def broken(:")
-        await asyncio.sleep(1.2)
+        app.tick()
+        await pilot.pause(0.2)
         assert app.is_running
         f.unlink()
+        app.tick()
         await until(lambda: not any(k["key"] == "f5" for k in api.keys), 5)
         # the agent hears about it
         await say(app, pilot, "next")
@@ -236,7 +240,7 @@ async def test_the_cursor_swaps_the_colours_of_the_terminal(start):  # noqa: F81
         box.text = "abc"
         box.move_cursor((0, 1))
         box.focus()
-        for theme in ("textual-dark", "textual-light", "ansi-dark"):
+        for theme in ("terminal", "textual-light", "ansi-dark"):
             app.theme = theme
             await pilot.pause(0.05)
             assert [(s.text, str(s.style)) for s in box.render_line(0) if s.style and s.style.reverse] == [("b", "reverse default on default")]

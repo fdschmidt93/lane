@@ -7,6 +7,7 @@ more is listed than you would look through, since drawing costs more than search
 import functools
 import re
 import time
+import unicodedata
 
 MOST = 30
 
@@ -81,12 +82,12 @@ class Names(Texts):
     def __init__(self, names):
         names = list(names)
         self.order = sorted(range(len(names)), key=lambda i: len(names[i]))  # sorted once, so the first that fit are the best
-        super().__init__(names[i] for i in self.order)
+        super().__init__(unicodedata.normalize("NFC", names[i]) for i in self.order)  # a Mac writes an accent behind its letter, and you do not
         self.last = [re.split("[/:]", x.rstrip("/"))[-1] for x in self.low]
 
     def best(self, query, most=MOST, seconds=None):
         self.more = False
-        words = query.lower().replace("/", " ").replace(":", ": ").split()
+        words = unicodedata.normalize("NFC", query).lower().replace("/", " ").replace(":", ": ").split()
         if not words:
             return [*range(len(self.order))][:most]
         w, last, hits, out = words[-1], self.last, self.having(words), {}

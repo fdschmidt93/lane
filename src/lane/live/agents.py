@@ -59,6 +59,7 @@ class Agent:
     """
 
     turn = sent = 0  # sent: messages from here
+    ended = None  # when it did, for turn.go_back()
     told = True  # False from the moment it is done until that has gone through attention.policy
 
     def __init__(self, name, task, root=None, tags=(), known=True, turn=0):
@@ -121,7 +122,7 @@ class Agent:
         from . import attention
 
         self.done.clear()
-        self.quiet = False
+        self.quiet, self.ended = False, None
         attention.earlier(self.name)
 
     def tell(self, text):
@@ -355,6 +356,7 @@ def update(msg):
         a.told = a.told and not new
         a.done.set()
         if new:
+            a.ended = time.time()
             state.loop.emit("agent.done", agent=a.name, status=a.status, report=a.said, by_user=msg.get("by_user", False))
     elif a.status == "working" and a.done.is_set():  # someone gave it new work
         a.again()

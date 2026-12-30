@@ -89,4 +89,4 @@ def test_names_in_the_documentation_exist(lane):
             assert gone in known or not re.search(rf"(?<![\w.]){gone}\(|\.{gone}\(", text), (f, gone)
     keys = "".join((ROOT / f"src/lane/ui/{f}.py").read_text() for f in ("defaults", "app", "history"))
     for k in re.findall(r"`Ctrl\+(\w)`", (ROOT / "README.md").read_text()):
-        assert f"ctrl+{k.lower()}" in keys or k == "J", k
+        assert f"ctrl+{k.lower()}" in keys or k in "JV", k  # these two come from Textual

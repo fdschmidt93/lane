@@ -24,6 +24,14 @@ def files(folder):
     return [str(p.relative_to(folder)) for part, names in PARTS.items() for p in sorted((folder / part).glob(names)) if p.is_file()]
 
 
+def command_name(name, taken):
+    """An error if a plugin gives a command a name with which it could never run. taken: those that lane keeps for itself."""
+    if name in taken:
+        raise ValueError(f"lane itself has a command /{name}; take another name")
+    if not re.fullmatch(r"[^\s/]+", name):
+        raise ValueError(f"the name of a command is one word without a slash, not {name!r}")
+
+
 def git(*args, at=None, quiet=True):
     r = subprocess.run(["git", *(["-C", str(at)] if at else []), *args], stdout=subprocess.PIPE if quiet else None, text=True, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
     if r.returncode:

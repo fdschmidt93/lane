@@ -56,6 +56,8 @@ def render(kind):
 
 LONG = 50_000  # characters of one place in a file
 LARGE = 1_000_000  # bytes of a file of which only the end is shown
+LAST = 200  # lines of a log
+STUCK = 3  # seconds without a change after which half a file is no longer being written
 PATH = re.compile(r"(?!\w+://)\S*/\S*\.[A-Za-z]\w*(:\S*\w)?")  # src/a.py:9, but no address and no text such as "a.py: is done"
 
 
@@ -73,7 +75,7 @@ def show(value, name=None, *, y=None, x=None, by=None):
         value = _fetched(value) if str(value).startswith("gs://") else value
         file = _file(value) or _expected(value)
         if name is None and not file.is_file() if file else PATH.fullmatch(value) and not _place(value):
-            raise FileNotFoundError(f"there is no file {value}")
+            raise FileNotFoundError(f"there is no file {file or value}")
     with _lock:
         readers.pop(where["id"], None)
         if value is None and name is not None:
@@ -81,15 +83,16 @@ def show(value, name=None, *, y=None, x=None, by=None):
             _printed.pop(where["id"], None)
             block("", state="gone", **where)
             return
-    cell, out = getattr(state.shell, "execution_count", None), sink()
-    again = name is not None and where["id"] in _printed and (not out or _printed[where["id"]] == cell)  # what is updated in a loop or by a timer: once is enough
+    out, known = sink(), _printed.get(where["id"])
+    again = name is not None and known is not None and (not out or known in (out, YOU))  # what is updated in a loop or by a timer: once is enough
+    opens = {"closed": False} if name is not None and (not again or known == YOU) else {}  # also what you have closed: it is shown anew
     if name is not None:
-        _printed[where["id"]] = cell
+        _printed[where["id"]] = out or True
     if file and (name is not None or file.suffix.lower() in tables.FILES or file.is_file() and file.stat().st_size > LARGE):
-        r = _follow(value, file, where, of)  # beside you, as this may take long
-        text = f"there is no {value} yet; it is shown as soon as it is there"
-        if not file.is_file():
-            block("say", md=text, follows=str(value), of=of, **where)
+        there, text = file.is_file(), f"there is no {file} yet; it is shown as soon as it is there"
+        r = _follow(value, file, where, of, opens=opens if there else {})  # beside you, as this may take long
+        if not there:
+            block("say", md=text, state="waiting", follows=str(value), of=of, **where, **opens)
         elif not again:
             r["done"].wait(10)
             with _lock:
@@ -97,7 +100,7 @@ def show(value, name=None, *, y=None, x=None, by=None):
             text, picture = (f"{value} is still being read; you get it with a later step", None) if r["late"] else (r["text"], r["picture"])
     else:
         kind, fields = ("curves", tables.curves(value, **of)) if of else _drawn(value, where["id"])
-        block(kind, **fields, **where)
+        block(kind, **fields, **where, **opens)
         text, picture = _for_agent(kind, fields), fields if kind == "picture" else None
     if not again:  # in a cell or a job it belongs to its output; a timer, a hook or a thread has none that you would read
         if picture:
@@ -117,9 +120,11 @@ def beside(path, name=None):
     """/show of the user, who always means a file: one that is there, or a table or log still to come."""
     name = name or path
     if path.startswith("gs://") or _file(path) or _expected(path) or _place(path):
-        _printed[id := f"{state.id}-pane-{name}"] = getattr(state.shell, "execution_count", None)  # it is not for the agent, so as if it had it already
+        _printed[id := f"{state.id}-pane-{name}"] = YOU
         show(path, name)
         _printed.pop(id, None)
+    elif (p := state.dir / "pane" / _rows_of(f"{state.id}-pane-{name}").name).exists():  # a tile that you want back, not a file
+        _resume(p)
     else:
         block("notice", text=f"there is no file {path}", level="error")
 
@@ -129,14 +134,16 @@ def _for_agent(kind, fields):
     return pictures.for_agent(fields) if kind == "picture" else tables.plain(fields) if kind == "table" else fields.get("code") or fields.get("text") or fields.get("md", "")
 
 
-_printed = {}  # {id in the pane: the cell that has printed it}
+_printed = {}  # {id in the pane: the output that it was printed to, or True}
+YOU = "you"  # instead of that: the user asks for it, so it is not for the agent
 readers = {}  # {id of the block: Entry}
 _turn, _lock, _reader = threading.Event(), threading.RLock(), None
 
 
-def _follow(value, file, where, of=None):
+def _follow(value, file, where, of=None, opens=None, last=None):
+    """opens: what only the first block says; last: the one that is there already."""
     global _reader
-    r = readers[where["id"]] = {"value": str(value), "file": file, "where": where, "of": of, "seen": None, "at": 0, "text": "", "picture": None, "done": threading.Event()}
+    r = readers[where["id"]] = {"value": str(value), "file": file, "where": where, "of": of, "opens": opens or {}, "last": last, "half": None, "seen": None, "at": 0, "text": "", "picture": None, "done": threading.Event()}
     _turn.set()
     if not (_reader and _reader.is_alive()):
         _reader = threading.Thread(target=_read_all, daemon=True, name="lane-show")
@@ -149,24 +156,31 @@ def _read_all():
         _turn.clear()
         for id, r in list(readers.items()):
             now = _stamp(r["file"])
+            if now is None and r["last"]:
+                _trouble(id, r, "the file is gone")
             if r["at"] > time.monotonic() or now in (r["seen"], None):
                 continue
             began, rows, pane, half = time.monotonic(), _rows_of(id), "pane" in r["where"], False
             try:
                 got = _of_file(r, rows.with_suffix(".new"))
             except Exception as e:
-                got, half = ("notice", {"text": f"{r['value']}: {e}", "level": "error"}), isinstance(e, tables.Half)
+                got, half = ("notice", {"text": f"{r['value']}: {e}", "level": "error"}), isinstance(e, tables.Half) or _stamp(r["file"]) is None
             r["at"] = time.monotonic() + max(1, 10 * (time.monotonic() - began))  # at most a tenth of the time goes into reading
             with _lock:  # by now something else may be shown there
-                if readers.get(id) is not r or half and r["seen"]:  # half a file is no reason to lose the table
+                if readers.get(id) is not r or half and r["last"]:  # half a file is no reason to lose the table
                     rows.with_suffix(".new").unlink(missing_ok=True)
+                    r["half"] = r["half"] if r["half"] and r["half"][0] == now else (now, began)
+                    if began - r["half"][1] > STUCK:  # nobody goes on writing it
+                        _trouble(id, r, "the file cannot be read")
                     continue
-                r["seen"] = now
+                r["seen"], r["half"] = now, None
                 kind, fields = got or ("notice", {"text": f"{r['value']}: there is no table in it", "level": "error"})
                 if "all" in fields:
                     rows.with_suffix(".new").replace(rows)
                     fields["all"] = rows.name
-                block(kind, **fields, **r["where"], **({"follows": r["value"], "of": r["of"]} if pane else {}))
+                b = {"kind": kind, **fields, **r["where"], **({"follows": r["value"], "of": r["of"]} if pane else {})}
+                block(**b, **r["opens"])
+                r["opens"], r["last"] = {}, b if pane else None
                 first, text, picture = not r["done"].is_set(), _for_agent(kind, fields), fields if kind == "picture" else None
                 if r.get("late") if first else kind == "notice" and text != r["text"]:
                     attention.hold(f"[show: {text}]")
@@ -179,6 +193,14 @@ def _read_all():
         if not readers:
             time.sleep(0.2)
         _turn.wait(1)
+
+
+def _trouble(id, r, what):
+    """The title says why the tile no longer changes; what was read last stays."""
+    with _lock:
+        if readers.get(id) is r and r["last"].get("trouble") != what:
+            r["last"], r["seen"] = {**r["last"], "trouble": what}, None  # it is read again even if it comes back as it was
+            block(**r["last"])
 
 
 def _of_file(r, out):
@@ -202,8 +224,9 @@ def _of_file(r, out):
         with open(f, "rb") as x:
             x.seek(max(0, f.stat().st_size - 3_000_000))
             text = x.read().decode(errors="replace")
-        text = turn.view("\n".join(text.rstrip("\n").split("\n")[-200:]), None, len(text) + 1)  # no colours, and of a progress bar only how it stands
-        return "say", {"md": _fenced(text[-MOST + 100 :]), "end": True}
+        lines = text.rstrip("\n").split("\n")
+        text = turn.view("\n".join(lines[-LAST:]), None, len(text) + 1)  # no colours, and of a progress bar only how it stands
+        return "say", {"md": _fenced(text[-MOST + 100 :]), "end": True, **({"last": LAST} if len(lines) > LAST else {})}
     return _drawn(r["value"], r["where"]["id"])
 
 
@@ -236,10 +259,16 @@ def _rows_of(id):
 def resume():
     """After a restart: what was in the pane follows its file again."""
     for p in (state.dir / "pane").glob("*.json"):
-        with suppress(OSError, ValueError, TypeError, KeyError):
-            b = json.loads(p.read_text())
-            if not b.get("closed"):
-                _follow(b["follows"], state.root / os.path.expanduser(b["follows"]), {"id": b["id"], "pane": b["pane"]}, b.get("of"))
+        _resume(p)
+
+
+def _resume(p):
+    """A tile follows its file again, if it has one and is not closed."""
+    with suppress(OSError, ValueError, TypeError, KeyError):
+        b = json.loads(p.read_text())
+        if not b.pop("closed", False) and b["id"] not in readers:
+            last = None if b.get("state") == "waiting" else b
+            _follow(b["follows"], state.root / os.path.expanduser(b["follows"]), {"id": b["id"], "pane": b["pane"]}, b.get("of"), last=last)
 
 
 def _stamp(file):

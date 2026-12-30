@@ -26,6 +26,7 @@ from lane.core.loop import Guard, Stop, name_of, force
 from . import attention, hooks, state, versions
 
 # The state is saved when the script has run, and on `exit` by the trap, which the script may replace by its own.
+# It is whole if the last `echo` could be written: `declare` does not say that the disk is full.
 # The RETURN trap runs when the script (or one in it) has ended without `exit`: it notes the codes of the last pipeline.
 PRELUDE = """__env=$1; __cwd=$2; __code=$3; __script=$4; __vars=$5; __keep=$6; shift 6
 [ -r "$__env" ] && { __here=$PWD; . "$__env"; PWD=$__here; }
@@ -33,7 +34,9 @@ __saved=
 [ -r "$__cwd" ] && { __here=$OLDPWD; cd -- "$(<"$__cwd")" 2>/dev/null || echo "[the folder $(<"$__cwd") is gone; this ran in $PWD]"; OLDPWD=$__here; }
 __save() {
   __c=$?; set +xa; [ -z "$__saved" ] || return "$__c"; __saved=1
-  if [ -n "$__keep" ]; then (umask 077; unset __c __pipe LANE_JOB; declare -px >"$__env.$$.new") && command -p mv -f "$__env.$$.new" "$__env.$$"; pwd >"$__cwd.$$"; fi
+  if [ -n "$__keep" ]; then
+    (umask 077; unset __c __pipe LANE_JOB; pwd >"$__cwd.$$" && declare -px >"$__env.$$.new" && echo >>"$__env.$$.new") && command -p mv -f "$__env.$$.new" "$__env.$$"
+  fi
   echo "$__c" "$@" >"$__code"
 }
 trap '{ __save; } 2>/dev/null' EXIT
@@ -216,6 +219,7 @@ class Jobs(dict):
 
 jobs = Jobs()
 _ids = itertools.count(1)
+_unsaved = []  # rows of jobs.jsonl that the disk had no room for
 
 
 def place(letter, end=".txt", ids=_ids):
@@ -243,7 +247,8 @@ class Job:
         "stderr err": "use .out, which has both; of a script also .wait().stderr",
         "again": "start it again with bg(bash, script)",
     })
-    kind, how, rest, thread, guard, shown, minor = "job", "", (), None, None, "", False  # shown: the value of a function, as text
+    kind, how, thread, guard, shown, minor = "job", "", None, None, "", False  # shown: the value of a function, as text
+    whole = None  # how many bytes of the file are lines that stay as they are; None: all of it
     lost, cause = "", ""  # why output is missing, and what stopped it: a time limit, the user, a failed input=
     told = False  # its end has gone through attention.policy
     reports = ()  # those that it has from wait() of agents; if this process dies before its end, you are told of them again
@@ -276,7 +281,7 @@ class Job:
         data = b""
         with contextlib.suppress(OSError):
             data = self.path.read_bytes()
-        return Text(data + b"".join(self.rest), "utf-8", "replace")
+        return Text(data, "utf-8", "replace")
 
     def fresh(self, most=1_000_000):
         """Output since the last look; if that is a flood, only its beginning and its end."""
@@ -341,10 +346,10 @@ class Job:
     def _follow(self, pattern, rule):
         pos, rest = 0, b""
         while True:
-            ended, data = self.done.is_set(), b""
+            ended, whole, data = self.done.is_set(), self.whole, b""
             with contextlib.suppress(OSError), open(self.path, "rb") as f:
                 f.seek(pos)
-                data = f.read(1_000_000)
+                data = f.read(1_000_000 if whole is None else min(1_000_000, whole - pos))
                 pos += len(data)
                 *full, rest = (rest + data).split(b"\n")
                 if ended and not data and rest:
@@ -445,6 +450,7 @@ def _venv():
 class Shell(Job):
     kind, proc, timer, _got, yours = "shell", None, None, None, False  # yours: you stopped it
     broken = None  # the exception of input=, if that was why lane stopped it
+    forgot = False  # its folder and variables could not be saved
 
     def __init__(self, script, args=(), name=None, cwd=None, keep=False, input=None, timeout=None, split=False, backgrounded=False):
         """keep: the tool, whose folder and variables carry over. split: stdout and stderr go to files of their own; for a
@@ -469,27 +475,30 @@ class Shell(Job):
         self.env = {**os.environ, **_venv(), "PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb", "PYTHONUNBUFFERED": "1", "GIT_TERMINAL_PROMPT": "0", "LANE_JOB": str(state.dir)}
         self.before = self._kept()
         super().__init__(name or f"b{n}", path, backgrounded)  # from here on it is in `jobs`
-        stdin = None
+        stdin, held = None, []
         try:
-            (d / f"b{n}.sh").write_bytes(_bytes(script if script.endswith("\n") else script + "\n"))
+            source = _source(d / f"b{n}.sh", script if script.endswith("\n") else script + "\n", held)
             env, changes = self._since_last()
             # shell variables, not exported ones: big values are fine and children do not see them
             varsfile = d / f"b{n}.vars"
-            varsfile.write_bytes(_bytes("\n".join([*changes, *(f"{k}={shlex.quote(v)}" for k, v in vars.items())]) + "\n"))
-            files = [self.shell_env, self.shell_cwd if keep else "", self.codefile, d / f"b{n}.sh", varsfile]
+            given = _source(varsfile, "\n".join([*changes, *(f"{k}={shlex.quote(v)}" for k, v in vars.items())]) + "\n", held)
+            files = [self.shell_env, self.shell_cwd if keep else "", self.codefile, source, given]
             stdin, feed = _stdin(input, d)
             with open(self.outfile, "wb") as out, open(self.errfile if split else os.devnull, "wb") as err, versions.quiet():
                 self.proc = subprocess.Popen(
                     [shutil.which("bash") or "bash", "--noprofile", "--norc", "-c", PRELUDE, "bash", *map(str, files), "1" if keep else "", *map(str, args)],
                     stdin=stdin or subprocess.PIPE, stdout=out, stderr=err if split else subprocess.STDOUT,
-                    start_new_session=True, cwd=os.path.join(state.root, cwd or ""), env=env,
+                    start_new_session=True, cwd=os.path.join(state.root, cwd or ""), env=env, pass_fds=held,
                 )
                 self.pid = self.proc.pid
-            with open_own(state.dir / "jobs.jsonl", "a") as f:
-                rec = {"name": self.name, "pid": self.pid, "path": str(self.path), "code": str(self.codefile), "script": script, "lane": _lane(), "born": procs.born(self.pid)}
-                if limit is not None:
-                    rec["until"] = time.time() + limit, f"stopped after {_span(timeout)}"
-                f.write(json.dumps(rec) + "\n")
+            rec = {"name": self.name, "pid": self.pid, "path": str(self.path), "code": str(self.codefile), "script": script, "lane": _lane(), "born": procs.born(self.pid), "since": self.started}
+            if limit is not None:
+                rec["until"] = time.time() + limit, f"stopped after {_span(timeout)}"
+            _unsaved.append(json.dumps(rec) + "\n")
+            with contextlib.suppress(OSError):  # a full disk: with the next one
+                with open_own(state.dir / "jobs.jsonl", "a") as f:
+                    f.writelines(_unsaved)
+                _unsaved.clear()
             self._limit(rec)
             threading.Thread(target=self._watch, daemon=True).start()
             if feed:
@@ -502,6 +511,8 @@ class Shell(Job):
         finally:
             if stdin:
                 stdin.close()
+            for fd in held:
+                os.close(fd)
 
     def _feed(self, items):
         """input= from an iterable: one item per line, as they come."""
@@ -566,26 +577,34 @@ class Shell(Job):
             self.finish(code if code >= 0 else 128 - code, how=f"exit {code}; {why}")
 
     def _merge(self):
-        """Bring the two streams together in `path`, line by line as they arrive, for .out and .on_line."""
-        self.rest, pause = [b"", b""], 0.002
+        """Bring the two streams together in `path`, line by line as they arrive, for .out and .on_line. Lines that have not ended, such as a
+        progress bar or a question, stand at the end of the file until they do."""
+        rest, shown, pause, self.whole = [b"", b""], b"", 0.002, 0
         with open(self.path, "wb") as to, open(self.outfile, "rb") as out, open(self.errfile, "rb") as err:
             while True:
-                ended, more = self._over(), False
+                ended, more, new = self._over(), False, b""
                 for i, f in enumerate((out, err)):
                     data = f.read(1_000_000)
                     more = more or len(data) == 1_000_000
-                    full, newline, part = (self.rest[i] + data).rpartition(b"\n")
+                    full, newline, part = (rest[i] + data).rpartition(b"\n")
                     if len(part) > 1_000_000:  # too long to wait for its end
                         full, newline, part = full + newline + part, b"", b""
-                    to.write(full + newline)
-                    self.rest[i] = part
+                    new += full + newline
+                    rest[i] = part
+                tail = b"".join(rest)
+                if (new + tail).startswith(shown):
+                    to.write((new + tail)[len(shown) :])
+                else:
+                    to.seek(self.whole)
+                    to.write(new + tail)
+                    to.truncate()
+                to.flush()
+                self.whole, shown = self.whole + len(new), tail
                 if more:
                     continue
                 if ended:
-                    to.write(b"".join(self.rest))
-                    self.rest = ()
+                    self.whole = None
                     return
-                to.flush()
                 time.sleep(pause)
                 pause = min(2 * pause, 0.05)
 
@@ -594,37 +613,42 @@ class Shell(Job):
             self._merge()
         code = self.proc.wait()
         folder, env = self._kept()
-        if self.keep and folder == self.before[0] and self.before[1] in (b"", env):  # else another command has changed them meanwhile
-            with contextlib.suppress(OSError):
-                os.replace(f"{self.shell_cwd}.{self.pid}", self.shell_cwd)
-            with contextlib.suppress(OSError):
-                os.replace(f"{self.shell_env}.{self.pid}", self.shell_env)
-                new = f"{self.shell_base}.{self.pid}"
-                with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        new = {f: f"{f}.{self.pid}" for f in (self.shell_cwd, self.shell_env, self.shell_base)}
+        if self.keep and folder == self.before[0] and self.before[1] in (b"", env) and os.path.exists(new[self.shell_cwd]):  # else another command has changed them meanwhile, or it was killed
+            try:  # all three or none
+                os.stat(new[self.shell_env])
+                with open(os.open(new[self.shell_base], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
                     json.dump(self.env, f)
-                os.replace(new, self.shell_base)
-        for f in (self.shell_env, self.shell_cwd):
+                for f in new:
+                    os.replace(new[f], f)
+            except OSError:
+                self.forgot = True
+        for f in (*new.values(), f"{new[self.shell_env]}.new"):
             with contextlib.suppress(OSError):
-                os.unlink(f"{f}.{self.pid}")
+                os.unlink(f)
         self._ended(code if code >= 0 else 128 - code)
 
     def _ended(self, code, how=None):
         if self.timer:
             self.timer.cancel()
-        pipe = []
+        said = []
         with contextlib.suppress(OSError, ValueError):
-            pipe = [int(x) for x in self.codefile.read_text().split()[1:]]
-        self.path.with_suffix(".vars").unlink(missing_ok=True)  # see adopt()
-        how, self.minor = (how, False) if how else _judge(code, pipe, self.script)
-        try:  # has it said nothing, or could that not be written?
-            if not self.path.stat().st_size and how:
-                test = self.path.with_suffix(".try")
-                try:
-                    test.write_text("\n")
-                finally:
-                    test.unlink(missing_ok=True)
-        except OSError as e:
-            how, self.minor = f"{how or 'exit 0'}; its output is missing: {e.strerror}", False
+            said = [int(x) for x in self.codefile.read_text().split()]
+        how, self.minor = (how, False) if how else _judge(code, said[1:], self.script)
+        gone = []
+        if not said:  # not even its code: was it killed, or is the disk full?
+            test = self.path.with_suffix(".try")
+            try:
+                test.write_text("\n")
+            except OSError as e:
+                gone = [f"{'some of its output may be' if self.path.exists() else 'its output is'} missing: {e.strerror}"]
+            with contextlib.suppress(OSError):
+                test.unlink()
+        self.path.with_suffix(".vars").unlink(missing_ok=True)  # see adopt(); not earlier, as it makes room
+        if self.forgot:
+            gone.append("folder and variables stay as they were before it")
+        if gone:
+            how, self.minor = "; ".join([how or "exit 0", *gone]), False
         if not self.backgrounded:
             versions.commands.append((self.started, time.time()))
             versions.shown(self.script, self.names, self.folder, self.outfile)
@@ -693,7 +717,7 @@ class Adopted(Shell):
 
     def __init__(self, rec):
         Job.__init__(self, rec["name"], rec["path"], backgrounded=True)
-        self.rec, self.pid, self.codefile, self.script = rec, rec["pid"], Path(rec["code"]), rec["script"]
+        self.rec, self.pid, self.codefile, self.script, self.started = rec, rec["pid"], Path(rec["code"]), rec["script"], rec.get("since", self.started)
         out = self.path.with_suffix(".out")
         self.outfile, self.errfile = out if out.exists() else self.path, self.path.with_suffix(".err")
         if not self._over():
@@ -866,6 +890,20 @@ def _stdin(input, folder):
     f = tempfile.TemporaryFile(dir=folder)
     f.write(_bytes(input)), f.seek(0)
     return f, None
+
+
+def _source(path, text, held):
+    """Write what bash is to read, and return its path. On a full disk that is a file in memory (Linux), so that `rm` still runs; its descriptor goes to `held`."""
+    try:
+        path.write_bytes(_bytes(text))
+        return path
+    except OSError:
+        if not hasattr(os, "memfd_create"):
+            raise
+        held.append(os.memfd_create(path.name))
+        with open(held[-1], "wb", closefd=False) as f:
+            f.write(_bytes(text))
+        return f"/dev/fd/{held[-1]}"
 
 
 def _bytes(x):

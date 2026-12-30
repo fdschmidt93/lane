@@ -45,7 +45,7 @@ class Crowd:
 
     def add(self, name, parent, task, status="waiting", tags=()):
         s = {"name": name, "status": status, "parent": parent, "task": task, "model": "lab/some-model-4.1", "thinking": "high", "levels": ["off", "high", "max"], "tags": [*tags], "usage": {"input": 0, "cached": 0, "output": 0, "cost": 0.0},
-             "context": 9000, "window": 128000, "root": str(self.root), "python": "", "jobs": [], "timers": 0, "waiting": 0}
+             "context": 9000, "window": 128000, "root": str(self.root), "python": "", "jobs": [], "timers": 0, "waiting": 0, "unread": []}
         self.sessions[name], self.blocks[name] = s, [{"id": f"{name}-task", "kind": "user", "text": task}]
         if parent:
             self.blocks[parent].append({"id": f"{name}-card", "kind": "agent", "name": name, "task": task})

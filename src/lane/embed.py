@@ -29,6 +29,7 @@ import contextvars
 import dataclasses
 import enum
 import inspect
+import itertools
 import json
 import os
 import re
@@ -60,7 +61,8 @@ class TimedOut(Failed, TimeoutError):
 
 
 class Reply(str):
-    """The answer. `.data` is the checked value with returns=; `.cost` in dollars, `.tokens` {"input", "cached", "written", "output"} and
+    """The answer. If the agent answers again, as when a job of its own has ended meanwhile, that comes below it, after an empty line.
+    `.data` is the checked value with returns=; `.cost` in dollars, `.tokens` {"input", "cached", "written", "output"} and
     `.blocks` are those of this question, subagents included; `.session` continues the conversation: open(…, session=…)."""
 
     data = None
@@ -408,10 +410,9 @@ class AsyncAgent:
         }
         self._timeout, self._on_block, self._answer = timeout, on_block, answer
         self.blocks, self.agents, self.session, self.reply = {}, {}, None, None
-        self._me, self._client, self._end, self._heard, self._work = {}, None, None, None, {}
-        self._final, self._steered, self._worked, self._stopping, self._calls = None, False, False, False, asyncio.Queue()
-        self._cut = None, "", ""
-        self._before, self._first = self._used(), set()
+        self._me, self._client, self._end, self._heard, self._work, self._notes = {}, None, None, None, {}, itertools.count(1)
+        self._stopping, self._calls = False, asyncio.Queue()
+        self._before, self._first, self._old, self._note = self._used(), set(), set(), None
 
     async def __aenter__(self):
         if self._client:
@@ -473,7 +474,7 @@ class AsyncAgent:
         limit = self._timeout if timeout is None else timeout
         end = None if limit is None else time.monotonic() + limit
         try:
-            if self._stopping and not (self._worked and self._me["status"] in ("idle", "stopped", "failed")):
+            if self._stopping:
                 await self._halt()  # what you did not wait for; its end is not that of this
             self._stopping = False
             for left in (2, 1, 0):
@@ -483,25 +484,30 @@ class AsyncAgent:
                 if check is None:
                     return
                 try:
-                    self.reply.data = check(self.reply)
+                    self.reply.data = self._value(check)
                     return
                 except ValueError as e:
                     if not left:
                         raise Failed(f"the answer does not fit: {e}", self.reply, "answer") from None
                     text = UNFIT.format(e)
-        except Failed:
+        except Failed as e:
+            if check and self.answers:
+                with contextlib.suppress(ValueError):
+                    e.reply.data = self._value(check)
             await self._told(5)
             raise
         except (asyncio.CancelledError, GeneratorExit):  # nobody waits for it any more
-            self._send("stop", all=True)
-            self._stopping = True
+            self._send("unqueue"), self._send("stop", all=True)
+            self._stopping, self.reply = True, self._reply()
+            if check and self.answers:
+                with contextlib.suppress(ValueError):
+                    self.reply.data = self._value(check)
             raise
         finally:
             self._heard = None
 
     async def steer(self, text):
         """Tell it something while it works; it sees it with its next step."""
-        self._steered = True
         await self._ask("user", session=self.session, text=text)
 
     async def stop(self):
@@ -510,6 +516,19 @@ class AsyncAgent:
         self._hear({"op": "halt"})  # also if its turn has not begun
         self._send("unqueue")  # what it has not read yet would start its next turn
         await self._ask("stop", session=self.session, all=True)
+
+    @property
+    def answers(self):
+        """What it has answered to the last question so far: a text for each time that it was done."""
+        out, cut = [], False
+        for i, b in self.blocks.items():
+            if i not in self._old and b["kind"] == "text" and (b.get("final") or b.get("cut")) and b.get("md") and b.get("state") == "done":
+                if cut:  # what came before was cut off at the output limit, so it goes on here
+                    out[-1] += b["md"]
+                else:
+                    out.append(b["md"])
+                cut = b.get("cut")
+        return out
 
     @property
     def waits_for(self):
@@ -536,30 +555,34 @@ class AsyncAgent:
     def _reply(self):
         used = {k: v - self._before[k] for k, v in self._used().items()}
         blocks = [b for i, b in self.blocks.items() if i not in self._first]
-        text = self._final or next((b["md"] for b in reversed(blocks) if b["kind"] == "text" and b.get("md")), "")
+        text = "\n\n".join(self.answers) or next((b["md"] for b in reversed(blocks) if b["kind"] == "text" and b.get("md")), "")
         return Reply(text, blocks, used.pop("cost"), used, self.session)
+
+    def _value(self, check):
+        """The value in what it has answered; after several answers it can be all of them or one, and then the last that fits counts."""
+        wrong = []
+        for text in (self._reply(), *reversed(self.answers)):
+            try:
+                return check(text)
+            except ValueError as e:
+                wrong.append(e)
+        raise wrong[1]  # what is wrong with the last one
 
     async def _turn(self, text, end, limit):
         """Send a message and give the text that comes until the agent has nothing more to do."""
-        heard, waited, last, self._final, self._steered, self._worked = self._heard, False, None, None, False, False
-        self._cut = None, "", ""  # the last block of an answer, what came before it, and all so far if it goes on
-        now = self._me  # as of the last message taken from `heard`: whoever reads slowly still gets all of the text
-        await self._ask("user", session=self.session, text=text)
+        heard, last, worked, self._old, self._note = self._heard, None, False, set(self.blocks), None
+        n = (await self._ask("user", session=self.session, text=text))["n"]
         while True:
-            done = self._worked and now["status"] == "idle" and not now["waiting"]
-            if done and not waited and not self._steered:
-                break
-            waited = waited or self._worked and bool(now["waiting"])
             left = None if end is None else max(0, end - time.monotonic())
             try:
-                # a job or agent has ended: that may start another turn in a moment
-                m = await asyncio.wait_for(heard.get(), 1 if done and (left is None or left > 1) else left)
+                m = await asyncio.wait_for(heard.get(), left)
             except TimeoutError:
-                if done:
-                    break
-                why = f"it still waited for {self.waits_for} after {limit:g} s" if self._final and self.waits_for else f"no answer within {limit:g} s"
+                why = f"no answer within {limit:g} s"
+                if self.answers:
+                    why = f"it still waited for {self.waits_for} after {limit:g} s" if self.waits_for else f"it was still at work after {limit:g} s"
+                last = f". Before that: {self._note}" if self._note else ""
                 await self._halt()
-                raise TimedOut(f"{why}; the agent was stopped", self._reply(), "timeout") from None
+                raise TimedOut(f"{why}; the agent was stopped{last}", self._reply(), "timeout") from None
             if m is None:
                 raise Failed("lane has ended", self._reply())
             if m["op"] == "raised":  # by a function that you gave
@@ -568,26 +591,32 @@ class AsyncAgent:
             if m["op"] == "halt":
                 await self._halt()
                 raise Failed("the agent was stopped", self._reply(), "stopped")
+            if m["op"] == "delta" and m.get("reset") and last == m["block"]:
+                last = ""  # the model begins again, so what it says now is another text
             if m["op"] == "delta" and m.get("text"):
                 if last not in (None, m["block"]) and not self.blocks.get(last, {}).get("cut"):
                     yield "\n\n"
                 last = m["block"]
                 yield m["text"]
-            elif m["op"] == "dropped" and not self._worked:
+            elif m["op"] == "dropped" and not worked:
                 raise Failed("a hook has kept the message from the agent", self._reply())
             elif m["op"] == "session":
                 now = m["session"]
-                self._worked = self._worked or now["status"] == "working"
-                if now["status"] == "stopped" and self._worked:
+                worked = worked or now["status"] == "working"
+                if now["heard"] < n:  # that is about what came before
+                    continue
+                if now["status"] == "stopped":
                     raise Failed("the agent was stopped", self._reply(), "stopped")
                 if now["status"] == "failed":
                     why = now.get("error") or "it does not say why"
                     raise Failed(why, self._reply(), now.get("trouble") or "failed")
+                if now["rests"]:
+                    break
         await self._told(left)
         while not heard.empty():
             if (m := heard.get_nowait()) and m["op"] == "raised":
                 raise m["error"]
-        if not self._final:
+        if not self.answers:
             raise Failed("the agent ended without an answer", self._reply())
 
     async def _told(self, limit):
@@ -596,18 +625,13 @@ class AsyncAgent:
             await asyncio.wait_for(self._calls.join(), limit)
 
     async def _halt(self):
-        """Stop the agent and wait until it has. If it has not begun yet, a stop may come before the message it is about."""
-        for _ in range(10):
-            self._send("unqueue"), self._send("stop", all=True)
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(0.5):
-                    while (m := await self._heard.get()) is not None:
-                        self._worked = self._worked or m["op"] == "session" and m["session"]["status"] == "working"
-                        if m["op"] == "session" and m["session"]["status"] in ("stopped", "failed"):
-                            return
-            said = [b for i, b in self.blocks.items() if i not in self._first and b["kind"] == "user"]
-            if self._reader.done() or self._worked and self._me["status"] == "idle" or said and said[-1].get("state") == "withdrawn":
-                return
+        """Stop the agent and wait until it has; not for ever, as what it runs may not let itself be stopped."""
+        with contextlib.suppress(TimeoutError, RuntimeError, OSError):
+            async with asyncio.timeout(5):
+                self._send("unqueue")
+                n = (await self._client.ask("stop", session=self.session, all=True))["n"]
+                while not (self._me["rests"] and self._me["heard"] >= n) and await self._heard.get() is not None:
+                    pass
 
     async def _read(self):
         """Everything the supervisor says about this agent and those below it."""
@@ -625,7 +649,13 @@ class AsyncAgent:
                     self._block(name, m["block"])
                 elif op == "blocks" and name == self.session:  # another client went back to an earlier place
                     self.blocks = {b["id"]: b for b in m["blocks"]}
-                elif op in ("delta", "dropped") and name == self.session:
+                elif op == "delta" and (name == self.session or name in self.agents):
+                    if m.get("note"):  # why the model says nothing now
+                        self._block(name, {"id": f"{m['block']}-note{next(self._notes)}", "kind": "notice", "text": m["note"]})
+                    if name == self.session:
+                        self._note = m.get("note")
+                        self._hear(m)
+                elif op == "dropped" and name == self.session:
                     self._hear(m)
                 elif op == "ask" and (name == self.session or name in self.agents):
                     self._do(m["id"], self._question(m))
@@ -654,11 +684,6 @@ class AsyncAgent:
             b = self.blocks[new["id"]] = {"kind": "", **old, **new}  # agents make blocks as they like
             if b.get("state") == "gone":
                 del self.blocks[new["id"]]
-            if b["kind"] == "text" and (b.get("final") or b.get("cut")) and b.get("md") and b.get("state") == "done":
-                last, begun, whole = self._cut
-                begun = begun if last == b["id"] else whole  # what came before it was cut off at the output limit, so it goes on here
-                self._final = begun + b["md"]
-                self._cut = b["id"], begun, self._final if b.get("cut") else ""
         if self._on_block:
             try:
                 out = self._on_block({"kind": "", **b, "session": name})

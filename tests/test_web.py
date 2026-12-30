@@ -24,6 +24,7 @@ from starlette.responses import HTMLResponse
 from starlette.routing import Mount, Route
 
 import lane
+from lane import embed
 from lane.web import Web, visitor
 
 pytestmark = pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
@@ -32,15 +33,16 @@ JSON = {"Content-Type": "application/json"}
 
 
 @pytest.fixture
-def serve(model, tmp_path):
+def serve(model, tmp_path, monkeypatch):
     """serve(**options) -> address of an app with lane.web(**options) at /lane, whose visitors say who they are in a cookie."""
     running = []
+    monkeypatch.setattr("lane.web.SWEEP", 0.2)
 
     def start(allow=lambda r: r.cookies.get("who"), port=0, **options):
         web = Web(tmp_path / "project", allow, **options)
         s = socket.create_server(("127.0.0.1", port))
         own = Route("/own", lambda r: HTMLResponse(re.search(r"```html\n(<!DOCTYPE.*?)```", DOCS.read_text(), re.S)[1]))
-        server = uvicorn.Server(uvicorn.Config(Starlette(routes=[Mount("/lane", web.app()), own]), log_level="warning", timeout_graceful_shutdown=1))
+        server = uvicorn.Server(uvicorn.Config(Starlette(routes=[Mount("/lane", web.app()), own]), log_level="warning", timeout_graceful_shutdown=0.2))  # for open pages, whose events never end
 
         async def run():
             await server.serve([s])
@@ -202,26 +204,24 @@ def test_limits(serve, model):
     assert v.http.post("/chats", content=b"x" * 10_000, headers=JSON).status_code == 413
     ids = [v.post("/chats", text=f"n{i}")["id"] for i in range(3)]
     assert "too many" in v.post("/chats", 429, text="one more")["error"]
-    Visitor(url, "ben").post("/chats", text="ben may")
-    v.done(ids[0])
-    for i in range(8):
-        v.post(f"/chats/{ids[0]}", text="again")
-        time.sleep(0.4)
-        c = v.done(ids[0], "idle") if v.get(f"/chats/{ids[0]}")["status"] != "failed" else v.get(f"/chats/{ids[0]}")
-        if c["status"] == "failed" or c["blocks"][-1]["kind"] == "notice":
-            break
+    ben = Visitor(url, "ben")
+    ben.done(ben.post("/chats", text="ben may")["id"])
+    for id in ids:  # so that nobody else takes a step of the script
+        v.done(id)
+    model.script["*"] = [{"python": "1"}] * 9
+    v.post(f"/chats/{ids[0]}", text="again")
     assert v.done(ids[0], "failed")["blocks"][-1]["text"] == "This conversation has reached its limit."
 
 
 def test_unused_chats_end_and_come_back(serve, model):
-    v = Visitor(serve(idle_seconds=1.5, cap=1))
+    v = Visitor(serve(cap=1))
     model.script["*"] = [{"python": "agent('look', name='helper').wait()"}, "one", "two"]
     model.script["helper"] = ["found it"]
     id = v.post("/chats", text="first")["id"]
     v.done(id)
     web = serve.web
     before = v.get(f"/chats/{id}")
-    end = time.time() + 20
+    web.idle, end = 0, time.time() + 20
     while web.chats and time.time() < end:
         time.sleep(0.2)
     assert not web.chats and not web.family
@@ -233,6 +233,7 @@ def test_unused_chats_end_and_come_back(serve, model):
     assert not web.chats[id].open
     cost = web.known[id]["cost"]
     assert cost == pytest.approx(0.006)
+    web.idle = 600
     v.post(f"/chats/{id}", text="second")
     c = v.done(id)
     assert [b["md"] for b in c["blocks"] if b["kind"] == "text" and b.get("final") and "agent" not in b] == ["one", "two"]
@@ -240,8 +241,8 @@ def test_unused_chats_end_and_come_back(serve, model):
 
 
 def test_a_chat_that_was_left_with_a_timer_ends(serve, model):
-    model.script["*"] = [{"python": "from lane.api import loop, wake\nloop.timer(1, lambda: wake('look again'), repeat=True)"}] + ["looked"] * 90
-    v = Visitor(serve(idle_seconds=3))
+    model.script["*"] = [{"python": "from lane.api import loop, wake\nloop.timer(0.5, lambda: wake('look again'), repeat=True)"}] + ["looked"] * 90
+    v = Visitor(serve(idle_seconds=1.5))
     v.done(v.post("/chats", text="look")["id"])
     end = time.time() + 20
     while serve.web.chats:
@@ -260,7 +261,7 @@ def test_a_job_that_was_left_makes_room(serve, model):
     while ben.http.post("/chats", json={"text": "hello"}).status_code == 429:
         assert time.time() < end
         time.sleep(0.2)
-    assert not serve.web.chats[id].open
+    assert id not in serve.web.chats or not serve.web.chats[id].open
 
 
 def test_few_processes(serve, model):
@@ -282,7 +283,7 @@ def test_few_processes(serve, model):
 
 
 def test_stop_at_once_and_time_limit(serve, model):
-    v = Visitor(serve(timeout=3))
+    v = Visitor(serve(timeout=2))
     model.script["*"] = [{"bash": "sleep 30"}] * 2
     id = v.post("/chats", text="x")["id"]
     v.post(f"/chats/{id}/stop")  # its process is still starting
@@ -306,13 +307,13 @@ def test_the_time_limit_is_that_of_one_message(serve, model, tmp_path):
     web.chats[id].began -= 100  # it has waited that long
     v.post(f"/chats/{id}", text="say hi")
     web.timeout = 50
-    time.sleep(2.2)  # it looks each second
+    time.sleep(1)  # it looks each 0.2 s
     (there / "go").touch()
     v.done(id, "waiting")
     assert v.get(f"/chats/{id}")["blocks"][-1]["md"] == "said hi"
     web.timeout = None
     timer = "import os\nfrom lane.api import loop, wake\nloop.timer(0.2, lambda: os.path.exists('later') and wake('look'), repeat=True)"
-    model.script["*"] = [{"python": timer}, "I wait", {"bash": "rm later; sleep 2.2", "wait": 60}, "looked"]
+    model.script["*"] = [{"python": timer}, "I wait", {"bash": "rm later; sleep 1", "wait": 60}, "looked"]
     id = v.post("/chats", text="y")["id"]
     v.done(id)
     web.chats[id].began -= 100
@@ -344,18 +345,19 @@ def test_questions(serve, model):
 
 
 def test_a_question_stays_while_somebody_listens(serve, model):
-    v = Visitor(serve(idle_seconds=1))
+    v = Visitor(serve(idle_seconds=0.5))
     model.script["*"] = [{"python": "from lane.api import ask; print(ask('Which?', ['a', 'b']))"}, "ok"]
     id = v.post("/chats", text="x")["id"]
     events = v.events(id)
     next(1 for _, m in events if m["type"] == "question")
-    time.sleep(3)
+    time.sleep(1.5)
     assert v.get(f"/chats/{id}")["questions"]
+    serve.web.idle = 2
     events.close()
     chat, end = serve.web.chats[id], time.time() + 5
     while chat.watchers and time.time() < end:
         time.sleep(0.01)
-    assert time.time() - chat.seen < 1  # it may come back, as a page does that is loaded again
+    assert time.time() - chat.seen < 1 and v.get(f"/chats/{id}")["questions"]  # it may come back, as a page does that is loaded again
     assert next(b for b in v.done(id, timeout=10)["blocks"] if b["kind"] == "tool")["output"] == "None"  # now nobody is going to answer
 
 
@@ -480,6 +482,9 @@ def test_another_event_loop(model, tmp_path):
     assert asyncio.run(post()).status_code == 200
     with pytest.raises(RuntimeError, match="with TestClient"):
         asyncio.run(asyncio.wait_for(post(), 10))
+    [left] = [o for o in embed._Lane.all.values() if o.key[1] == tmp_path / "project"]  # its loop is gone, so nothing else ends it
+    left.leave()
+    left.started.result()[0].terminate()
 
 
 def test_numbers_as_visitors_and_a_second_process(serve, model, tmp_path, caplog):
@@ -689,7 +694,7 @@ def test_page_with_a_pane(serve, model, browser):
 
 def test_page_with_hostile_text(serve, model, browser):
     blocks = "from lane.live.display import block\nfor f in [dict(kind='text', md=5), dict(kind='diff', diff=None, title=['x']), dict(kind='chart', data=1), dict(kind='tool', tool={}, args='no', state=7), dict(kind='agent', name=None), dict(kind='file', code={}), dict(kind='user', text='<b>x</b>', sender='<i>'), dict(kind='constructor'), dict(kind='say', md='\\ud800<script>window.pwned = 5</script>')]: block(**f)"
-    model.script["*"] = [{"python": blocks}, EVIL]
+    model.script["*"], model.pace = [{"python": blocks}, EVIL], 5000
     p = Page(browser, f"{serve(lambda r: 'me')}/")
     p.write("<img src=x onerror='window.pwned = 6'>")
     p.until("chat.chat.status === 'idle' && $('table')")
@@ -745,24 +750,33 @@ def test_own_interface_with_the_client(serve, model, browser):
 
 SLOW = """(() => { const real = window.fetch; window.fetch = async (url, o) => {
     const r = await real(url, o);
-    if (o?.method === "POST") await new Promise((yes) => setTimeout(yes, window.wait ?? 300));
+    if (o?.method === "POST" && window.held) await new Promise((yes) => window.held.push(yes));
     return r;
 }; })()"""
 
 
-def test_messages_over_a_slow_line(serve, model, browser):
+def test_messages_over_a_slow_line(serve, model, browser, tmp_path):
     """Two before the chat has its id belong to one chat; and the answer to a request may come after all events."""
-    model.script["*"] = [{"python": "import time; time.sleep(1.5)"}, "one", "two"]
+    model.script["*"] = [{"bash": "until [ -e go ]; do sleep 0.05; done"}, "one", "two"]
+    let_go = "(window.held.forEach((yes) => yes()), window.held = null, 0)"
     p = Page(browser, f"{serve(lambda r: 'me')}/")
     p.js(SLOW)
+    p.js("window.held = []")
     p.write("first")
     p.write("second")
+    p.until("window.held.length")
+    time.sleep(0.3)
+    p.js(let_go)
+    p.until("chat.chat?.id && !$('.user.sending')")
+    (tmp_path / "project/go").touch()
     p.until("chat.chat.status === 'idle' && $('.answer')")
     assert p.js("(await chat.lane.chats()).length") == 1 and p.js("$$('.user .words').map((x) => x.innerText)") == ["first", "second"]
-    p.js("window.wait = 2500")
+    p.js("window.held = []")
     p.write("third")
-    p.until("$$('.answer').length === 2 && $$('.user').length === 3")
-    time.sleep(2.7)
+    p.until("$$('.answer').length === 2 && $$('.user').length === 3 && window.held.length")
+    time.sleep(0.3)
+    p.js(let_go)
+    time.sleep(0.3)
     assert p.js("chat.chat.status") == "idle"
 
 
@@ -951,24 +965,26 @@ def test_page_stays_where_one_reads(serve, model, browser):
         assert p.js("$('.log').scrollTop") == place > 0
 
 
-def test_page_the_message_box_answers(serve, model, browser):
+def test_page_the_message_box_answers(serve, model, browser, tmp_path):
     p, _ = begin(serve, browser)
-    asks = "from lane.api import ask; import time\nprint(ask('Which?', ['this', 'that']))\nprint(ask('And now?', ['a', 'b']))\ntime.sleep(2)\nprint(ask('Last?', ['x']))"
+    begun = "($('.question').shown -= 1000, 0)"  # what one begins to write 0.5 s after the question is meant for it
+    asks = "from lane.api import ask\nprint(ask('Which?', ['this', 'that']))\nprint(ask('And now?', ['a', 'b']))\nbash('until [ -e go ]; do sleep 0.05; done')\nprint(ask('Last?', ['x']))"
     model.script["*"] = [{"python": asks}, "ok"]
     write = lambda text: p.js(f"($('textarea').value = {text!r}, $('textarea').dispatchEvent(new Event('input')), 0)")  # noqa: E731
     out = "[...chat.chat.blocks.values()].find((b) => b.kind === 'tool')?.output"
     p.write("go")
     p.until("$('.question p')?.innerText === 'Which?'")
     assert "or write" in p.js("$('.question').innerText")
-    time.sleep(0.7)
+    p.js(begun)
     p.write("2")  # the number of a choice
     p.until("$('.question p')?.innerText === 'And now?'")
-    time.sleep(0.7)
+    p.js(begun)
     p.write("neither")
     p.until("!$('.question')")
     write("a word")  # begun before the question
+    (tmp_path / "project/go").touch()
     p.until("$('.question p')?.innerText === 'Last?'")
-    time.sleep(0.7)
+    time.sleep(0.7)  # longer than those 0.5 s
     write("a word more")
     p.js("($('form').requestSubmit(), 0)")
     p.until("$$('.user').length === 3")

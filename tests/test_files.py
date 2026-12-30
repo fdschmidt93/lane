@@ -480,6 +480,16 @@ def test_edit_shows_the_changed_lines(s, tmp_path):
     assert [b for b in s.blocks.values() if b["kind"] == "diff"][-1]["diff"].count("+import re") == 1
 
 
+@pytest.mark.parametrize("text", ["hello", "hello\n", "# T\n\none\n\ntwo", "\nx\n"])
+def test_all_lines_of_a_new_file_are_new(s, text):
+    """And all of a file that is emptied have gone, whether or not the last one ends with a newline."""
+    s.py(f"write('new.txt', {text!r})")
+    s.py("write('new.txt', '')")
+    came, went = (b["diff"].split("\n")[2:] for b in s.blocks.values() if b["kind"] == "diff")
+    lines = text.splitlines()
+    assert came == [f"@@ -1,0 +1,{len(lines)} @@", *(f"+{x}" for x in lines)] and went == [f"@@ -1,{len(lines)} +1,0 @@", *(f"-{x}" for x in lines)]
+
+
 def test_edit_all_or_none(s, tmp_path):
     f = put(tmp_path / "a.py", CODE)
     out = s.py("edit('a.py', [('import os', 'import re'), ('nowhere', 'x'), ('timeout = 30', 'timeout = 60')])")

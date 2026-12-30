@@ -78,6 +78,8 @@ async def test_jobs_and_calls_end(start, monkeypatch):  # noqa: F811
     assert json.loads((s.dir / "jobs.jsonl").read_text())["born"]
     await sup.stop_turn(s)
     await until(lambda: asleep() == {"301", "302"}, 15)
+    if procs.PROC:  # what macOS has for this is not here
+        monkeypatch.setattr(procs, "path_of", lambda fd: os.readlink(f"/proc/self/fd/{fd}"))
     monkeypatch.setattr(procs, "PROC", False)
     await sup.close()
     await until(lambda: not asleep(), 10)

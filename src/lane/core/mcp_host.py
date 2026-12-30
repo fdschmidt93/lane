@@ -42,11 +42,12 @@ from lane.providers.registry import resolve
 
 from . import config, mcp_config
 from .config import PASSWORD, SECRET
-from .mcp_config import STATELESS, Server
+from .mcp_config import STATELESS, Server, caller
 
 BRACES = re.compile(r"()\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}()", re.A)  # all of a definition in .mcp.json, as in Claude Code
 VALUE = re.compile(r"\$([$!])|\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}|\$([A-Za-z_]\w*)", re.A)  # in the values of env and headers of mcp.json, as in pi
 LOG_LIMIT = 5 * 2**20  # bytes of mcp.log
+TELL = 5  # seconds until you hear which servers have failed so far
 RESOURCES = [  # tools that lane adds to a server that has something to read
     {"name": "list_resources", "description": "What this server has to read, and templates for more addresses.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "read_resource", "description": "Read one of them.", "inputSchema": {"type": "object", "properties": {"uri": {"type": "string"}}, "required": ["uri"]}}]
@@ -283,7 +284,7 @@ class Connection:
         self.state, self.error, self.client, self.tools, self.prompts, self.fresh, self.listing = "connecting", None, None, [], [], False, asyncio.Lock()
         self.secrets, self.words, self.code, self.pid, self.instructions = set(), collections.deque(maxlen=40), None, None, ""
         self.gone, self.scope, self.closing = asyncio.Event(), anyio.CancelScope(), False
-        self.users, self.forms, self.lost = 0, set(), False  # requests that run; questions to the user; the server does not know us any more
+        self.users, self.forms, self.lost = [], set(), False  # for whom requests run; questions to the user; the server does not know us any more
         self.timeout, self.clocks = server.timeout, set()
         self.store, self.had = None, None  # the file with its sign-in, and what that held when the server wanted a new one
         self.ready = asyncio.get_running_loop().create_future()  # None, or the text of a problem
@@ -301,11 +302,11 @@ class Connection:
     @contextlib.contextmanager
     def used(self):
         """Nobody waits for a form when the last request has ended, and nobody needs a lost connection."""
-        self.users += 1
+        self.users.append(who := caller.get())
         try:
             yield
         finally:
-            self.users -= 1
+            self.users.remove(who)
             if not self.users:
                 for scope in self.forms:
                     scope.cancel()
@@ -333,6 +334,7 @@ class Connection:
 
     async def run(self):
         error = None
+        caller.set(None)  # it is for all of them
         try:
             with self.scope:
                 await self.connect()
@@ -656,12 +658,17 @@ class Connection:
     # -- questions of the server --
 
     async def form(self, context, params):
-        """The server asks the user something."""
+        """The server asks the user something. Old servers do not say for which call; if several agents use it now, nobody can know whom it is about."""
+        if caller.get() is None and len({*self.users}) == 1:
+            caller.set(self.users[0])
         with anyio.CancelScope() as scope:
             self.forms.add(scope)
             self.heartbeat()
             try:
-                return await (self.page(params) if params.mode == "url" else self.fill(params))
+                if params.mode == "url":
+                    return await self.page(params)
+                async with self.host.locks["form", caller.get()]:  # one to its end, then the next
+                    return await self.fill(params)
             except (AttributeError, KeyError, TypeError, ValueError) as e:
                 self.host.log(f"mcp {self.name}: declined its form, which is damaged: {type(e).__name__}: {e}")
                 return types.ElicitResult(action="decline")
@@ -726,13 +733,16 @@ class Connection:
 # -- all of them ---------------------------------------------------------------------------------------------
 
 async def open_browser(url):
-    """Open an address in the user's browser. Returns whether there is one here: over ssh it is on another computer."""
+    """Open an address in the user's browser: $BROWSER, or that of the desktop. Returns whether there is one here: over ssh it is on another computer."""
     screen = "SSH_CONNECTION" not in os.environ and (sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-    program = screen and shutil.which("open" if sys.platform == "darwin" else "xdg-open")
-    if program:
-        null = asyncio.subprocess.DEVNULL
-        await asyncio.create_subprocess_exec(program, url, stdin=null, stdout=null, stderr=null, start_new_session=True)
-    return bool(program)
+    own = shlex.split(os.environ.get("BROWSER", "").split(os.pathsep)[0])
+    command = own if own and shutil.which(own[0]) else ["open" if sys.platform == "darwin" else "xdg-open"] if screen else []
+    if not command or not shutil.which(command[0]):
+        return False
+    null = asyncio.subprocess.DEVNULL
+    command = [x.replace("%s", url) for x in command] if any("%s" in x for x in command) else [*command, url]
+    await asyncio.create_subprocess_exec(*command, stdin=null, stdout=null, stderr=null, start_new_session=True)
+    return True
 
 
 def told(content):
@@ -773,6 +783,7 @@ class McpHost:
         self.added, self.conns, self.running = {}, {}, set()
         self.given, self.holders = {}, collections.defaultdict(set)  # servers from editors, and the conversations that got them
         self.allowed, self.denied = set(), set()  # hashes of project definitions, for this run
+        self.last, self.permits = {}, {}  # see mcp_config.load; the servers for which a permission is asked now: name -> (hash, scope of the question)
         self.challenges = {}  # server -> (definition, what it said when it asked for a sign-in)
         self.locks, self.closed, self.logins = collections.defaultdict(asyncio.Lock), False, set()
         self.sdk_log = SdkLog(log)
@@ -783,12 +794,16 @@ class McpHost:
     def load(self):
         """({name: Server}, what is wrong with the files). Those of this run come last. Files are read each time, so changes count at once:
         a server that is no longer there, is disabled or defined in another way ends."""
-        servers, errors = mcp_config.load(self.root, self.user)
+        servers, errors = mcp_config.load(self.root, self.user, self.last)
         servers = {**self.given, **servers, **self.added}
         for name, conn in list(self.conns.items()):
             now = servers.get(name)
-            if now and (not now.enabled or now.wire != conn.server.wire) or not now and not any(str(conn.file) in e for e in errors):  # a damaged file says nothing
+            if not now or not now.enabled or now.wire != conn.server.wire:
                 self.conns.pop(name).stop()
+        for name, (mark, scope) in self.permits.items():  # nor is it asked about any more
+            now = servers.get(name)
+            if not now or not now.enabled or self.mark(now) != mark:
+                scope.cancel()
         return servers, errors
 
     def server(self, name):
@@ -1011,7 +1026,14 @@ class McpHost:
         more += [f"and give it from your environment: {', '.join(names)}"] if (names := reads(server)) else []
         its, does = (server.file, "defines") if its_own else (server.override, "changes")
         text = f"This project's {its.relative_to(self.root)} {does} the MCP server {name}. Allow lane to {'connect to' if 'url' in raw else 'run:'} {' '.join([what, *more])}?"
-        answer = await self.ask("".join(c if c.isprintable() else "\ufffd" for c in text), ["yes", "always", "no"])
+        with anyio.CancelScope() as scope:
+            self.permits[name] = key, scope
+            try:
+                answer = await self.ask("".join(c if c.isprintable() else "\ufffd" for c in text), ["yes", "always", "no"], server=name)
+            finally:
+                del self.permits[name]
+        if scope.cancelled_caught:  # it is another server now, or disabled
+            return
         if answer is None:
             raise McpProblem(f"the project's MCP server {name} needs the user's permission, and nobody answered. Use it again to be asked again")
         if answer not in ("yes", "always"):
@@ -1034,7 +1056,7 @@ class McpHost:
             return name
 
         late, lines = {asyncio.create_task(one(s.name)) for s in servers.values() if self.state(s)[0] == "off"}, [f"config: {e}" for e in errors]
-        for wait in 5, None:
+        for wait in TELL, None:
             done, late = await asyncio.wait(late, timeout=wait) if late else ((), ())
             names = {t.result() for t in done}
             now = [x for x in self.servers() if x["name"] in names]
@@ -1151,11 +1173,12 @@ class McpHost:
 
         return OAuthApp(steps.oauth.get("clientName", "lane"), store=TokenFile(self.tokens(server, url)), steps=steps, server_settings=look).auth(url, user_id="local")
 
-    async def sign_in(self, name, url):
-        """Show the page, and wait for an address that the user pastes. The browser ends the waiting by itself. "": the user pressed Escape."""
-        opened = bool(await self.open_url(url))
+    async def sign_in(self, name, url, wrong=""):
+        """Show the page, and wait for an address that the user pastes. The browser ends the waiting by itself. "": the user pressed Escape.
+        wrong: what was wrong with the last one; the page is open already."""
+        opened = not wrong and bool(await self.open_url(url))
         back = dict(parse_qsl(urlsplit(url).query)).get("redirect_uri")
-        answer = await self.ask(f'Sign in to MCP server "{name}" in your browser:\n{url}\nIf the browser cannot reach this machine, paste the URL it was redirected to (or: cancel)', [],
+        answer = await self.ask(f'Sign in to MCP server "{name}" in your browser:\n{url}\nIf the browser cannot reach this machine, paste the URL it was redirected to (or: cancel)' + f"\n{wrong}" * bool(wrong), [],
                                 sign={"server": name, "url": url, "back": back, "opened": opened})
         if answer is not None and answer.strip() in ("", "cancel"):
             raise McpProblem("Sign-in cancelled.")
@@ -1183,13 +1206,14 @@ class McpHost:
             async def open_page(start):  # an address of ours, which leads to the real one
                 async with httpx2.AsyncClient(timeout=30, trust_env=False) as c:  # no proxy can reach it
                     url = (await c.get(start)).headers["location"]
-                    if pasted := await (show or self.sign_in)(name, url):
-                        back = urlsplit(pasted.strip())
-                        if not (back.scheme and back.netloc):
-                            raise McpProblem("Expected the full redirect URL from the browser address bar.")
-                        r = await c.get(f"{start.rpartition('/')[0]}{back.path}?{back.query}")  # what the browser would have done
-                        if r.status_code == 404:
-                            raise McpProblem("This address does not belong to this sign-in.")
+                    wrong = ""
+                    while pasted := await (show or self.sign_in)(name, url, wrong):
+                        if not (back := mcp_config.split(pasted.strip())):
+                            wrong = "Expected the full redirect URL from the browser address bar."
+                        elif (await c.get(f"{start.rpartition('/')[0]}{back.path}?{back.query}")).status_code == 404:  # what the browser would have done
+                            wrong = "This address does not belong to this sign-in."
+                        else:
+                            break
 
             url, secrets = expand(server, set())["url"] if server.shared else server.config["url"], set()
             try:

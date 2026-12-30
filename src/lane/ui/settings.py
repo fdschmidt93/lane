@@ -158,18 +158,21 @@ class Rows(Search):
                     out.append((o, Text("     ").append("▌" if o is chosen else " ", "bold cyan").append(safe(o["name"]), "bold" * (o is chosen))))
                 if len(hits) > many or not hits:
                     out.append((None, Text(f"      {len(hits) - many} more; type to narrow" if hits else "      nothing with these words" if self.options else "      …", "dim")))
-        return out or [(None, Text(x)) for x in (f" nothing with {self.words!r}" if self.words else self.none).split("\n")]
+        text = f"nothing with {self.words!r}" if self.words else self.none
+        return out or [(None, Text(f" {y}")) for x in text.split("\n") for y in textwrap.wrap(x, max(20, self.size.width - 3))]
 
     def line(self, r, chosen):
         style, note = "bold" * chosen or "dim" * bool(r.get("dim")), Text(f"  {r.get('note') or ''} ", "yellow" if r.get("late") else "dim")
         name, value = (" ".join(safe(r.get(k) or "").split("\n")) for k in ("name", "value"))
         out = Text(" ").append("▌" if chosen else " ", "bold cyan").append(name.ljust(self.column - 3) + " " * bool(value), style)
         out.append(value, f"{style} yellow" if r.get("wrong") else style)
+        if not r.get("note"):
+            return out
         out.truncate(min(100, self.list.size.width) - len(note), overflow="ellipsis", pad=True)
         return out.append_text(note)
 
     def draw(self):
-        if not self.query("#keys"):  # not on the screen yet
+        if not self.query("#keys") or not self.list.size.width:  # not on the screen yet
             return
         box, field, chosen = self.list, self.query_one("#field"), self.hits()[1]
         room, names = max(1, box.size.height), [len(r["name"]) for r in self.rows if r.get("value")]
@@ -196,7 +199,7 @@ BOX = {
     "tab": "complete commands, names and paths; in an empty box: into the conversation, and on into the pane", "@": "a file; at the beginning the agent you write to",
     "!command": "run it yourself, in the agent's shell", ">python": "run it yourself, in the agent's interpreter; > and a space is a quote", "↑": "take back what the agent has not read yet, else the earlier message you sent",
     "↓": "the later one, and below the last line the list of agents and jobs", "ctrl+y": "bring back what ctrl+u, ctrl+w or ctrl+k deleted",
-    "ctrl+c": "copy what is selected, or clear the message; if it is empty, twice to leave"}
+    "ctrl+c": "copy what is selected, or clear the message; if it is empty, twice to leave", "ctrl+d": "leave, if the message is empty"}
 PANEL = {"↑↓": "choose an agent or a job", "enter": "go to the agent; show what the job prints", "@": "write to it", "delete": "stop it, on a Mac fn+delete",
          "ctrl+x": "copy the last answer, or the output of the job", "tab": "the next one that needs you", "1 2 3": "answer its question"}
 PANE = {"enter": "large, or small again", "↑↓": "scroll, or choose a row", "letters": "search in a table", "←→": "choose a column", "shift+↑↓": "sort the table by the column",
@@ -215,7 +218,7 @@ class Help(Rows):
         self.rows = [{"group": group, "id": (group, name), "name": name, "value": what, "help": what} for group, some in (
             ("In the message box", BOX.items()),
             ("Everywhere", [("← in an empty message" if k["key"] == "left" else SIGNS.get(k["key"], k["key"]), k["help"]) for k in keys if ("+" in k["key"] or k["typing"]) and "shift+" not in k["key"][:6] or k["key"] == "shift+tab"]),
-            ("In the conversation (tab)", [({"down": "↓", "up": "↑"}.get(k["key"]) or SIGNS.get(k["key"], k["key"]), k["help"]) for k in keys if "+" not in k["key"] and not k["typing"] or k["key"] in ("shift+up", "shift+down")]),
+            ("In the conversation (tab)", [({"down": "↓", "up": "↑", "shift+down": "shift+↓", "shift+up": "shift+↑"}.get(k["key"]) or SIGNS.get(k["key"], k["key"]), k["help"]) for k in keys if "+" not in k["key"] and not k["typing"] or k["key"] in ("shift+up", "shift+down")]),
             ("In the list below the message (↓)", PANEL.items()),
             ("In the pane beside the conversation (ctrl+↓)", PANE.items()),
             ("In the history (ctrl+r)", PAST.items()),
@@ -257,7 +260,7 @@ class Settings(Rows):
         except RuntimeError as e:
             if change:
                 raise
-            self.rows, self.none = [], textwrap.indent(textwrap.fill(str(e), self.size.width - 3), " ")  # what is wrong with the file
+            self.rows, self.none = [], str(e)  # what is wrong with the file
             return self.draw()
         try:
             servers = [s for s in (await app.ask("mcp", what="list"))["servers"] if s["enabled"]]

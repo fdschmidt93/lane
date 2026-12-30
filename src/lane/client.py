@@ -4,11 +4,21 @@ import contextlib
 import itertools
 import json
 import os
+import re
 from pathlib import Path
 
 from .core import procs
 
 LARGEST = 2**26  # bytes of a message that the supervisor takes
+
+
+def source(b):
+    """(language, code) of the block of a tool call; a %%bash cell is a script. The code is "" if the call has none."""
+    args = b.get("args")
+    code = args.get("code") or args.get("script") if isinstance(args, dict) else None
+    code = code if isinstance(code, str) else ""
+    cell = re.match(r"\s*%%bash[^\n]*\n", code)
+    return ("bash", code[cell.end():]) if cell else (b.get("tool"), code)
 
 
 def run_dir():

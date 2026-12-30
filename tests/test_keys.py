@@ -1,5 +1,6 @@
 """Keys with the meaning they have in pi, thinking levels, messages for later, and what a folded call shows."""
 import asyncio
+import json
 import time
 
 from rich.console import Console
@@ -30,19 +31,19 @@ async def test_thinking_level_and_reasoning(start, monkeypatch):  # noqa: F811
     s.model = "demo/thinker"
     async with Run(sup) as (app, pilot):
         await until(lambda: "thinker • medium" in status(app))  # visible also when nobody chose it
-        await pilot.press("shift+tab")
+        await pilot.press("alt+t")
         await until(lambda: "thinker • high" in status(app))
-        await pilot.press("shift+tab")
+        await pilot.press("alt+t")
         await until(lambda: "thinker • max" in status(app))
         await say(app, pilot, "go")
         await until(lambda: "done" in texts(s))
-        await pilot.press("shift+tab")
+        await pilot.press("alt+t")
         await until(lambda: "thinker • max → low" in status(app))  # the last turn had max
         await say(app, pilot, "/thinking xhigh")  # not offered: the next one that is
-        await until(lambda: s.thinking == "max")
+        await until(lambda: s.thinking == "xhigh" and s.public()["thinking"] == "max")
         await say(app, pilot, "/thinking hgh")
         await until(lambda: any("no thinking level" in n.message for n in app._notifications))
-        assert s.thinking == "max" and seen == ["max"]
+        assert s.thinking == "xhigh" and seen == ["max"]
         sup.block(s, {"kind": "text", "reasoning": "first line\nsecond line of thought", "md": "x", "state": "done"})
         await until(lambda: "thought: first line" in screen(app))
         assert "second line of thought" not in screen(app)
@@ -75,6 +76,26 @@ async def test_messages_for_later_and_taking_them_back(start):  # noqa: F811
         await until(lambda: "second answer" in texts(s))
         log = (s.dir / "messages.jsonl").read_text()
         assert "wrong" not in log and log.index("first answer") < log.index("and then this")
+
+
+async def test_commands_wait_in_the_same_line(start):  # noqa: F811
+    """alt+enter keeps the order, whatever it is: what comes after a command knows what came of it."""
+    sup = await start({"main": [{"bash": "until test -e go; do sleep 0.05; done"}, "first answer", "second answer", "third answer"]})
+    s = sup.new()
+    async with Run(sup) as (app, pilot):
+        box = app.query_one(Prompt)
+        await say(app, pilot, "go")
+        await until(lambda: any(b.get("tool") == "bash" for b in s.blocks.values()))
+        for text in ("an errand", "!sleep 0.3; echo made > it; echo so''on", "look at it", "!cat it"):
+            box.text = text
+            await pilot.press("alt+enter")
+        await until(lambda: len(s.unread) == 4 and {b["state"] for b in s.unread} == {"later"})
+        assert not (sup.root / "it").exists()
+        (sup.root / "go").touch()
+        await until(lambda: "third answer" in texts(s) and [b for b in s.blocks.values() if b.get("output") == "made"] and not s.unread)
+        log = "\n".join(json.loads(x)["content"] for x in (s.dir / "messages.jsonl").read_text().splitlines()[1:])  # without the system prompt
+        places = [log.index(x) for x in ("first answer", "an errand", "second answer", "soon", "look at it", "third answer")]
+        assert places == sorted(places)
 
 
 async def test_leaving_clearing_copying_and_words(start):  # noqa: F811
@@ -151,6 +172,7 @@ async def test_fast_typing_out_of_the_conversation(start):  # noqa: F811
         await until(lambda: "done" in texts(s) and s.status == "idle")
         await pilot.press("tab")
         assert not app.typing
-        for c in "what next?":  # faster than the first letter moves the focus
+        app.post_message(Key("escape", None))
+        for c in "what next?":  # faster than Esc moves the focus
             app.post_message(Key("space" if c == " " else c, c))
         await until(lambda: app.query_one(Prompt).text == "what next?", 3)

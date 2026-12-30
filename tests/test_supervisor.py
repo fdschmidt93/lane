@@ -27,6 +27,7 @@ class NoMcp:
 
     def __init__(self, *a, **kw): pass
     def servers(self): return []
+    def load(self): return {}, []
     offered = unsigned = servers
     async def start(self, tell=None): return []
     async def close(self): pass
@@ -213,6 +214,15 @@ async def test_a_session_that_cannot_start_does_not_loop(start):
     s = sup.new()
     await until(lambda: s.status == "failed")
     assert len(s.starts) == 1 and "does not start" in texts(s, "notice")[0]
+
+
+async def test_without_the_network_uv_cannot_begin(start, tmp_path, monkeypatch):
+    uv = tmp_path / "uv"
+    uv.write_text("#!/bin/sh\necho 'cause: dns error'\nexit 2\n"), uv.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    s = (await start(python=None)).new()
+    await until(lambda: s.status == "failed")
+    assert all(x in texts(s, "notice")[0] for x in ("needs the network", "/restart", "/settings", "dns error"))
 
 
 async def test_stop_during_a_model_call(start):
@@ -495,11 +505,10 @@ async def test_messages_that_waited_when_the_process_ended_stand_there_once(star
     await until(lambda: any(b["kind"] == "tool" for b in s.blocks.values()))
     for text in "a", "b":
         ui.send("user", text=text)
-    await until(lambda: texts(s, "user") == ["go", "a", "b"])
+    await until(lambda: [b["text"] for b in s.unread] == ["a", "b"])
     sup.restart(s) if how == "restart" else s.proc.kill()
     await until(lambda: "ok" in texts(s) and s.status == "idle" and not s.pending)
-    said = [(b["text"], b.get("state")) for b in s.blocks.values() if b["kind"] == "user" and b["text"] in "ab"]
-    assert said[:2] == [("a", "withdrawn"), ("b", "withdrawn")] and [x for x, _ in said[2:]] == ["a", "b"] and "queued" not in [x for _, x in said]
+    assert texts(s, "user") == ["go", "a", "b"] and not s.unread
 
 
 async def test_every_message_arrives_exactly_once(start):
@@ -538,12 +547,12 @@ async def test_messages_that_are_no_json(start):
 
 
 async def test_a_lane_that_stood_still_does_not_restart_its_agents(start):
-    sup = await start(freezeSeconds=2)
+    sup = await start(freezeSeconds=1)
     s = sup.new()
     await until(lambda: s.status == "idle")
     await asyncio.sleep(0.3)
     old = s.proc
-    time.sleep(3)
+    time.sleep(1.5)
     await asyncio.sleep(0.7)
     assert s.proc is old
 
@@ -651,9 +660,86 @@ async def test_what_a_full_disk_did_not_take_is_saved_later(start):
     await until(lambda: any(b.get("output") == "['go ', 'one', 'go ', 'two']" for b in s.blocks.values()))
     ui.send("user", text="go")
     await until(lambda: "three" in texts(s) and s.status == "idle")
-    assert len([x for x in texts(s, "notice") if "cannot be saved" in x]) == 1
+    assert len([x for x in texts(s, "notice") if "could not be saved for a while" in x]) == 1 and "cannot be saved" not in str(texts(s, "notice"))
     said = [json.loads(x)["content"] for x in open(s.dir / "messages.jsonl")][1:]
     assert [x[:3] for x in said[:4]] == ["go ", "one", "go ", "two"] and said[4].endswith("\ngo") and said[5:] == ["three"]
+
+
+@contextlib.contextmanager
+def full():
+    """No file gets any longer, neither here nor in what is started meanwhile."""
+    old = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, old[1]))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, old)
+
+
+async def test_the_screen_is_the_same_after_a_full_disk(start):
+    seen = []
+    sup = await start({"main": ["one", {"python": "show('a plan', 'plan'); print('it ran')"}, "two", lambda b: seen.append(str(b["messages"])) or "three"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="before")
+    await until(lambda: "one" in texts(s) and s.status == "idle")
+    with full():
+        ui.send("user", text="while it is full")
+        await until(lambda: "two" in texts(s) and s.status == "idle")
+        assert len([x for x in texts(s, "notice") if "cannot be saved" in x]) == 1
+        old = s.proc
+        ui.send("restart")
+        await until(lambda: s.proc is not old and s.status == "idle")
+        ui.send("user", text="still full")
+        await until(lambda: "three" in texts(s) and s.status == "idle")
+        assert "while it is full" in seen[0] and "it ran" in seen[0]  # a new process has what is not on the disk yet
+    await until(lambda: not s.unsaved)  # by itself
+    screen = lambda s: [(b["kind"], b.get("text") or b.get("md") or b.get("output")) for b in s.blocks.values()]  # noqa: E731
+    was = screen(s)
+    assert {"while it is full", "two", "a plan"} <= {x for _, x in was} and "cannot be saved" not in str(was)
+    await sup.close()
+    sup = await start({"main": [lambda b: seen.append(str(b["messages"])) or "four"]})
+    s = sup.new(resume=True)
+    assert all(x in screen(s) for x in was)
+    sup.steer(s, "go")
+    await until(lambda: "four" in texts(s))
+    assert all(x in seen[1] for x in ("while it is full", "still full", "three"))
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write everywhere")
+async def test_you_and_the_agent_hear_what_was_lost(start):
+    """It ended before its conversation could be saved again: the screen has more than the agent."""
+    seen = []
+    sup = await start({"main": ["one", "two"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="before")
+    await until(lambda: "one" in texts(s) and s.status == "idle")
+    (s.dir / "messages.jsonl").chmod(0o444)
+    ui.send("user", text="the colour is teal")
+    await until(lambda: "two" in texts(s) and s.status == "idle")
+    await sup.close()
+    (s.dir / "messages.jsonl").chmod(0o644)
+    for _ in range(2):
+        sup = await start({"main": [lambda b: seen.append(str(b["messages"])) or "ok"]})
+        s = sup.new(resume=True)
+        rows = [b.get("text") or b.get("md") for b in s.blocks.values()]
+        assert len([x for x in rows if "The agent may not know what follows" in x]) == 1
+        assert "may not know" in rows[rows.index("the colour is teal") - 1]
+        sup.steer(s, "go")
+        await until(lambda n=len(seen): len(seen) > n)
+        await until(lambda: s.status == "idle")
+        await sup.close()
+    assert "teal" not in seen[0] and seen[0].count("could not be saved") == seen[1].count("could not be saved") == 1
+
+
+async def test_a_conversation_that_has_no_room_says_so_in_a_line(start):
+    sup = await start({"x": ["hello"]})
+    with full():
+        s = sup.new("x")
+        await until(lambda: s.status == "failed")
+        told = next(x for x in texts(s, "notice") if "does not start" in x)
+        assert "File too large: /" in told and "\n" not in told
+    sup.steer(s, "hi")  # there is room again, and nothing of the first try is in the way
+    await until(lambda: "hello" in texts(s))
 
 
 def test_settings_survive_a_full_disk(tmp_path, monkeypatch):

@@ -11,7 +11,8 @@ Three kinds of process. Only the first is fixed; the other two are live. How to 
   share that memory. There is one for each Python and environment; another one starts when lane's files or the `.venv` have changed. If it
   dies, its sessions end and start again. In a sandbox each session has a process of its own instead.
 - **Client**: the terminal interface (`lane/ui/`), `lane acp`, `lane run`, a Python program (`lane/embed.py`), the web layer. All speak
-  the same protocol.
+  the same protocol. `cli.py` runs the interface in a process of its own and starts it again if it fails or says nothing for 8 seconds, without the plugin
+  that stands in its last calls, until that file changes; if there is none, without all plugins.
 
 How changed code gets into a running process: `core/live.py` for lane's own modules, plugins and libraries, `core/project.py` for the modules of the
 project. `core/code.py` says what follows from an edit, `core/adopt.py` keeps objects and tables. What `lane add` installs is in `core/packages.py`.
@@ -22,9 +23,14 @@ either the result fields or `error`.
 ## Work in a session
 
 - Every cell, script and function is a `Job` (`live/jobs.py`) with an output file. `bash()` waits and returns an `Output`; `bg()` returns the job. A
-  `%%bash` cell writes stdout and stderr to one file; those of `bash()` and `bg()` are apart, and for `bg()` also merged line by line for `.out`.
+  `%%bash` cell writes stdout and stderr to one file; those of `bash()` and `bg()` are apart, and for `bg()` also merged line by line for `.out`,
+  where a line that has not ended stands last.
+  On a full disk bash reads the script from memory, so that `rm` still runs (Linux). A command says if some of its output may be missing, and if
+  its folder and variables could not be handed on: then those from before it stay.
 - Stopping a cell or function also ends the processes that it has started and what it gave to a pool. Its other threads are only ended
   if it does not end otherwise, as a library may need them later. What `bg()` started goes on.
+- A hook runs on a thread of its own, while the code that it was asked by waits. So a stop also ends one that sits in a long call. A guard that
+  was stopped has not said yes: what it was asked about does not run.
 - `job.exit` is sent for jobs of `bg()` and for calls that moved to the background, not for `bash()`. A rule does not hear of jobs
   that its own handler started, nor of its events, unless they have the very name it waits for.
 - The loop (`core/loop.py`) only matches events. Each handler runs on a thread of its rule, one run at a time, as long as it likes; when the
@@ -38,8 +44,9 @@ either the result fields or `error`.
   them, are imported again as in a new process. Names in cells and libraries then point to the new version, older objects keep their old code.
 - An edit of `live/` that loads but fails when it runs would leave the agent without its tool. So lane's own modules go back to the last version that
   worked, and the agent is told. Changes in `core/` count after a restart of the session or, for the supervisor, of lane.
-- After a stop nothing starts a turn by itself: what jobs, agents and timers bring is read when the agent gets a message or a command
-  that the user runs starts something (`engine["halted"]` in `live/turn.py`), also in a new process.
+- A stop ends the turn and nothing else: what jobs, agents and timers bring later wakes the agent again, but no rule for the end of that turn does.
+  With `hold: true` (`/pause`, and always for a session of a program) nothing starts a turn until the agent gets a message or the user runs a command
+  (`Session.halt`, `engine["halted"]` in `live/turn.py`), also in a new process.
 - A command of `bash()` that failed without anyone looking at `.ok`, `.returncode` or `.stderr` is reported after the cell.
 
 ## Messages of a conversation (stored, and passed to providers)
@@ -56,12 +63,22 @@ Tools: `[{"name", "description", "parameters": json-schema}]`.
 
 `messages.jsonl` and `blocks.jsonl` in the folder of a session only ever get lines appended, so read up to some line they are the
 conversation as it was then (`core/past.py`). A line `{"reset": […]}` replaces what came before it: with messages after a shortening or
-when the user goes back, with the ids of the blocks that are left. That is all there is to resuming and forking from a message, also from before a
-shortening or in a part that was cut. In logs without `blocks` in the messages these are found by their text and order.
+when the user goes back, with the ids of the blocks that are left. A line `{"model", "thinking"}` says that another one was chosen.
+`tokens` in a reply is the length of the conversation up to there, as the provider has counted it. A line
+`{"of": session, "usage": …}` in `blocks.jsonl` is a call that has no block, such as one that was tried again or asked for notes. That is all there
+is to resuming and forking from a message, also from before a shortening or in a part that was cut. In logs without `blocks` in the messages these are found by their text and order.
 
-`open.json` beside these folders has the names of the conversations that the user has `open`, and which one he used `last`. `lane -c` (the op
+`now.json` in the same folder has what these files do not have yet: `{"busy": does it work?, "blocks": those that are not through, "jobs": the names of those
+that run}`, of a reply that is streamed what has come of it, at most two seconds old. So nothing is missing if lane is killed: when the conversation goes on, such blocks
+end where they were, half an answer also in the messages, a notice says that it was cut off, and another one which jobs have ended. The agent reads that, too.
+
+What the supervisor cannot write there, as on a full disk, stays in memory (`write()`, `s.unsaved`) and is tried again every two seconds; a new
+process of the session gets it, too. One notice in the conversation says so, with `unsaved: reason` until all is written. If lane ends before
+that, the terminal says which conversations are not whole, and with the next `lane -c` the notice and the agent do, as far as the notice could be written.
+
+`open.json` beside these folders has the names of the conversations that the user has `open`, and which one was on the screen `last`. `lane -c` (the op
 `reopen`) opens them again and shows that one. Those of an editor or a program are not in it, one that `/close` has ended is no longer in it,
-and one in which the user has done nothing yet changes nothing.
+and one in which the user has done nothing yet changes nothing: `lane -c` ends it if it still runs.
 
 ## Thinking level
 
@@ -69,7 +86,7 @@ The level changes only with a user message, never within a turn, as Anthropic an
 level in the message. The model is not told the one it begins with, as pi does it: `me.thinking` has it, and a line about it changes
 how much it thinks. Only a change adds `[your thinking level: high]`. It waits for the next
 turn, which may also start with a finished job, a timer or an agent. Models with one level store nothing and get no line.
-`lane -c` goes on with the level of the last user message and the model of the last reply; `-t` and `-m` win.
+`lane -c` goes on with the model and level that were chosen or used last; `-t` and `-m` win.
 The agent can choose the level of its next turn, and a text to start it with: `me.thinking = "high"; wake("Now prove it.")`. Its next choice
 replaces this one.
 
@@ -99,14 +116,15 @@ with a mistake, count as they last were. All plugins run again then, each time f
 - `finish`: `stop | tool_calls | length | error`. Cancelling the task must close the connection.
 - `usage`: `{"input": uncached, "cached": read from cache, "written": written to cache, "output": incl. reasoning, "cost": usd|None}`;
   a plugin may leave out what it does not know, also `finish` and the ids of tool calls.
-- Failures raise `ProviderError(message, retry: bool, after: seconds|None, kind: "auth|quota|rate|overload|context|bad|network")`.
+- Failures raise `ProviderError(message, retry: bool, after: seconds|None, kind: "auth|quota|rate|overload|context|model|bad|network", advice)`. `message`
+  says what happened, `advice` what the user can do; while lane tries again by itself only the first is shown.
 - A model dict: `{"provider", "id", "name", "api", "baseUrl", "contextWindow", "maxTokens", "reasoning", "thinkingLevelMap",
   "cost": {"input", "output", "cacheRead", "cacheWrite"}, "headers", "compat", "samplingParams", …}`: the field names of pi's models.json.
 
 ## MCP (`lane/core/mcp_host.py`)
 
-    host = McpHost(root, user_dir, ask: async (question, options) -> str|None, log, open_url=, key=, hidden=, boxed=)
-    host.load() -> ({name: Server}, [what is wrong with the files])          from mcp_config.py, read each time
+    host = McpHost(root, user_dir, ask: async (question, options, sign=, server=) -> str|None, log, open_url=, key=, hidden=, boxed=)
+    host.load() -> ({name: Server}, [what is wrong with the files])          from mcp_config.py, read each time; what is wrong counts as it was
     host.servers() -> [server]                                               connects nothing
     await host.text() -> the same as text
     await host.start(tell)                                                   connects all that are "off"; tell(lines) gets what needs the user
@@ -124,26 +142,26 @@ A lane with an interface connects all when it starts; one in a program connects 
 `mcp {what, name}` of the client protocol: `list` → `{servers, errors, project: may something be saved for this project?}`; `login`, `logout`, `reconnect`
 (name can be left out if there is only one), `enable`, `disable` and `exposure {exposure}` → `{result: text}`. With `project: true` the last three are saved in
 `.lane/mcp.json` as an override, else in the file that has the server. `text` → `{result}`: what `/mcp` prints where there is no
-interface. `give {session, servers: {name: entry}}` → `{wrong: [text]}`: the servers that an editor has for one conversation; only its agents get them, and nothing
+interface. What has to be asked meanwhile stands in the conversation `session`, if that is given. `give {session, servers: {name: entry}}` → `{wrong: [text]}`: the servers that an editor has for one conversation; only its agents get them, and nothing
 is saved. The screen is `ui/mcp.py`; it asks for the list twice a second. `login` asks with `ask`, where the user can paste an address.
 
 ## Client protocol
 
-Client → supervisor: `hello {answers?}` (whether it can answer questions; yes if not said), `user {session, text, later?}`,
-`unqueue {session}` (takes back what the agent has not read yet), `agent.stop {session}`, `now {session}` (the agent reads at once what waits for its next step), `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path, name?}`, `unshow {session, id}`,
+Client → supervisor: `hello {answers?}` (whether it can answer questions; yes if not said), `user {session, text, later?}` (`later`: when the agent has finished; also of `bash`, `python` and `command`, all in the order in which they were sent),
+`unqueue {session}` → `{text}` (takes back what the agent has not read yet: messages, cells and commands, as they were written), `agent.stop {session}`, `now {session}` (the agent reads at once what waits for its next step), `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path, name?}`, `unshow {session, id}`,
 `command {session, line}`, `answer {id, answer}`, `event {session, event, fields}` (the interface sends `ui.error`, `ui.wake` and `ui.look`, each with a `text`), `set {session, model?, thinking?, cap?, save?, settings?, project?}` (below), `quit {last?}` (last: only if no other client is connected),
-`back {rid, session, block}` → `{text}` (it stops and goes on from this block: before a message of the user, whose text comes back, or after an answer and its calls),
-`fork {rid, session, block?}` → `{name, text}` (another agent of the user goes on from there; `session` may be a conversation that is not open, and does not change),
+`back {rid, session, block}` → `{text}` (it stops and goes on from this block: before a message of the user, whose text comes back, or after an answer and its calls; what it had not read comes back below it),
+`fork {rid, session, block?}` → `{name, text}` (another agent of the user goes on from there; `session` may be a conversation that is not open, and does not change; the blocks of the copy keep their ids, which begin with the name of the conversation in which they were made),
 `history {rid, session?}` → `{conversations: [{name, open, agent, blocks}]}` (what was said, of all conversations or one; blocks with `cut: true` are no longer in it),
 `models {rid}` (each with `available`), `mcp {rid, what, …}`, `new {rid, name, task?, model?, thinking?, resume?, own?, …}` → `{name}`,
 `result {id, value | raised}`, `end {session}`, `delete {name}`, `login {provider, key}`, `logout {provider}`, `trust {yes}`. A request with `rid` always
 gets an answer or `error`, then with `kind` if it is known (`cap`, `model`, or that of a ProviderError). `stop {session, all: true}`
 also ends the agents below it. `end` ends a session and those below it and forgets them (`gone`); the conversation stays on disk. `delete` also sets its folder aside, as `NAME.DATE`.
 Supervisor → client: first `state {root, began: when lane started, notes, settings, sessions: [session], blocks: {session: [block]}, ui: {name: value}, asks: [ask], unsigned: [server]}`, then
-`session {session}`, `gone {name}`, `block {session, block}`, `blocks {session, blocks}` (these are all it has now; `lane web` and ACP clients see that only when they load it again), `delta {session, block, text?, reasoning?, tool?, reset?, note?}`, `settings {settings}`,
+`session {session}`, `gone {name}`, `block {session, block}`, `blocks {session, blocks}` (these are all it has now; `lane web` and ACP clients see that only when they load it again), `delta {session, block, text?, reasoning?, tool?, reset?, note?, again?}` (`note`: why the reply does not come yet; `again`: the time of the next try. Who connects meanwhile gets both with the block in `state`), `settings {settings}`,
 `notify {session, text, title, urgent}`, `mcp {unsigned: [{name, provider}]}` (the servers that wait for a sign-in), `ask {id, session, question, options, free, sign?}`
-(`sign {server, url, back, opened}`: the answer is the address that begins with `back`; with `page` and `why` an MCP server only wants the page opened), `asked {id}`, `ui.set {name, value, session}` (lane itself sets `commands:AGENT`, the commands
-that a session adds, and `words:AGENT`, what can follow them: `{command: {word: {takes, help}}}`), `ui.do {command, session}`, `ready {session}` (its process has started, also after a restart),
+(`sign {server, url, back, opened}`: the answer is the address that begins with `back`; with `page` and `why` an MCP server only wants the page opened; `server`: may this MCP server be connected?), `asked {id}`, `ui.set {name, value, session}` (lane itself sets `commands:AGENT`, the commands
+that a session adds, and `words:AGENT`, what can follow them: `{command: {word: {takes, help}}}`), `ui.do {command, session}`, `ready {session}` (its process has started, also after a restart), `ending` (somebody ends lane; its agents stop now),
 `dropped {session}` (a hook has kept a message of the user from the agent), `call`, `call.end` (below).
 
 `set` with `save: true` also makes the model and the level the default. `settings {key: value}` stores settings, `null` takes one out; the
@@ -151,12 +169,19 @@ answer then has `settings {key: {value, from, yours, late}}` as the files say no
 With `project: true` both go to `.lane/settings.json`. All that a setting is stands in `GROUPS` in `core/config.py`: the screen (`ui/settings.py`),
 the checks and docs/settings.md come from there.
 
-A `session` is `{"name", "status": "waiting|starting|idle|working|failed|stopped|frozen|done", "parent", "task", "model", "thinking",
+A `session` is `{"name", "status": "waiting|starting|idle|working|failed|stopped|frozen|done", "parent", "task", "model", "alone": is there no other provider with a key that has a model of this name?, "thinking",
 "usage": {input, cached, written, output, cost}, "earlier": the same before lane was started again, "context": tokens, "hit": the part of the last request that came from the cache, 0 to 1, "window": tokens, "input": ["text", "image"?] (what the model reads), "root", "python", "jobs": [{name, title, kind, since, path, …}], "ended": the same with "ended" and "how" ("" if it went well): the last 20 jobs that have ended since its last message, "timers": n, "waiting": n, "since": when this status began, "tags": [str], "report": the first 300 characters,
-"levels": [level], "change": {"from": level, "tokens": n, "cost": usd|None, "rereads": [level]}|None, "began", "done_at"}`. `status` can also be `paused`. `began` and `done_at` are the times of its
+"levels": [level], "change": {"from": level, "tokens": n, "cost": usd|None, "rereads": [level]}|None, "began", "done_at"}`. `status` can also be `paused`: an agent of another one that was stopped, or a conversation that is held back. `began` and `done_at` are the times of its
 present work, without pauses. `change` compares with the last request: `rereads` are the levels at which the next turn makes the provider read `tokens` again, for about `cost` more.
-When failed it also has `"error"` and `"trouble"`: the kind of the last failed model call or null. It has nothing more to do when it is
-`idle` with `waiting` 0: no job, agent, message or timer will wake it, and no handler works on the end of its turn. Repeated timers
+`unread` is what the user has sent and the agent has not read or run yet, from the moment it is sent, also while its process cannot start or answer:
+blocks of the kind `user` with `state` `queued` or `later`, `by: "user"` for a cell or command, and `sender` for the task of an agent that has not begun. Only the
+supervisor knows this (`pending`), and before a session reads or runs something it asks whether that was taken back (`read` → `back`). So a message comes into the
+conversation where the agent reads it, and one that was taken back never does. `unread.json` in the folder of the session keeps it over the end of lane; there
+an agent of another one sleeps on until it gets a message. A program or an editor does not wait for it any more: it gets a block with `state: "withdrawn"`.
+When failed it also has `"error"` and `"trouble"`: the kind of the last failed model call or null. `rests` is true when its work is over: no turn runs,
+nothing is on the way to it, no job, agent or timer that it waits for (`waiting`) will wake it, and no handler works on the end of its turn. `user`, `command` and `stop`
+are answered with a number `n`: a `session` with `heard` of at least `n` shows what has come of that request, one with less is about the time before.
+So nobody has to wait and see whether something still comes. The process says these things of itself, all in one message (`Session.picture()` in `core/session.py`). Repeated timers
 do not count, nor those that a file sets while it loads or in its handlers, such as one of a plugin that sets itself again. Values of `ui.set` are kept under `"<session>:<name>"`.
 
 ### Sessions of a program
@@ -192,9 +217,9 @@ module has to be callable: `sys.modules[__name__].__class__ = <a ModuleType subc
 
 Blocks are dicts `{"id", "kind", "time", …}`; a later block with the same id replaces fields of the earlier one, but not in the pane, see below. `time`: when it was first seen.
 
-    user {text, state?: queued|later|seen|withdrawn}   text {md, reasoning, state: running|done, final, usage}   tool {tool, args, state: running|done|failed, output, seconds}
+    user {text}   text {md, reasoning, state: running|done, final, usage}   tool {tool, args, state: running|done|failed, output, seconds}
     agent {name, task, tags}   an agent this one started
-    say {md, title}   file {path, code, line, title}   diff {title, diff}   event {text, count?}   notice {text, level?}
+    say {md, title}   file {path, code, line, title}   diff {title, diff}   event {text, count?}   notice {text, level?, state?: running|done, context?: the size after a shortening, cut?}   cut: its process was ended in the middle of its work
     table {columns, rows, total, md, title?, all?, stamp?}   rows: lists of numbers, texts and null, at most the first 50 of `total`
     picture {path, title, width, height, md}   path: a file of lane's; width and height are 0 if it is no PNG
     curves {lines: [{name, points: [[x, y]]}], x, ends, md, title?}   x: the name of that axis; ends: what stands at its ends if x is no number, else null
@@ -204,13 +229,14 @@ session with up to 10,000 rows, a JSON list; only the terminal reads it. `stamp`
 
 A block with `pane`, a name, comes from `show(value, name)` and stands beside the conversation. It can be of any kind, and its id is always
 the same for a name, `<session>-pane-<name>`. Each time it comes it replaces the earlier one as a whole, also by another kind. With
-`state: "gone"` it is to be removed, with `closed: true` the user has closed it (`unshow {session, id}`) and nothing in it is new since. `follows` is the file it shows; it comes again when that changes, at most once a second. `of`
-says which curves of the file: `{y, x?, by?}`, else it is empty or null. These blocks are not in `blocks.jsonl`: each has a file in `pane/` as it is now.
+`state: "gone"` it is to be removed, with `closed: true` the user has closed it (`unshow {session, id}`); it stays so while only its file changes, and opens when it is shown again, which says `closed: false`. `follows` is the file it shows; it comes
+again when that changes, at most once a second, and with `trouble`, a text for the title, if the file is gone or stays unreadable: the rest is then what was read last. `of`
+says which curves of the file: `{y, x?, by?}`, else it is empty or null. Of a log it is the end (`end: true`), `last` lines of it if there are more. `time` says in which order they stand. These blocks are not in `blocks.jsonl`: each has a file in `pane/` as it is now.
 Going back leaves them as they are.
 
 Blocks are valid JSON: `NaN` and `Infinity`, which Python would write, arrive as texts. Outside the pane an id is never used again, also not after a
-restart or when a conversation is continued. `blocks.jsonl` gets a row when a block has ended; `past.blocks()` gives them in the order in which they
-began. What a session was sent, but had not in its conversation yet when its process died, is sent again. If it died in
+restart or when a conversation is continued. `blocks.jsonl` gets a row when a block has ended. `past.blocks()` gives them in the order in which they
+began. What a session was sent, but had not in its conversation yet when its process died, is sent again, also a cell or command that had not begun. If it died in
 the middle of its work, the supervisor tells it to go on, at most three times; clients need not do that. If it was at rest, the new process wakes it
 only if functions, cells or timers have ended with the old one.
 
@@ -218,14 +244,16 @@ only if functions, cells or timers have ended with the old one.
 
 An agent that another one started is a full agent with the same interface. Everything about it is in `sessions` and
 `blocks`; `ui/agents.py` draws the line below the message box, the list, the cards and the question from that. `ui/menu.py` is the
-list of commands and files above the message box. `ui/find.py` searches and `ui/choices.py` draws a list to choose from; both know
+list of commands and files above the message box. `ui/ground.py` asks the terminal for its colours. `ui/find.py` searches and `ui/choices.py` draws a list to choose from; both know
 nothing of each other, and every list you can search uses them. Typing waits for neither: a letter is drawn first, then the search
 runs a few milliseconds at a time, always for what is in the box by then, and only the lines on screen are drawn.
+Only `Enter` and `Tab` wait until the folder of the path you typed has been read. What you have written and not sent belongs to `Prompt` in
+`ui/app.py` (`own`, `unsent`), and for the agents that are not on screen to `app.drafts`; whatever puts another text into the box goes through it.
 
 - `user {session, text}` steers it, wakes it and makes it go on after a pause or a failure. The agent that started it is
   told what you wrote. `agent.stop` ends it and what it started.
-- `stop` only pauses it, also before it has begun and in a new process. It goes on when it gets a message from you or another
-  agent. News of its own agents and commands does not wake it; it reads them then.
+- `stop` ends its turn, or keeps it from beginning. It has not reported then, so it is `paused` until it gets a message from you or another
+  agent, or until something wakes it that it had started; with `hold: true` only a message does.
 - When a conversation is continued, its agents are back, too, with their reports, and sleep until they get a message. `agents.jsonl` in the
   session folder of the agent that started them says how they stood. One that was at work or had not begun when lane ended counts as stopped.
   With its next step the agent reads what it was not told of them.
@@ -236,7 +264,8 @@ runs a few milliseconds at a time, always for what is in the box by then, and on
   `me.agents.tagged("review")` in Python, `@#review text`, `/agents #review` and `/stop #review` in the interface. In the list, two or more that one
   agent has started with the same tag (the first, if they have several) share a line. Agents without a tag always have a row of their own.
 - `ask` with `free: true` comes from an agent, and any text is an answer. Without it lane itself asks, about MCP servers or a
-  permission: only a choice counts, and `null` means no. `stop` withdraws the questions of the agent it is for.
+  permission: only a choice counts, or any text if there are none, and `null` means no. It is answered only in the conversation where it stands: that of its
+  `session`, or without one the conversation that is on screen when it comes. `stop` withdraws the questions of the agent it is for.
 - What you write answers a question only if you began to write after it had been on screen for half a second (`SEEN` in
   `ui/app.py`). Otherwise it is a message. `Esc` and the digits in the list do not count for a younger question either.
 

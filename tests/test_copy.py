@@ -3,10 +3,13 @@ import os
 import time
 
 import pytest
+from rich.cells import cell_len
 from test_review_ui import seen, settle, ui  # noqa: F401
 from test_supervisor import start, until  # noqa: F401
 from test_ui import Run, say, screen
 from textual import events
+from textual.keys import _character_to_key
+from textual.widgets._toast import ToastRack
 
 from lane.ui.app import LaneApp, Prompt
 from lane.ui.lines import unwrap
@@ -219,6 +222,33 @@ async def test_orders_to_the_terminal_are_not_pasted(ui):  # noqa: F811
     assert box.text == "ared\n\txy"
 
 
+async def test_no_letter_that_you_type_is_lost(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    word = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \U0001f469\u200d\U0001f467 a\xa0b"  # letters that are not joined, some that are, and a space that does not break
+    for x in word:
+        app.post_message(events.Key(_character_to_key(x), x))
+    await until(lambda: app.query_one(Prompt).text == word)
+
+
+async def test_an_emoji_is_one_letter_for_the_keys(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    box = app.query_one(Prompt)
+    box.put("a👍🏽b❤️👩‍👩‍👧e\u0301")
+    for keys, text in ((["backspace"], "a👍🏽b❤️👩‍👩‍👧e"), (["backspace"] * 2, "a👍🏽b❤️"), (["left", "left", "backspace"], "ab❤️"), (["delete"], "a❤️"), (["delete"], "a"), (["left", "delete"], "")):
+        await pilot.press(*keys)
+        assert box.text == text
+
+
+async def test_a_clipboard_that_cannot_be_read(ui):  # noqa: F811
+    """As over ssh: what you copied in lane is there, else you are told that the terminal has to paste."""
+    fake, app, pilot = await ui()
+    await pilot.press("ctrl+v")
+    assert not app.query_one(Prompt).text and "ctrl+shift+v" in list(app._notifications)[-1].message
+    app._clipboard = "copied here"
+    await pilot.press("ctrl+v")
+    assert app.query_one(Prompt).text == "copied here" and len(app._notifications) == 1
+
+
 async def test_nothing_moves_while_you_select(ui):  # noqa: F811
     fake, app, pilot = await ui()
     for i in range(30):
@@ -369,3 +399,70 @@ async def test_tmux_gets_it_too(monkeypatch, tmp_path):
             time.sleep(0.02)
         assert out.exists() == inside
     assert out.read_text() == "load-buffer -w -\ngrün"
+
+
+PARTS = "The first paragraph is here.\n\nThe second one is there.\n\n| who | what |\n|---|---|\n| 👩‍👩‍👧 family | ❤️ heart |\n\n日本語の文 wide, 👍🏽 done ⚠️ warn"
+
+
+async def asked_twice(ui, md):  # noqa: F811
+    """Two questions; that of the answer on screen is above the window, so its first line stands at the top."""
+    fake, app, pilot = await ui((80, 24))
+    for n, q in enumerate(("earlier question", "the question")):
+        fake.block(id=f"q{n}", kind="user", text=q)
+        fake.block(id=f"a{n}", kind="text", md=md if n else "earlier answer", state="done")
+    await until(lambda: len(app.items()) == 4)
+    await settle(pilot)
+    return app, pilot
+
+
+async def test_a_selection_ends_on_an_empty_line(ui):  # noqa: F811
+    app, pilot = await asked_twice(ui, PARTS)
+    x, y = find(app, "The first")
+    await pull(app, pilot, (x, y), (x + 30, y + 1))
+    assert app.clipboard == "The first paragraph is here."
+    await pull(app, pilot, (x + 30, y + 1), (x + 4, y + 2))  # and begins on one
+    assert app.clipboard == "The s"
+    await pull(app, pilot, (x + 30, y + 1), (x + 4, y))  # upwards
+    assert app.clipboard == "first paragraph is here."
+
+
+@pytest.mark.parametrize("word", ["family", "heart", "warn", "done", "wide"])
+async def test_a_word_after_emoji_and_wide_letters(ui, word):  # noqa: F811
+    app, pilot = await asked_twice(ui, PARTS)
+    line = next(x for x in seen(app).splitlines() if word in x)
+    x, y = cell_len(line[: line.index(word)]), find(app, word)[1]
+    await pull(app, pilot, (x, y), (x + len(word) - 1, y))
+    assert app.clipboard == word
+
+
+@pytest.mark.parametrize("a, b, want", [(0, 3, "日本"), (0, 4, "日本語"), (1, 5, "日本語"), (17, 17, ""), (17, 18, "👍🏽")])
+async def test_both_halves_of_a_wide_letter(ui, a, b, want):  # noqa: F811
+    app, pilot = await asked_twice(ui, PARTS)
+    x, y = find(app, "日本語")
+    await pull(app, pilot, (x + a, y), (x + b, y))
+    assert app.clipboard == want
+
+
+async def test_a_selection_from_your_message_at_the_top(ui):  # noqa: F811
+    app, pilot = await asked_twice(ui, "\n\n".join(f"paragraph {i}" for i in range(20)))
+    x, y = find(app, "paragraph 15")
+    assert find(app, "the question")[1] == 0
+    want = "\n".join(["the question", *"\n\n".join(f"paragraph {i}" for i in range(16)).split("\n")])
+    await pull(app, pilot, (3, 0), (x + 12, y))
+    assert app.clipboard == want
+    app._clipboard = ""
+    await pull(app, pilot, (x + 12, y), (3, 0))
+    assert app.clipboard == want
+    await pull(app, pilot, (3, 0), (5, 0))
+    assert app.clipboard in ("the", "he ")
+
+
+async def test_a_notice_is_no_part_of_what_you_select_below_it(ui):  # noqa: F811
+    line = "many words in one line that ends under the notice, which is at the right"
+    app, pilot = await asked_twice(ui, "\n\n".join([line] * 12))
+    await app.screen.mount(ToastRack(id="textual-toastrack"))  # tests have none
+    app.notify("\n".join(["it says something"] * 3))
+    await until(lambda: "it says something" in seen(app))
+    x, y = next((x.index("many"), y) for y, x in enumerate(seen(app).splitlines()) if "many" in x and "it says" in x)
+    await pull(app, pilot, (x, y), (x + 58, y))
+    assert app.clipboard == line[:59] and "it says something" in seen(app)

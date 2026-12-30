@@ -4,6 +4,7 @@ The rules for errors, thinking levels and history follow pi (github.com/earendil
 """
 import functools
 import hashlib
+import html
 import json
 import math
 import re
@@ -13,9 +14,11 @@ from contextlib import aclosing, contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from itertools import pairwise
+from pathlib import Path
 
 import httpx2
 
+from lane.core import config
 from lane.core.config import LEVELS
 
 APIS = {}  # name → async stream(model, body, key, emit, *, timeout); see register()
@@ -24,11 +27,11 @@ BUDGETS = {"minimal": 1024, "low": 2048, "medium": 8192, "high": 16384, "xhigh":
 
 
 class ProviderError(Exception):
-    """A failed model call. The message says what to do; kind: auth|quota|rate|overload|context|bad|network."""
+    """A failed model call: what happened and, in `advice`, what the user can do, unless lane tries it again. kind: auth|quota|rate|overload|context|model|bad|network."""
 
-    def __init__(self, message, retry=False, after=None, kind="bad"):
-        super().__init__(message)
-        self.retry, self.after, self.kind = retry, after, kind
+    def __init__(self, message, retry=False, after=None, kind="bad", advice=""):
+        super().__init__(f"{message} {advice}".rstrip())
+        self.what, self.retry, self.after, self.kind, self.advice = message, retry, after, kind, advice
 
 
 def register(api, stream):
@@ -63,29 +66,41 @@ TYPES = {
     "invalid_request_error": "bad", "not_found_error": "bad", "invalid_prompt": "bad",
 }  # fmt: skip
 SAY = {
-    "auth": ("did not accept the API key", "Check its key, which comes from {keys}."),
+    "auth": ("did not accept the API key", "Check its key; /login {provider} stores another one, which counts more than {keys}."),
     "quota": ("reports no credit left, or a plan limit", "Top up the account or choose another model."),
     "rate": ("got too many requests", "Wait {time}, then send the message again."),
     "overload": ("has a problem of its own or is overloaded", "Try again later or choose another model."),
-    "context": ("cannot take a conversation this long", "Compact it or choose a model with a larger context window."),
+    "context": ("cannot take a conversation this long", "Choose a model with a larger context window, or use /compact if lane may not shorten it by itself."),
     "network": ("lost its connection in the middle of the reply", "Try again."),
-    "bad": ("rejected the request", "Check the model id, and `compat` for this model in models.json."),
+    "bad": ("rejected the request", "Check the model id, and `compat` for this model in {file}."),
 }
+
+
+def file():
+    """Where the user corrects what lane knows of a provider."""
+    path = config.user_dir() / "models.json"
+    return f"~/{path.relative_to(Path.home())}" if path.is_relative_to(Path.home()) else str(path)
 
 
 def error(model, kind, detail="", retry=None, after=None):
     """A ProviderError in the words of SAY."""
     what, advice = SAY[kind]
     detail = " ".join(hide(str(detail), model.get("secrets") or []).split())[:600].rstrip(".")  # hide before cutting: half a key is a leak
-    keys = " or ".join([*(model.get("env") or []), "auth.json", "models.json"])
+    keys = " and ".join([*(model.get("env") or []), file()])
     time = f"{math.ceil(after / 60)} min" if after and after > 60 else "a little"
-    text = f"{model['provider']} {what}{': ' + detail if detail else ''}. {advice.format(keys=keys, time=time)}"
-    return ProviderError(text, kind in ("rate", "overload", "network") if retry is None else retry, after, kind)
+    advice = advice.format(keys=keys, provider=model["provider"], time=time, file=file())
+    return ProviderError(f"{model['provider']} {what}{': ' + detail if detail else ''}.", kind in ("rate", "overload", "network") if retry is None else retry, after, kind, advice)
 
 
 def refused(model, why):
     """The provider does not want to answer this; neither the key nor the configuration is at fault."""
     return ProviderError(f"{model['provider']} stopped the reply: {why}. Rephrase the last message or choose another model.")
+
+
+def web_page(model, detail):
+    """Not the provider has answered, or not at the address of its API. A train or hotel does that until one has signed in there."""
+    detail = " ".join(hide(detail, model.get("secrets") or []).split())[:200]
+    return ProviderError(f"{model['provider']} answered with a web page{': ' + detail if detail else ''}.", advice=f"If this network wants you to sign in, do that in a browser; else correct baseUrl in {file()}.")
 
 
 def hide(text, secrets):
@@ -118,6 +133,11 @@ def billed(model, used):
 def failure(model, body, status=0, headers=None):
     """Turn what a provider sent instead of a reply, or in the middle of one, into a ProviderError."""
     headers = headers or {}
+    if 300 <= status < 400:
+        return web_page(model, f"(HTTP {status}) {headers.get('location', '')}")
+    if status in (0, 403, 404, 405) and "text/html" in headers.get("content-type", ""):
+        title = re.search(r"(?is)<title\b[^>]*>(.*?)</title>", body)
+        return web_page(model, (f"(HTTP {status}) " if status else "") + (html.unescape(title[1]) if title else ""))
     try:
         data = json.loads(body) if isinstance(body, str) else body
     except ValueError:
@@ -140,7 +160,7 @@ def failure(model, body, status=0, headers=None):
     after = wait(headers, details)
     everything = " ".join([*names, text])
     if not status and not everything.strip():
-        return ProviderError(f"{model['provider']} sent JSON that is neither an error nor a stream. Check `api` and baseUrl in models.json.")
+        return ProviderError(f"{model['provider']} sent JSON that is neither an error nor a stream. Check `api` and baseUrl in {file()}.")
 
     kind, retry = next((TYPES[n] for n in names if n in TYPES), None), None
     glm = int(code) if is_glm(model) and code.isdigit() else 0
@@ -185,7 +205,7 @@ def wait(headers, details=()):
 
 
 def broken_off(model):
-    return ProviderError(f"The reply of {model['provider']} broke off before it was complete. Try again.", True, None, "network")
+    return ProviderError(f"The reply of {model['provider']} broke off before it was complete.", True, None, "network", "Try again.")
 
 
 # -- HTTP -----------------------------------------------------------------------------------------------------
@@ -255,11 +275,9 @@ async def post(model, path, head, payload, handle, timeout):
     try:
         limits = httpx2.Timeout(timeout, connect=min(timeout, 30))
         async with httpx2.AsyncClient(timeout=limits, verify=certificates()) as client, client.stream("POST", url, headers=head, content=data, extensions={"trace": keepalive}) as r:
-            if r.status_code != 200 or "application/json" in r.headers.get("content-type", ""):
+            if r.status_code != 200 or any(x in r.headers.get("content-type", "") for x in ("application/json", "text/html")):
                 await r.aread()
                 raise failure(model, r.text, r.status_code if r.status_code != 200 else 0, r.headers)
-            if "text/html" in r.headers.get("content-type", ""):
-                raise ProviderError(f"{who} answered with a web page, so its base URL is probably wrong. Correct baseUrl in models.json.")
             async with aclosing(sse(r.aiter_bytes())) as events:
                 async for event, text in events:
                     if text.strip() == "[DONE]":
@@ -267,12 +285,12 @@ async def post(model, path, head, payload, handle, timeout):
                     if step(model, handle, event, text):
                         return
     except httpx2.TimeoutException:
-        raise ProviderError(f"{who} sent nothing for {timeout:g} seconds. Try again.", True, None, "network") from None
+        raise ProviderError(f"{who} sent nothing for {timeout:g} seconds.", True, None, "network", "Try again.") from None
     except (httpx2.InvalidURL, httpx2.UnsupportedProtocol):
-        raise ProviderError(f"The base URL of provider {who} is not a valid address. Correct baseUrl in models.json.") from None
+        raise ProviderError(f"The base URL of provider {who} is not a valid address. Correct baseUrl in {file()}.") from None
     except httpx2.HTTPError as e:
         host = httpx2.URL(url).host
-        raise ProviderError(f"The connection to {who} ({host}) failed: {str(e) or type(e).__name__}. Check the network and baseUrl, then try again.", True, None, "network") from None
+        raise ProviderError(f"The connection to {who} ({host}) failed: {str(e) or type(e).__name__}.", True, None, "network", "Check the network and baseUrl, then try again.") from None
 
 
 def step(model, handle, event, text):
@@ -290,7 +308,7 @@ def reading(model):
         yield
     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as e:
         what = f"{type(e).__name__}: {e}"[:200]
-        raise ProviderError(f"{model['provider']} sent something that is not a valid {model['api']} stream ({what}). Try again; if it stays, check `api` and baseUrl in models.json.", True, None, "network") from None
+        raise ProviderError(f"{model['provider']} sent something that is not a valid {model['api']} stream ({what}).", True, None, "network", f"Try again; if it stays, check `api` and baseUrl in {file()}.") from None
 
 
 # -- the request ----------------------------------------------------------------------------------------------

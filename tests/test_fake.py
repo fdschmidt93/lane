@@ -54,14 +54,20 @@ def test_agents_do_what_their_task_says(plays, project):
 
 
 @pytest.mark.parametrize("scene", sorted(f.stem for f in SCENES.glob("*.py")))
-async def test_scenes_play(plays, project, tmp_path, scene):
+async def test_scenes_play(plays, project, tmp_path, monkeypatch, scene):
+    """Without the pauses that are there to be looked at."""
+    step = Fake.step
+    monkeypatch.setattr(Fake, "step", lambda *a: {k: v for k, v in x.items() if k not in ("after", "pace", "headers")} if isinstance(x := step(*a), dict) else x)
+    if scene == "slow":  # what a cell has printed is there when it goes on in the background
+        (tmp_path / "home/plugins").mkdir()
+        (tmp_path / "home/plugins/p.py").write_text("from lane.live import turn\nturn.settings['wait'] = 1")
     sup = Supervisor(project, {}, socket=tmp_path / "s.sock")
     await sup.start()
     try:
         s, ui = sup.new(), await Ui.open(sup)
         ui.send("user", text=f"scene {scene}")
         if scene == "slow":
-            await until(lambda: any("3" in str(b.get("output")) for b in s.blocks.values()), 15)
+            await until(lambda: any("1" in str(b.get("output")).splitlines() for b in s.blocks.values()), 15)
         else:
             await until(lambda: s.status == "idle" and len(texts(s)) and any(b["kind"] == "tool" for b in s.blocks.values()), 40)
         if scene == "team":
@@ -141,12 +147,13 @@ async def test_a_scene_is_for_those_who_began_it(one, plays, tmp_path):
     """Not changed by a new version of its file, by the next scene, or for a new conversation."""
     sup, s, ui, say = one
     plays.scenes = [tmp_path]
-    (tmp_path / "a.py").write_text("""steps = {"main": [{"ipython": "agent('look', name='kid')"}, "Started."], "kid": [{"ipython": "import time; time.sleep(2)"}, "Seen."]}""")
+    (tmp_path / "a.py").write_text("""steps = {"main": [{"ipython": "agent('look', name='kid')"}, "Started."], "kid": [{"bash": "until [ -e go ]; do sleep 0.05; done"}, "Seen."]}""")
     (tmp_path / "b.py").write_text("steps = ['Other.']")
     await say("scene a")
     await until(lambda: "kid" in sup.sessions and any(b["kind"] == "tool" for b in sup.sessions["kid"].blocks.values()))
     (tmp_path / "a.py").write_text("steps = [str(i) for i in range(9)]")
     assert await say("scene b") == "Other."
+    (sup.root / "go").touch()
     await until(lambda: texts(sup.sessions["kid"])[-1] == "Seen." and texts(s)[-1] == plays.end and s.status == "idle")
     assert await say("Hello.") == "Hello." and await say("Hello.", session=sup.new()) == "Hello."
 
@@ -187,6 +194,7 @@ async def test_nor_when_the_window_is_full(plays, project, tmp_path, script):
 
 async def test_the_step_after_more_breaks_than_lane_tries(one):
     sup, s, ui, say = one
+    sup.settings["retry"] = {**sup.settings["retry"], "maxRetries": 3, "baseDelayMs": 10}
     ui.send("user", text='{"say": "It breaks off here.", "finish": "drop"} ;; ' * 4 + "> print('good') ;; Done.", session=s.name)
     await until(lambda: s.status == "failed")
     assert await say("go on") == "Done." and ran(s) == ["good"]
@@ -197,7 +205,54 @@ def test_your_words_among_the_news():
     assert own("[agent docs done]\nIt is up to date.\n> [1, 2] ;; ok\n[shell build finished]") == "> [1, 2] ;; ok"
     assert own("[the user ran bash]\ncat x\n→ > not mine\n{'a': 1}\nTry. ;; > 1/0 ;; End.") == "Try. ;; > 1/0 ;; End."
     assert own("[the user ran bash]\ncat x\n→ {x}\nscene work") == "scene work"
+    assert own("> f() ;; ok\n[function f finished]\n[cell c-1 was stopped]") == "> f() ;; ok"
+    assert own("And now?\n> 1/0 ;; End.") == own("> f() ;; A.\n> 1/0 ;; End.") == own("ERROR no space\n> 1/0 ;; End.") == "> 1/0 ;; End."  # came together
+    assert own("One. ;;\n> f() ;;\n! ls") == "One. ;;\n> f() ;;\n! ls"
+    assert own('[shell train finished]\n{"loss": 0.1}\nscene 3 rendered') == ""
     assert own("[WIP] look") == "" and own("> x = 1\n[x for y in z]") == "> x = 1\n[x for y in z]"
+
+
+async def test_what_leaves_nothing_in_the_conversation_comes_once_each_time(one, plays):
+    """An error that ends the turn, a lone thought, an empty step; also if the user stops before the first word of the next one."""
+    sup, s, ui, say = one
+    for _ in range(2):
+        ui.send("user", text='{"status": 400, "text": "no"} ;; {"think": "hm", "finish": "stop"} ;; {"say": ""} ;; {"say": "Good.", "after": 1}', session=s.name)
+        await until(lambda: s.status == "failed")
+        for _ in range(2):
+            n = len(plays.requests)
+            ui.send("user", text="go on", session=s.name)
+            await until(lambda: len(plays.requests) > n and s.status == "idle")
+        n = len(plays.requests)
+        ui.send("user", text="go on", session=s.name)
+        await until(lambda: len(plays.requests) > n)
+        ui.send("stop", session=s.name)
+        await until(lambda: s.status == "stopped")
+        assert await say("go on") == "Good."
+    assert await say("Hello.") == "Hello."
+
+
+async def test_after_a_mistake_in_a_message_the_next_one_counts(one):
+    sup, s, ui, say = one
+    ui.send("user", text='{"say": ;; Good.', session=s.name)
+    await until(lambda: s.status == "failed")
+    assert any("script of the made-up model" in str(b) for b in s.blocks.values()) and await say("Hello.") == "Hello."
+
+
+async def test_a_copy_and_its_original_are_shortened_each_by_itself(one):
+    sup, s, ui, say = one
+    await say(" ;; ".join([*(f"> print('{n} ' * 9000)" for n in range(8)), "One.", "", "Two.", "", "Three."]))
+    copy = sup.sessions[(await ui.ask("fork", session=s.name))["name"]]
+    for x in (copy, s):
+        ui.send("command", line="/compact", session=x.name)
+        await until(lambda x=x: any("conversation shortened" in str(b) for b in x.blocks.values()) and x.status != "working")
+    for x in (copy, s):
+        assert [await say("go on", session=x) for _ in range(2)] == ["Two.", "Three."]
+
+
+async def test_another_conversation_has_no_part_in_a_scene(one):
+    sup, s, ui, say = one
+    await say("scene jobs")
+    assert await say("Hello.", session=sup.new()) == "Hello."
 
 
 async def test_a_scene_plays_twice(one):

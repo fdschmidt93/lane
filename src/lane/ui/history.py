@@ -7,7 +7,7 @@ from textual.containers import Container, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
-from lane.ui.agents import plain, span
+from lane.ui.agents import plain, span, whose
 from lane.ui.api import app, command, key
 from lane.ui.choices import Choices, safe
 from lane.ui.code import Marked
@@ -31,6 +31,11 @@ def said(name, blocks, **more):
     """The rows of a conversation."""
     return [entry(name, b, **{"cut": b.get("cut", False), **more}) for b in blocks
             if b["kind"] in ("user", "text") and b.get("text" if b["kind"] == "user" else "md") and b.get("state") not in ("running", "withdrawn")]
+
+
+def known(name):
+    """What a conversation was called before it was set aside as NAME.DATE."""
+    return name.partition(".")[0]
 
 
 def count(text, words):
@@ -140,10 +145,10 @@ class History(Search):
             self.coming = self.coming and bool(name)
         if self not in app.screen_stack:  # closed meanwhile
             return
-        seen, all_ = set(), []
-        for c in sorted(got, key=lambda c: (c["name"] != app.current, not c["open"])):  # a copy has the same blocks: a search finds them once
-            all_ += [[r | {"again": r["id"] in seen} for r in said(c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name)]]
-            seen |= {r["id"] for r in all_[-1]}
+        all_, best = [said(c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name) for c in got], {}
+        # a copy has the same blocks: a search finds them once, where they still are, on screen, open, or where they were said
+        for r in sorted((r for x in all_ for r in x), key=lambda r: (r["cut"], r["name"] != app.current, not r["open"], whose(r) != known(r["name"]))):
+            r["again"] = best.setdefault(r["id"], r) is not r
         rows = [r for x in sorted(filter(None, all_), key=lambda x: (x[0]["name"] == app.current, max(r["when"] for r in x))) for r in x]
         if not name or any(r["cut"] for r in rows):
             self.have(not name, rows)
@@ -194,6 +199,8 @@ class History(Search):
         self.query_one("#preview").scroll_relative(y=n, animate=False)
 
     def action_everywhere(self):
+        if self.everywhere and not app.sessions:  # lane -r: there is no other list
+            return
         self.left[self.everywhere] = self.at
         self.everywhere = not self.everywhere
         if first := True not in self.rows:
@@ -210,16 +217,17 @@ class History(Search):
             app.call(self.leave, do, {**self.row, "whole": self.at in self.titles}, what="history")
 
     async def leave(self, do, row):
-        if do != "back" or await app.pick("Rewind? The conversation goes on from there. What came later leaves it, but stays in the history.", [(True, "rewind"), (False, "no")]):
+        where = f" {row['name']} to “{plain(row['text'], 60)}”" * self.everywhere  # it may be another one than that on screen
+        if do != "back" or await app.pick(f"Rewind{where}? Files, variables, jobs and agents stay as they are now, and what is cut stays in the history.", [(True, "rewind"), (False, "no")]):
             self.dismiss((do, row, self.words.lower().split()))
 
     def keys(self):
         """[(key, what act() does, how it is called)] for the chosen row. Enter takes a message, and opens a conversation."""
         r = self.row
-        out = [("tab", None, "back to this conversation" if self.everywhere else "all conversations"), ("esc", None, "close")]
+        out = [*[("tab", None, "back to this conversation" if self.everywhere else "all conversations")] * bool(app.sessions), ("esc", None, "close")]
         if not r:
             return out
-        there = [] if r["cut"] and r["open"] else [("go", "go there")] if r["open"] else [("open", "open it")]
+        there = [] if r["cut"] else [("go", "go there")] if r["open"] else [("open", "open it")]
         take = r["at"] not in self.titles and app.sessions  # with lane -r there is no message yet to take it into
         first = [("enter", "take", "take it"), *(("ctrl+g", *x) for x in there)] if take else [("enter", *x) for x in there]
         return [*first, ("ctrl+f", "fork", "fork from there"), *[("ctrl+b", "back", "rewind to there")] * r["open"], *out]
@@ -240,7 +248,7 @@ class History(Search):
         words = self.words.lower().split()
         out = Text(no_wrap=True, overflow="ellipsis", end="").append("▌" if chosen else " ", "bold cyan").append(f"{ago(r['when']):>4} ", "dim")
         if self.everywhere:
-            out.append(f"{r['name'][:10] if r['open'] else '':<10} ", "dim")  # without a name: one that is not open
+            out.append(f"{known(r['name'])[:10]:<10} ", "" if r["open"] else "dim")
         out.append("› " if r["mine"] else "    ", "cyan")
         text = safe(line(self.titles.get(r["at"], r["text"]), words))
         first = min((a for a, _ in marks(text, words)), default=0)
@@ -338,24 +346,23 @@ async def wait_for(hint, op, **fields):
 async def act(do, r, words):
     """take: put it into the message you are writing, an answer as a quote; go: to that place; back: its conversation goes on from there; fork: another agent goes on from there; open: one that is closed goes on.
     With "whole" a conversation was chosen, not a place in it: you are at its end and can write."""
+    box = app.base.query_one("#prompt")
     if do == "take":
-        return app.insert(r["text"]) if r["mine"] else app.cite(r["text"])
-    box, text = app.base.query_one("#prompt"), r["text"] * r["mine"]
+        if not r["mine"]:
+            return app.cite(r["text"])
+        start, end = (box.document.get_index_from_location(x) for x in sorted(box.selection))
+        before, after = (" " * bool(x.strip()) for x in (box.text[:start][-1:], box.text[end:][:1]))  # it is no part of the word beside it
+        return app.insert(before + r["text"] + after)
+    text = r["text"] * r["mine"]
     if do in ("go", "back") and r["name"] not in app.sessions:
         raise RuntimeError(f"{r['name']} was closed meanwhile")
     if do in ("go", "back") and r["name"] != app.current:
         await app.show_session(r["name"])
     if do == "back":
         box.rewrite(text)  # at once
-        ids = [*app.blocks[app.current]]
-        later = ids[ids.index(r["id"]) :] if r["id"] in ids else []
-        files = dict.fromkeys(b["title"].partition(" ")[2] for b in map(app.blocks[app.current].get, later) if b["kind"] == "diff" and b.get("title"))
         got = await wait_for("going back …", "back", session=r["name"], block=r["id"])
         if got["text"] != text:  # several messages came as one
             box.rewrite(got["text"])
-        if files:
-            names = f"{', '.join([*files][:5])}{', …' if len(files) > 5 else ''}"
-            app.notify(f"{len(files)} file{'s' * (len(files) > 1)} changed since then stay{'s' * (len(files) == 1)} as now: {names}", timeout=10, markup=False)
     elif do == "open" and not r["agent"] and re.fullmatch(r"[\w-]+", r["name"]):
         await app.show_session((await app.ask("new", name=r["name"], resume=True))["name"])
     elif do != "go":  # also the conversation of a subagent, and one whose name another has now

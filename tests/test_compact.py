@@ -1,5 +1,6 @@
 """Shortening with a status that the agent writes itself, and me.history, which keeps all."""
 import re
+import threading
 import time
 
 from conftest import reply
@@ -71,20 +72,65 @@ def test_the_newest_status_stands_after_the_digest(lane):
 
 def test_when_it_gets_long_you_are_asked_by_yourself(lane):
     odd = "mask = 1 << 20000\nclass Odd:\n    def __repr__(self): raise RuntimeError('closed')\ndef f(x=Odd()): pass\ndef load(p, _cache={}): pass\nload.__defaults__[0].update((i, 'row ' * 1000) for i in range(100))"
-    s = lane([{"python": odd}, *({"python": f"print('ab ' * 9000); {i}"} for i in range(6)), *["ok"] * 6], config={"limits": {"context": 40_000}})
+    steps = iter([{"python": odd}, *({"python": f"print('ab ' * 9000); {i}"} for i in range(6))])
+    s = lane([lambda body: "Goal" if ASKED in body["messages"][-1]["content"] else next(steps, "ok")] * 20, config={"limits": {"context": 40_000}})
     s.turn("go")
     assert all(x in s.messages[1]["content"] for x in ("mask: int (20001 bits)", "f(…)", "load(p, _cache={0: 'row row "))
     assert any(ASKED in r["messages"][-1]["content"] for r in s.requests) and "USER: go" in s.messages[1]["content"] and valid(s.messages)
 
 
-def test_without_a_status_the_rules_alone_do(lane):
-    for i, bad in enumerate([{"python": "1/0"}, ""]):
-        s = talk(lane, [bad], id=f"a{i}")
-        assert "shortened: " in command(s)["text"] and "wrote down" not in s.messages[1]["content"] and "ZeroDivision" not in str(s.messages)
-    s = talk(lane, id="b")
-    s.handlers["model"] = lambda m: {"error": "no money"}
-    assert "shortened: " in command(s)["text"] and "USER: a\n" in s.messages[1]["content"]
+def test_if_the_notes_fail_nothing_is_changed_and_you_can_ask_again(lane):
+    s = talk(lane, [{"python": "1/0"}, "", "Goal: the birds."])
+    before = list(s.messages)
+    for _ in range(2):
+        assert command(s, "/compact keep the birds")["text"] == "not shortened: the model wrote no notes" and s.messages == before
+    s.handlers["model"] = lambda m: {"error": "(HTTP 401) bad key", "kind": "auth"}
+    assert command(s, "/compact keep the birds")["text"] == "not shortened: (HTTP 401) bad key" and s.messages == before
+    s.handlers.clear()
+    assert "→" in command(s, "/compact keep the birds")["text"] and s.messages[1]["content"].endswith("Goal: the birds.")
     assert command(s)["text"] == "nothing to shorten"
+
+
+def test_notes_that_were_cut_off_say_so(lane):
+    s = talk(lane, [{"say": "the goal is to migr", "finish": "length"}])
+    assert command(s)["text"].endswith(" tokens, but its notes were cut off") and s.messages[1]["content"].endswith("the goal is to migr\n[cut off at the output limit]")
+
+
+def test_one_at_a_time(lane):
+    go = threading.Event()
+    s = talk(lane, [lambda body: go.wait(9) and "Goal"])
+    n = len(s.sent)
+    s.wire.send("command", line="/compact")
+    s.wait_for(lambda: ASKED in str(s.requests[-1]["messages"][-1]))
+    assert command(s, "/compact keep the birds")["text"] == "the conversation is being shortened already"
+    go.set()
+    s.wait_for(lambda: any("→" in b.get("text", "") for b in s.blocks.values()))
+    assert len({m["block"]["id"] for m in s.sent[n:] if m["op"] == "block"}) == 2  # a line for each
+
+
+def test_a_message_can_come_before_the_shortening(lane):
+    """Enter once more while a turn shortens the conversation: the agent reads it at once, and the shortening comes after that."""
+    big = {**reply({"python": "1"}), "usage": {"input": 190_000, "output": 10}}
+    s = lane([*long(), big, "I stop."], config={"limits": {"context": 200_000}, "compaction": {"keepRecentTokens": 300}})
+
+    def model(m):
+        s.requests.append(m["body"])
+        if ASKED not in m["body"]["messages"][-1]["content"]:
+            return reply(s.script.pop(0))
+        s.wait_for(lambda: any(x["op"] == "cancel" for x in s.sent))
+        return {**reply(""), "finish": "stopped"}
+
+    s.handlers["model"] = model
+    for x in "abc":
+        s.turn(x)
+    s.wire.send("user", text="go")
+    s.wait_for(lambda: ASKED in str(s.requests[-1]["messages"][-1]))
+    s.wire.send("user", text="URGENT stop that")
+    s.wait_for(lambda: "URGENT stop that" in [b.get("text") for b in s.blocks.values()])
+    s.wire.send("now")
+    rest(s)
+    assert s.requests[-1]["messages"][-1]["content"] == "URGENT stop that" and last(s)["report"] == "I stop."
+    assert "not shortened: your message comes first" in [b.get("text") for b in s.blocks.values()]
 
 
 def test_without_new_notes_the_older_ones_say_so(lane):
@@ -92,9 +138,9 @@ def test_without_new_notes_the_older_ones_say_so(lane):
     command(s)
     for x in "def":
         s.turn(x)
-    s.handlers["model"] = lambda m: {"error": "no network"}
+    s.handlers["model"] = lambda m: {"error": "too long", "kind": "context"}  # so it cannot be asked for them either
     b = command(s)
-    assert b["text"].endswith(" tokens, without new notes, as the model gave none")
+    assert b["text"].endswith(" tokens, without new notes")
     digest = s.messages[1]["content"]
     assert digest.endswith("the time before; what is above goes on from there:]\nGoal: port it.") and digest.count("wrote down") == 1 and valid(s.messages)
     s.handlers.clear()
@@ -136,7 +182,7 @@ def test_what_a_copy_takes_along(lane, tmp_path):
 def test_what_you_remember_is_yours_to_change(lane, tmp_path):
     """By asking yourself for more, and by putting something in without asking; once each time, not again and again."""
     (tmp_path / "PLAN.md").write_text("step 1")
-    s = talk(lane, ["Goal: port it.", *long(), {"python": "1"}])
+    s = talk(lane, ["Goal: port it.", *long()])
     s.py("from lane.api import hook\n@hook('compact.ask')\ndef more(text): return text + '\\nAlso: every number you measured.'\n"
          "@hook('compact.notes')\ndef plan(text): return f\"{text}\\nPLAN.md: {open('PLAN.md').read()}\"")
     b = command(s)
@@ -145,7 +191,7 @@ def test_what_you_remember_is_yours_to_change(lane, tmp_path):
     for x in "def":
         s.turn(x)
     (tmp_path / "PLAN.md").write_text("step 2")
-    command(s)  # the model gives no status this time: what is put in stays all the same
+    s.py("compact.compact()")  # without asking for a status: what is put in stays all the same
     digest = s.messages[1]["content"]
     assert digest.count("PLAN.md") == 1 and digest.endswith("PLAN.md: step 2") and valid(s.messages)
 
@@ -205,8 +251,14 @@ def test_a_hook_that_forbids_the_question_leaves_nothing_running(lane):
     assert not [b for b in s.blocks.values() if b["kind"] == "notice" and b.get("state") == "running"]
 
 
-def test_what_ends_while_it_is_shortened_after_a_stop_waits(lane):
-    s = talk(lane, [{"python": "import time\nbg(bash, 'sleep 1.5')\nfor i in range(99): time.sleep(.1)"}, lambda body: time.sleep(2) or "Goal", "never"])
+def test_what_ends_while_it_is_shortened_wakes_it_afterwards(lane):
+    def shorten(body):
+        (s.tmp / "go").touch()
+        s.wait_for(lambda: s.py("me.jobs['build'].running") == "False")
+        time.sleep(0.2)  # the agent has heard of it
+        return "Goal"
+
+    s = talk(lane, [{"python": "import time\nbg(bash, 'until [ -e go ]; do sleep 0.05; done', name='build')\nfor i in range(999): time.sleep(.1)"}, shorten, "it is built"])
     n = len(s.requests)
     s.wire.send("user", text="go")
     s.wait_for(lambda: len(s.requests) > n)
@@ -214,8 +266,8 @@ def test_what_ends_while_it_is_shortened_after_a_stop_waits(lane):
     s.wire.send("stop")
     rest(s, "stopped")
     assert "→" in command(s)["text"]
-    time.sleep(0.5)
-    assert last(s)["status"] == "stopped" and len(s.requests) == n + 2
+    s.wait_for(lambda: s.messages[-1]["content"] == "it is built")
+    assert len(s.requests) == n + 3
 
 
 def test_shortened_while_the_model_writes(lane):
@@ -237,3 +289,47 @@ def test_naming_a_large_value_takes_no_memory(lane):
     s = lane()
     s.py("import tracemalloc\nfrom lane.live import me as m\nd, many = dict.fromkeys(range(10**6)), set(range(10**6)); tracemalloc.start()")
     assert s.py("m._kind(d), m._kind(many), tracemalloc.get_traced_memory()[1] < 10**6") == "('dict[int, NoneType] (1000000)', 'set[int] (1000000)', True)"
+
+
+def counted(lane, letters, script, window=64_000):
+    """A lane whose provider has another idea of how long the conversation is: so many letters are a token."""
+    def answer(step):
+        return lambda body: reply("notes" if ASKED in body["messages"][-1]["content"] else step) | {"usage": {"input": sum(len(m.get("content") or "") for m in body["messages"]) // letters, "output": 10}}
+
+    return lane([answer(x) for x in script], config={"limits": {"context": window}})
+
+
+def shortened(s):
+    return [m["block"]["text"] for m in s.sent if m["op"] == "block" and "conversation shortened" in str(m["block"].get("text"))]
+
+
+def test_a_dense_text_is_not_shortened_again_and_again(lane):
+    s = counted(lane, 2, [{"python": f"print({i}, '7 ' * 1500)"} for i in range(80)] + ["end"])
+    s.turn("go")
+    assert 1 <= len(shortened(s)) <= 8
+
+
+def test_the_results_of_a_reply_with_many_calls_stay(lane):
+    from test_turn import call, said
+
+    s = lane([said("", "tool_calls", [call(f"c{i}", f"print('result {i} ' * 2000)") for i in range(10)]), "Read all ten.", "notes"])
+    s.turn("read")
+    command(s)
+    assert [m["content"][:8] for m in s.messages if m["role"] == "tool"] == [f"result {i}" for i in range(10)] and valid(s.messages)
+
+
+def test_what_the_provider_has_counted_is_known_after_a_restart_and_going_back(lane):
+    """Encrypted thinking may look much longer than it counts."""
+    step = {**reply("ok"), "usage": {"input": 5000, "output": 10}}
+    step["message"] = {**step["message"], "native": {"api": "openai-responses", "items": ["e" * 400_000]}}
+    for id, script in (("one", [step, step, "notes"]), ("two", [])):
+        s = lane(script, id="same")
+        if script:
+            s.turn("a"), s.turn("b")
+            assert "5010" in s.py("from lane.live import compact, turn; print(compact.used())")
+            s.py("turn.reset(turn.messages[:-2])")
+        assert "5010" in s.py("from lane.live import compact, turn; print(compact.used())")
+        if script:
+            s.close()
+    s.py("turn.reset([{'role': 'user', 'content': 'digest'}, turn.messages[-1]])")  # another conversation now
+    assert "5010" not in s.py("print(compact.used())")

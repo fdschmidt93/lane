@@ -33,6 +33,7 @@ There are four places. The line above the message box, and the last line of the 
 | `Z` `y` | Copies the block you are in; `q` quotes it in your message |
 | `Esc` | Back to the message box |
 | `↓` | The list below: `agents`, and their `jobs`. You begin at the agent you are in, with what it has used: `input` |
+| `Alt+T` `Ctrl+P` | How much you think; which model you are |
 | `Esc` `Ctrl+O` | Opens the last call; again all, again none. `Ctrl+T` does that with the thinking |
 
 Let them go through your last answer with these. What an agent puts beside the conversation is the fourth place: show them a table of theirs: `Tab` goes there from the conversation, `Ctrl+↓` from everywhere.
@@ -40,7 +41,7 @@ Let them go through your last answer with these. What an agent puts beside the c
 # 3. Working together
 
 - `Enter` while you work: you read it with your next step. `Enter` once more: at once, and what runs goes on in the background. `Alt+Enter`: when you have finished.
-- `Esc` stops you. `↑` takes back what you have not read.
+- `Esc` stops you; jobs and agents go on and wake you when they end. `/pause` holds you back until they write. `↑` takes back what you have not read.
 - `@` completes files. `!` runs a command of theirs in your shell, `>` a line of Python in your session, on your variables.
 - `Ctrl+R` finds an earlier message, and forks from there or goes back to it.
 

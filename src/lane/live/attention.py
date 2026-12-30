@@ -17,8 +17,9 @@ def put(text, wake=False, about=None, seen=None, later=False, team=None, said=No
 
     text = str(text)  # anything else would stop all that waits
     with lock:
-        halted = engine["halted"]
-        wake = wake and not (about and (halted or halted is None and about != "wake()"))
+        cause = getattr(state.loop.local, "event", None)
+        ends = getattr(cause, "on", None) == "turn.end" and cause.get("stopped")  # a rule that goes on after each turn is stopped with it
+        wake = wake and not (about and (engine["halted"] or ends))
         same = next((x for x in inbox if about and (x["text"], x["about"]) == (text, about)), None)  # not for messages: two may be equal
         if same:  # a timer that came round again before you looked
             same["wake"] = same["wake"] or wake
@@ -88,7 +89,16 @@ def fetch(later=False):
         engine["now"].clear()
         items = [x for x in inbox if later or not x["later"]]
         inbox[:] = [x for x in inbox if x["later"] and not later]
-    return items
+    back, ids = (), [x["block"] for x in items if x.get("block")]
+    try:
+        back = state.call("read", ids=ids)["back"] if ids else ()  # from now on the user cannot take them back; what he has is gone
+    except RuntimeError:  # a supervisor that is older than this file
+        pass
+    except BaseException:  # you are being stopped
+        with lock:
+            inbox[:0] = items
+        raise
+    return [x for x in items if not x.get("block") or x["block"] not in back]
 
 
 def release():
@@ -99,7 +109,7 @@ def release():
         busy = {a.turn for a in list(agents.agents.values()) if a.running and a.status != "paused" or not a.told}  # told: its report is here
         for x in inbox:
             if x.get("team") is not None and x["team"] not in busy:
-                x["wake"], x["team"] = engine["halted"] is False, None
+                x["wake"], x["team"] = not engine["halted"], None
                 cv.notify_all()
 
 
@@ -152,7 +162,8 @@ def describe(e):
     if e["on"] == "job.exit":
         return _ended(_job(e))
     if e["on"] == "agent.done":
-        return f"[agent {e['agent']} {e.get('status', 'done')}]\n{_report(e)}".rstrip()
+        report, status = _report(e), e.get("status", "done")
+        return f"[agent {e['agent']} {status}]\n{report}" if report else f"[agent {e['agent']} {status}{', without an answer' if status == 'done' else ''}]"
     return repr(e)
 
 

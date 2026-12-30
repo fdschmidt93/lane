@@ -9,7 +9,7 @@ import typing
 
 from lane.core import past
 from lane.core.live import Registry
-from lane.core.loop import Guard, Stop
+from lane.core.loop import Guard, Stop, name_of
 
 from . import attention, hooks, pictures, skills, state
 from .display import block
@@ -21,14 +21,16 @@ engine = {  # how it stands
     "thread": None, "stop": threading.Event(), "busy": False, "steps": 0, "report": "",
     "failed": False,  # so did the last turn
     "began": 0.0, "cost": 0.0,  # when this turn began, and what it has cost
-    "halted": False,  # the user has stopped you: until you get a message nothing starts a turn by itself. None: but a command that runs now may
+    "halted": False,  # the user holds you back: until you get a message nothing starts a turn by itself
     "job": None, "guards": [], "asking": False,  # what a stop has to end: a job, code of this thread, a model call
     "now": threading.Event(),  # you are to read what waits at once, see now()
     "chosen": None,  # who has chosen the level of the next turn, see attention.wake()
-    "used": (0, 0),  # so many messages were so many tokens, as the provider has counted
     "resets": 0,  # how often the conversation was replaced
+    "refused": None,  # (limits, tokens): the provider did not take so many although they are within these limits, see compact.refused()
     "ended": None,  # the last turn.end
     "back": None,  # the user goes on from an earlier place: (block, id of the request)
+    "cut": (),  # the blocks that are no longer in the conversation since
+    "cuts": 0,  # so many replies one after the other were cut off before anything came of them
     "said": "",  # what run() has reported last, see attention.once()
 }
 turns = 0  # so many have begun in this process
@@ -197,9 +199,7 @@ def sync(file=None):
 
     if file and not libs.follows(file):
         return ""
-    done, failed = libs.sync()
-    if hasattr(state, "ui_changed"):
-        state.ui_changed()
+    done, failed = _load()
     text = libs.told(done, failed)
     if any(isinstance(e, Stop) for e in failed.values()):  # the user stopped it; do not go on to the call itself
         state.hold(text)
@@ -207,16 +207,33 @@ def sync(file=None):
     return text
 
 
+def _load():
+    from . import libs
+
+    done, failed = libs.sync()
+    if hasattr(state, "ui_changed"):
+        state.ui_changed()
+    return done, failed
+
+
 _noticing = threading.Lock()
 
 
 def notice():
-    """Follow files that were edited while nothing ran here; the agent hears about it with its next step."""
+    """Follow files that were edited while nothing ran here; the agent hears about it with its next step, but not of a mistake that is repaired by then."""
+    from . import libs
+
     if _noticing.acquire(blocking=False):
         try:
-            text = sync()
-            if text:
-                state.hold(text)
+            done, failed = _load()
+            for about in [x["about"] for x in list(attention.inbox) if isinstance(x["about"], str) and x["about"].startswith("load(")]:
+                if about[5:-1] in failed or about[5:-1] not in state.live.errors:
+                    attention.drop(about)
+            for name, e in failed.items():
+                attention.put(libs.told({}, {name: e}), about=f"load({name})")
+            if done:
+                state.hold(libs.told(done, {}))
+            skills.follow()
         finally:
             _noticing.release()
 
@@ -235,7 +252,7 @@ def run_tool(call):
     """Run one call {"id", "name", "args"} and return its text."""
     name = OLD.get(call["name"], call["name"])
     shown = "python" if name == "ipython" else name  # interfaces draw it by its language
-    bid = block("tool", tool=shown, args=call["args"], state="running", output="", **({"by": "user"} if call.get("id") == "user" else {}))
+    bid = call["block"] = block("tool", tool=shown, args=call["args"], state="running", output="", **({"by": "user"} if call.get("id") == "user" else {}))
     start = time.time()
 
     def work():
@@ -305,7 +322,7 @@ def ask_model():
     engine["cost"] += (reply.get("usage") or {}).get("cost") or 0
     final = not msg.get("tool_calls")
     took = {"took": {"steps": engine["steps"], "seconds": round(time.time() - engine["began"]), "cost": engine["cost"]}} if final and engine["steps"] else {}
-    block("text", id=bid, md=shown, reasoning=msg.get("reasoning_content") or "", state="done", usage=reply.get("usage"), final=final, **took, **({"cut": True} if reply.get("finish") == "length" else {}))
+    block("text", id=bid, md=shown, reasoning=msg.get("reasoning_content") or "", state="done", usage=reply.get("usage"), final=final and reply.get("finish") not in ("stopped", "error"), **took, **({"cut": True} if reply.get("finish") == "length" else {}))
     return reply
 
 
@@ -369,23 +386,21 @@ def told(items, lvl=None):
     text, ids = "\n".join(x["text"] for x in items), [x["block"] for x in items if x["block"]]
     seen, _ = stoppable(lambda: pictures.named(said))  # a stop must not lose the message
     add({"role": "user", "content": text, "said": said if said and said != text else bool(said), **({"blocks": ids} if ids else {}), **(seen or {})}, lvl)
-    for x in items:  # only now, as a renderer may hang
-        if x["seen"]:
-            x["seen"]("seen")
-    if news:
+    if news:  # only now, as a renderer may hang
         block("event", text="\n".join(news), count=len(news))
 
 
 def parse(call):
     """Arguments of a call as a dict; raises ValueError with a helpful text."""
     raw = call.get("arguments") or "{}"
-    args = json.loads(raw)
+    args = json.loads(raw, strict=False)  # some models write a line break in it as it is
     if not isinstance(args, dict):
         raise ValueError(f"expected an object, got {type(args).__name__}")
     return args
 
 
 CUT = "[your reply was cut off at the output limit; go on in smaller parts]"
+CUT_CALL = "[your call was cut off at the output limit, so it did not run; make it in smaller parts]"
 AS_TEXT = "[your call came as text, so it did not run; make it as a call of the tool ipython]"
 TEXT_CALL = re.compile(r"(</(\w+:)?(tool_calls?|function_calls?|function|invoke)>|</?[|｜][^<>]*(tool.?calls?|function_calls|invoke)[^<>]*>)\s*$")
 
@@ -399,26 +414,27 @@ def step():
     whole = finish not in ("length", "error", "stopped")
     if not whole:  # half a call must not run
         msg.pop("tool_calls", None)
+    tokens = sum((reply.get("usage") or {}).get(k) or 0 for k in ("input", "cached", "written", "output"))
+    if tokens and engine["resets"] == resets:  # else it was asked with another conversation
+        msg["tokens"] = tokens  # the conversation up to here, as the provider has counted it
     if text or msg.get("reasoning_content") or msg.get("tool_calls"):
         add(msg)
     if why := reply.get("failed"):  # it broke off, and what came of it stays
         e = RuntimeError(why)
         e.kind = reply.get("kind")
         raise e
-    tokens = sum((reply.get("usage") or {}).get(k) or 0 for k in ("input", "cached", "written", "output"))
-    if tokens and engine["resets"] == resets:  # else it was asked with another conversation
-        engine["used"] = len(messages), tokens
     if before == AS_TEXT and text and not calls:  # what looked like a call was perhaps an example in the answer
         engine["report"] += f"\n\n{text}"
-    elif before == CUT:
+    elif before in (CUT, CUT_CALL):
         engine["report"] += text
     else:
         engine["report"] = text or ("" if finish == "length" else engine["report"])  # what comes after CUT is added to it
     hint = None
+    engine["cuts"] = engine["cuts"] + 1 if finish == "length" and (calls or not text) else 0
+    if engine["cuts"] == 3:
+        raise RuntimeError(f"three replies were cut off at the output limit before {'the call' if calls else 'the thinking'} was complete{'' if calls else '; a lower thinking level may help'}")
     if finish == "length":
-        if before == CUT and not text and not calls:
-            raise RuntimeError("the reply was cut off at the output limit twice, before it said anything; a lower thinking level may help")
-        hint = CUT
+        hint = CUT_CALL if calls else CUT
     elif whole and not calls and before != AS_TEXT and TEXT_CALL.search(text):
         hint = AS_TEXT
     if hint:
@@ -464,7 +480,7 @@ def turn():
     """Work until the model has nothing more to do, and tell how it went."""
     global turns
 
-    engine.update(busy=True, halted=False, steps=0, chosen=None, report="", failed=False, began=time.time(), cost=0.0)
+    engine.update(busy=True, halted=engine["halted"] and engine["stop"].is_set(), steps=0, chosen=None, report="", cuts=0, failed=False, began=time.time(), cost=0.0)
     turns += 1
     state.send("status", status="working")
     state.loop.emit("turn.start")
@@ -487,7 +503,7 @@ def turn():
     engine["ended"], end = state.loop.emit("turn.end", report=f"failed: {report}" if status == "failed" else report, stopped=stopped), time.monotonic() + 0.3
     while state.loop.at_work(engine["ended"]) and time.monotonic() < end:  # most handlers are quick; what takes longer shows with the next ping
         time.sleep(0.002)
-    state.send("status", status=status, report=report, waiting=waiting())
+    state.send("status", status=status, report=report)
 
 
 def work():
@@ -495,21 +511,24 @@ def work():
     from . import compact
 
     stoppable(notice)
-    if news := attention.fetch(later=not engine["stop"].is_set()):
-        told(news)
+    if not (news := attention.fetch(later=not engine["stop"].is_set())):  # the user has just taken it back
+        return
+    told(news)
     while not engine["stop"].is_set():  # it may be another one after an edit of this file
         compact.maybe()
         if engine["stop"].is_set():
             break
+        if engine["now"].is_set() and (news := attention.fetch()):  # the user did not want to wait until it was shortened
+            told(news, level())
         try:
             good, now = state.live.good, state.live.texts()
             again = step()
             if state.live.good is good:  # nothing of lane had to be taken back
                 state.live.good = now
         except RuntimeError as e:
-            if getattr(e, "kind", None) != "context" or not compact.limits()["on"] or "→" not in compact.compact():
+            if getattr(e, "kind", None) != "context" or not compact.refused():
                 raise
-            continue  # the window was smaller than lane knew
+            continue
         engine.update(busy=True, steps=engine["steps"] + 1)
         if engine["steps"] >= settings["steps"]:
             text = f"stopped after {engine['steps']} steps in one turn; send a message to go on"
@@ -520,20 +539,19 @@ def work():
             continue
         if engine["stop"].is_set() or not attention.waking():
             break
+        if not (news := attention.fetch() or attention.fetch(later=True)):
+            break
         engine["chosen"] = None
-        told(attention.fetch() or attention.fetch(later=True))
+        told(news)
 
 
 def rest():
-    """The turn is over. Returns whether the user stopped it; then nothing goes on by itself."""
+    """The turn is over. Returns whether the user stopped it."""
     with attention.lock:
-        stopped = engine["halted"] = engine["stop"].is_set()
-        if stopped:
-            attention.drop("think()")
-            for x in attention.inbox:  # news of jobs, agents and timers waits, too
-                x["wake"] = x["wake"] and not x["about"]
+        stopped = engine["stop"].is_set()
         engine["stop"].clear()
         engine["busy"] = False
+        attention.cv.notify_all()
     return stopped
 
 
@@ -555,6 +573,7 @@ def run():
                 while not attention.waking() and not engine["back"]:
                     attention.cv.wait()
                 to, engine["back"] = engine["back"], None
+                engine["busy"] = not to  # from here on stop() has a turn to stop
             if to:
                 go_back(*to)
                 continue
@@ -567,6 +586,7 @@ def run():
             with attention.lock:  # all of it: what stayed would wake this again at once, for ever
                 lost = "\n".join(str(x["text"]) for x in attention.inbox)
                 attention.inbox.clear()
+            engine["busy"] = False
             block("notice", text=f"turn failed: {type(e).__name__}: {e}{fault(e)}" + (f"\nnot delivered: {lost}" if lost else ""), level="error")
             state.send("status", status="failed", report=str(e) or type(e).__name__)
 
@@ -574,26 +594,31 @@ def run():
 def user(text, sender=None, later=False, full=None):
     """A message arrived from the user, or from the agent `sender`. While you work it comes with your next step, or `later`, when you have finished.
     `full` is what you read in its place, such as the prompt of an MCP server that the user has named."""
+    given = text
     try:
         text = hooks.run("input", text)
     except hooks.Block as e:
         block("notice", text=str(e))
-        return
-    if text:
+        text = ""
+    if not text:
+        state.send("kept", text=given)
+    else:
         more = {"sender": sender} if sender else {}
-        waits = {"state": "later" if later else "queued"} if engine["busy"] else {}
-        bid = block("user", text=text, **more, **waits)
-        seen = lambda how: block("user", id=bid, state=how) if waits or how == "withdrawn" else None
+        bid = block("user", text=text, **more)  # the supervisor shows it where you read it
+        seen = lambda how: block("user", id=bid, state=how)
         # what is said after a stop starts the next turn; the one that ends now would swallow it
         later = later and engine["busy"] or engine["stop"].is_set()
         lead = f"[message from {sender}]\n" if sender and sender != state.parent else ""
         attention.put(lead + (full or skills.expand(text)), wake=True, seen=seen, later=later, said=lead + text, block=bid)
 
 
-def stop():
-    """The user pressed stop."""
+def stop(hold=False):
+    """The user stops your turn. What ends or comes due later wakes you again, unless you are to hold until you get a message."""
     with attention.lock:
-        engine["halted"] = True
+        engine["halted"] = engine["halted"] or hold
+        attention.drop("think()")
+        for x in attention.inbox:  # what is there already waits for your next turn, but not messages
+            x["wake"] = x["wake"] and not x["about"]
         if engine["busy"] or attention.waking():  # or a turn is about to begin
             engine["stop"].set()
             threading.Thread(target=_insist, daemon=True).start()
@@ -611,39 +636,40 @@ def _insist():
 
 def back(block, id=None):
     """The user goes on from this block. The turn ends as with stop(), and go_back() does the rest, where no turn can run beside it."""
-    attention.withdraw()
     with attention.cv:
         if engine["back"]:
             state.send("done", id=engine["back"][1], error="you have chosen another place since")
         engine["back"] = block, id
-        stop()
+        stop(hold=True)
         attention.cv.notify_all()
 
 
 def go_back(block, id):
     """Take the conversation as it was at this block. All else stays as it is, and a line at its end says so."""
-    from . import agents, jobs, prompt
+    from . import agents, jobs, prompt, versions
 
     done = {}
     try:
-        was = state.call("back", block=block, waits=[x["block"] for x in list(attention.inbox) if x["block"]], _timeout=None)
+        was = state.call("back", block=block, _timeout=None)
         done, msgs = {"text": was["text"]}, closed([m for m in was["messages"] if good(m)])
+        engine["cut"] = {*was.get("cut", ())}
+        for b in engine["cut"]:  # what the user had run by hand there
+            attention.drop(b)
         if msgs == messages:
             return
         if msgs and msgs[0]["role"] == "system" and not re.search(rf"\bYou are (now )?{re.escape(state.id)},", "\n".join(str(m.get("content")) for m in msgs)):
             # it is a copy, and goes back to before it was made; perhaps to when it was another copy
             msgs = [{"role": "system", "content": prompt.build()}, *(m for m in msgs[1:] if not str(m.get("content")).startswith("[You are now "))]
-        kept = {str(m.get("content")) for m in msgs}
-        cut = "\n".join(m["content"] for m in messages if m["role"] == "user" and m["content"] not in kept)
-        ended = dict.fromkeys(re.findall(r"\[(?:agent|shell|function|cell) \S+ (?:done|failed|stopped|finished|was|ended)[^\[\]\n]*\]", cut))
         reset(msgs)
         for j in list(jobs.jobs.values()):
             if not j.backgrounded:  # what a call had to say that is gone
                 attention.drop(j)
-        left = [j for j in jobs.jobs.running() if not j.quiet] + [a for a in agents.agents.values() if a.running]
-        left = [x.name for x in left if x.started >= was["since"]]
+        versions.restore(state.dir / "known.jsonl", was["since"])
+        its = [*(j for j in jobs.jobs.values() if j.backgrounded), *agents.agents.values()]
+        ended = [f"{x.name} ({x.status})" for x in its if (x.ended or 0) >= was["last"]]  # the news of it came later, or it was cut, too
+        left = [x.name for x in its if x.running] + [name_of(t["do"]) for t in state.loop.timers if not t.get("off") and t["src"][0] in (None, "__main__")]
         add({"role": "user", "content": "[the user goes on from this place of the conversation. Files, variables, jobs and agents are not as they were then, but as they are now"
-             + (f"; you had read there: {', '.join(ended)}" if ended else "") + (f"; still running from what was cut: {', '.join(left)}" if left else "") + "]"})
+             + (f"; ended since: {', '.join(ended)}" if ended else "") + (f"; running now: {', '.join(left)}" if left else "") + "]"})
     except Exception as e:
         done = {"error": str(e) or type(e).__name__}
     finally:
@@ -695,10 +721,10 @@ def load(path, why=NONE):
 
 
 def closed(msgs, why=NONE):
-    """Make a conversation valid: every tool call gets a result, and a result without its call goes."""
+    """Make a conversation valid: every tool call gets a result, those of the last message `why`, and a result without its call goes."""
     out = []
     for m in msgs:
-        missing = _missing(out, why)
+        missing = _missing(out)
         if m["role"] != "tool":
             out += missing
         elif m.get("tool_call_id") not in [x["tool_call_id"] for x in missing]:
@@ -723,6 +749,8 @@ def reset(msgs):
     if now and last is not None and not level(msgs):
         msgs = [*msgs[:last], {**msgs[last], "thinking": now}, *msgs[last + 1 :]]
     with changing:
-        messages[:], engine["used"] = msgs, (0, 0)
+        same = next((i for i, (a, b) in enumerate(zip(messages, msgs, strict=False)) if a != b), min(len(messages), len(msgs)))
+        msgs = [*msgs[:same], *({k: v for k, v in m.items() if k != "tokens"} for m in msgs[same:])]  # these counts were with what stood before them
+        messages[:] = msgs
         engine["resets"] += 1
         state.send("message", message={"reset": msgs})

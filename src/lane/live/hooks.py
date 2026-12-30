@@ -23,9 +23,12 @@ import inspect
 import re
 import sys
 import threading
+from pathlib import Path
 
+import lane
 from lane.core.live import Registry
-from lane.core.loop import awaited, name_of, identity, replaces, signature
+from lane.core.loop import aside, awaited, name_of, identity, replaces, signature
+from lane.core.packages import command_name
 
 from . import attention, state
 
@@ -66,14 +69,12 @@ def _yours(h):
 def run(name, value, *more):
     """Pass a value through all hooks of that name. A broken hook is reported and skipped, but a broken guard from a
     plugin blocks: it may be there for safety. Guards the agent made itself do not, or it could not repair them."""
-    me = threading.current_thread()
-    busy = getattr(me, "lane_hooks", ())  # at work here or in what has started this thread: what a hook does itself does not start it again
+    busy = getattr(threading.current_thread(), "lane_hooks", ())  # at work here or in what has started this thread: what a hook does itself does not start it again
     for h in hooks.now():
         if h.get("on") != name or h.get("off") or any(h is x for x in busy):
             continue
-        me.lane_hooks = *busy, h
         try:
-            value = _ask(h, name, value, more)
+            value = _apart(h, busy, name, value, more)
         except Exception as e:
             if isinstance(e, Block) and name.partition(".")[0] not in ("prompt", "compact"):  # there is nothing to stop in these
                 raise
@@ -81,9 +82,23 @@ def run(name, value, *more):
             if name in GUARDS and not _yours(h):
                 raise Block(f"the plugin hook {who} failed, so nothing runs until it is repaired: {type(e).__name__}: {e}") from e
             attention.once(h, f"[hook {who} for {name!r} failed and was skipped: {type(e).__name__}: {e}]")
-        finally:
-            me.lane_hooks = busy
     return value
+
+
+def _apart(h, busy, *args):
+    """_ask() on a thread that counts as this one: a hook may sit in one long call, and a stop must not wait for that."""
+    from . import cells, versions
+
+    out, here = cells.sink(), [(x, dict(vars(x))) for x in (state.loop.local, versions._here)]
+
+    def work():
+        me = threading.current_thread()
+        me.lane_hooks, me.lane_sink = (*busy, h), out
+        for x, fields in here:
+            vars(x).update(fields)
+        return _ask(h, *args)
+
+    return aside(work)
 
 
 def _ask(h, name, value, more):
@@ -108,6 +123,8 @@ def command(name, do=None, help=""):
     if isinstance(do, str):  # @command("deploy", "what it does"), as in lane.ui.api
         do, help = None, do
     name = name.lstrip("/")
+    own = r'^@command\("([^"]+)"'  # in the files of the interface, whose commands run before those of an agent
+    command_name(name, {"skill", *(x for f in Path(lane.__file__).parent.glob("ui/*.py") for x in re.findall(own, f.read_text(), re.M))})
 
     def register(fn):
         mine = (state.live.current[0], name)  # one of another file stays, and counts again when this one has gone
@@ -149,12 +166,13 @@ def run_command(line):
     if not line:
         return None
     name, args = re.match(r"/*(\S*)\s?(.*)", line, re.S).groups()
-    if name == "skill":  # it may be new
+    if name not in [c["name"] for c in commands if c["name"] != "skill"]:  # it may be a new skill
         from . import skills
 
         skills.refresh()
     c = next((c for c in reversed(commands) if c["name"] == name), None)
     if c is None:
-        return f"no command /{name}"
+        words = next((c["words"] for c in commands if c["name"] == "skill" and "words" in c), ())
+        return f"no command /{name}" + (f"; the skill is /skill {name}" if name in words else "")
     out = c["do"](*[args.strip()][: len(signature(c["do"]).parameters)])
     return asyncio.run(awaited(out)) if inspect.iscoroutine(out) else out

@@ -4,7 +4,6 @@ import contextlib
 import importlib.util
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 
@@ -18,11 +17,21 @@ HERE = Path(lane.__file__).parent / "live"
 shown = {}  # name -> what kit.py last put there in the namespace
 
 
+def whole(file, data):
+    """Write a file that is loaded: all of it, or on a full disk nothing."""
+    new = file.with_name(f".{file.name}.new")
+    try:
+        new.write_bytes(data)
+        os.replace(new, file)
+    finally:
+        new.unlink(missing_ok=True)
+
+
 def load_kit():
     """Load kit.py, at first a copy of the template. If it fails: the last one that did load, and the next sync() says why."""
     own, last = state.dir / "kit.py", state.dir / ".kit.py"
     if not own.exists():
-        shutil.copy(HERE / "kit.py", own)
+        whole(own, (HERE / "kit.py").read_bytes())
     spec = importlib.util.find_spec("kit")  # a project may have a module `kit`; a plain folder is none
     state.kit = "lane_kit" if spec and (spec.origin or any(any(Path(d).glob("*.py")) for d in spec.submodule_search_locations)) else "kit"
     for path in (own, last, HERE / "kit.py"):
@@ -54,7 +63,8 @@ def show_kit():
                 ns[x] = now[x]
     shown.clear(), shown.update(now)
     state.given |= set(now)
-    (state.dir / ".kit.py").write_text(source)
+    with contextlib.suppress(OSError):
+        whole(state.dir / ".kit.py", source.encode())
 
 
 def copies():
@@ -85,7 +95,7 @@ def copy_of(module):
     own = state.dir / "live" / f"{name}.py"
     if not own.exists():
         own.parent.mkdir(exist_ok=True)
-        shutil.copy(HERE / f"{name}.py", own)
+        whole(own, (HERE / f"{name}.py").read_bytes())
     return own
 
 
@@ -95,7 +105,7 @@ def sync():
         state.dir.mkdir(parents=True)
         (state.dir / "kit.py").write_text(state.live.units[state.kit].source)
     if not (state.dir / "kit.py").exists():
-        shutil.copy(HERE / "kit.py", state.dir / "kit.py")
+        whole(state.dir / "kit.py", (HERE / "kit.py").read_bytes())
     copies(), nearer()
     done, failed = state.live.sync()
     if done:  # kit.py may import from any file

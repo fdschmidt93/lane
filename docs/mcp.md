@@ -29,7 +29,7 @@ Agents call the tools in Python: `mcp.docs.search(query="…")`; `print(mcp)` sh
 
 `/mcp`, also in `/settings`, lists the servers; those that need you come first. Enter opens one: there are its tools, the whole error, and what you can do,
 such as sign in, reconnect, or turn it off. A change goes into the file that defines the server; "in this project" it goes into `.lane/mcp.json`,
-as do later changes there. `/mcp login NAME`, `/mcp logout NAME` and `/mcp reconnect NAME` do it at once. Without the interface (`lane run "/mcp"`, editors) `/mcp` prints the state.
+as do later changes there. `/mcp login NAME`, and `logout`, `reconnect`, `enable` and `disable` in place of `login`, do it at once. Without the interface (`lane run "/mcp"`, editors) `/mcp` prints the state.
 
 ## The files
 
@@ -69,7 +69,8 @@ A whole entry:
   `"Authorization": "!echo Bearer $(gh auth token)"`. In `.mcp.json` it is as in Claude Code: `${NAME}` and `${NAME:-default}` everywhere, no commands,
   and `timeout` is in milliseconds, of which less than 1000 do not count.
   `$NAME` is the same as `${NAME}`, so write `$$` for a plain `$`, as in a password; not in `.mcp.json`.
-- Names have letters, digits, `_` and `-`. A wrong entry is reported and left out; the others go on.
+- Names have letters, digits, `_` and `-`. A wrong entry is reported and left out; the others go on. While lane runs, a mistake changes nothing:
+  a file that cannot be read, or the entry that is wrong, counts as it was before, and lane tells you which file and where.
 
 `exposure` is `codemode`, `deferred`, `direct` or `hidden`: since agents in lane call all tools in Python, the first three mean the same,
 and `hidden` keeps the tools from them. `toolExposure` sets it for single tools or patterns: `{"delete_*": "hidden"}`.
@@ -78,12 +79,14 @@ and `hidden` keeps the tools from them. `toolExposure` sets it for single tools 
 
 A server with prompts is a command of yours: `/linear triage lane` is the prompt `triage` of the server `linear`. After `/linear ` a list shows them and what
 they take, such as `project [since]`; what is in brackets can be left out. The last argument gets the rest of the line, and quotes keep the words of the others together.
-The conversation shows what you typed, and the agent reads the text of the prompt.
+The conversation shows what you typed, and the agent reads the text of the prompt. A server that is not connected is connected first.
 A command that has the name already comes first; then give the server another name.
 
 ## When a server asks for something
 
-A question of a server is asked like any other. If it wants you to open a page, as to link an account, there is a quiet line under the message box:
+A question of a server stands above the message box in the conversation of the agent that called it, and only what you write there answers it. One form comes
+after the other. If several agents use the server at that moment and it does not say for which of them it asks, the question stands in the conversation that you see then.
+If it wants you to open a page, as to link an account, there is a quiet line under the message box:
 
     ? MCP linear  asks you to open github.com: Link your GitHub account
 
@@ -107,6 +110,9 @@ If lane runs on another computer than your browser, such as a VM over ssh:
 2. The browser ends at an address that begins with `http://127.0.0.1` and does not load, as it means the VM. Copy that address.
 3. Paste it into lane: into the field that is open below the message box, or wherever the cursor is. The agent does not get to see it.
 
+If the clipboard does not reach your computer: `↓` shows the whole address below the message box, as text. The browser on lane's computer is `$BROWSER`, or else
+that of the desktop.
+
 Your clipboard is reached through the terminal (OSC 52). kitty, tmux and herdr need no setting for that; only if you use ssh inside of tmux, that tmux
 needs `set -g set-clipboard on`. `logout` forgets the sign-in. The credentials are in `~/.config/lane/mcp-auth/`, for each name and address.
 
@@ -117,7 +123,7 @@ needs `set -g set-clipboard on`. `logout` forgets the sign-in. The credentials a
 
 ## If something does not work
 
-`lane mcp list` connects to all servers and shows state, tools and errors; it ends with 1 if one of them does not work.
+`lane mcp list` connects to all servers and shows each with its state, tools and errors as soon as it has answered; it ends with 1 if one of them does not work.
 lane says once after its start what needs you, and `/mcp` shows why. What servers log is in `~/.config/lane/mcp.log`,
 and what local ones write to stderr in `.lane/s/lane.log`.
 

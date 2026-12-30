@@ -132,7 +132,6 @@ async def talk(h, c, states, seconds, late, now):
             h.say(step["ask"])
         elif "do" in step:
             await asyncio.to_thread(step["do"])
-            h.happened()
         elif "state" in step:
             await asyncio.to_thread(states.keep, step["state"])
         else:

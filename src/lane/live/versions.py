@@ -1,7 +1,7 @@
 """An old copy must not overwrite what somebody else has changed since.
 
 lane knows which text of a file this session has last read or written, with open(), Path, edit(), write() or a command that
-printed it, also after a restart.
+printed it, also after a restart; when the user goes back in the conversation, what it knew there.
 When a cell opens a file for writing that somebody else has changed since, that is refused before the file is emptied, with
 the difference; to read the file again is all it takes. Not refused: files this session never read, changes that its own
 cells and commands made, appending, what git ignores, binary and large files, files outside the project, files that were
@@ -32,7 +32,7 @@ from . import hooks, state
 MOST, ROOM = 1_000_000, 100_000_000  # bytes of one file, and of all that are kept
 SKIP = {".git", ".venv", "node_modules", "__pycache__"}
 OTHERS = "somebody else (or a job of yours)"
-LOST = b"(not known, because your process is a new one)"
+LOST = b"(what you had read is not known any more)"
 known = {}  # path -> Known, the newest last
 writing = {}  # path -> (text before, thread and line of code that opened it, stamp before): what is being written with open()
 told = []  # what the next one who asks should know about that
@@ -188,22 +188,28 @@ def wrote(file, whole):
 
 
 def _note(file, text):
-    """What this session knows of a file, for its next process."""
+    """What this session knows of a file and since when, for its next process."""
     with contextlib.suppress(OSError), open_own(state.dir / "known.jsonl", "a") as f:
-        f.write(json.dumps([file, hashlib.md5(text).hexdigest()]) + "\n")
+        f.write(json.dumps([file, hashlib.md5(text).hexdigest(), time.time()]) + "\n")
 
 
-def restore(source):
-    """The conversation goes on in a new process: a file that has another text by now is one that somebody else has changed."""
+def restore(source, before=None):
+    """The conversation goes on in a new process, or from an earlier place: there it knows nothing that it has read or written since `before`.
+    A file that has another text by now is one that somebody else has changed."""
     marks = {}
     with contextlib.suppress(OSError), open(source, errors="replace") as f:
         for line in f:
             with contextlib.suppress(ValueError, TypeError):  # a line that was cut off
-                file, mark = json.loads(line)
-                marks.pop(file, None)
-                marks[file] = mark
+                file, mark, at = [*json.loads(line), 0][:3]  # an older lane wrote no time
+                if not before or at < before:
+                    marks.pop(file, None)
+                    marks[file] = mark, at
+    if before:
+        known.clear()
+        with contextlib.suppress(OSError), open_own(state.dir / "known.jsonl", "w") as f:
+            f.writelines(json.dumps([file, *x]) + "\n" for file, x in marks.items())
     with quiet():
-        for file, mark in list(marks.items())[-2000:]:
+        for file, (mark, _) in list(marks.items())[-2000:]:
             if (text := _text(file)) is not None:
                 same = hashlib.md5(text).hexdigest() == mark
                 known[file] = Known(text if same else LOST, _stamp(file), "" if same else "others")

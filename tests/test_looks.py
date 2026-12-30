@@ -7,7 +7,7 @@ from test_supervisor import until
 
 from lane.ui.app import Asked, Prompt
 from lane.ui.code import Marked
-from lane.ui.defaults import diff
+from lane.ui.defaults import came, diff, tool
 
 
 async def test_the_message_at_the_top_when_the_list_of_agents_opens(ui):  # noqa: F811
@@ -35,7 +35,7 @@ async def test_your_message_stays_at_the_top(ui):  # noqa: F811
     fake.block(kind="text", md=rows, state="done")
     await until(lambda: line.visible)
     assert str(line.render()) == "first question"
-    second = fake.block(kind="user", text="second question", state="done")
+    second = fake.block(kind="user", text="> what it said\n\nsecond question", state="done")
     await settle(pilot)
     assert str(line.render()) == "first question"  # its answer is what you see above the second one
     fake.block(kind="text", md=rows.replace("R", "S"), state="done")
@@ -76,6 +76,26 @@ async def test_the_line_above_the_message_says_that_it_asks_you(ui):  # noqa: F8
     before = line()
     fake.send("ask", id="q", session="main", question="Which?", options=["one", "two"])
     await until(lambda: line() != before)
+
+
+def test_the_lines_of_a_long_output_are_counted_also_if_it_was_shortened(lane):
+    out = lane().py("for i in range(10000): print(f'row {i} ' + 'x' * 60)")
+    assert len(out) < 60_000 and came(out) == "10000 lines"
+    assert "9997 lines of output" in tool({"state": "failed", "tool": "python", "args": {"code": "f()"}, "output": out})[3].renderables[1].plain
+
+
+async def test_an_answer_that_is_data_has_the_values_that_were_written(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    fake.block(kind="text", state="done", md='{"version": 1.10, "id": 1e3, "k": 1, "k": 2, "s": "a, [\\u00e9\\"]", "none": [], "some": [true, {}]}')
+    await until(lambda: "version" in seen(app))
+    rows = [x.strip(" █") for x in seen(app).splitlines()]
+    assert rows[rows.index("{") : rows.index("}") + 1] == ["{", '"version": 1.10,', '"id": 1e3,', '"k": 1,', '"k": 2,', '"s": "a, [\\u00e9\\"]",', '"none": [],', '"some": [', "true,", "{}", "]", "}"]
+
+
+def test_a_picture_stands_where_it_was_written():
+    console = Console(width=80, record=True, file=open("/dev/null", "w"))
+    console.print(Marked("Before.\n\nLook at ![the loss](a/loss.png) and [![](b/rate.png)](http://x) please.\n\n- one ![x](x.png)\n- two"))
+    assert [x.strip() for x in console.export_text().splitlines()] == ["Before.", "", "Look at 🌆 the loss and 🌆 rate.png please.", "", "• one 🌆 x", "• two"]
 
 
 def test_prose_takes_the_whole_width():

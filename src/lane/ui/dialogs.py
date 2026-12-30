@@ -7,6 +7,7 @@ from textual.widgets import Input, Static
 
 from .choices import Choices, cut, safe
 from .find import Names
+from .lines import Selecting
 
 
 class Pick(ModalScreen):
@@ -90,7 +91,7 @@ class Line(ModalScreen):
         self.dismiss(event.value)
 
 
-class Reader(ModalScreen):
+class Reader(Selecting, ModalScreen):
     """Something long to read, over all else."""
 
     BINDINGS = [("escape,q,ctrl+c", "dismiss(None)", "back")]

@@ -1,5 +1,6 @@
 """McpHost against real servers. Run as a program, this file is the server: `test_mcp.py stdio` `test_mcp.py http PORT [auth]` or `test_mcp.py raw`."""
 import asyncio
+import collections
 import contextlib
 import json
 import os
@@ -303,7 +304,7 @@ class Box:
         self.hosts.append(McpHost(self.root, self.user, self.ask, self.lines.append, open_url=kw.pop("open_url", self.browser)))
         return self.hosts[-1]
 
-    async def ask(self, question, options, sign=None):
+    async def ask(self, question, options, **_):
         self.questions.append((question, list(options)))
         return self.answers.pop(0) if self.answers else None
 
@@ -473,6 +474,39 @@ async def test_form(box, old):
     assert (await box.host.call("x", "add", {"a": 1, "b": 1}))["structuredContent"] == {"result": 2}
 
 
+async def test_two_forms_at_once_come_one_after_the_other(box):
+    box.mine(x=STDIO)
+    await box.host.connected("x")
+    asked = []
+
+    async def ask(question, options, **_):
+        asked.append(question.split("\n")[1].split(":")[0])
+        await asyncio.sleep(0.02)
+        return {"City": f"Rome {asked.count('City')}", "Days": str(asked.count("City"))}.get(asked[-1], "1" if not options else options[0])
+
+    box.host.ask = ask
+    got = await asyncio.gather(*(box.host.call("x", "trip", {}) for _ in range(2)))
+    assert asked[:4] == asked[4:] and len({*asked}) == 4
+    assert sorted((x["city"], x["days"]) for x in (json.loads(r["content"][0]["text"]) for r in got)) == [("Rome 1", 1), ("Rome 2", 2)]
+
+
+async def test_the_browser_that_you_have_set(tmp_path, monkeypatch):
+    from lane.core.mcp_host import open_browser
+
+    mine, got = tmp_path / "my browser", tmp_path / "got"
+    mine.write_text(f'#!/bin/sh\necho "$@" > {got}.new; mv {got}.new {got}')
+    mine.chmod(0o755)
+    monkeypatch.setenv("SSH_CONNECTION", "x")
+    monkeypatch.delenv("BROWSER", raising=False)
+    assert not await open_browser("http://x/?a=1&b=2")
+    for command, words in (f"'{mine}'", "http://x/?a=1&b=2"), (f"'{mine}' --to=%s -n:other", "--to=http://x/?a=1&b=2 -n"):
+        got.unlink(missing_ok=True)
+        monkeypatch.setenv("BROWSER", command)
+        assert await open_browser("http://x/?a=1&b=2")
+        await until(got.exists)
+        assert got.read_text().strip() == words
+
+
 async def test_crash_and_edit(box):
     box.mine(x=STDIO)
     h = box.host
@@ -490,7 +524,7 @@ async def test_crash_and_edit(box):
 
 
 async def test_bad_servers_do_not_disturb_others(box):
-    box.mine(good=STDIO, hang={**STDIO, "env": {"HANG": "1"}, "timeout": 4}, dead={**STDIO, "env": {"FAIL": "1"}}, none={"command": "no-such-program"},
+    box.mine(good=RAW, hang={"command": "sh", "args": ["-c", "cat >/dev/null"], "timeout": 2}, dead={**STDIO, "env": {"FAIL": "1"}}, none={"command": "no-such-program"},
              unset={"command": "sh", "env": {"A": "${LANE_TEST_UNSET}"}}, empty={}, away={"url": f"http://127.0.0.1:{free_port()}/mcp"})
     (box.root / ".mcp.json").write_text('{"mcpServers": {')
     h = box.host
@@ -498,7 +532,7 @@ async def test_bad_servers_do_not_disturb_others(box):
     bad = [asyncio.create_task(h.tools(n)) for n in names]
     assert await h.tools("good") and not bad[0].done()
     said = dict(zip(names, map(str, await asyncio.gather(*bad, return_exceptions=True)), strict=True))
-    assert "did not answer within 4 s" in said["hang"] and "ended while starting" in said["dead"] and "cannot find my database" in said["dead"]
+    assert "did not answer within 2 s" in said["hang"] and "ended while starting" in said["dead"] and "cannot find my database" in said["dead"]
     assert "'no-such-program'. Install it" in said["none"] and "variable LANE_TEST_UNSET, which is not set" in said["unset"]
     assert "cannot reach http://127.0.0.1" in said["away"] and "good" in said["nobody"]
     assert box.state("hang") == "failed" and "did not answer" in box.about("hang")["error"] and box.state("good") == "connected"
@@ -507,13 +541,14 @@ async def test_bad_servers_do_not_disturb_others(box):
     assert broken in said["nobody"] and "empty" not in {x["name"] for x in h.servers()}
 
 
-async def test_close_ends_a_stubborn_server(box):
+async def test_close_ends_a_stubborn_server(box, monkeypatch):
+    for limit in "PROCESS_TERMINATION_TIMEOUT", "FORCE_KILL_TIMEOUT":  # of the SDK: 2 s for each way to ask, as on Quit
+        monkeypatch.setattr(f"mcp.client.stdio.{limit}", 0.5)
     box.mine(x={"command": "sh", "args": ["-c", f"trap '' TERM; echo $$ > {box.root}/pid; while true; do sleep 1; done"]})
     t = asyncio.create_task(box.host.tools("x"))
     await until(lambda: (box.root / "pid").exists() and (box.root / "pid").read_text())
-    began = time.time()
-    await box.host.close()
-    assert time.time() - began < 5 and not alive(int((box.root / "pid").read_text()))
+    await asyncio.wait_for(box.host.close(), 15)
+    assert not alive(int((box.root / "pid").read_text()))
     with pytest.raises(McpProblem, match="closed"):
         await t
 
@@ -649,7 +684,7 @@ async def test_login(box, web):
         assert s.connect_ex(("127.0.0.1", port)) != 0  # nobody listens any more
 
     # the browser runs on another computer: the user pastes the address it was sent to
-    async def ask(question, options, sign=None):
+    async def ask(question, options, **_):
         box.questions.append((question, options))
         url = question.split("\n")[1]
         return await asyncio.to_thread(redirected, url)
@@ -740,7 +775,7 @@ async def test_no_keys_from_urls_in_messages(box):
 async def test_two_answers_always(box):
     box.project(p=RAW, q=RAW)
 
-    async def ask(question, options, sign=None):
+    async def ask(question, options, **_):
         await asyncio.sleep(0.1 if " p." in question else 0.2)  # both questions are open at once
         return "always"
 
@@ -939,7 +974,7 @@ async def test_a_form_ends_with_the_call(box):
     box.mine(x=RAW)
     asked = asyncio.Event()
 
-    async def ask(question, options, sign=None):
+    async def ask(question, options, **_):
         try:
             asked.set()
             await asyncio.sleep(30)
@@ -1064,10 +1099,11 @@ async def test_what_a_program_gets(box, monkeypatch):
 
 
 async def test_timeout_and_progress(box):
-    box.mine(x={**STDIO, "timeout": 3})
-    with pytest.raises(McpProblem, match=r'did not answer within 3 s. A larger "timeout" in .*mcp.json'):
+    box.mine(x=STDIO)
+    (await box.host.connected("x")).timeout = 1  # not for its start, which takes longer on a busy computer
+    with pytest.raises(McpProblem, match=r'did not answer within 1 s. A larger "timeout" in .*mcp.json'):
         await box.host.call("x", "slow", {"file": str(box.root / "mark")})
-    assert (await box.host.call("x", "steps", {"n": 16}))["content"][0]["text"] == "done"  # 4 seconds, with a sign of life every quarter
+    assert (await box.host.call("x", "steps", {"n": 7}))["content"][0]["text"] == "done"  # 1.75 seconds, with a sign of life every quarter
     assert box.state("x") == "connected"
 
 
@@ -1128,10 +1164,11 @@ async def test_start_tells_what_needs_the_user(box, web):
 
 
 async def test_a_slow_server_does_not_hold_back_what_is_known(box, monkeypatch):
-    box.mine(slow={"command": "sleep", "args": ["60"], "timeout": 6}, bad={"command": "no-such-program"})
+    monkeypatch.setattr("lane.core.mcp_host.TELL", 0.5)
+    box.mine(slow={"command": "sh", "args": ["-c", "cat >/dev/null"], "timeout": 2}, bad={"command": "no-such-program"})
     told, begun = [], time.time()
     task = asyncio.create_task(box.host.start(lambda lines, sign: told.append((time.time() - begun, lines))))
-    await until(lambda: told, 6)
+    await until(lambda: told)
     assert told[0][1][0].startswith("bad: ") and len(told[0][1]) == 1
     await task
     assert told[1][1][0].startswith("slow: failed: it did not answer")
@@ -1297,7 +1334,7 @@ async def test_oauth_fields(box, odd, monkeypatch):
             return 200, {}, {"access_token": "good", "token_type": "Bearer"}
         return 404, {}, None
 
-    async def ask(question, options, sign=None):  # the user pastes
+    async def ask(question, options, **_):  # the user pastes
         box.questions.append((question, options))
         q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(question.split("\n")[1]).query))
         asked.append(q)
@@ -1327,7 +1364,7 @@ async def test_a_question_does_not_use_up_the_timeout(box):
     (await box.host.connected("x")).timeout = 1
     answers = ["Rome", "3", "no", "first"]
 
-    async def ask(question, options, sign=None):
+    async def ask(question, options, **_):
         await asyncio.sleep(0.4)
         return answers.pop(0)
 
@@ -1340,7 +1377,7 @@ async def test_progress_does_not_end_a_question(box):
     (await box.host.connected("x")).timeout = 1
     answers = ["Rome", "3", "no", "first"]
 
-    async def ask(question, options, sign=None):
+    async def ask(question, options, **_):
         if len(answers) == 4:
             await box.host.call("x", "steps", {"n": 2})
             await asyncio.sleep(1.3)  # longer than the timeout
@@ -1435,12 +1472,15 @@ def screen(start, monkeypatch, tmp_path):  # noqa: F811
 
 
 async def test_the_screen(screen, tmp_path):
-    from test_review_ui import seen
+    from test_review_ui import seen, typed
 
     slow = {"command": "sh", "args": ["-c", f"while ! test -e {tmp_path}/go; do sleep 0.05; done; exec {sys.executable} {ME} raw"]}
     bad = {"command": "sh", "args": ["-c", "echo reading; echo 'no config here' >&2; echo 'the last word' >&2; exit 3"]}
     async with screen() as (sup, app, pilot, see, file):
-        await see("None yet", "lane mcp add NAME -- COMMAND", "mcp.json")
+        await see("None yet", "lane mcp add NAME -- COMMAND", "/mcp.json", ".mcp.json", ".lane/mcp.json")
+        await pilot.resize_terminal(60, 24)
+        await see(".lane/mcp.json", "yours")  # all of it
+        await pilot.resize_terminal(100, 40)
         file.write_text("// mine\n" + json.dumps({"mcpServers": {"raw": {**RAW, "toolExposure": {"never": "hidden"}}, "bad": bad, "slow": slow, "off": {**RAW, "enabled": False}, "odd": {}}}))
         await see("failed: ", line="bad ")  # changes come by themselves
         await see("connected · 3 tools", line="raw ")
@@ -1458,22 +1498,23 @@ async def test_the_screen(screen, tmp_path):
         await pilot.press("escape")
         await see("▌bad", "esc close")
 
-        await pilot.press(*"raw", "enter")
+        await typed(app, pilot, *"raw", "enter")
         await see("MCP server raw", "orphan", "tools")
         await see("hidden", line="never ")
         pid = sup.mcp.conns["raw"].pid
         await pilot.press("enter")
         await until(lambda: "raw" in sup.mcp.conns and sup.mcp.conns["raw"].pid not in (None, pid), 15)
         await see("connected · 3 tools")
-        await pilot.press(*"exposure", "enter")
+        await typed(app, pilot, *"exposure", "enter")
         await see("enter choose", "agents do not get the tools")
+        assert "deferred" not in seen(app)  # in lane that would change nothing
         await app.screen.load()  # as when a request ends meanwhile
         assert "agents do not get the tools" in seen(app)
-        await pilot.press(*"hidden", "enter")
+        await typed(app, pilot, *"hidden", "enter")
         await see("esc back")
         await until(lambda: '"exposure": "hidden"' in file.read_text() and file.read_text().startswith("// mine"))
         assert app.screen.query_one("#words").value == ""  # what you typed is done
-        await pilot.press(*"disable project", "enter")
+        await typed(app, pilot, *"disable project", "enter")
         its = tmp_path / "project/.lane/mcp.json"
         await until(lambda: its.exists() and json.loads(its.read_text()) == {"mcpServers": {"raw": {"enabled": False}}})
         await see("disabled", "Enable ", "in .lane/mcp.json", "Changed in")
@@ -1484,7 +1525,7 @@ async def test_the_screen(screen, tmp_path):
         await until(lambda: app.typing and len(app.screen_stack) == 1)
         app.run_command("/settings")
         await see("2 of 2 connected", line="MCP servers")
-        await pilot.press(*"mcp servers", "enter")
+        await typed(app, pilot, *"mcp servers", "enter")
         await see("need attention", "raw ")
         assert len(app.screen_stack) == 2
 
@@ -1510,23 +1551,30 @@ async def test_sign_in_from_the_screen(screen, web):
         await see("needs sign-in", "what you can do")
         await pilot.press("escape", "escape")
         app.run_command("/mcp nonsense")
-        await until(lambda: any("Usage: /mcp" in n.message for n in app._notifications))
+        await until(lambda: any("Usage: /mcp" in n.message and "disable" in n.message for n in app._notifications))
+        await pilot.press(*"/mcp dis", "tab")
+        await until(lambda: app.query_one("#prompt").text == "/mcp disable ")
 
 
 @pytest.mark.parametrize("where", ["field", "message"])
 async def test_the_browser_is_on_another_computer(screen, web, where):
-    from test_review_ui import seen
+    from test_review_ui import seen, typed
     from textual import events
 
-    async with screen(site={"url": web("http", "auth").url}) as (sup, app, pilot, see, _):
+    async with screen(site={"url": web("http", "auth").url}, other={"url": web("http", "auth").url}) as (sup, app, pilot, see, _):
         (await sup.mcp_host()).open_url = lambda url: asyncio.sleep(0)
         await see("needs sign-in", line="site ")
+        await see("needs sign-in", line="other ")
         await pilot.press("escape")
-        await until(lambda: "? MCP site  needs sign-in" in seen(app))
-        await pilot.press(*"draft", "down", "tab", "enter")  # what needs you is one tab away
+        await until(lambda: "need sign-in" in seen(app))
+        await typed(app, pilot, *"draft", "down", "tab", "enter")  # what needs you is one tab away
         await until(lambda: "open it in your browser" in seen(app), 15)
         await see("address it ends at:")
         address, app._clipboard = app.clipboard, ""
+        rows = [x.strip(" ▌") for x in seen(app).splitlines()]
+        at = next(i for i, x in enumerate(rows) if x.startswith("◌ MCP site"))
+        end = next(i for i, x in enumerate(rows) if x.startswith("address it ends at:"))
+        assert "".join(rows[at + 1 : end]) == address and "MCP other" in "".join(rows[end:])  # it can be read, and the field stands below its server
         await pilot.press("ctrl+x")
         await until(lambda: app.clipboard == address)
         back = await asyncio.to_thread(redirected, address)
@@ -1586,6 +1634,13 @@ async def test_a_sign_in_is_ended(screen, web):
             await see("▌Sign in")
             await pilot.press("enter")
             await until(lambda: len(opened) == n and "open it in your browser" in seen(app), 15)  # noqa: B023
+            app.run_command("/mcp")  # to sign in again shows this one, and begins no other
+            await see("▌site")
+            await pilot.press("enter")
+            await see("▌Sign in")
+            app._clipboard = ""
+            await pilot.press("enter")
+            await until(lambda: len(app.screen_stack) == 1 and app.clipboard == opened[-1])
             await pilot.press("down", "delete")
             await until(lambda: sum("Sign-in cancelled." in x.message for x in app._notifications) == n)  # noqa: B023
 
@@ -1628,6 +1683,94 @@ async def test_the_whole_error_in_wide_characters(screen):
         assert not [c for c in text if c not in seen(app)]
 
 
+@pytest.mark.parametrize("new", [{}, NEW])
+async def test_a_form_stands_in_the_conversation_that_called(start, monkeypatch, tmp_path, new):  # noqa: F811
+    from lane.core import mcp_host
+
+    monkeypatch.setitem(sys.modules, "lane.core.mcp_host", mcp_host)
+    file = tmp_path / "home/mcp.json"
+    file.parent.mkdir()
+    file.write_text(json.dumps({"mcpServers": {"x": {**STDIO, **new}}}))
+    trip = {"python": "print(mcp.x.trip())"}
+    sup = await start({"main": [trip, "ok"], "two": [trip, "ok"]})
+    ui = await Ui.open(sup)
+    sup.new(), sup.new("two")
+    for name in "two", "main":
+        ui.send("user", session=name, text="go")
+        await until(lambda: ui.of("ask"))
+        assert ui.of("ask")[-1]["session"] == name and "Plan the trip" in ui.of("ask")[-1]["question"]
+        ui.send("stop", session=name)  # the form goes with the agent
+        await until(lambda: not sup.asks)
+        ui.got = [m for m in ui.got if m["op"] != "ask"]
+
+
+async def test_a_mistake_in_the_file_is_told_and_changes_nothing(start, monkeypatch, tmp_path):  # noqa: F811
+    from lane.core import mcp_host
+
+    monkeypatch.setitem(sys.modules, "lane.core.mcp_host", mcp_host)
+    file = tmp_path / "home/mcp.json"
+    file.parent.mkdir()
+    good = '/* two\nlines */\n{"mcpServers":\n{"raw": ' + json.dumps(RAW) + "}}"
+    file.write_text(good)
+    sup = await start({"main": [{"python": "print(mcp.raw)"}, "ok"]})
+    ui, s = await Ui.open(sup), sup.new()
+    await until(lambda: sup.mcp and "raw" in sup.mcp.conns and sup.mcp.conns["raw"].state == "connected")
+    file.write_text(good.replace('"raw": ', '"raw" '))
+    told = lambda: [m["text"] for m in ui.of("notify") if m["title"] == "MCP"]  # noqa: E731
+    await until(told)
+    assert str(file) in told()[0] and "line 4 " in told()[0]
+    ui.send("user", text="go")
+    await until(lambda: "ok" in texts(s))
+    assert "orphan(" in str([b.get("output") for b in s.blocks.values()])
+    await asyncio.sleep(0.5)
+    assert len(told()) == 1
+
+
+async def test_a_prompt_waits_for_its_server(screen, tmp_path):
+    from test_review_ui import seen
+
+    slow = {"command": "sh", "args": ["-c", f"while ! test -e {tmp_path}/go; do sleep 0.05; done; exec {sys.executable} {ME} stdio"]}
+    got = []
+    screen.scripts["main"] = [lambda body: got.append(body["messages"][-1]["content"]) or "reviewed", lambda body: got.append(body["messages"][-1]["content"]) or "again"]
+    async with screen(x=slow) as (sup, app, pilot, see, _):
+        await see("connecting…", line="x ")
+        await pilot.press("escape")
+        app.run_command("/x review this")
+        await asyncio.sleep(0.2)
+        (tmp_path / "go").touch()
+        await until(lambda: "reviewed" in seen(app), 15)
+        pid = sup.mcp.conns["x"].pid
+        os.killpg(pid, signal.SIGKILL)
+        await until(lambda: sup.mcp.conns["x"].state == "disconnected")
+        app.run_command("/x review that")
+        await until(lambda: "again" in seen(app), 15)
+        assert "Please review this well." in got[0] and "Please review that well." in got[1] and not app._notifications
+
+
+async def test_connect_shows_the_question_that_is_open(screen, tmp_path):
+    from test_review_ui import seen
+
+    (tmp_path / "project/.mcp.json").write_text(json.dumps({"mcpServers": {"team": RAW}}))
+    screen.scripts["main"] = [{"python": "print(mcp.team)"}, "ok"]
+    async with screen() as (sup, app, pilot, see, _):
+        await pilot.press("escape")
+        app.send("user", text="go")
+        await until(lambda: "Allow lane to run" in seen(app), 15)
+        sup.new("two")
+        await until(lambda: "two" in app.sessions)
+        await app.show_session("two")
+        assert not app.question("two")
+        app.run_command("/mcp")
+        await see("needs permission", line="team ")
+        await pilot.press("enter")
+        await see("▌Connect")
+        await pilot.press("enter")
+        await until(lambda: len(app.screen_stack) == 1 and app.current == "main" and "Allow lane to run" in seen(app))
+        await pilot.pause(0.6)
+        await pilot.press("1", "enter")
+        await until(lambda: sup.mcp.conns and sup.mcp.conns["team"].state == "connected", 15)
+
+
 async def test_without_servers_nothing_is_loaded(start):  # noqa: F811
     """The library takes a second to import, and until then /mcp and /settings would be empty."""
     sup = await start()
@@ -1668,10 +1811,12 @@ async def test_a_server_ends_when_the_file_says_so(box, how):
     pid = box.host.conns["x"].pid
     box.mine(**{"disabled": {"x": {**RAW, "enabled": False}}, "edited": {"x": {**RAW, "timeout": 9}}}.get(how, {}))
     if how == "damaged":  # you are writing it
-        (box.user / "mcp.json").write_text("{")
-        box.host.servers()
-        await asyncio.sleep(0.3)
-        assert alive(pid)
+        for text in "{", json.dumps({"mcpServers": {"x": {**RAW, "timeout": "long"}, "new": RAW}}):
+            (box.user / "mcp.json").write_text(text)
+            assert "mcp.json: " in box.host.load()[1][0]
+            await box.host.tools("x")
+            assert box.host.conns["x"].pid == pid and alive(pid)
+        assert box.state("new") == "off"  # a wrong entry does not hold back the others
         return
     assert [x["state"] for x in box.host.servers()] == {"removed": [], "disabled": ["disabled"], "edited": ["off"]}[how]
     await until(lambda: not alive(pid), 6)
@@ -1690,10 +1835,16 @@ async def test_a_sign_in_in_the_shell_reaches_a_running_lane(box, web):
 @pytest.mark.parametrize("address, said", [("code=1&state=2", "Expected the full redirect URL"), ("http://127.0.0.1:1/callback?code=1&state=2", "This address does not belong")])
 async def test_a_wrong_address_is_pasted(box, web, address, said):
     box.mine(w={"url": web("http", "auth").url})
-    box.host.open_url, box.answers = lambda url: asyncio.sleep(0), [address]
-    with pytest.raises(McpProblem, match=f"^{said}"):
-        async with asyncio.timeout(20):
-            await box.host.login("w")
+    opened = []
+
+    async def ask(question, options, **_):  # you paste a wrong one, are asked again, and paste the right one
+        box.questions.append(question)
+        return address if len(box.questions) == 1 else await asyncio.to_thread(redirected, opened[0])
+
+    box.host.open_url, box.host.ask = lambda url: asyncio.sleep(0, opened.append(url)), ask
+    async with asyncio.timeout(20):
+        assert (await box.host.login("w")).startswith("Signed in")
+    assert said not in box.questions[0] and said in box.questions[1] and len(opened) == 1
 
 
 async def test_a_sign_in_needs_no_proxy_for_lane_itself(box, web, monkeypatch):
@@ -1711,20 +1862,18 @@ async def test_a_sign_in_needs_no_proxy_for_lane_itself(box, web, monkeypatch):
 
 async def test_disabled_while_the_question_is_open(box):
     box.project(p=RAW)
-    go, asked = asyncio.Event(), asyncio.Event()
+    asked = asyncio.Event()
 
-    async def ask(question, options, sign=None):
+    async def ask(question, options, **_):
         asked.set()
-        await go.wait()
-        return "yes"
+        await asyncio.sleep(60)
 
     box.host.ask = ask
     task = asyncio.create_task(box.host.tools("p"))
     await asked.wait()
     await box.host.change("p", enabled=False)
-    go.set()
-    with pytest.raises(McpProblem, match="is disabled"):
-        await task
+    with pytest.raises(McpProblem, match="is disabled"):  # the question goes, and nobody waits for its answer
+        await asyncio.wait_for(task, 5)
     assert box.state("p") == "disabled" and not box.host.conns
 
 
@@ -1811,7 +1960,8 @@ async def test_a_redirect_does_not_take_the_key_elsewhere(box, odd):
 @pytest.mark.parametrize("form", [{"properties": ["x"]}, {"properties": {"a": 7}}, {"properties": {"a": {"oneOf": [{"title": "T"}]}}}])
 async def test_a_damaged_form_is_declined(box, form):
     said, c = [], Connection.__new__(Connection)
-    c.host, c.name, c.forms, c.heartbeat = types.SimpleNamespace(log=said.append, ask=None), "x", set(), lambda: None
+    c.host, c.name, c.forms, c.heartbeat = types.SimpleNamespace(log=said.append, ask=None, locks=collections.defaultdict(asyncio.Lock)), "x", set(), lambda: None
+    c.users = []
     r = await c.form(None, types.SimpleNamespace(mode="form", message="Who?", requested_schema=form))
     assert r.action == "decline" and "damaged" in said[0]
 

@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -69,6 +70,7 @@ def k8s(cluster, monkeypatch):
     monkeypatch.setitem(sys.modules, "lane_kit", jobs)
     import k8s
 
+    monkeypatch.setattr(k8s, "time", SimpleNamespace(**{**vars(time), "sleep": lambda s: time.sleep(s / 10)}))  # between its questions to the cluster
     return k8s
 
 
@@ -196,7 +198,7 @@ def test_logs_until_the_end(cluster, k8s, capsys):
 
     cluster.set(pods=[pod("run-1", owner="run")])
     (cluster.folder / "cut").write_text("3")
-    threading.Timer(3, lambda: cluster.set(pods=[done])).start()
+    threading.Timer(1, lambda: cluster.set(pods=[done])).start()
     k8s.Pod("run").logs()
     assert capsys.readouterr().out.splitlines() == ["start", "20%", "same time", "{'loss': 1}"]
 
@@ -207,7 +209,7 @@ def test_logs_until_the_end(cluster, k8s, capsys):
 
 def test_waiting_in_the_queue(cluster, k8s, capsys):
     cluster.set(pods=[], workloads=[waiting("run")])
-    threading.Timer(2, lambda: cluster.set(pods=[pod("run-1", owner="run")], workloads=[])).start()
+    threading.Timer(1, lambda: cluster.set(pods=[pod("run-1", owner="run")], workloads=[waiting("run")])).start()
     assert k8s.Pod("run").wait().raw["metadata"]["name"] == "run-1"
     assert "6 more needed" in capsys.readouterr().out
 

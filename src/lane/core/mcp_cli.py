@@ -215,11 +215,11 @@ async def host(root):
 
     from .mcp_host import McpHost
 
-    registry, one = Registry(config.user_dir()), asyncio.Lock()
+    registry = Registry(config.user_dir())
     settings, _ = config.load(root)
 
-    async def ask(question, choices):
-        async with one:  # several servers may ask at once
+    async def ask(question, choices, **_):
+        async with h.locks["terminal"]:  # several servers may ask at once
             answer = await typed(f"{question} [{'/'.join(choices)}] ")
             return next((c for c in choices if answer and c.startswith(answer.lower())), None) if choices else answer
 
@@ -240,11 +240,15 @@ async def listing(root, as_json):
     async with host(root) as h:
         servers, errors = h.load()
 
-        async def one(name):
-            with contextlib.suppress(McpProblem):  # its state says it
-                await h.connected(name)
+        async def one(server):
+            if server.enabled:
+                with contextlib.suppress(McpProblem):  # its state says it
+                    await h.connected(server.name)
+            if not as_json:  # each as soon as it has answered, but not into a question
+                async with h.locks["terminal"]:
+                    show(h.about(server))
 
-        await asyncio.gather(*(one(s.name) for s in servers.values() if s.enabled))
+        await asyncio.gather(*(one(s) for s in servers.values()))
         rows = h.servers()
     failed = bool(errors) or any(r["enabled"] and r["state"] != "connected" for r in rows)
     if as_json:
@@ -252,24 +256,27 @@ async def listing(root, as_json):
         return int(failed)
     if not rows and not errors:
         print(f"No MCP servers configured. Add them to {mcp_config.user_file(config.user_dir())} or .lane/mcp.json.")
-    for r in rows:
-        lines = [f"{r['name']}: {r['status'].replace(' · ', ', ') if r['state'] != 'failed' else 'failed'} ({r['exposure']}, {r['scope']})", r["transport"]]
-        if r["override"]:
-            lines.append(f"project override: {r['override']}")
-        if r["state"] == "needs-auth":
-            lines.append(f"sign in with: /login {r['provider']} in lane" if r["provider"] else f"sign in with: lane mcp login {r['name']}")
-        if r["state"] == "needs-permission":
-            lines.append(f"{r['source']} came with the project: lane asks you before it connects")
-        if r["tools"]:
-            lines.append("tools: " + ", ".join(t["name"] + (f" [{t['exposure']}]" if t["exposure"] != r["exposure"] else "") for t in r["tools"]))
-        if r["resources"]:
-            lines.append("offers resources")
-        say("\n  ".join([*lines, *(r["error"] or "").splitlines()]))
     for e in errors:
         say(f"config error: {e}")
     if note:
         print(note)
     return int(failed)
+
+
+def show(r):
+    """A server and how it is."""
+    lines = [f"{r['name']}: {r['status'].replace(' · ', ', ') if r['state'] != 'failed' else 'failed'} ({r['exposure']}, {r['scope']})", r["transport"]]
+    if r["override"]:
+        lines.append(f"project override: {r['override']}")
+    if r["state"] == "needs-auth":
+        lines.append(f"sign in with: /login {r['provider']} in lane" if r["provider"] else f"sign in with: lane mcp login {r['name']}")
+    if r["state"] == "needs-permission":
+        lines.append(f"{r['source']} came with the project: lane asks you before it connects")
+    if r["tools"]:
+        lines.append("tools: " + ", ".join(t["name"] + (f" [{t['exposure']}]" if t["exposure"] != r["exposure"] else "") for t in r["tools"]))
+    if r["resources"]:
+        lines.append("offers resources")
+    say("\n  ".join([*lines, *(r["error"] or "").splitlines()]), flush=True)
 
 
 def report(r):
@@ -290,9 +297,12 @@ async def sign(root, what, name, o):
     if not 0 < limit < float("inf"):
         raise Wrong("--timeout must be a positive number of seconds.")
 
-    async def show(name, url):
-        say(f'Sign in to MCP server "{name}" in your browser:\n{url}', flush=True)
-        await h.open_url(url)
+    async def page(name, url, wrong):
+        if wrong:
+            say(wrong, file=sys.stderr)
+        else:
+            say(f'Sign in to MCP server "{name}" in your browser:\n{url}', flush=True)
+            await h.open_url(url)
         return await typed("If the browser cannot reach this machine, paste the URL it was redirected to: ")
 
     async with host(root) as h:
@@ -306,7 +316,7 @@ async def sign(root, what, name, o):
             h.added[name] = replace(servers[name], config={**servers[name].config, "enabled": True})
         h.login_limit = limit
         try:
-            print(await (h.login(name, show) if what == "login" else h.logout(name)))
+            print(await (h.login(name, page) if what == "login" else h.logout(name)))
         except McpProblem as e:
             raise Wrong(str(e)) from None
     return 0

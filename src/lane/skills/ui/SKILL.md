@@ -85,7 +85,7 @@ While it is there, the line above the message shows the keys: those of `def hint
 - That something is `app.set_interval(5, f)` with `async def f()`, which awaits
   `asyncio.create_subprocess_exec(…)`. It ends when its line or file changes or goes. `app.call(f)` runs it once, now.
 - Keys, commands and `@on` functions may be `async`, too. What blocks for 8 seconds has the interface started again without
-  plugins; `/reload` brings them back.
+  your plugin, until its file changes.
 - `right` is 36 columns wide, 33 of them for text, and above the message box while the window has fewer than 100: use short lines with
   `Text(…, no_wrap=True, overflow="ellipsis")`, or change the width: `css("#right { width: 50; }")`. A dock is always visible.
 - `app.notify(text, title="", severity="information", timeout=5)` tells the user; severity is information, warning or error.

@@ -17,14 +17,15 @@ import acp
 from acp import schema as sc
 from pydantic import ValidationError
 
+from lane.client import source
 from lane.core import past
 from lane.core.config import LEVELS
 
 log = logging.getLogger(__name__)
 LIMIT = 50 * 1024 * 1024  # longest protocol line
-STOP_WAIT, QUIET_WAIT, JOIN_WAIT = 5, 3, 0.3  # seconds, see LaneAgent
+STOP_WAIT = 5  # seconds in which a stop should have come through
 PICTURES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
-MCP = "MCP servers: /mcp, /mcp login, logout or reconnect [server]"
+MCP = "MCP servers: /mcp, /mcp login, logout, reconnect, enable or disable [server]"
 
 
 def problem(text):
@@ -67,12 +68,12 @@ class Open:
 class Prompt:
     """One session/prompt request that waits for its turn to end."""
 
-    def __init__(self, text, loose):
+    def __init__(self, text, loose, started):
         self.done = asyncio.get_running_loop().create_future()
         self.loose = loose  # a command or an answer: there may be no turn at all
         self.text = None if loose else text  # until lane has repeated it
-        self.echoed = self.started = self.joined = self.cancelled = False
-        self.timer = self.block = None  # block: the id of its message
+        self.n = None  # the number of the request, see `heard` in docs/internals.md
+        self.started, self.echoed, self.cancelled, self.timer = started, False, False, None
 
 
 class LaneAgent:
@@ -314,7 +315,7 @@ class LaneAgent:
 
     def commands(self, name):
         """The slash commands of a session: {name: help}."""
-        return {"mcp": MCP, **(self.ui.get(f"{name}:commands:{name}") or {})}
+        return {"mcp": MCP, **{k: x for k, x in (self.ui.get(f"{name}:commands:{name}") or {}).items() if k != "mcp"}}
 
     def at(self, name):
         if name not in self.open:
@@ -328,28 +329,26 @@ class LaneAgent:
         if not text.strip():  # lane ignores it, so no turn would ever end
             raise problem("the message is empty; write something")
         name = text.strip().split()[0][1:] if text.strip().startswith("/") else None
-        if name == "mcp" and self.commands(session_id)[name] == MCP:
+        if name == "mcp":
             work = self.spawn(self.mcp(o, *text.split()[1:3]))
             if "login" not in text.split():  # that asks something, and an editor sends no answer while a prompt goes on
                 await work
             return acp.PromptResponse(stop_reason="end_turn")
         command = name in self.commands(session_id)
-        p = Prompt(text, loose=command or o.question is not None)
+        p = Prompt(text, command or o.question is not None, self.sessions[session_id]["status"] == "working")
         o.prompts.append(p)
         o.error = None
         try:
-            if p.loose:
-                p.started = p.joined = self.sessions[session_id]["status"] == "working"
             if command:
-                await self.request("command", session=session_id, line=text.strip())
+                p.n = (await self.request("command", session=session_id, line=text.strip()))["n"]
             elif o.question is not None:
                 ask, o.question = o.question, None
                 self.asks.pop(ask, None)
                 await self.request("answer", id=ask, answer=text)
+                p.n = 0
             else:
-                await self.request("user", session=session_id, text=text)
-            if p.loose and not p.started and not p.timer:
-                self.later(QUIET_WAIT, o, p)
+                p.n = (await self.request("user", session=session_id, text=text))["n"]
+            self.judge(o)
             return acp.PromptResponse(stop_reason=await p.done)
         except asyncio.CancelledError:
             if not self.gone:
@@ -422,6 +421,7 @@ class LaneAgent:
             return
         if error and not p.cancelled:
             p.done.set_exception(problem(error))
+            p.done.exception()  # prompt() may have ended already, with an error of its own
         else:
             p.done.set_result("cancelled" if p.cancelled else "end_turn")
 
@@ -429,23 +429,18 @@ class LaneAgent:
         for p in list(o.prompts):
             self.settle(o, p, text)
 
-    async def turn(self, o, old, new):
-        """The status of a session arrived; decide which prompts are over."""
+    def judge(self, o):
+        """Which prompts are over?"""
+        s = self.sessions[o.name]
         for p in list(o.prompts):
-            if new == "working":
-                p.started = p.started or p.echoed or p.loose
-                if p.cancelled:  # the stop came before the turn did
-                    await self.send("stop", session=o.name)
-                elif p.timer:
-                    p.timer.cancel()
-            elif new == "failed" and (p.started or new != old):
+            p.started = p.started or s["status"] == "working"
+            if p.n is None or s["heard"] < p.n or s["status"] in ("waiting", "starting", "working", "frozen"):
+                continue
+            if s["status"] == "failed" and not (p.loose and not p.started):
                 self.settle(o, p, o.error or f"the session {o.name} failed; send a message to go on")
-            elif new in ("idle", "stopped", "paused", "done") and p.started:
-                p.cancelled = p.cancelled or new in ("stopped", "paused")
-                if p.joined and not p.cancelled:  # that may have been the end of an earlier turn
-                    self.later(JOIN_WAIT, o, p)
-                else:
-                    self.settle(o, p)
+            else:
+                p.cancelled = p.cancelled or p.started and s["status"] in ("stopped", "paused")
+                self.settle(o, p, None if p.started else o.error)
 
     # -- messages from lane -------------------------------------------------------------------------------------------
     async def on_state(self, m):
@@ -469,6 +464,10 @@ class LaneAgent:
         for t in self.asking.values():  # the next supervisor may give the same id to another question
             t.cancel()
         self.asking.clear()
+
+    async def on_ending(self, m):
+        for o in self.open.values():
+            self.fail(o, "lane was ended, as with `lane stop` or /quit in a terminal; open the session again to go on")
 
     async def on_answer(self, m):
         f = self.waiting.get(m.get("rid"))
@@ -499,11 +498,11 @@ class LaneAgent:
     async def on_session(self, m):
         s = m["session"]
         old = self.sessions.get(s["name"], {})
-        new = self.sessions[s["name"]] = {**old, **s}
+        self.sessions[s["name"]] = {**old, **s}
         o = self.open.get(s["name"])
         if o and o.ready:
             await self.extras(o)
-            await self.turn(o, old.get("status"), new.get("status"))
+            self.judge(o)
 
     async def on_gone(self, m):
         self.sessions.pop(m["name"], None), self.blocks.pop(m["name"], None)
@@ -528,18 +527,12 @@ class LaneAgent:
         if o and o.ready:
             if m.get("reset"):  # the model starts over
                 o.sent.pop((m["block"], "text"), None), o.sent.pop((m["block"], "reasoning"), None)
-                await self.tell(o, m.get("note") or "The model starts over.")
+                await self.tell(o, (m.get("note") or "The model starts over.") + (f" in {m['again'] - time.time():.0f} s." if m.get("again") else ""))
             for field, kind in (("reasoning", sc.AgentThoughtChunk), ("text", sc.AgentMessageChunk)):
                 if m.get(field):
                     key = (m["block"], field)
                     o.sent[key] = o.sent.get(key, "") + m[field]
                     await self.chunk(o, kind, m["block"], m[field])
-
-    async def on_dropped(self, m):
-        """A hook has kept a message from the agent."""
-        if o := self.open.get(m["session"]):
-            for p in [p for p in o.prompts if not p.loose and not p.echoed]:
-                self.settle(o, p)
 
     async def on_blocks(self, m):
         self.blocks[m["session"]] = {b["id"]: b for b in m["blocks"]}
@@ -558,20 +551,12 @@ class LaneAgent:
                 o.sent[b["id"], "text"], p.text = p.text, None
             p = p or next((p for p in o.prompts if not p.echoed and not p.loose), None)  # a hook may have changed its words
             if p:
-                stopping = any(x.cancelled for x in o.prompts if x is not p)  # then it starts the next turn, and this one ends without it
-                p.echoed, p.started = True, self.sessions[o.name].get("status") == "working" and not stopping
-                p.joined, p.block = p.started, b["id"]
-        await self.show(o, b)
-        if b.get("state") == "withdrawn" and self.sessions[o.name].get("status") != "working":  # else the end of that turn is still to come
-            for p in [p for p in o.prompts if p.cancelled and p.block == b["id"]]:
-                self.settle(o, p)
-        if b["kind"] == "notice" and "pane" not in b:
-            if b.get("level") == "error":
-                o.error = b.get("text")
-            starting = self.sessions[o.name].get("status") == "starting"  # then lane has not read the message yet
-            for p in list(o.prompts):  # refused before it became a turn, or the result of a command
-                if not p.echoed and not p.started and not starting:
-                    self.settle(o, p, o.error)
+                p.echoed = True
+        failed = b["kind"] == "notice" and str(b.get("text")).startswith("turn failed: ") and any(not p.cancelled for p in o.prompts)
+        if not failed:  # else it is the error with which the prompt ends
+            await self.show(o, b)
+        if b["kind"] == "notice" and "pane" not in b and b.get("level") == "error":
+            o.error = b.get("text")
 
     # -- questions -------------------------------------------------------------------------------------------------------
     def owner(self, name):
@@ -766,15 +751,11 @@ def _text(text):
     return sc.ContentToolCallContent(content=sc.TextContentBlock(text=text))
 
 
-def _source(b):
-    args = b.get("args") or {}
-    return args.get("code") or args.get("script") or ""
-
-
 def _title(b):
     if b.get("title"):
         return b["title"]
-    return _line(_source(b)) if _source(b) else _line(f"{b.get('tool')} {json.dumps(b.get('args') or {}, ensure_ascii=False)}")
+    code = source(b)[1]
+    return _line(code) if code else _line(f"{b.get('tool')} {json.dumps(b.get('args') or {}, ensure_ascii=False)}")
 
 
 def _kind(b):
@@ -795,8 +776,8 @@ def _kind_of_choice(text):
 def _content(b):
     if b.get("md"):
         return [_text(b["md"])]
-    source, out = _source(b).strip("\n"), (b.get("output") or "").strip("\n")
-    parts = [_fence(source, b["tool"])] if "\n" in source else []
+    (lang, code), out = source(b), (b.get("output") or "").strip("\n")
+    parts = [_fence(code.strip("\n"), lang)] if "\n" in code.strip("\n") else []
     return [_text(x) for x in parts + ([_fence(out)] if out else [])]
 
 

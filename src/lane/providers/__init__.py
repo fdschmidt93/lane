@@ -15,9 +15,9 @@ import traceback
 
 from . import anthropic_messages, google_generative_ai, openai_completions, openai_responses
 from .common import APIS, REFUSED, ProviderError, about_marks, answer, changes, conversation, cost, effort, hide, level, levels, marks, name, register
-from .registry import Model, Registry, ready, remove_key, store_key
+from .registry import Model, Registry, no_provider, ready, remove_key, store_key
 
-__all__ = ["APIS", "Model", "ProviderError", "Registry", "cost", "level", "levels", "register", "remove_key", "rereads", "store_key", "stream"]
+__all__ = ["APIS", "Model", "ProviderError", "Registry", "cost", "level", "levels", "no_provider", "register", "remove_key", "rereads", "store_key", "stream"]
 
 OWN = {"openai-completions": openai_completions, "openai-responses": openai_responses, "anthropic-messages": anthropic_messages, "google-generative-ai": google_generative_ai}
 for _api, _module in OWN.items():
@@ -79,6 +79,6 @@ async def stream(model, body, key, emit, *, timeout=300):
         if own:
             raise own[0] from None
         if isinstance(e, ProviderError):
-            raise ProviderError(hide(str(e), secrets), e.retry, e.after, e.kind) from None
+            raise ProviderError(hide(e.what, secrets), e.retry, e.after, e.kind, e.advice) from None
         at = traceback.extract_tb(e.__traceback__)[-1]  # a provider plugin, most likely
         raise ProviderError(hide(f"The code for {name(model)} failed with {type(e).__name__}: {e} ({at.filename}, line {at.lineno}).", secrets)) from None

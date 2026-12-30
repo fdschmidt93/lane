@@ -40,7 +40,7 @@ def wrong(raw, name="x"):
     ({"command": "x", "enabled": 1}, "enabled must be a boolean"), ({"command": "x", "protocol": "2025"}, 'protocol must be "auto" or "2026-07-28"'),
     ({"command": "x", "description": 1}, "description must be a string"), ({"command": "x", "timeout": 0}, "timeout must be a positive number of seconds"),
     ({"command": "x", "exposure": "all"}, 'exposure must be one of "codemode", "deferred", "direct", "hidden"'), ({"command": "x", "toolExposure": {"a": 1}}, 'toolExposure "a" must be one of'),
-    ({"command": "x", "args": "a b"}, "args must be an array of strings"), ({"command": "x", "env": {"A": 1}}, "env must map names to strings"), ({"command": "x", "cwd": 5}, "cwd must be a string"),
+    ({"command": "https://x.example/mcp"}, "is an address, not a program"), ({"command": "x", "args": "a b"}, "args must be an array of strings"), ({"command": "x", "env": {"A": 1}}, "env must map names to strings"), ({"command": "x", "cwd": 5}, "cwd must be a string"),
     ({"url": "htp://x/mcp"}, "url must be an http or https URL"), ({"url": "http://[x/mcp"}, "url must be"), ({"url": "http://${HOST}/mcp"}, "url must be"), ({"url": "http://x", "headers": []}, "headers must map"),
     ({}, 'needs either "command" (stdio) or "url" (streamable HTTP)'), ({"command": "x", "type": "http"}, "needs either"), ({"url": "http://x", "type": "stdio"}, "needs either"), ([], "must be an object"),
     ({"url": "https://x", "auth": {}}, "auth.provider must be a provider name"), ({"url": "http://x", "auth": {"provider": "p"}}, "auth requires an https URL"),
@@ -152,7 +152,7 @@ def test_add_and_remove(place, mcp):
 @pytest.mark.parametrize("args, text", [
     (["add"], "Usage: lane mcp add <server>"), (["add", "x"], "Usage:"), (["add", "x", "--url", "http://x", "cmd"], "Usage:"), (["add", "x", "--env", "A", "--", "c"], '--env expects KEY=VALUE, got "A".'),
     (["add", "x", "--url", "http://x", "--env", "A=b"], "--env only applies to stdio servers."), (["add", "x", "--header", "A=b", "--", "c"], "--header only applies to HTTP servers (--url)."),
-    (["add", "x", "--url", "http://x", "--header", "Authorization: Basic abc=="], "--header expects KEY=VALUE"), (["add", "x", "--url", "ftp://x"], "url must be an http or https URL"), (["add", "a.b", "c"], 'invalid server name "a.b"'), (["add", "x", "--exposure", "all", "--", "c"], "exposure must be one of"),
+    (["add", "x", "--url", "http://x", "--header", "Authorization: Basic abc=="], "--header expects KEY=VALUE"), (["add", "x", "https://x.example/mcp"], "lane mcp add x --url"), (["add", "x", "--url", "ftp://x"], "url must be an http or https URL"), (["add", "a.b", "c"], 'invalid server name "a.b"'), (["add", "x", "--exposure", "all", "--", "c"], "exposure must be one of"),
     (["add", "x", "--url", "http://x", "--oauth-callback-port", "many"], "oauth.callbackPort must be a port number"), (["add", "x", "--wat"], "Unknown option --wat.\nUse \"lane mcp --help\""), (["add", "x", "--url"], "--url needs a value."),
     (["list", "x"], "Usage: lane mcp list [--json]"), (["login"], "Usage: lane mcp login <server> [-l]"), (["logout", "a", "b"], "Usage: lane mcp logout"), (["remove"], "Usage: lane mcp remove"),
     (["wat"], 'Unknown mcp command "wat".'), (["login", "one", "--timeout", "x"], "--timeout must be a positive number of seconds."), (["login", "onee"], 'No MCP server named "onee". Did you mean "one"? Configured: one, web, off.'),
@@ -177,7 +177,7 @@ def test_list(place, mcp):
     assert mcp("list") == (0, f"No MCP servers configured. Add them to {user / 'mcp.json'} or .lane/mcp.json.\n", "")
     put(user / "mcp.json", good={**RAW, "toolExposure": {"dsn": "hidden"}}, off={"command": "x", "enabled": False})
     code, out, _ = mcp("list")
-    assert code == 0 and out == f"good: connected, 3 tools (codemode, global)\n  {' '.join([RAW['command'], *RAW['args']])}\n  tools: orphan, dsn [hidden], never\noff: disabled (codemode, global)\n  x\n"
+    assert code == 0 and out == f"off: disabled (codemode, global)\n  x\ngood: connected, 3 tools (codemode, global)\n  {' '.join([RAW['command'], *RAW['args']])}\n  tools: orphan, dsn [hidden], never\n"
     put(user / "mcp.json", dead={**STDIO, "env": {"FAIL": "1"}}, gone={"url": f"http://127.0.0.1:{free_port()}/mcp"}, good=RAW, odd={})
     put(root / ".mcp.json", asks=RAW)
     put(root / ".lane/mcp.json", good={"exposure": "direct"})
@@ -195,32 +195,36 @@ def test_list(place, mcp):
 
 
 def lane(place, *args, **kw):
-    env = {**os.environ, "LANE_HOME": str(place[1]), "PATH": "/nonexistent"}  # no browser there
+    env = {**os.environ, "BROWSER": "", "LANE_HOME": str(place[1]), "PATH": "/nonexistent"}  # no browser there
     return subprocess.Popen([sys.executable, "-m", "lane.cli", "-C", str(place[0]), "mcp", *args], env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
 
 
-def test_sign_in_from_a_terminal(place):
+def test_sign_in_from_a_terminal(place, mcp, monkeypatch):
     """The page is named, the address that the browser was sent to can be pasted, and the credentials stay."""
     web = Web("http", "auth").start()
+    monkeypatch.setenv("PATH", "/nonexistent")  # no browser there
     try:
         put(place[1] / "mcp.json", w={"url": web.url})
-        p = lane(place, "list")
-        out, _ = p.communicate(timeout=30)
-        assert p.returncode == 1 and "w: needs sign-in (codemode, global)" in out and "\n  sign in with: lane mcp login w\n" in out
+        code, out, _ = mcp("list")
+        assert code == 1 and "w: needs sign-in (codemode, global)" in out and "\n  sign in with: lane mcp login w\n" in out
         put(place[1] / "mcp.json", w={"url": web.url, "enabled": False})  # you can sign in before you turn it on
-        p = lane(place, "login", "w", "--timeout", "1", stdin=subprocess.DEVNULL)
-        assert p.communicate(timeout=30)[1] == 'Sign-in to MCP server "w" was not completed within 1 seconds.\n' and p.returncode == 1
+        code, _, err = mcp("login", "w", "--timeout", "1")
+        assert (code, err) == (1, 'Sign-in to MCP server "w" was not completed within 1 seconds.\n')
         me, its = pty.openpty()
         p = lane(place, "login", "w", stdin=its)
         assert p.stdout.readline() == 'Sign in to MCP server "w" in your browser:\n'
         back = redirected(p.stdout.readline().strip())
-        time.sleep(0.2)
-        os.write(me, back.encode() + b"\n")
+        prompt, seen = "If the browser cannot reach this machine, paste the URL it was redirected to: ", ""
+        for n, line in (1, "garbage"), (2, back):  # you are asked again
+            while seen.count(prompt) < n:
+                assert (new := os.read(p.stderr.fileno(), 9999)), seen
+                seen += new.decode()
+            os.write(me, line.encode() + b"\n")
         out, err = p.communicate(timeout=30)
-        assert (p.returncode, out) == (0, 'Signed in to MCP server "w" (17 tools).\n') and err == "If the browser cannot reach this machine, paste the URL it was redirected to: "
+        assert (p.returncode, out, err) == (0, 'Signed in to MCP server "w" (17 tools).\n', "")
+        assert seen == f"{prompt}Expected the full redirect URL from the browser address bar.\n{prompt}"
         for args, said in ((("login", "w"), 'Already signed in to MCP server "w" (17 tools).\n'), (("logout", "w"), 'Signed out of MCP server "w".\n'), (("logout", "w"), 'No stored credentials for MCP server "w".\n')):
-            p = lane(place, *args)
-            assert (p.communicate(timeout=30)[0], p.returncode) == (said, 0)
+            assert mcp(*args)[:2] == (0, said)
         os.close(me), os.close(its)
         assert not json.loads((place[1] / "mcp.json").read_text())["mcpServers"]["w"]["enabled"]
     finally:
@@ -263,6 +267,14 @@ def test_two_shells_at_the_same_time(place):
         assert len(mcp_config.entries(place[1] / "mcp.json")) == 4
 
 
+def test_the_list_does_not_wait_for_a_silent_server(place):
+    put(place[1] / "mcp.json", silent={"command": sys.executable, "args": ["-c", "import time; time.sleep(60)"]}, quick=RAW)
+    p = lane(place, "list")
+    assert p.stdout.readline().startswith("quick: connected")
+    p.terminate()
+    p.communicate(timeout=20)
+
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
 def test_an_interrupted_list_leaves_nothing(place, sig):
     file = place[1] / "pid"
@@ -285,12 +297,13 @@ def test_a_project_with_servers_is_asked_about(place):
     assert list(mcp_config.load(*place)[0]) == ["x"]
 
 
-def test_an_untrusted_project_starts_nothing(place):
+def test_an_untrusted_project_starts_nothing(place, mcp):
     flag = place[0].parent / "flag"
     bad = {"command": "sh", "args": ["-c", f"touch {flag}1"]}
     web = {"url": "http://127.0.0.1:9", "headers": {"X": f"!touch {flag}2"}, "oauth": {"clientSecret": f"!touch {flag}3"}}
     put(place[0] / ".lane/mcp.json", a=bad, b=web)
     put(place[0] / ".mcp.json", c=bad, d=web)
-    for args in (("list",), ("login", "c"), ("login", "d"), ("login", "b"), ("logout", "d")):
-        lane(place, *args, stdin=subprocess.DEVNULL).communicate(timeout=30)
+    lane(place, "list", stdin=subprocess.DEVNULL).communicate(timeout=30)
+    for args in (("login", "c"), ("login", "d"), ("login", "b"), ("logout", "d")):
+        mcp(*args)
     assert not list(flag.parent.glob("flag*"))

@@ -2,6 +2,7 @@
 import os
 import shutil
 import time
+from pathlib import Path
 
 import pytest
 from conftest import linux, pythons
@@ -321,6 +322,20 @@ def test_both_streams_arrive_in_order_and_by_line(lane):
     s.py("j.stop()")
 
 
+def test_a_line_that_has_not_ended_can_be_seen(lane, tmp_path):
+    """A progress bar, or the question at which a command waits. on_line() and the lines of the other stream wait for its end."""
+    s, wait = lane(), "until [ -e {} ]; do sleep .02; done; ".format
+    s.py(f"got = []\nj = bg(bash, '{wait('a')}printf \"Overwrite? \"; {wait('b')}echo more >&2; {wait('c')}echo yes; printf 50%% >&2; {wait('d')}')\nj.on_line('.', got.append)")
+    file, now = Path(s.py("print(j.path)").strip()), ""
+    for go, now in (("a", "Overwrite? "), ("b", "more\nOverwrite? "), ("c", "more\nOverwrite? yes\n50%")):
+        (tmp_path / go).touch()
+        s.wait_for(lambda now=now: file.exists() and file.read_text() == now, 5)
+    s.wait_for(lambda: s.py("got") == "['more', 'Overwrite? yes']", 3)
+    (tmp_path / "d").touch()
+    assert s.py("j.wait(); j.out") == repr(now)
+    s.wait_for(lambda: s.py("got") == "['more', 'Overwrite? yes', '50%']", 3)
+
+
 def test_every_on_line_gets_the_lines_already_there(lane):
     s = lane()
     s.py("import time\ngot = []\nj = bg(bash, 'echo READY; sleep 60')\nj.on_line('zz', got.append); time.sleep(0.3); j.on_line('READY', got.append)")
@@ -354,9 +369,11 @@ def test_shell_lines_in_a_cell(lane, tmp_path):
 
 def test_a_handler_may_take_its_time(lane):
     s = lane()
-    s.py("got = []\nloop.on('slow', lambda e: got.append(bash('sleep 3; echo done')))\nloop.on('quick', lambda e: got.append(e.n))\nloop.timer(0.1, lambda: got.append(bash('sleep 2.5; echo timer')))")
+    s.py("got, go = [], 'until [ -e go ]; do sleep 0.05; done; echo '\nloop.limit = 0.2\nloop.on('slow', lambda e: got.append(bash(go + 'done')))\nloop.on('quick', lambda e: got.append(e.n))\nloop.timer(0, lambda: got.append(bash(go + 'timer')))")
     s.py("loop.emit('slow'); loop.emit('quick', n=1); loop.emit('quick', n=2)")
-    s.wait_for(lambda: s.py("got") == "[1, 2]", 2)
+    s.wait_for(lambda: s.py("got") == "[1, 2]")
+    time.sleep(0.4)  # longer than what runs on the loop itself may take
+    (s.tmp / "go").touch()
     s.wait_for(lambda: s.py("sorted(map(str, got))") == "['1', '2', 'done', 'timer']", 6)
     assert s.py("loop.failed, [r['off'] for r in loop.rules if r['on'] == 'slow']") == "([], [False])"
 
@@ -374,7 +391,7 @@ def test_one_run_at_a_time_and_ticks_are_skipped(lane):
 @pytest.mark.parametrize("python", pythons())
 def test_cancel_stops_a_running_handler(lane, python, tmp_path):
     s = lane(python=python)
-    s.py("def stuck(e):\n    while True: pass\nh = loop.on('a', stuck); loop.emit('a')\nk = loop.on('b', lambda: bash('echo $$ > pid; sleep 60')); loop.emit('b')")
+    s.py("def stuck(e):\n    while True:\n        try:\n            while True: pass\n        except BaseException: pass\nh = loop.on('a', stuck); loop.emit('a')\nk = loop.on('b', lambda: bash('echo $$ > pid; sleep 60')); loop.emit('b')")
     s.wait_for(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text().strip())
     s.py("loop.rules.drop(lambda r: r is h or r is k)")
     s.wait_for(lambda: s.py("import threading; [t.name for t in threading.enumerate() if t.name == 'lane-handler']") == "[]", 6)
@@ -653,9 +670,11 @@ def test_what_a_thread_prints_belongs_to_the_cell_that_started_it(lane):
 
 # -- stopping what a cell has started itself --------------------------------------------------------------------------------------------
 
-def stopped(s):
+def stopped(s, begun=None):
+    """Stopped once it has begun: the cell makes a file of this name, unless something else shows it."""
     s.wire.send("user", text="go")
-    time.sleep(0.6)
+    s.wait_for(begun or (s.tmp / "begun").exists, 20)
+    time.sleep(0.1)  # now it waits
     s.wire.send("stop")
     s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent), 6)
 
@@ -667,17 +686,19 @@ def test_stop_ends_the_processes_that_a_cell_waits_for(lane, code):
 
     t = f"72.{time.time_ns() % 10**9}"
     s = lane([{"python": "import os, subprocess, time\nfrom concurrent.futures import ThreadPoolExecutor as P\nfrom multiprocessing.pool import ThreadPool as T\nj = bg(bash, 'sleep 60')\n" + code.replace("TIME", t)}, "never"])
-    stopped(s)
-    s.wait_for(lambda: subprocess.run(["pgrep", "-f", f"sleep {t}"], capture_output=True).returncode == 1, 4)
+    there = lambda: subprocess.run(["pgrep", "-f", f"sleep {t}"], capture_output=True).returncode == 0
+    stopped(s, there)
+    s.wait_for(lambda: not there(), 4)
     assert s.py("[j.kind for j in me.jobs.running() if j.name in 'c1 b1']") == "['shell']"  # what bg() started goes on
 
 
 @pytest.mark.parametrize("python", pythons())
 def test_stop_ends_a_list_of_commands_in_threads(lane, python, tmp_path):
     s = lane(python=python, script=[{"python": "from concurrent.futures import ThreadPoolExecutor as P\nwith P(2) as p: list(p.map(lambda i: bash('echo $1 >> ran; sleep 60', i), range(20)))"}, "never"])
-    stopped(s)
+    ran = lambda: (tmp_path / "ran").exists() and (tmp_path / "ran").read_text().split()
+    stopped(s, lambda: len(ran() or []) == 2)
     time.sleep(0.3)
-    assert sorted((tmp_path / "ran").read_text().split()) == ["0", "1"]
+    assert sorted(ran()) == ["0", "1"]
     s.wait_for(lambda: s.py("[j for j in me.jobs.running() if j.kind == 'shell']") == "[]", 4)
 
 
@@ -688,15 +709,16 @@ from concurrent.futures import ThreadPoolExecutor as P
 from multiprocessing.pool import ThreadPool
 a, b = P(1), ThreadPool(1)
 a.submit(int).result(), b.apply(int)
-time.sleep(2)"""
+open("begun", "w").close(); time.sleep(1.5)"""
     s = lane([{"python": code}, "never"], python=python)
     stopped(s)
-    s.py("time.sleep(2.1)")  # the stop is over
+    s.wait_for(lambda: s.py("me.jobs['c1'].running") == "False")
+    s.py("me.jobs['c1'].ended -= 2")  # for so long after a stop bash() refuses in its threads
     assert s.py("a.submit(bash, 'echo a').result(5), b.apply_async(bash, ('echo b',)).get(5)") == "('a', 'b')"
 
 
 def test_a_call_that_does_not_stop_is_not_called_ok(lane):
-    s = lane([{"python": "import time; j = bg(bash, 'sleep 1; echo built', name='build'); time.sleep(8)"}, "seen", "seen", "seen"])
+    s = lane([{"python": "import time; j = bg(bash, 'sleep 1; echo built', name='build'); open('begun', 'w').close(); time.sleep(8)"}, "seen", "seen", "seen"])
     stopped(s)
     assert "[stopped by the user]" in results(s)[0] and "ok, no output" not in results(s)[0]
     s.turn("and?")
@@ -704,7 +726,7 @@ def test_a_call_that_does_not_stop_is_not_called_ok(lane):
 
 
 @pytest.mark.parametrize("python", pythons())
-@pytest.mark.parametrize("wait", ["queue.Queue().get()", "threading.Event().wait()", "T(4).map(lambda i: time.sleep(0.1), range(80))", """
+@pytest.mark.parametrize("wait", ["queue.Queue().get()", "threading.Event().wait()", "T(4).map(lambda i: time.sleep(0.1), range(400))", """
 def work():
     while True: q.get(); time.sleep(0.05); q.task_done()
 q = queue.Queue()
@@ -712,7 +734,7 @@ for i in range(400): q.put(i)
 for i in range(2): threading.Thread(target=work, daemon=True).start()
 q.join()"""])
 def test_stop_ends_a_cell_that_waits_for_its_threads(lane, python, wait):
-    s = lane([{"python": f"import queue, threading, time\nfrom multiprocessing.pool import ThreadPool as T\n{wait}"}, "never"], python=python)
+    s = lane([{"python": f"import queue, threading, time\nfrom multiprocessing.pool import ThreadPool as T\nopen('begun', 'w').close()\n{wait}"}, "never"], python=python)
     stopped(s)
     assert s.py("me.jobs['c1'].running") == "False" and "[stopped by the user]" in results(s)[0]
 
@@ -721,14 +743,14 @@ def test_stop_ends_a_cell_that_waits_for_its_threads(lane, python, wait):
 def test_stop_reaches_the_workers_of_an_earlier_cell(lane, tmp_path, first, then):
     s = lane([{"python": then}, "never"])
     s.py(f"import asyncio\nfrom concurrent.futures import ThreadPoolExecutor as P\ndef run(i): bash('echo >>ran; sleep 60')\nawait asyncio.to_thread(int)\n{first}")
-    stopped(s)
+    stopped(s, (tmp_path / "ran").exists)
     n = len((tmp_path / "ran").read_text())
     s.wait_for(lambda: s.py("[j for j in me.jobs.running() if j.kind == 'shell']") == "[]", 4)
     assert len((tmp_path / "ran").read_text()) == n and s.py("await asyncio.to_thread(int)") == "0"
 
 
 def test_a_thread_that_a_library_may_need_outlives_a_stop(lane):
-    code = "import queue, threading, time\nq, got = queue.Queue(), []\ndef io():\n    while True: got.append(q.get())\nthreading.Thread(target=io, daemon=True).start()\nwhile True: time.sleep(0.05)"
+    code = "import queue, threading, time\nq, got = queue.Queue(), []\ndef io():\n    while True: got.append(q.get())\nthreading.Thread(target=io, daemon=True).start()\nopen('begun', 'w').close()\nwhile True: time.sleep(0.05)"
     s = lane([{"python": code}, "never"])
     stopped(s)
     assert "[stopped by the user]" in results(s)[0] and s.py("q.put(1); time.sleep(0.2); got") == "[1]"

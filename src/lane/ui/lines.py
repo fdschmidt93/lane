@@ -2,14 +2,16 @@
 import re
 import textwrap
 
-from rich.cells import cell_len
+from rich.cells import cell_len, split_graphemes
 from rich.console import Group
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
+from textual.geometry import Offset
 from textual.strip import Strip
 from textual.visual import Visual
 from textual.widgets import Static
+from textual.widgets._toast import Toast
 
 from .code import Marked
 
@@ -142,13 +144,34 @@ class Page(Static):
 
     data = None  # the block it shows
 
+    @staticmethod
+    def span(selection, y, text):
+        """(first, end) of what is selected in a line, or None. What is one letter on the screen, such as many an emoji, is never cut in two."""
+        if not (span := selection.get_span(y)):
+            return None
+        a, b = span[0], len(text) if span[1] == -1 else span[1]
+        for i, end, _ in () if text.isascii() else split_graphemes(text)[0]:
+            a, b = i if i < a < end else a, end if i < b < end else b
+        return a, b
+
+    def letter(self, x, y):
+        """The place in the text that is at this place of the widget, for a selection."""
+        y, high = max(0, y), self.content_size.height
+        if y >= high:
+            x, y = self.content_size.width, max(0, high - 1)
+        text = self.render_line(y).text
+        for i, _, wide in split_graphemes(text)[0]:
+            if x < wide:
+                return Offset(i, y)
+            x -= wide
+        return Offset(len(text), y)
+
     def render_line(self, y):
         strip = super().render_line(y)
         picked = self.text_selection
-        span = picked.get_span(y) if picked else None
+        span = self.span(picked, y, strip.text) if picked else None
         if span:
-            start, end = span
-            end, at, parts = len(strip.text) if end == -1 else end, 0, []
+            (start, end), at, parts = span, 0, []
             for text, style, control in strip:
                 a, b = max(0, min(len(text), start - at)), max(0, min(len(text), end - at))
                 for piece, on in ((text[:a], False), (text[a:b], True), (text[b:], False)):
@@ -156,15 +179,15 @@ class Page(Static):
                         parts.append(Segment(piece, (style or Style()) + Style(reverse=True) if on else style, control))
                 at += len(text)
             strip = Strip(parts, strip.cell_length)
-        return strip.apply_offsets(0, y)
+        return strip
 
     def get_selection(self, selection):
         rows = [super(Page, self).render_line(y).text for y in range(self.content_size.height)]
         lines, room, (first, wide) = [], [], self.numbers(rows)
         for y, text in enumerate(rows):
-            if span := selection.get_span(y):
+            if span := self.span(selection, y, text):
                 skip = wide if y >= first else 0
-                a, b, text = max(0, span[0] - skip), None if span[1] == -1 else max(0, span[1] - skip), text[skip:]
+                a, b, text = max(0, span[0] - skip), max(0, span[1] - skip), text[skip:]
                 lines.append(" " * a + text[a:b] if a and text[a:b] and not text[:a].strip() else text[a:b])
                 after = rows[y + 1].replace("▌", "").split() if y + 1 < len(rows) else []
                 room.append(self.content_size.width - 3 - cell_len(rows[y].rstrip()) - cell_len(after[0]) if after else 10**6)
@@ -177,3 +200,14 @@ class Page(Static):
             if (m := re.match(r" +\d+ ", row)) and str(self.data.get("code")).lstrip().startswith(row[m.end() :].strip()[:20]):
                 return y, m.end()
         return 0, 0
+
+
+class Selecting:
+    """For a screen with pages: what you mark with the mouse is what is copied."""
+
+    def get_widget_and_offset_at(self, x, y):
+        """Textual finds no place in an empty line, counts emoji as several letters, and takes the words of a notice that lies over what you select."""
+        w, at = super().get_widget_and_offset_at(x, y)
+        if isinstance(w, Toast) and self._select_state and not isinstance(self._select_state.start.content_widget, Toast):
+            w, at = next((w for w, _ in self.get_widgets_at(x, y) if not isinstance(w, Toast)), None), None
+        return (w, w.letter(x - w.content_region.x, y - w.content_region.y)) if isinstance(w, Page) else (w, at)

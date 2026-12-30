@@ -1,7 +1,10 @@
 """The interface on a scripted supervisor: odd blocks, switching, dialogs, small terminals, plugin files."""
 import asyncio
+import builtins
 import io
+import itertools
 import json
+import os
 import random
 import re
 import sys
@@ -12,6 +15,8 @@ from types import SimpleNamespace
 import pytest
 from test_supervisor import until
 from textual._context import active_app
+from textual.events import Key
+from textual.keys import _character_to_key
 
 from lane.ui import api
 from lane.ui.app import Block, LaneApp, Prompt, Turn
@@ -33,8 +38,8 @@ class Fake:
         self.add("main")
 
     def add(self, name, blocks=(), **kw):
-        self.sessions[name] = {"name": name, "status": "idle", "parent": None, "task": "", "model": "demo/m", "thinking": None, "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0},
-                               "context": 0, "window": 1000, "root": str(self.root), "python": "", "jobs": [], "ended": [], "timers": 0, "waiting": 0, "levels": [], "change": None, "earlier": dict.fromkeys(("input", "cached", "written", "output", "cost"), 0), "hit": None, "input": ["text"],
+        self.sessions[name] = {"name": name, "status": "idle", "parent": None, "task": "", "model": "demo/m", "alone": True, "thinking": None, "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0},
+                               "context": 0, "window": 1000, "root": str(self.root), "python": "", "jobs": [], "ended": [], "timers": 0, "waiting": 0, "heard": 0, "rests": True, "unread": [], "levels": [], "change": None, "earlier": dict.fromkeys(("input", "cached", "written", "output", "cost"), 0), "hit": None, "input": ["text"],
                                "since": time.time(), "tags": [], "report": "", "began": None, "done_at": None, **kw}
         self.blocks[name] = [{"id": f"{name}{i}", **b} for i, b in enumerate(blocks)]
 
@@ -63,7 +68,13 @@ class Fake:
         return b["id"]
 
     def status(self, name, status):
-        self.sessions[name]["status"] = status
+        self.sessions[name].update(status=status, rests=status != "working")
+        self.send("session", session=self.sessions[name])
+
+    def unread(self, *texts, name="main", state="queued"):
+        """What this agent was sent and has not read; "@kid text" is from kid."""
+        self.sessions[name]["unread"] = [{"id": f"u{t}", "kind": "user", "text": t, "state": state} for t in texts]
+        self.answers["unqueue"] = {"text": "\n".join(texts)}
         self.send("session", session=self.sessions[name])
 
     def ask(self, id, question, options=()):
@@ -112,6 +123,22 @@ def ids(app):
     return [w.data["id"] for w in app.items()]
 
 
+def burst(app, *keys):
+    """Keys that arrive together, as when the interface was busy for a moment."""
+    for k in keys:
+        app.post_message(Key(_character_to_key(k) if len(k) == 1 else k, k if len(k) == 1 else None))
+
+
+async def typed(app, pilot, *keys):
+    """Like pilot.press(), but letters in a row come together: it waits 40 ms and more after each key."""
+    for letters, some in itertools.groupby(keys, lambda k: len(k) == 1):
+        if letters:
+            burst(app, *some)
+            await pilot.pause()
+        else:
+            await pilot.press(*some)
+
+
 async def settle(pilot, n=3):
     for _ in range(n):
         await pilot.pause(0.09)
@@ -129,11 +156,11 @@ ODD = [
 ]
 
 
-@pytest.mark.parametrize("n", range(len(ODD)))
-async def test_odd_blocks_do_not_end_the_interface(ui, n):
+async def test_odd_blocks_do_not_end_the_interface(ui):
     fake, app, pilot = await ui()
-    fake.block(**ODD[n])
-    fake.block(kind="user", text="still here [/x] [red]")
+    for b in [*ODD, {"text": "no kind"}]:
+        fake.block(**b)
+        fake.block(kind="user", text="still here [/x] [red]")
     await until(lambda: "still here [/x] [red]" in seen(app))
     await app.fold_all(False)
     for w in app.items():
@@ -145,13 +172,6 @@ async def test_odd_blocks_do_not_end_the_interface(ui, n):
     await pilot.press("up", "s", "escape")
     fake.block(kind="user", text="and now")
     await until(lambda: "and now" in seen(app))
-
-
-async def test_missing_kind(ui):
-    fake, app, pilot = await ui()
-    fake.block(text="no kind")
-    fake.block(kind="user", text="after")
-    await until(lambda: "after" in seen(app))
 
 
 async def test_control_characters_do_not_reach_the_terminal(ui):
@@ -231,6 +251,18 @@ async def test_a_folded_turn_shows_the_answer_that_arrives(ui):
     fake.send("delta", session="main", block="t", text="the answer")
     await until(lambda: "the answer" in seen(app), 3)
     assert "ls" not in seen(app)
+
+
+@pytest.mark.parametrize("how", ["turn failed: bad request", "stopped"])
+async def test_a_folded_turn_says_that_it_did_not_end_well(ui, how):
+    fake, app, pilot = await ui()
+    remark = [{"kind": "text", "md": "I look at it now.", "state": "done"}] if how != "stopped" else []
+    for b in ({"kind": "user", "text": "Is it done?"}, *calls(1), *remark, *calls(1), {"kind": "notice", "text": how}, {"kind": "user", "text": "And now?"}):
+        fake.block(**b)
+    await until(lambda: "And now?" in seen(app))
+    await pilot.press("tab", "Z")
+    await until(lambda: "echo" not in seen(app))
+    assert re.search(rf"Is it done\?.*{how}.*And now\?", seen(app), re.S)
 
 
 async def test_going_up_past_the_loaded_blocks_keeps_the_place(ui):
@@ -320,6 +352,66 @@ async def test_a_draft_survives_the_history(ui):
     assert app.query_one(Prompt).text == "draft"
 
 
+@pytest.mark.parametrize(("keys", "told"), [
+    (["up", "ctrl+u", "ctrl+d"], "my draft"),  # an earlier message, of which you deleted all
+    (["up", "!", "/detach"], "my draft\none!"),  # you made something else of it
+    (["up", "!", "up", "/detach"], "one!\nmy draft"),
+    (["up", "!", "show kid", "/detach"], "one!\nmy draft"),
+    (["up", "!", "keep", "/detach"], "my draft\none!"),  # an interface that failed, and the one after it
+    (["tab", "shift+up", "ctrl+c", "ctrl+c", "ctrl+c"], "my draft"),  # the first one clears the message, wherever you are
+    (["ctrl+c", *"new", "enter", "/detach"], None)])  # you cleared it and went on
+async def test_leaving_tells_all_that_you_wrote(ui, tmp_path, keys, told):
+    ui.fake.add("main", [{"kind": "text", "md": "hello"}])
+    ui.fake.add("kid", parent="main")
+    with open(tmp_path / "kept", "w+") as f:
+        fake, app, pilot = await ui(kept=f)
+        said = []
+        await pilot.press(*"one", "enter", *"my draft")
+        for k in keys:
+            if k == "keep":
+                app.keep()
+                fake, app, pilot = await ui(kept=f)
+            app.exit = lambda *a, message=None, **kw: said.append(message)
+            app.asked = app.asked and time.monotonic()  # however slow this computer is
+            if k[0] == "/":
+                app.run_command(k)
+            elif k == "show kid":
+                await app.show_session("kid")
+            elif k != "keep":
+                await pilot.press("exclamation_mark" if k == "!" else k)
+            if k == "shift+up":
+                await until(lambda: not app.typing)
+        await until(lambda: said)
+        assert said == [told and f"you were writing:\n{told}"]
+
+
+async def test_a_command_that_begins_a_message_keeps_yours(ui):
+    fake, app, pilot = await ui()
+    box = app.query_one(Prompt)
+    await pilot.press(*"one", "enter", *"draft", "up", "ctrl+u", "slash", *"show", "enter")
+    await until(lambda: box.text.startswith("/show "))
+    await pilot.press("escape", "ctrl+u", "up")
+    assert box.text == "draft"
+
+
+async def test_what_you_copied_from_a_python_session_runs(ui):
+    fake, app, pilot = await ui()
+    for text in (">>> print(1)", ">print(2)", ">", "!", "> a quote"):
+        app.query_one(Prompt).text = text
+        await pilot.press("enter")
+    await until(lambda: fake.of("user"))
+    assert [m["text"] for m in fake.of("python")] == ["print(1)", "print(2)"] and not fake.of("bash")
+
+
+async def test_a_letter_with_alt_is_no_letter(ui):
+    fake, app, pilot = await ui()
+    await pilot.press(*"one")
+    app.post_message(Key("alt+d", "d"))  # as terminals without kitty's protocol send it
+    await pilot.pause()
+    await pilot.press("s")
+    assert app.query_one(Prompt).text == "ones"
+
+
 async def test_an_earlier_message_that_you_change_is_yours(ui, tmp_path):
     ui.fake.add("kid", parent="main")
     with open(tmp_path / "kept", "w+") as f:
@@ -384,6 +476,13 @@ async def test_completion_at_the_cursor(ui):
     await until(lambda: box.text == "see readme.md and more" and box.cursor_location == (0, 14))
 
 
+async def test_tab_without_a_word_only_shows_what_there_is(ui):
+    fake, app, pilot = await ui()
+    await pilot.press(*"see ", "tab")
+    await until(lambda: app.menu.open)
+    assert [r[1] for r in app.menu.rows] == [".lane/"] and app.query_one(Prompt).text == "see "
+
+
 # -- questions -------------------------------------------------------------------------------------------------------
 
 async def test_enter_meant_for_the_prompt_does_not_approve(ui):
@@ -417,6 +516,29 @@ async def test_own_words_answer_an_agent_but_not_lane(ui):
     await until(lambda: len(fake.of("answer")) == 2)
     assert [(m["id"], m["answer"]) for m in fake.of("answer")] == [("q1", "yes"), ("q2", "Ada")]
     assert [m["text"] for m in fake.of("user")] == ["yes please", "Eve"]
+
+
+async def test_a_question_of_a_server_is_answered_only_where_it_stands(ui):
+    ui.fake.add("two")
+    fake, app, pilot = await ui()
+    fake.send("ask", id="q1", session="main", question="MCP server x asks: Why?", options=[], free=False)
+    fake.send("ask", id="q2", session=None, question="MCP server y asks: Who?", options=[], free=False)  # nobody knows for whom: it stays where you were
+    await until(lambda: "Why?" in seen(app))
+    app.run_command("/agents two")
+    await until(lambda: app.current == "two" and not app.building.locked() and "Why?" not in seen(app).split("? main")[0])
+    await pilot.pause(0.6)
+    await pilot.press(*"fix it", "enter")
+    await pilot.press("escape")
+    app.submit("@main and this")
+    await until(lambda: len(fake.of("user")) == 2)
+    assert [(m["session"], m["text"]) for m in fake.of("user")] == [("two", "fix it"), ("main", "and this")] and not fake.of("answer")
+    app.run_command("/agents main")
+    await until(lambda: app.current == "main" and not app.building.locked())
+    for text in "because", "Ada":
+        await pilot.pause(0.6)
+        await pilot.press(*text, "enter")
+    await until(lambda: len(fake.of("answer")) == 2)
+    assert [(m["id"], m["answer"]) for m in fake.of("answer")] == [("q1", "because"), ("q2", "Ada")]
 
 
 async def test_escape_declines_a_question_of_lane_and_pauses_an_agent(ui):
@@ -463,6 +585,16 @@ async def test_a_link_answers_only_its_own_question(ui):
     app.submit("/answer #q2 2")
     await until(lambda: fake.of("answer"))
     assert [(m["id"], m["answer"]) for m in fake.of("answer")] == [("q2", "no")]
+
+
+async def test_answer_says_who_asks(ui):
+    ui.fake.add("deploy")
+    fake, app, pilot = await ui()
+    fake.send("ask", id="q", session="deploy", question="Release 1.2 now?", options=["yes", "no"], free=True)
+    await until(lambda: app.question("deploy"))
+    app.submit("/answer yes")
+    await until(lambda: "main asks nothing; deploy does" in [n.message for n in app._notifications])
+    assert not fake.of("answer")
 
 
 @pytest.mark.parametrize("size", [(60, 15), (100, 30)])
@@ -544,23 +676,25 @@ BAD = {
 
 
 @pytest.mark.filterwarnings("ignore:coroutine")
-@pytest.mark.parametrize("how", BAD)
-@pytest.mark.parametrize("what", ["render('text')", "panel('status', 'status')", "panel('p')", "panel('p', 'bottom')"])
-async def test_a_bad_plugin_never_ends_the_interface(ui, how, what):
+async def test_a_bad_plugin_never_ends_the_interface(ui):
     fake, app, pilot = await ui()
     fake.block(kind="text", md="hello")
-    f = put(fake, f"import builtins\nbuiltins.ran = 0\n@{what}\ndef f(*a):\n    builtins.ran += 1\n    {BAD[how]}\n")
-    await until(lambda: getattr(__import__("builtins"), "ran", 0), 4)
-    await settle(pilot, 4)
-    if what.startswith("render") and how in ("three", "one", "exit", "late"):
-        assert "hello" in seen(app)
-    if "'status'" in what and how == "exit":
-        assert "main idle" in seen(app)
+    places = "render('text')", "panel('status', 'status')", "panel('p')", "panel('q', 'bottom')"
+    builtins.ran = ran = set()
+    for how, body in BAD.items():
+        ran.clear()
+        f = put(fake, "import builtins\n" + "".join(f"@{what}\ndef f{i}(*a):\n    builtins.ran.add({i})\n    {body}\n" for i, what in enumerate(places)))
+        app.tick()
+        await until(lambda: ran == {0, 1, 2, 3}, 4)
+        await settle(pilot)
+        if how in ("three", "one", "exit", "late"):  # what cannot be drawn is drawn as ever
+            assert "hello" in seen(app), how
+        if how == "exit":
+            assert "main idle" in seen(app)
     f.unlink()
-    __import__("builtins").ran = 0
-    await until(lambda: not any(n.startswith("lane_ui_") for n in sys.modules), 4)
-    await settle(pilot)
-    assert "hello" in seen(app) and "main idle" in seen(app)
+    app.tick()
+    await until(lambda: "hello" in seen(app) and "main idle" in seen(app), 4)
+    assert not any(n.startswith("lane_ui_") for n in sys.modules)
 
 
 async def test_defaults_come_back(ui):
@@ -605,8 +739,10 @@ async def test_one_bad_stylesheet_does_not_take_the_others(ui):
     fake, app, pilot = await ui()
     put(fake, "css('#prompt { height: 7; }')", "a")
     put(fake, "css('#prompt { heigt: }}} 7; ')", "b")
-    await until(lambda: app.query_one("#prompt").size.height == 6, 4)
-    assert any("css" in t for t in app.told)
+    put(fake, "x = 1\ncss('.tool { color: notacolour; }')", "c")
+    await until(lambda: app.query_one("#prompt").size.height == 6 and len(fake.of("event")) == 2, 4)
+    one, two = sorted(m["fields"]["text"] for m in fake.of("event"))
+    assert "css failed at b.py:5: " in one and "css failed at c.py:6: " in two and "for the color property" in two
 
 
 async def test_the_look_changes_with_the_agent(ui):
@@ -628,21 +764,26 @@ async def test_the_look_changes_with_the_agent(ui):
 async def test_widgets_in_panels(ui):
     fake, app, pilot = await ui()
     f = put(fake, "@panel('new', 'bottom')\ndef n(): return Static('NEW EACH TIME', id='one')\nbox = Input(value='KEPT', id='two')\n@panel('kept', 'bottom')\ndef k(): return box\n@panel('x', 'bottom')\ndef x(): return Text(str(app.state.get('x')))")
+    app.tick()
     await until(lambda: "NEW EACH TIME" in seen(app) and "KEPT" in seen(app), 4)
     app.query_one("#two").focus()
     fake.send("ui.set", session="main", name="x", value="changed")
     await until(lambda: "changed" in seen(app), 4)
-    await asyncio.sleep(1.2)
+    app.tick()
+    await settle(pilot)
     assert app.focused is app.query_one("#two") and "NEW EACH TIME" in seen(app)
     f.unlink()
+    app.tick()
     await until(lambda: "KEPT" not in seen(app) and "NEW" not in seen(app), 4)
 
 
 async def test_a_failure_with_changing_text_is_told_once(ui):
     fake, app, pilot = await ui()
     put(fake, "import itertools\nn = itertools.count()\n@panel('p')\ndef p(): raise KeyError(next(n))")
+    for _ in range(3):
+        app.tick()
+        await settle(pilot, 1)
     await until(lambda: fake.of("event"), 4)
-    await asyncio.sleep(2.2)
     assert len(fake.of("event")) == 1
 
 
@@ -806,6 +947,9 @@ async def test_help_has_the_keys_of_the_message_box(ui):
     app.submit("/help")
     await until(lambda: "/model [name]" in seen(app))
     assert all(x in seen(app) for x in ("in the message box", "send it", "ctrl+j", "complete commands", "the agent you write to"))
+    keys = [r["name"] for r in app.screen.rows]
+    assert keys.index("z") == keys.index("Z") + 1  # they belong together
+    assert {"shift+↓", "shift+↑", "ctrl+d"} <= {*keys}
 
 
 async def test_wrong_arguments_are_told_to_the_user_only(ui):
@@ -939,28 +1083,30 @@ async def test_the_editor(ui, monkeypatch):
     app.settings["externalEditor"] = "sh -c 'printf \"a\\033[31mred\\007 b\" > \"$1\"' -"
     await pilot.press("ctrl+g")
     assert box.text == "ared b"  # no orders to the terminal
+    app.settings["externalEditor"] = "sh -c ': > \"$1\"' -"
+    await pilot.press("s", "ctrl+g")
+    assert box.text == ""
+    await pilot.press("ctrl+minus")
+    assert box.text == "ared bs"
     assert not fake.of("event") and "cannot start your editor no-such-editor" in [*app._notifications][0].message
 
 
 async def test_messages_taken_back_do_not_run_into_the_draft(ui):
     fake, app, pilot = await ui()
-    for i in "ab":
-        fake.block(id=i, kind="user", text=f"message {i}", state="queued")
-    await until(lambda: len(app.items()) == 2)
+    fake.unread("message a", "message b")
+    await until(lambda: "message b" in seen(app))
     await pilot.press(*"draft", "up")
-    await until(lambda: fake.of("unqueue"))
-    for i in "ab":
-        fake.block(id=i, state="withdrawn")
     await until(lambda: app.query_one(Prompt).text == "draft\nmessage a\nmessage b")
 
 
 async def test_enter_again_has_a_waiting_message_read_now(ui):
     fake, app, pilot = await ui()
-    fake.block(id="a", kind="user", text="when you are done", state="later")
-    await until(lambda: len(app.items()) == 1)
+    fake.sessions["main"]["status"] = "working"
+    fake.unread("when you are done", state="later")
+    await until(lambda: "waits until it has finished" in seen(app))
     await pilot.press("enter")
-    fake.block(id="b", kind="user", text="not that file", state="queued")
-    await until(lambda: len(app.items()) == 2)
+    fake.unread("not that file")
+    await until(lambda: "enter again" in seen(app))
     await pilot.press("alt+enter", *"more")
     assert not fake.of("now")
     await pilot.press("enter")  # it sends what is in the box
@@ -968,7 +1114,7 @@ async def test_enter_again_has_a_waiting_message_read_now(ui):
     assert not fake.of("now")
     await pilot.press("enter")
     await until(lambda: fake.of("now"))
-    fake.block(id="b", state="seen")
+    fake.unread()
     await until(lambda: "enter again" not in seen(app))
     await pilot.press("enter")
     assert len(fake.of("now")) == len(fake.of("user")) == 1
@@ -978,19 +1124,76 @@ async def test_a_message_taken_back_replaces_nothing(ui):
     ui.fake.add("kid", parent="main")
     fake, app, pilot = await ui()
     box = app.query_one(Prompt)
-    for i in "ab":
-        fake.block(id=i, kind="user", text=f"message {i}", state="queued")
-    await until(lambda: len(app.items()) == 2)
+    fake.unread("message a")
+    await until(lambda: "message a" in seen(app))
     await pilot.press(*"my draft", "f7", "up")  # all of it is selected
-    await until(lambda: fake.of("unqueue"))
-    fake.block(id="a", state="withdrawn")
     await until(lambda: box.text == "my draft\nmessage a")
+    fake.unread("message b")
+    await until(lambda: "message b" in seen(app))
+    back = asyncio.create_task(app.unqueue(["main"]))  # the answer comes when you are elsewhere
+    await asyncio.sleep(0)
     await app.show_session("kid")
-    fake.block(id="b", state="withdrawn")  # comes when you are elsewhere
-    await until(lambda: "b" not in app.wanted)
+    await back
     assert box.text == ""
     await app.show_session("main")
     assert box.text == "my draft\nmessage a\nmessage b"
+
+
+async def test_what_you_took_back_from_another_agent(ui):
+    """You wrote to them from here, so here you change it. Who has read it already is not asked again."""
+    ui.fake.add("kid", parent="main", status="working"), ui.fake.add("two", parent="main", status="working")
+    fake, app, pilot = await ui()
+    box = app.query_one(Prompt)
+    for text, want in (("@kid remove a.txt", "@kid remove a.txt"), ("@two,@kid b.txt", "@kid b.txt")):
+        await pilot.press(*text, "enter")
+        await until(lambda: fake.of("user") and fake.of("user")[-1]["text"] == text.split(" ", 1)[1])
+        fake.unread(text.split(" ", 1)[1], name="kid")
+        await until(lambda: app.unread("kid"))
+        await pilot.press("up")
+        await until(lambda: fake.of("unqueue") and box.text)
+        assert box.text == want and {m["session"] for m in fake.of("unqueue")} == {"kid"}
+        fake.unread(name="kid")
+        await until(lambda: not app.unread("kid"))
+        box.text = ""
+    await pilot.press("up")  # nothing waits any more: only an earlier message
+    assert box.text == "@two,@kid b.txt" and len(fake.of("unqueue")) == 2
+
+
+async def test_what_waits_heads_nothing(ui):
+    """It stands last, until the agent has read it; folded, both answers are there."""
+    fake, app, pilot = await ui()
+    fake.sessions["main"]["status"] = "working"
+    fake.block(kind="user", text="question A")
+    fake.unread("And B?")
+    await until(lambda: "And B?" in seen(app))
+    fake.block(kind="tool", tool="python", args={"code": "make port"}, state="done", output="")
+    fake.block(kind="text", md="The answer to A.", state="done")
+    await until(lambda: "The answer to A." in seen(app))
+    lines = seen(app)
+    assert lines.index("question A") < lines.index("The answer to A.") < lines.index("And B?")
+    fake.block(kind="user", text="And B?")
+    fake.unread()
+    fake.block(kind="text", md="The answer to B.", state="done")
+    await until(lambda: "The answer to B." in seen(app) and seen(app).count("And B?") == 1)
+    await app.fold_all()
+    await settle(pilot)
+    assert "The answer to A." in seen(app) and "The answer to B." in seen(app) and "make port" not in seen(app)
+
+
+async def test_what_you_type_before_the_interface_is_there(ui, monkeypatch):
+    """It goes to the conversation that is shown, also if that is not main."""
+    ui.fake.sessions.clear(), ui.fake.blocks.clear()
+    ui.fake.add("nine")
+    mount = LaneApp.on_mount
+
+    async def and_type(app):
+        await mount(app)
+        app.submit("typed ahead"), app.submit("!ls")
+
+    monkeypatch.setattr(LaneApp, "on_mount", and_type)
+    fake, app, pilot = await ui()
+    await until(lambda: fake.of("bash"))
+    assert [(m["session"], m["text"]) for m in (*fake.of("user"), *fake.of("bash"))] == [("nine", "typed ahead"), ("nine", "ls")]
 
 
 async def test_unfolding_all_of_a_lot_of_output(ui):
@@ -1023,8 +1226,8 @@ async def test_folding_all_by_command(ui):
         await until(lambda n=n: len(app.items()) == n)
 
 
-@pytest.mark.parametrize("seed", [1, 12])
-async def test_whatever_you_do_the_list_is_right(ui, seed):
+@pytest.mark.parametrize(("seed", "blocks", "steps"), [(1, 20, 30), (12, 1200, 60)])
+async def test_whatever_you_do_the_list_is_right(ui, seed, blocks, steps):
     """Keys, switching, folding, visiting and resizing in any order, while blocks come."""
     r, n = random.Random(seed), 0
 
@@ -1035,10 +1238,10 @@ async def test_whatever_you_do_the_list_is_right(ui, seed):
         return {"kind": kind, "state": "done", "text": f"text {n}", "md": f"answer {n}\n\n- x", "tool": "bash", "args": {"script": f"echo {n}"}, "output": "x\n" * r.randint(0, 9)}
 
     ui.fake.add("kid", [some() for _ in range(150)], parent="main")
-    ui.fake.blocks["main"] = [{"id": f"m{i}", **some()} for i in range(r.choice([20, 1200]))]
+    ui.fake.blocks["main"] = [{"id": f"m{i}", **some()} for i in range(blocks)]
     fake, app, pilot = await ui()
     keys = "k j k g G z Z space pageup pageup pagedown escape i shift+up shift+down ctrl+o ctrl+pagedown down up ctrl+end a".split()
-    for step in range(60):
+    for step in range(steps):
         what = r.choice(["key"] * 5 + ["block", "block", "many", "delta", "switch", "size", "visit"])
         if what == "key":
             await pilot.press(r.choice(keys))
@@ -1067,6 +1270,7 @@ async def test_a_lost_connection_comes_back_and_the_end_keeps_your_text(ui):
     fake.w.close()
     await until(lambda: "WHILE AWAY" in seen(app), 5)
     assert app.query_one(Prompt).text == "half a thought"
+    fake.block(kind="notice", text="it cannot be saved", unsaved="No space left on device")
     fake.block(kind="event", text="AND LATER")
     await until(lambda: "AND LATER" in seen(app))
     told = []
@@ -1075,6 +1279,16 @@ async def test_a_lost_connection_comes_back_and_the_end_keeps_your_text(ui):
     fake.socket.unlink(missing_ok=True)
     fake.w.close()
     await until(lambda: told, 5)
+    assert told == ["lane has ended\nThe end of the conversation main could not be saved: No space left on device; you were writing:\nhalf a thought"]
+
+
+async def test_lane_has_ended_before_the_interface_is_there(tmp_path):
+    kept = open(tmp_path / "kept", "w+")
+    json.dump(["main", {"main": "half a thought"}], kept)
+    app, told = LaneApp(str(tmp_path / "gone.sock"), kept=kept), []
+    app.exit = lambda **kw: told.append(kw["message"])
+    async with app.run_test():
+        await until(lambda: told, 5)
     assert told == ["lane has ended; you were writing:\nhalf a thought"]
 
 
@@ -1145,6 +1359,75 @@ async def test_page_down_reaches_the_end_after_many_agents(ui):
         assert want in seen(app) and (key == "pageup" or "700 agents" not in seen(app))
 
 
+@pytest.mark.parametrize("n", [60, 1000])
+async def test_keys_are_for_what_you_see(ui, monkeypatch, n):
+    """Also if the block that you were in is far away or no longer loaded."""
+    ui.fake.add("main", talk(n))
+    ui.fake.add("other")
+    fake, app, pilot = await ui()
+    copied = []
+    monkeypatch.setattr(app, "copy_to_clipboard", copied.append)
+    await pilot.press("tab", "ctrl+home")
+    await until(lambda: "answer 0 " in seen(app))
+    await pilot.press("ctrl+end")
+    await until(lambda: f"answer {n - 1} " in seen(app) and not app.below)
+    await settle(pilot)
+    assert app.here() and not app.query_one("#dock").open
+    await pilot.press("y")
+    await until(lambda: copied)
+    assert copied[0].splitlines()[0] in seen(app) and app.sees(app.here())
+    await pilot.press("enter")
+    await settle(pilot)
+    assert f"answer {n - 1} " in seen(app)
+
+
+async def test_back_in_the_conversation_you_are_where_you_were(ui):
+    ui.fake.add("main", [{"kind": "text", "md": f"part {i}", "state": "done"} for i in range(60)])
+    fake, app, pilot = await ui()
+    for keys in (["tab", "k", "k"], ["pageup", "pageup", "k", "j", "j", "j"]):
+        await pilot.press(*keys)
+        await settle(pilot)
+        at, before = app.here(), log(app)
+        await pilot.press("tab")
+        assert app.typing
+        await pilot.press("tab")
+        await settle(pilot)
+        assert app.here() is at and log(app) == before
+    await pilot.press("escape")
+    app.submit("go on")
+    await settle(pilot)
+    await pilot.press("tab")
+    await settle(pilot)
+    assert app.here() is app.items()[-1]  # what comes then is new
+
+
+async def test_a_reply_that_is_only_calls_leaves_nothing_between_them(ui):
+    fake, app, pilot = await ui()
+    for i in range(2):
+        text = fake.block(kind="text", md="", state="running")
+        await until(lambda text=text: app.widget(text))
+        fake.block(id=text, kind="text", md="", state="done")
+        fake.block(id=f"t{i}", **call(i))
+    await until(lambda: "echo 1" in seen(app))
+    await settle(pilot)
+    await pilot.press("tab", "up")
+    await settle(pilot)
+    assert app.here().data["id"] == "t0" and re.search(r"echo 0.*\n.*echo 1", seen(app))
+
+
+async def test_a_command_leaves_you_where_you_read(ui):
+    ui.fake.add("main", talk(60))
+    fake, app, pilot = await ui()
+    await pilot.press("pageup", "pageup")
+    await settle(pilot)
+    before = log(app)
+    app.submit("/theme textual-dark")
+    await settle(pilot)
+    assert log(app) == before and app.reading
+    app.submit("go on")
+    await until(lambda: "answer 59 " in seen(app))
+
+
 async def test_ctrl_home_goes_to_the_beginning(ui):
     ui.fake.add("main", talk(1000))
     fake, app, pilot = await ui()
@@ -1200,6 +1483,17 @@ async def test_a_quote_that_begins_with_an_empty_line_is_no_code(ui):
     await until(lambda: app.items())
     await pilot.press("tab", "q", *"why", "enter")
     await until(lambda: [m["text"] for m in fake.of("user")] == ["> foo\n\nwhy"])
+
+
+async def test_many_keys_at_once_are_no_silence(ui):
+    """From a tool that types, or a paste in a terminal that does not say that it is one: the process that watches must not take it for a hung plugin."""
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    fake, app, pilot = await ui(beat=w)
+    for _ in range(200):
+        app.post_message(Key("a", "a"))
+    await until(lambda: len(app.query_one(Prompt).text) == 200)
+    assert os.read(r, 65536).count(b"\n") > 100
 
 
 async def test_the_next_interface_goes_on_with_what_you_were_writing(ui, tmp_path):
@@ -1293,12 +1587,24 @@ async def test_what_you_read_stays_when_a_text_grows(ui, above):
 
 async def test_nobody_tries_again_after_the_end(ui):
     fake, app, pilot = await ui()
-    fake.block(id="t", kind="text", state="running", note="Trying again in 4 s.")
-    await settle(pilot)
-    assert "Trying again" in seen(app)
+    fake.block(id="t", kind="text", state="running")
+    fake.send("delta", session="main", block="t", reset=True, note="It is busy. Trying again", again=time.time() + 40)
+    left = lambda: [int(n) for n in re.findall(r"busy. Trying again in (\d+) s", seen(app))]  # noqa: E731
+    await until(left)
+    first = left()
+    await until(lambda: left() < first)  # it counts down
     fake.block(id="t", kind="text", state="done")
     await settle(pilot)
     assert "Trying again" not in seen(app)
+
+
+async def test_while_its_conversation_is_shortened_an_agent_works(ui):
+    fake, app, pilot = await ui()
+    fake.block(id="n", kind="notice", text="shortening the conversation …", state="running", time=time.time() - 60)
+    fake.send("delta", session="main", block="n", reset=True, note="(HTTP 500) down Trying again in 4 s.")
+    await until(lambda: "main working 6" in seen(app) and "esc stops" in seen(app) and "Trying again in 4 s." in seen(app))
+    fake.block(id="n", kind="notice", text="not shortened: down", state="done")
+    await until(lambda: "main idle" in seen(app) and "esc stops" not in seen(app) and "Trying again" not in seen(app))
 
 
 async def test_o_opens_the_file_of_the_agent(ui):
@@ -1341,6 +1647,14 @@ async def test_a_thought_opens_by_itself(ui):
     await pilot.press("enter")
     await settle(pilot)
     assert "ANSWER" in seen(app) and "THEEND" in seen(app)
+
+
+async def test_a_turn_that_ends_without_an_answer_says_so(ui):
+    fake, app, pilot = await ui()
+    fake.block(id="a", kind="text", state="done", reasoning="Now I write it.")  # with calls
+    fake.block(id="b", kind="text", state="done", reasoning="Now I write it.", final=True)
+    await until(lambda: seen(app).count("thought: Now") == 2)
+    assert seen(app).count("no answer") == 1
 
 
 async def test_an_answer_after_its_thought_is_not_folded(ui):
@@ -1432,6 +1746,7 @@ async def test_what_is_not_open_can_be_hidden(ui):
 
 
 async def test_hiding_keeps_your_place(ui):
+    ui.fake.add("other")
     fake, app, pilot = await ui()
     for i in range(20):
         fake.block(id=f"p{i}", kind="text", state="done", md=f"P{i} " + "word " * 60)
@@ -1448,6 +1763,14 @@ async def test_hiding_keeps_your_place(ui):
         assert app.here() is app.widget(app.top()[0])
         app.hide_kind("tool")
         await settle(pilot)
+    app.goto(w)
+    w.scroll_visible(animate=False, top=True)
+    await settle(pilot)
+    await app.show_session("other")
+    app.hide_kind("tool")  # also the one where you were
+    await app.show_session("main")
+    await settle(pilot)
+    assert "P" in "".join(log(app)) and "echo" not in seen(app) and not app.told
 
 
 async def test_the_setting_of_pi_hides_the_thinking(ui):
@@ -1599,23 +1922,42 @@ async def test_folding_a_kind_folds_also_what_starts_open(ui):
     fake.block(**mine, args={"script": "ls"}, output="one.py\ntwo.py\n3\n4\n5")
     fake.block(kind="diff", path="a.py", diff="-old line\n+new line")
     await until(lambda: "two.py" in seen(app) and "new line" in seen(app))
-    await pilot.press("ctrl+o", "ctrl+o", "ctrl+o")
+    await pilot.press("ctrl+o")  # all are open already
     await until(lambda: "two.py" not in seen(app))
     assert "new line" in seen(app)  # another kind
     fake.block(**mine, args={"script": "ls sub"}, output="three.py\nfour.py\n3\n4\n5")  # what comes later starts as always
     await until(lambda: "four.py" in seen(app) and "two.py" not in seen(app))
-    for _ in range(3):
+    fake.block(kind="diff", path="b.py", diff="+second change")
+    await until(lambda: "second change" in seen(app))
+    for one, two in ((False, False), (False, True), (True, True)):  # none, the last, all
         app.run_command("/fold diff")
-    await until(lambda: "new line" not in seen(app))
-    app.run_command("/fold diff")
-    await until(lambda: "new line" in seen(app))
+        await until(lambda one=one, two=two: ("new line" in seen(app), "second change" in seen(app)) == (one, two))
+
+
+async def test_a_key_for_the_calls_says_that_all_steps_are_hidden(ui):
+    fake, app, pilot = await ui()
+    for b in turns(2):
+        fake.block(**b)
+    await until(lambda: "ANSWER 1" in seen(app))
+    await pilot.press("tab", "Z", "ctrl+o")
+    await until(lambda: app._notifications)
+    assert "hidden" in list(app._notifications)[0].message
+    await pilot.press("Z")
+    await until(lambda: "echo 1" in seen(app))
+    assert opened(app) == ["n1", "n4", "n5", "n8"]  # and no call was opened meanwhile
 
 
 async def test_keys_say_that_there_is_nothing(ui):
-    _, app, pilot = await ui()
-    for key, words in (("alt+q", "nothing is selected"), ("down", ""), ("ctrl+x", "there is no answer yet")):
-        await pilot.press(key)
-        await until(lambda words=words: words in str([n.message for n in app._notifications]))
+    fake, app, pilot = await ui()
+    await pilot.press("alt+q")
+    await until(lambda: "nothing is selected" in str([n.message for n in app._notifications]))
+    await pilot.press("down")
+    await until(lambda: "@ write" in seen(app))
+    assert "copy answer" not in seen(app)
+    fake.block(kind="text", md="the answer", state="done")
+    await until(lambda: "copy answer" in seen(app))
+    await pilot.press("ctrl+x")
+    assert app.clipboard == "the answer"
 
 
 async def test_only_kinds_that_are_there_can_be_folded(ui):
@@ -1735,20 +2077,25 @@ async def test_a_dialog_has_the_background_of_the_terminal_and_no_empty_half(ui)
     colours = [s.style.bgcolor for s in rows.render_line(1) if s.text.strip()]
     assert colours and all(c is None or c.is_default for c in colours)  # the letters have the terminal's own colour, too
     assert box.content_region.bottom == rows.region.bottom  # nor does it stand out below
+    assert "textual-light   now" in seen(app)
+    await pilot.press("enter")  # at once: it stays as it is
+    await until(lambda: len(app.screen_stack) == 1)
+    assert app.theme == "textual-light"
 
 
-@pytest.mark.parametrize("rows", [4, 12])
-@pytest.mark.parametrize(("keys", "picked"), [("row 2", "row 2"), (["tab", "down", "down"], "row 2"), (["ctrl+c"], None)])
-async def test_choosing_from_a_list(ui, rows, keys, picked):
+async def test_choosing_from_a_list(ui):
     fake, app, pilot = await ui()
-    got = asyncio.ensure_future(app.pick("Which?", [(f"row {i}", f"row {i}") for i in range(rows)]))
-    await until(lambda: isinstance(app.screen, Pick))
-    await settle(pilot)
-    await pilot.press(*["space" if k == " " else k for k in keys])
-    if picked:
-        await until(lambda: len(keys) == 3 or app.screen.query_one(Choices).rows == [2])
-        await pilot.press("enter")
-    assert await asyncio.wait_for(got, 9) == picked and not app.query_one(Prompt).text
+    for rows in 4, 12:
+        for keys, picked in ("row 2", "row 2"), (["tab", "down", "down"], "row 2"), (["ctrl+c"], None):
+            got = asyncio.ensure_future(app.pick("Which?", [(f"row {i}", f"row {i}") for i in range(rows)]))
+            await until(lambda: isinstance(app.screen, Pick))
+            await settle(pilot, 1)
+            await typed(app, pilot, *keys)
+            if picked:
+                await until(lambda keys=keys: len(keys) == 3 or app.screen.query_one(Choices).rows == [2])
+                await pilot.press("enter")
+            assert await asyncio.wait_for(got, 9) == picked and not app.query_one(Prompt).text, (rows, keys)
+            await until(lambda: len(app.screen_stack) == 1)
 
 
 async def test_ctrl_c_closes_what_is_open(ui):

@@ -86,26 +86,24 @@ class Client:
 
     def do_hello(self, m):
         sup = self.sup
+        sup.look_at_settings()
         self.answers, self.editor = m.get("answers", True), m.get("kind") == "acp"
         self.send(
             "state", root=str(sup.root), began=int(sup.run_id) / 1000, sessions=[s.public() for s in sup.sessions.values()],
-            blocks={s.name: list(s.blocks.values()) for s in sup.sessions.values()}, ui=sup.ui, notes=sup.notes + sup.wrong + (sup.once if self.answers else []),
+            blocks={s.name: [{**b, **s.notes.get(b["id"], {})} for b in s.blocks.values()] for s in sup.sessions.values()}, ui=sup.ui, notes=sup.notes + sup.wrong + (sup.once if self.answers else []),
             asks=[{k: v for k, v in a.items() if k not in ("answer", "host")} for a in sup.asks.values() if not a["host"]], settings=sup.shown_settings(), unsigned=sup.unsigned, updated=sup.updated,
         )
         sup.clients.add(self)  # now, so that this is the first thing it hears
         sup.once = [] if self.answers else sup.once
 
     def do_user(self, m):
-        self.sup.steer(self.session(m), m["text"], bool(m.get("later")))
+        s = self.session(m)
+        self.sup.steer(s, m["text"], bool(m.get("later")))
+        return {"n": s.told}
 
     def do_unqueue(self, m):
-        """Take back messages the agent has not seen yet; their blocks become "withdrawn"."""
-        s = self.session(m)
-        for p in s.pending:  # should its process end before it hears of this, the next one does not get them
-            p["back"] = s.blocks.get(p.get("shown"), {}).get("state") in ("queued", "later")
-        if not s.send("unqueue"):
-            s.pending = [p for p in s.pending if not p["back"]]
-            self.sup._withdraw(s)
+        """Take back what the agent has not read yet."""
+        return {"text": self.sup.take_back(self.session(m))}
 
     async def do_agent_stop(self, m):
         """End an agent that another one started, and those it started itself."""
@@ -115,15 +113,22 @@ class Client:
         await self.sup.stop_agent(s, "the user")
 
     async def do_stop(self, m):
-        await self.sup.stop_turn(self.session(m), below=m.get("all"))
+        s = self.session(m)
+        await self.sup.stop_turn(s, below=m.get("all"), hold=m.get("hold", False))
+        return {"n": s.told}
 
     async def do_back(self, m):
-        """Go on from an earlier block: before a message of the user, after an answer. What the agent does now is stopped first."""
+        """Go on from an earlier block: before a message of the user, after an answer. What the agent does now is stopped first. What it
+        has not read goes back to the user with the text."""
         s = self.session(m)
+        back = self.sup.take_back(s)
         done = self.sup.request(s, "back", block=m["block"])
-        if s.busy or s.parent and s.waiting_for:  # nothing will wake it now, but it has not finished
-            await self.sup.stop_turn(s, below=m.get("all"))
-        return {"text": (await done)["text"]}
+        if s.busy or s.waiting_for:  # nothing goes on by itself while you think of what to write
+            await self.sup.stop_turn(s, below=m.get("all"), hold=True)
+        try:
+            return {"text": "\n".join(x for x in ((await done)["text"], back) if x)}
+        except RuntimeError as e:
+            raise RuntimeError(f"{e}; it had not read: {back}") if back else e
 
     async def do_fork(self, m):
         """Another agent with the conversation as it was at `block`, or all of it. aside: a question that it answers while the first one goes on."""
@@ -145,7 +150,7 @@ class Client:
         self.sup.restart(self.session(m))
 
     def do_python(self, m):
-        self.sup.reach(self.session(m), "python", text=m["text"], quiet=m.get("quiet", False))
+        self.sup.reach(self.session(m), "python", text=m["text"], quiet=m.get("quiet", False), later=m.get("later", False))
 
     def do_show(self, m):
         s = self.session(m)
@@ -156,20 +161,27 @@ class Client:
         self.sup.close_pane(self.session(m), m["id"])
 
     def do_bash(self, m):
-        self.sup.reach(self.session(m), "bash", text=m["text"], quiet=m.get("quiet", False))
+        self.sup.reach(self.session(m), "bash", text=m["text"], quiet=m.get("quiet", False), later=m.get("later", False))
 
     async def do_command(self, m):
         s, line = self.session(m), m["line"]
         name, word, said = (*line.lstrip("/").split(maxsplit=2), "", "", "")[:3]
-        if name not in (s.commands or {}) and (its := {k: p for (server, k), p in self.sup._prompts(s).items() if server == name}):
+        mcp_config.caller.set(s.name)
+        if name not in (s.commands or {}) and (its := await self.sup.prompts_of(s, name)):
             if word not in its:
                 raise LookupError(f"/{name} needs one of its prompts: {', '.join(its)}")
             text = await self.sup.mcp.prompt(name, its[word], said.strip())
-            return self.sup.steer(s, line, full=f'<prompt server="{name}" name="{its[word].name}">\n{text}\n</prompt>\n\n{line}')
-        self.sup.reach(s, "command", line=line)
+            self.sup.steer(s, line, bool(m.get("later")), full=f'<prompt server="{name}" name="{its[word].name}">\n{text}\n</prompt>\n\n{line}')
+        else:
+            self.sup.reach(s, "command", text=line, later=m.get("later", False))
+        return {"n": s.told}
 
     def do_shows(self, m):
-        self.shows = m["session"]
+        sup, self.shows = self.sup, m["session"]
+        if (s := sup.sessions.get(self.shows)) and sup._counts(s) and sup.top(s).name != sup.seen:
+            sup.seen = sup.top(s).name
+            if not sup.wanted:  # else the user may still want that one
+                sup._note_open()
 
     def do_event(self, m):
         s, kw = self.session(m), {"event": m["event"], "fields": m.get("fields") or {}}
@@ -204,13 +216,18 @@ class Client:
                 sup._note_open()
         return {"name": s.name}
 
-    def do_reopen(self, m):
-        before = {*self.sup.sessions}
-        name = self.sup.reopen()
-        for s in self.sup.sessions.values():
+    async def do_reopen(self, m):
+        sup = self.sup
+        async with sup.reopening:
+            if not any(map(sup._touched, sup._yours())) and sup._were_open()[0]:  # a plain `lane` in which nobody has done anything yet does not count
+                for s in sup._yours():
+                    await sup.drop(s)
+            before = {*sup.sessions}
+            name = sup.reopen()
+        for s in sup.sessions.values():
             if s.name not in before:
                 self._show_again(s)
-        return {"name": name, "missing": self.sup.wanted}
+        return {"name": name, "missing": sup.wanted}
 
     def _show_again(self, s):
         """One that was closed is open again."""
@@ -250,14 +267,20 @@ class Client:
             s.model = f"{model['provider']}/{model['id']}"
         if m.get("settings"):
             sup.save(m["settings"], m.get("project"))
+            if m["settings"].get("defaultThinkingLevel", "") is None:  # back to the default, as one that you choose reaches the conversation, too
+                sup.think(s, sup.settings["defaultThinkingLevel"])
         elif m.get("settings") is not None:
             sup.read_settings()
         if m.get("thinking"):
             if m.get("save"):  # what you chose, also if this model does not offer it
                 sup.save({"defaultThinkingLevel": m["thinking"]}, m.get("project"))
             sup.think(s, m["thinking"])
+        if m.get("model") or m.get("thinking"):
+            sup.chosen(s)
         if "cap" in m:
-            sup.settings["spendingCap"] = sup.given["spendingCap"] = m["cap"] and float(m["cap"])
+            if not config.SETTINGS["spendingCap"].fits(m["cap"]):
+                raise ValueError(f"cap must be {config.SETTINGS['spendingCap'].allowed}")
+            sup.settings["spendingCap"] = sup.given["spendingCap"] = m["cap"]
         now = s.choice()
         s.send("config", **now)
         sup.tell_clients("session", session=s.public())
@@ -278,10 +301,10 @@ class Client:
 
     def do_login(self, m):
         """Store an API key. It stays here and in the user's auth.json (mode 600)."""
-        from lane.providers import store_key
+        from lane.providers import no_provider, store_key
 
         if m["provider"] not in self.sup.registry.providers:
-            raise LookupError(f"no provider {m['provider']!r}")
+            raise LookupError(no_provider(m["provider"], self.sup.registry.providers))
         store_key(self.sup.user, m["provider"], m["key"])
         conns = self.sup.mcp.conns if self.sup.mcp else {}
         for name in [n for n, c in conns.items() if c.state == "needs-auth" and c.server.provider == m["provider"]]:
@@ -289,9 +312,13 @@ class Client:
         return {}
 
     def do_logout(self, m):
-        from lane.providers import remove_key
+        from lane.providers import no_provider, remove_key
 
-        return {"result": "forgotten" if remove_key(self.sup.user, m["provider"]) else f"no key was stored for {m['provider']}"}
+        if remove_key(self.sup.user, m["provider"]):
+            return {"result": "forgotten"}
+        if m["provider"] not in self.sup.registry.providers:
+            raise LookupError(no_provider(m["provider"], self.sup.registry.providers))
+        return {"result": f"no key was stored for {m['provider']}"}
 
     def do_trust(self, m):
         config.trust(self.sup.root, m.get("yes", True))
@@ -299,13 +326,14 @@ class Client:
         self.sup.given["trusted"] = m.get("yes", True)
         self.sup.read_settings()
         self.sup.spawn_task(self.sup.start_mcp())  # those of .lane/mcp.json
-        return {"result": "trusted; /restart applies the project's settings and plugins to a running session" if m.get("yes", True) else "no longer trusted"}
+        return {"result": "trusted; /restart applies the project's settings and plugins to a running session" if m.get("yes", True) else "no longer trusted; /restart takes the project's settings and plugins out of a running session"}
 
     async def do_mcp(self, m):
         """What /mcp does, see docs/internals.md. `name` is the server."""
         what, name = m["what"], m.get("name")
         if what == "give" and not m["servers"] and not self.sup.mcp:
             return {"wrong": []}
+        mcp_config.caller.set(m.get("session"))
         h = None if what == "list" and self.sup.no_mcp() else await self.sup.mcp_host()
         if what == "list":
             servers, errors = (h.servers(), h.load()[1]) if h else ([], [])
@@ -332,7 +360,7 @@ class Client:
                 self.sup.say_trusted()
             x = h.about(h.server(name))
             return {"result": f"{name}: {x['status']} ({x['exposure']})"}
-        raise LookupError("Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]. To add one, in a shell: lane mcp add NAME -- COMMAND, or --url URL")
+        raise LookupError("Usage: /mcp, /mcp login, logout or reconnect [server], /mcp enable or disable server. To add one, in a shell: lane mcp add NAME -- COMMAND, or --url URL")
 
     async def do_quit(self, m):
         """last=True: only if nobody else is connected."""

@@ -5,10 +5,10 @@ top is active, and saving the file updates it in place. Put files in `~/.config/
 of a project you trust; things that draw go in `ui/` beside it, model providers in `~/.config/lane/providers/`. An agent
 puts its own in `plugins/` and `ui/` of its session's folder; those that it starts do not get them.
 
-A plugin is one `*.py` file, no folder. Its name must not be that of another module, or it is not loaded and the agent is
-told. What several of them share goes into a file whose name begins with `_`, which they import; no other plugin folder
-may have one of the same name. If two make the same command, the newest one runs; `/help` and the other commands of the
-interface can only be replaced in `ui/`.
+A plugin is one `*.py` file, no folder. Its name must not be that of another module, or it is not loaded. You see at once
+that a plugin does not load, and the agent hears of it with its next step. What several of them share goes into a file whose name begins with `_`, which they import; no other plugin folder
+may have one of the same name. If two make the same command, the newest one runs; a plugin with
+`/help` or another command of the interface is not loaded either, as these can only be replaced in `ui/`.
 
 Copy pi's `models.json` to `~/.config/lane/` or to `.lane/` of a project you trust: it means the same there. So do API keys in `auth.json`
 (but not `env` beside a key) and the settings `defaultProvider`, `defaultModel`, `defaultThinkingLevel`, `compaction`, `retry`,
@@ -20,7 +20,7 @@ Copy pi's `models.json` to `~/.config/lane/` or to `.lane/` of a project you tru
   `google-vertex`, `mistral`, `openai-codex`, `radius` and `typesafe` are not built in.
 - Models that make images, classifier models, `inputLimits`, `promptCache` and the long cache retention are accepted and have no effect.
 - `compaction` makes a digest of the old part without a model. It never keeps more than half of what fits before it starts, or a
-  small window would soon be full again.
+  small window would soon be full again. If you do not set `reserveTokens`, it is at most a quarter of the window.
 - With a mistake in `models.json` only that entry is left out, not the whole file. DeepSeek's own prices are halved outside its peak
   hours, unless you set a `cost`.
 - `zai` is the GLM Coding Plan, as in pi; `zai-api` is lane's own name for the same models paid by use.
@@ -30,7 +30,7 @@ MCP servers are set up as in pi: `lane mcp add`, `lane mcp list`, the screen `/m
 
 Skills (`SKILL.md`) are called with `/skill name words`, in pi `/skill:name words`; `Tab` completes the name. The text comes with your message, also in `@agent /skill …`,
 `agent("/skill … ")` and `lane run "/skill …"`. Unlike in pi the system prompt does not mention skills. Instead `/skill Use "unslop" and
-"ui" to …` sends the list of all with your words, and the agent reads the ones it needs; `/skill` alone shows you the list. They are found in `.agents/skills` and `.claude/skills` of the project, of the folders above
+"ui" to …` sends the list of all with your words, as no skill has that name, and the agent reads the ones it needs; `/skill` alone shows you the list. They are found in `.agents/skills` and `.claude/skills` of the project, of the folders above
 it up to the repository and of your home folder, in `skills` of `.lane` and `~/.config/lane`, and in the folders of the setting `skills`. lane brings `compose`, `delegate`, `distill`, `report` and `ui`. A skill may have a library in its folder `lib/`: it can always be imported, but the agent hears of it, with its signatures, only when you call the skill.
 
 `/` and `@` in the message box list commands and files as in pi. The `@` of a file you choose goes away, though, and `Shift+Tab`
@@ -54,7 +54,8 @@ In pi one `pi.on` both observes and changes. Here `@on` observes and `@hook` cha
     pi.on("tool_execution_end")       @on("tool.done")                    e.name, e.ok, e.seconds
     pi.on("session_start")            top level of the module
 
-As in pi, a guard (`tool.call`, `shell`, `write`) of a plugin that crashes blocks the call.
+As in pi, a guard (`tool.call`, `shell`, `write`) of a plugin that crashes blocks the call. So does one that you stop with `Esc`,
+also while it asks you something; the next call is guarded as before.
 
 ## What pi and ctx offer
 

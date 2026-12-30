@@ -110,7 +110,7 @@ def said(name):
 
 def doing(s):
     """What an agent is doing right now, or how it ended, in one line; before it what you wrote and it has not read yet."""
-    unread = next((b.get("text") for b in app.blocks.get(s["name"], {}).values() if b["kind"] == "user" and b.get("state") in ("queued", "later")), "")
+    unread = next((b["text"] for b in app.unread(s["name"]) if not b.get("sender")), "")
     return Text().append(f"› {plain(unread, 40)}  " if unread else "", "cyan").append_text(does(s))
 
 
@@ -135,9 +135,15 @@ def does(s):
     return out.append(plain(b.get("text") or b.get("note")) or ("writes a call" if b.get("tool") else plain(b.get("md")) or thought or "thinks"), "dim" if not thought or b.get("md") else "dim italic")
 
 
+def whose(b):
+    """The conversation in which a block was made: a copy has those of another one."""
+    return b["id"].rsplit("-", 2)[0]
+
+
 def about(s):
-    """How a conversation of yours began: that tells it from the others."""
-    return "" if s.get("parent") else plain(next((b.get("text") for b in app.blocks.get(s["name"], {}).values() if b["kind"] == "user" and b.get("text")), ""))
+    """How a conversation of yours began, or how a copy went on: that tells it from the others."""
+    said_ = [] if s.get("parent") else [b for b in app.blocks.get(s["name"], {}).values() if b["kind"] == "user" and b.get("text")]
+    return plain(next((b["text"] for b in said_ if whose(b) == s["name"]), said_[0]["text"] if said_ else ""))
 
 
 def outline(value):
@@ -267,7 +273,7 @@ def closed(rows, room):
     conversations are in it only when they need you."""
     root, mine, kinds = app.origin(), own(), {}
     family = {root, *(s["name"] for s in below(root))}
-    teams = [t for t in started(rows).values() if t[0]["name"] in family and any(s["status"] not in ENDED for s in t)]
+    teams = [t for t in started(rows).values() if t[0]["name"] in family and any(kind(s) in ("working", "waiting") for s in t)]  # who needs you has a place of his own
     inside = {s["name"] for t in teams for s in t}
     inside |= {s["name"] for s in below(*inside)}
     teams = [t for t in teams if t[0]["parent"] not in inside]  # those below others are counted with them
@@ -340,9 +346,10 @@ def row(s, depth, wide, models, at_work, mates=()):
     text = columns(text, wide, models, Text() if alike(mates) else model(s), count(s["context"]) if s.get("context") else "", f"${cost:.2f}" if cost else "", took(s))
     keys, asked = {}, asks(s)
     for i, o in enumerate((asked or {}).get("options", [])[:9]):
-        keys[str(i + 1)] = first(o, max(4, min(16, (app.size.width - 48) // len(asked["options"][:9]) - 4))), lambda a=asked, i=i: app.answers(a, time.time()) and app.answer(a, str(i + 1))
+        keys[str(i + 1)] = first(o, max(4, min(16, (app.size.width - 48) // len(asked["options"][:9]) - 4))), lambda a=asked, o=o: app.answers(a, time.time()) and app.reply(a, o)
     keys["@"] = "write", lambda: mention(s["name"])
-    keys["ctrl+x"] = "copy answer", lambda: app.copy_answer(s["name"])
+    if said(s["name"]):
+        keys["ctrl+x"] = "copy answer", lambda: app.copy_answer(s["name"])
     if s.get("parent") and s["status"] not in ENDED:
         keys["delete"] = "stop" + (f" with its {at_work} agent{'s' * (at_work > 1)}" if at_work else ""), f"/stop {s['name']}"
     return {"id": s["name"], "text": text, "do": f"/agents {s['name']}", "keys": keys, "here": here, "more": lambda: details(s, mates), "needs": needs(s)}
@@ -371,15 +378,16 @@ def head(key, team, depth, wide, models):
 
 def write_to(tag, team):
     """The tag means this team only if no other in the conversation on screen has it."""
-    names = [s["name"] for s in team if s["status"] not in ENDED] or [s["name"] for s in team]
+    names = [s["name"] for s in team]
     mention(*([f"#{tag}"] if set(app.named(f"#{tag}")) == {*names} else names))
 
 
 def mention(*names):
     """Put names in front of what you are writing."""
-    draft = app.base.query_one("#prompt").text
-    there = re.sub("[:,]", " ", re.match(r"\s*(@\S+\s*)*", draft)[0]).split()
-    app.begin("".join(f"@{n} " for n in names if f"@{n}" not in there) + draft)
+    box = app.base.query_one("#prompt")
+    there = re.sub("[:,]", " ", re.match(r"\s*(@\S+\s*)*", box.text)[0]).split()
+    app.type()
+    box.put("".join(f"@{n} " for n in names if f"@{n}" not in there) + box.text)
 
 
 def started(rows):
@@ -484,7 +492,7 @@ def agents_line():
     if not rows:
         return None
     for s, _ in rows:
-        if s["status"] == "working":
+        if s.get("began") and not s.get("done_at"):
             touch(s["name"])  # its time moves on
     look(box)
     line, all_ = closed(rows, box.room) if len(rows) > 1 else None, tokens(used(*app.sessions.values())) if len(rows) > 1 else ""
@@ -516,7 +524,7 @@ def jobs_line():
         return None
     wide, rows, short = min(30, max(called(j).cell_len for _, j in jobs)), [], []
     for s, j in jobs:
-        sign, colour = ("◌", "cyan") if not j.get("ended") else ("✓", "green") if not j["how"] else ("■", "dim") if j["how"].startswith("stopped") else ("✗", "red")
+        sign, colour = ("◌", "cyan") if not j.get("ended") else ("✓", "green") if not j["how"] else ("■", "dim") if j["how"].startswith(("stopped", "an exit code that is not known")) else ("✗", "red")
         last, name, whose = printed(j), called(j), "" if s is app.session else f"{s['name']}  "
         now = Text().append(f"{j['how']}  " if j.get("how") else "", colour).append(whose, "cyan").append_text(coloured(last[-1].strip(), "dim") if last else Text("no output" + " yet" * (not j.get("ended")), "dim"))
         time_ = span((j.get("ended") or time.time()) - j["since"])
@@ -526,7 +534,7 @@ def jobs_line():
         text.pad_right(wide - name.cell_len)
         rows.append({
             "id": (s["name"], j["name"]), "text": text.append(f"  {time_:>3}  ", "dim").append_text(now), "stay": True,
-            "do": lambda j=j: beside(j), "more": lambda j=j, last=last: details_of(j, last),
+            "do": lambda s=s, j=j: beside(s, j), "more": lambda j=j, last=last: details_of(j, last),
             "keys": {"ctrl+x": ("copy", lambda j=j: copy_output(j))} | ({} if j.get("ended") else {"delete": ("stop", lambda s=s, j=j: app.send("python", session=s["name"], text=f"me.jobs[{j['name']!r}].stop(quiet=False)", quiet=True))}),
         })
     room = app.base.query_one("#dock").room
@@ -579,48 +587,60 @@ def copy_output(j):
     app.notify("copied")
 
 
-def beside(j):
-    """Its output in the pane, where it follows."""
-    app.pane.again(name := f"job {first(j['name'])}")
+def beside(s, j):
+    """The output of a job of this agent in the pane, where it follows."""
+    whose = "" if s["name"] == app.current else f"{s['name']}: "
+    app.pane.again(name := f"job {whose}{first(j['name'])}")
     app.send("show", path=j["path"], name=name)
 
 
 # -- a question of the agent on screen --------------------------------------------------------------------------------
 @panel("question", "bottom")
 def question():
-    """Directly above the message box, shortened if it is long; /answer shows all of it."""
+    """Directly above the message box. If it is long, or the window is low, its text gives way to the choices; /answer shows all of it."""
     a, box = app.question(app.current), app.base.query_one("#prompt")
     if a is None:
         return None
-    wide, room = app.size.width - 2, max(3, app.size.height // 5)
-    text, picks = Text(a["question"].strip(), "yellow"), Text()
+    wide, room = app.size.width - 3, max(3, app.lines_left("#dock") - 3)
+    text, picks = Text(a["question"].strip(), "yellow"), []
     for i, o in enumerate(a.get("options") or []):
-        picks.append("   " if i else "").append_text(link(Text(f"{i + 1} ", "bold") + Text(first(o, 60), "not bold"), f"/answer #{a['id']} {i + 1}"))
+        picks.append(link(Text(f"{i + 1} " * app.numbered(a), "bold") + Text(first(o, 60), "not bold"), f"/answer #{a['id']} {i + 1}"))
+        picks[-1].truncate(wide, overflow="ellipsis")
     if box.began and not app.answers(a, box.began):
-        picks.append("   what you are writing stays a message", "dim")
+        picks.append(Text("what you are writing stays a message", "dim"))
     elif a.get("free") or not a.get("options"):
-        picks.append("   or write your answer" if picks else "write your answer", "dim")
-    if "\n" not in text.plain and text.cell_len + picks.cell_len + 3 <= wide:
-        return Text().append_text(text).append("   ").append_text(picks)
-    text, picks = list(text.wrap(app.console, wide)), list(picks.wrap(app.console, wide))
-    if len(text) + len(picks) > room:
-        picks = picks[: room - 2]
-        text = [*text[: room - len(picks) - 1], link(Text("… all of it", "dim underline"), "/answer")]
-    return Text("\n").join([*text, *picks])
+        picks.append(Text("or write your answer" if picks else "write your answer", "dim"))
+    rows = []
+    for x in picks:  # none is broken
+        if rows and rows[-1].cell_len + 3 + x.cell_len <= wide:
+            rows[-1].append("   ").append_text(x)
+        else:
+            rows.append(Text().append_text(x))
+    if "\n" not in text.plain and len(rows) < 2 and text.cell_len + 3 + sum(x.cell_len for x in rows) <= wide:
+        return Text("   ").join([text, *rows])
+    text, more = [*text.wrap(app.console, wide)], link(Text("… all of it: /answer", "dim underline"), "/answer")
+    if len(text[:2]) + len(rows) > room:
+        text, rows = text[:1], [*rows[: room - 2], more]
+    elif len(text) > (most := min(room - len(rows), max(3, app.size.height // 5 - len(rows)))):
+        text = [*text[: most - 1], more]
+    return Text("\n").join([*text, *rows])
 
 
 @command("answer", "answer the question above the message box: /answer [number or text]; alone it shows all of it")
 async def answer(args):
     a = app.question(app.current)
-    if args.startswith("#"):  # a link, which means this question and no other
-        name, _, args = args[1:].partition(" ")
-        a = app.asking.get(name)
+    if args.startswith("#"):  # a link, which means this question and no other, and the place of a choice
+        name, _, n = args[1:].partition(" ")
+        if a := app.asking.get(name):
+            return app.reply(a, a["options"][int(n) - 1])
+        return app.notify("this question is no longer open")
     if a is None:
-        app.notify("this question is no longer open")
+        asks = [n for n in app.sessions if app.question(n)]
+        app.notify(f"{app.current} asks nothing" + (f"; {', '.join(asks)} does" if len(asks) == 1 else f"; {', '.join(asks)} do" if asks else ""))
     elif not args:
-        app.show(Text("\n".join([a["question"], "", *(f"{i + 1}  {o}" for i, o in enumerate(a.get("options") or []))])), "question")
+        app.show(Text("\n".join([a["question"], "", *(f"{i + 1}  " * app.numbered(a) + o for i, o in enumerate(a.get("options") or []))])), "question")
     elif not app.answer(a, args):
-        raise RuntimeError(f"Answer with a number from 1 to {len(a['options'])}, or with the words of a choice.")
+        raise RuntimeError("Answer with " + f"a number from 1 to {len(a['options'])}, or with " * app.numbered(a) + "the words of a choice.")
 
 
 # -- agents in the conversation of the one that started them ---------------------------------------------------------------
@@ -741,7 +761,7 @@ key("left", "back to the agent that started this one", typing=True)(lambda: up()
 
 @key("enter", "fold or unfold the block; on an agent or a table, open it", short=lambda: "open" if app.here() and (app.here().folded or app.here().data["kind"] in ("agent", "table")) else "fold")
 def enter():
-    b = app.here() and app.here().data
+    b = (w := app.chosen()) and w.data
     if b and b["kind"] == "table":
         app.pane.open(b)
     elif not b or b["kind"] != "agent":
@@ -777,6 +797,8 @@ def who(args):
     for w in args.replace(",", " ").split() or [app.current]:
         w = w.lstrip("@")
         names = app.named(w)
+        if w == "all" and not below(app.origin()):
+            raise RuntimeError(f"{app.origin()} has no agents")
         if not names and w != "all":
             raise RuntimeError(f"no agent {w}; there are {', '.join(app.known())}")
         out += [n for n in names if n not in out and (n == w or app.sessions[n]["status"] not in ENDED)]
@@ -798,8 +820,9 @@ async def close(args):
     here, at = app.current, mine.index(name)
     while app.sessions.get(here, {}).get("parent") in app.sessions:
         here = app.sessions[here]["parent"]
-    if here == name:
-        await app.show_session(mine[at + 1] if at + 1 < len(mine) else mine[at - 1])
+    if here == name:  # back to the one that it is a copy of, else to the one from which you came to it
+        from_ = map(whose, reversed(app.blocks[name].values()))
+        await app.show_session(next(n for n in (*from_, app.came.get(name), *mine[at + 1 :], mine[at - 1]) if n != name and n in mine))
     closing.add(name)  # a call that runs may take seconds to stop
     try:
         await app.ask("end", session=name)
@@ -808,10 +831,10 @@ async def close(args):
     app.notify(f"{name} is closed; the history (ctrl+r, tab) opens it again")
 
 
-@command("pause", "stop what agents are doing; each goes on when you write to it: /pause [names | #tag | all]", words=others)
+@command("pause", "hold agents back, also from what ends in the background; each goes on when you write to it: /pause [names | #tag | all]", words=others)
 async def pause(args):
     for n in who(args):
-        app.send("stop", session=n)
+        app.send("stop", session=n, hold=True)
 
 
 @command("stop", "end subagents: /stop [names | #tag | all]", words=others)

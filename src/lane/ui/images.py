@@ -60,18 +60,19 @@ class Picture:
         except OSError as e:
             yield Text(f"{b['path']}: {e.strerror}", "red")
             return
-        style = Style(color=f"#{id:06x}")
+        style = Style(color=f"color({id & 0xFF})")  # one of 256, as these colours reach the terminal as they are, also where TERM promises no more
         for y in range(rows):
-            yield Segment("".join(HOLDER + MARKS[y] + MARKS[x] for x in range(cols)), style)
+            yield Segment("".join(HOLDER + MARKS[y] + MARKS[x] + MARKS[id >> 24] for x in range(cols)), style)
             yield Segment.line()
 
 
 def send(app, path, cols, rows):
-    """Give the terminal the picture in this size, once; returns its number, which the colour of the placeholders names."""
+    """Give the terminal the picture in this size, once; returns its number: the colour of the placeholders is its lowest byte, their third mark the highest."""
     if (path, cols, rows) not in app.pictures:
         with open(path, "rb") as f:
             data = base64.standard_b64encode(f.read())
-        id = app.pictures[path, cols, rows] = (os.getpid() % 0xFF + 1 << 16) + len(app.pictures) + 1  # another lane may run in the same terminal
+        n = len(app.pictures)
+        id = app.pictures[path, cols, rows] = ((os.getpid() + n // 240) % 0xFF + 1 << 24) + 16 + n % 240  # another lane may run in the same terminal
         parts = [data[i : i + 4096].decode() for i in range(0, len(data), 4096)]
         head = f"a=T,U=1,q=2,f=100,i={id},c={cols},r={rows},"
         app.to_terminal("".join(f"\x1b_G{head * (not i)}m={int(i < len(parts) - 1)};{x}\x1b\\" for i, x in enumerate(parts)))

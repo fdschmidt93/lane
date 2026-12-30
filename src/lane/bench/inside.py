@@ -54,6 +54,8 @@ async def lane():
             r = await client.ask(m.pop("op"), **m)
             if "name" in r:
                 say(op="new", name=r["name"])
+            if "n" in r:
+                say(op="asked", n=r["n"])
         except RuntimeError as e:
             say(op="refused", error=str(e))
 

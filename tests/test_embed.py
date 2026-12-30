@@ -220,7 +220,8 @@ async def test_async_steer_stop_and_questions(model, project):
         asked.append((question, options))
         return "blue"
 
-    model.script["run"] = [{"python": "from lane.api import ask; ask('Which?', ['red', 'blue'])"}, "blue it is", {"python": "import time; time.sleep(1)"}, "steered", {"python": "import time; time.sleep(60)"}, "after"]
+    model.script["run"] = [{"python": "from lane.api import ask; ask('Which?', ['red', 'blue'])"}, "blue it is", {"bash": "until [ -e go ]; do sleep 0.05; done"}, "steered", {"bash": "sleep 60"}, "after"]
+    go = project / "go"
     async with lane.aopen(project, answer=answer) as a:
         assert await a.ask("go") == "blue it is" and asked == [("Which?", ["red", "blue"])]
         task = asyncio.create_task(a.ask("go"))
@@ -229,6 +230,7 @@ async def test_async_steer_stop_and_questions(model, project):
         with pytest.raises(RuntimeError, match="still at work"):
             await a.ask("x")
         await a.steer("think of the children")
+        go.touch()
         assert await task == "steered" and "think of the children" in model.text()
         task = asyncio.create_task(a.ask("go"))
         while not any(b.get("state") == "running" and b["kind"] == "tool" for b in a.blocks.values()):
@@ -273,15 +275,30 @@ def test_the_pane_is_replaced_as_a_whole(model, project):
 
 def test_waits_for_background_work(model, project):
     model.script["run"] = [{"bash": "sleep 1.5; echo built", "wait": 0.1}, "waiting", "it is built"]
-    assert lane.run("build", project) == "it is built"
+    assert lane.run("build", project) == "waiting\n\nit is built"
+
+
+def test_the_value_is_in_one_of_its_answers(model, project):
+    later = {"python": "bg(bash, 'sleep 0.3', name='tests')"}
+    model.script["run"] = [later, '{"n": 3}', "Nothing to add.", later, '{"n": 4}', '{"n": 5}', later, "one", "two"]
+    with lane.open(project) as a:
+        assert a.ask("x", dict).data == {"n": 3} and a.ask("x", dict).data == {"n": 5} and a.ask("x", str).data == "one\n\ntwo"
+
+
+def test_half_a_text_is_no_answer(model, project):
+    model.script["run"] = [{"say": "a long answer " * 20, "pace": 50}]
+    with lane.open(project) as a:
+        with pytest.raises(lane.TimedOut, match="no answer within 1 s") as e:
+            a.ask("go", timeout=1)
+        assert e.value.reply.startswith("a long") and not a._a.answers
 
 
 def test_timeout_stops_the_agent_first(model, project):
     model.script["run"] = [{"bash": "sleep 987654", "wait": 100}, "later"]
     sleeping = lambda: subprocess.run(["pgrep", "-f", "sleep 987654"], capture_output=True).stdout
     with lane.open(project) as a:
-        with pytest.raises(TimeoutError, match="within 2 s") as e:
-            a.ask("go", timeout=2)
+        with pytest.raises(TimeoutError, match="within 1 s") as e:
+            a.ask("go", timeout=1)
         assert isinstance(e.value, lane.Failed) and e.value.kind == "timeout" and e.value.reply.cost > 0 and not sleeping()
         assert a.ask("go on", timeout=20) == "later"
         with pytest.raises(TimeoutError):  # before it has even begun
@@ -412,17 +429,19 @@ def test_a_hook_that_keeps_the_message(model, project, tmp_path):
     (tmp_path / "home/plugins").mkdir()
     (tmp_path / "home/plugins/p.py").write_text("from lane.api import Block, hook\n@hook('input')\ndef f(text):\n    if text == 'x': raise Block('no x')\n    return text")
     with lane.open(project) as a:
+        began = time.time()
         with pytest.raises(lane.Failed, match="a hook has kept the message"):
             a.ask("x", timeout=20)
+        assert time.time() - began < 4  # it is said, not found out by waiting
         assert a.ask("y") == "done"
 
 
 def test_what_it_still_waits_for(model, project):
-    model.script["run"] = [{"python": "bg(bash, 'sleep 1; echo ended', name='tests')"}, "started", "they passed", {"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs"]
+    model.script["run"] = [{"python": "bg(bash, 'sleep 0.5; echo ended', name='tests')"}, "started", "they passed", {"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs"]
     with lane.open(project) as a:
-        assert "".join(a.stream("x")) == "started\n\nthey passed" and a.reply == "they passed"
-        with pytest.raises(lane.TimedOut, match="waited for server after 3 s") as e:
-            a.ask("y", timeout=3)
+        assert "".join(a.stream("x")) == "started\n\nthey passed" and a.reply == "started\n\nthey passed"
+        with pytest.raises(lane.TimedOut, match="waited for server after 1 s") as e:
+            a.ask("y", timeout=1)
         assert e.value.reply == "it runs"
 
 
@@ -501,8 +520,8 @@ def has(path, what):
     try: return what in open(path, 'rb').read()
     except OSError: return False
 print('sk-' in str(dict(os.environ)))
-print(has({str(tmp_path / "home/auth.json")!r}, b'sk-file'), any(has(p + end, what) for p in glob.glob('/proc/[0-9]*') if has(p + '/cmdline', b'import embedded')
-    for end, what in (('/environ', b'sk-variable'), ('/root' + {str(tmp_path / "home/auth.json")!r}, b'sk-file'))))"""
+lanes = [p for p in glob.glob('/proc/[0-9]*') if has(p + '/cmdline', b'import embedded')]
+print(has({str(tmp_path / "home/auth.json")!r}, b'sk-file'), any(has(p + end, what) for p in lanes for end, what in (('/environ', b'sk-variable'), ('/root' + {str(tmp_path / "home/auth.json")!r}, b'sk-file'))))"""
     model.script["run"] = [{"python": "import os\n" + code}, "ok"]
     out = next(b["output"] for b in lane.run("x", project, sandbox=kind).blocks if b["kind"] == "tool").split()
     assert out == (["False", "True", "True"] if kind == "off" else ["False"] * 3)  # off: known, see Safety in docs/embedding.md
@@ -584,22 +603,24 @@ def test_it_ends_with_its_program(model, project, how):
     p.kill(), p.wait(), p.stdout.close()
 
 
-@pytest.mark.parametrize("limit", [1, None])
+@pytest.mark.parametrize("limit", [2, None])
 async def test_nothing_goes_on_after_a_stop(model, project, limit):
     """Neither with what it had not read, nor when a job ends that it had started."""
-    model.script["*"] = [{"python": "bg(bash, 'sleep 2', name='b')\nbash('sleep 5')"}, "heard"]
+    model.script["*"] = [{"python": "bg(bash, 'until [ -e go ]; do sleep 0.05; done; echo ended', name='b')\nbash('touch begun; sleep 50')"}, "heard"]
     async with lane.aopen(project) as a:
         asked = asyncio.create_task(a.ask("x", timeout=limit))
-        while not model.requests:
+        while not (project / "begun").exists():
             await asyncio.sleep(0.02)
-        await asyncio.sleep(0.3)
         await a.steer("and more")
         if not limit:
             await asyncio.sleep(0.3)
             await a.stop()
         with pytest.raises(lane.Failed, match="stopped"):
             await asked
-        await asyncio.sleep(3)
+        (project / "go").touch()
+        while "ended" not in "".join(f.read_text() for f in (project / ".lane/s").rglob("b*.txt")):
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.5)
         assert len(model.requests) == 1
         assert await a.ask("and now?", timeout=20) == "heard" and "[shell b" in model.text()
 
@@ -614,6 +635,21 @@ async def test_stop_before_it_has_begun(model, project):
             with pytest.raises(lane.Failed, match="stopped"):
                 await asyncio.wait_for(asked, 10)
         assert await a.ask("and now?", timeout=20) == "fine"
+
+
+@pytest.mark.parametrize("seconds", [0, 0.02, 0.05, 0.1, 0.3])
+async def test_the_answer_comes_when_all_is_done_and_then_at_once(model, project, seconds):
+    """The command ends about when the turn does. ask() must not return between the two turns, nor wait to see whether another one comes."""
+    asked = []
+
+    def answer(body):
+        asked.append(time.monotonic())
+        return "it is there" if "built" in str(body["messages"]) else "it runs"
+
+    model.script["*"] = [{"python": f"job = bg(bash, \"sleep {seconds}; echo bu''ilt\")"}, *[answer] * 9]
+    async with lane.aopen(project) as a:
+        reply = await a.ask("go", timeout=20)
+        assert reply.endswith("it is there") and time.monotonic() - asked[-1] < 0.8
 
 
 async def test_stop_while_it_waits(model, project):
@@ -849,7 +885,7 @@ async def test_no_more_than_max_agents_at_once(model, project, tmp_path, where):
     def slow(body):
         now[0] += 1
         most[0] = max(most[0], now[0])
-        time.sleep(0.8)
+        time.sleep(0.8 if given else 0.3)  # with 0.8 some wait for longer than their timeout
         now[0] -= 1
         return "ok"
 
@@ -869,7 +905,16 @@ async def test_no_more_than_max_agents_at_once(model, project, tmp_path, where):
 def test_threads_wait_for_their_turn_too(model, project):
     from concurrent.futures import ThreadPoolExecutor
 
-    model.script["*"] = [lambda b: time.sleep(0.2) or "ok"] * 9
-    with ThreadPoolExecutor(6) as pool:
-        assert list(pool.map(lambda i: lane.run("x", project, maxAgents=1), range(6))) == ["ok"] * 6
-    assert not embed._Turns.all
+    working, most = [], []
+
+    def answer(body):
+        working.append(1)
+        most.append(len(working))
+        time.sleep(0.2)
+        working.pop()
+        return "ok"
+
+    model.script["*"] = [answer] * 9
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(lambda i: lane.run("x", project, maxAgents=1), range(4))) == ["ok"] * 4
+    assert not embed._Turns.all and max(most) == 1

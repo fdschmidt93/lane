@@ -2,6 +2,7 @@
 
 ~/.config/lane/mcp.json counts for all projects. Over it comes the project's .mcp.json, which other programs use, too, and
 over both .lane/mcp.json, which is read in trusted projects only."""
+import contextvars
 import functools
 import re
 from dataclasses import dataclass, replace
@@ -14,6 +15,7 @@ EXPOSURES = ("codemode", "deferred", "direct", "hidden")
 OVERRIDE = ("enabled", "exposure", "toolExposure")  # what .lane/mcp.json may change of a server that another file defines
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 STATELESS = "2026-07-28"
+caller = contextvars.ContextVar("caller", default=None)  # the agent for which a server is used now: what has to be asked is asked in its conversation
 
 
 @dataclass(frozen=True)
@@ -77,9 +79,10 @@ def project_file(root):
     return Path(root) / ".lane" / "mcp.json"
 
 
-def load(root, user):
-    """({name: Server}, what is wrong with the files)."""
-    servers, errors = {}, []
+def load(root, user, last=None):
+    """({name: Server}, what is wrong with the files). last: {file: its good entries}, kept from one time to the next, so that a mistake changes nothing:
+    a file that cannot be read counts as it was, and so does a wrong entry."""
+    servers, errors, last = {}, [], {} if last is None else last
     for file, scope in ((user_file(user), "global"), (Path(root) / ".mcp.json", "project"), (project_file(root), "project")):
         if file == project_file(root) and not config.trusted(root):
             continue
@@ -90,12 +93,16 @@ def load(root, user):
                 raise ValueError(f'{file}: expected an object with an "mcpServers" object')
         except (OSError, ValueError) as e:
             errors.append(str(e))
-            continue
+            found = last.get(file, {})
+        before, last[file] = last.get(file, {}), {}
         for name, raw in found.items():
-            try:
-                servers[name] = server_from(name, raw, file, scope, servers, file == project_file(root))
-            except ValueError as e:
-                errors.append(f"{file}: {e}")
+            for entry in [raw, *([before[name]] if before.get(name, raw) != raw else [])]:
+                try:
+                    servers[name] = server_from(name, entry, file, scope, servers, file == project_file(root))
+                    last[file][name] = entry
+                    break
+                except ValueError as e:
+                    errors += [f"{file}: {e}"] if entry is raw else []
     return servers, errors
 
 
@@ -136,6 +143,8 @@ def check(name, raw, later=False):
     if isinstance(raw.get("url"), str) and kind in (None, "http", "streamable-http", "sse"):
         rules, others = {**BOTH, **HTTP}, {"command", *STDIO}
     elif isinstance(raw.get("command"), str) and kind in (None, "stdio"):
+        if split(raw["command"]):
+            raise ValueError(f'server "{name}": its command is an address, not a program; that belongs to "url" (lane mcp add {name} --url …)')
         rules, others = {**BOTH, **STDIO}, {"url", *HTTP}
     else:
         raise ValueError(f'server "{name}" needs either "command" (stdio) or "url" (streamable HTTP)')
