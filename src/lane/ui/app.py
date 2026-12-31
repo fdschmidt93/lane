@@ -47,7 +47,7 @@ from textual.worker import WorkerCancelled, WorkerFailed
 from lane.client import Client
 from lane.core import desktop
 from lane.core import packages
-from lane.core.box import argv
+from lane.core.box import argv, open_own
 from lane.core.live import FAULTS, LANE
 
 from . import api, ground, images
@@ -62,8 +62,9 @@ api.live.anew = (Widget,)
 LEVELS = {"minimal": "ansi_blue", "low": "ansi_blue", "medium": "ansi_cyan", "high": "ansi_magenta", "xhigh": "ansi_bright_magenta", "max": "#fe8019"}  # red is for what has failed
 PAGE, MOST = 120, 400  # blocks loaded at a time, and at most to be seen at once; the others load on the way
 SEEN = 0.5  # what you begin to write this many seconds after a question came up answers it
-YOURS = {"answer", "btw", "close", "history", "trust", "cap", "login", "logout", "mcp", "model", "new", "settings", "quit", "detach", "reload"}  # an agent cannot run these with ui.do
+YOURS = {"answer", "btw", "close", "history", "name", "trust", "cap", "login", "logout", "mcp", "model", "new", "settings", "quit", "detach", "reload"}  # an agent cannot run these with ui.do
 SIGNS = {"down": "↑↓", "ctrl+minus": "ctrl+-", "left": "←", "escape": "esc", "shift+down": "shift+↑↓", "question_mark": "?"}  # how keys are written; one stands for both directions
+HERDR = 192 * 1024  # bytes; it drops a longer text for the clipboard without a word, see issue 4194 of herdrdev/herdr
 EMPTY = "message, /command, @file, ? keys"
 
 ESCAPE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[ -/]*[0-~])")  # colours and other orders to a terminal
@@ -102,7 +103,7 @@ def drawable(x, app, what="", instead=""):
 
 def typed(b):
     """What you wrote in the message box for this block, if you did."""
-    if b.get("by") == "user":
+    if b.get("by") == "user" and "args" in b:  # else it did not run, and is kept as you wrote it
         return "".join({"script": "!", "code": ">"}.get(k, "") + str(x) for k, x in b["args"].items())
     return b.get("text") if b["kind"] == "user" and not b.get("sender") else None
 
@@ -669,6 +670,8 @@ class Prompt(TextArea):
     def submit(self, later):
         text, began = re.sub(r"\A(\s*\n)+", "", self.text).rstrip(), self.began
         text = text if "\n" in text else text.strip()  # the first of several lines keeps its indentation
+        if text and time.time() - self.app.gone.get(began, 0) < 2 * SEEN:  # you could not see it yet
+            return self.app.notify("the question has just gone, answered in another window or not needed any more; enter again sends this as a message")
         if text:
             self.store(text)
             self.cleared.clear()
@@ -841,8 +844,7 @@ class LaneApp(App):
     #top, #bottom { height: auto; max-height: 20vh; display: none; padding: 0 1; }  /* how high #bottom may be says Pane.share() */
     #right Static, #top Static, #bottom Static, #status Static { height: auto; }
     ToastRack { dock: top; align: right top; margin: 1 0 0 0; overflow-y: auto; }  /* down along the right edge */
-    Pick, Line { align: center middle; background: $background 40%; }
-    Pick:light, Line:light { background: transparent; }  /* what is behind it stays as it is: Textual would mix it with black */
+    Pick, Line { align: center middle; background: transparent; }  /* what is behind it stays as it is: Textual would mix it with black, and the colour of a placeholder says which picture it is */
     .dialog { width: 80; max-width: 90%; height: auto; max-height: 80%; border: round $accent; padding: 0 1; background: ansi_default; }
     .dialog .label { height: auto; max-height: 40vh; }
     .dialog .above { dock: top; height: auto; max-height: 50vh; }
@@ -869,10 +871,11 @@ class LaneApp(App):
         self.console.push_theme(Theme({"markdown.code": "cyan"}))  # code within a sentence; Rich also makes it bold, on black
         self.root, self.home, self.busy_since, self.client = Path.cwd(), None, None, None
         self.window, self.quitting = window or f"window-{uuid.uuid4()}", False  # the same for the interface that comes after this one here
+        self.stays = ()  # the conversations that go on although this was the last window
         self.dirty, self.asking, self.drafts, self.picked = {}, {}, {}, ""
         self.shown = {}  # question → since when you can see it
         self.told = {}  # what is wrong with plugins → (the agent that was told, the files it came from)
-        self.gone, self.whole = set(), None  # when you began to write answers whose question has gone since; (question, box) that /answer shows
+        self.gone, self.whole = {}, None  # when you began to write answers whose question has gone since; (question, box) that /answer shows
         self.unsigned = []  # the MCP servers that wait for a sign-in: {"name", "provider"}
         self.start, self.stop = 0, 0  # which blocks are loaded
         self.updated = False  # lane's files are others by now than those that run
@@ -884,7 +887,7 @@ class LaneApp(App):
         self.hidden = set()  # the kinds of which you see only what is open; "thinking" is one, too
         self.pictures = {} if images.drawable() else None  # {(path, columns, lines): its number in the terminal}
         self.open_kinds, self.newest, self.asked = {}, {}, 0  # {kind: "last" or "all"}, {id: kind} of those open because they were the last
-        self.early, self.unsent = [], []  # what you sent before the interface knew any agent, and while the connection was away
+        self.ready, self.early, self.unsent = False, [], []  # what you sent before the interface knew any agent, and while the connection was away
         self.spent = 0.0  # dollars: since lane was started, also in closed conversations and by scripts, and what the open ones had cost before
         self.sent = []  # what you have sent, the last one at the end: (text, the agents it went to)
         self.drawn_unread = None  # what is on the screen of it, see draw_unread()
@@ -992,7 +995,7 @@ class LaneApp(App):
 
     def ended(self):
         if self.quitting and not self.client.ending:
-            return self.leave()
+            return self.leave(*([f"{' and '.join(self.stays)} {'goes' if len(self.stays) == 1 else 'go'} on here; `lane` returns to it, `lane stop` ends it"] if self.stays else []))
         text = "\n".join([*(t for t, *_ in self.early), *(x["text"] for op, x in self.unsent if op == "user"), *self.writing()])
         lost = [f"\nThe end of the conversation {name} could not be saved: {b['unsaved']}" for name, bs in self.blocks.items() for b in bs.values() if b.get("unsaved")]
         what = "lane has ended" if self.client and self.client.ending else "lane has ended unexpectedly; `lane -c` goes on with its conversations"
@@ -1000,6 +1003,9 @@ class LaneApp(App):
 
     async def take(self, m):
         op = m["op"]
+        for s in m["sessions"] if op == "state" else [m["session"]] if op == "session" else ():
+            for old in s.get("was", ()):
+                self.renamed(old, s["name"])
         if op == "state":
             self.sessions = {s["name"]: s for s in m["sessions"]}
             here = [self.current] if self.home else []  # it stays on the screen also if it has gone
@@ -1020,6 +1026,8 @@ class LaneApp(App):
                 sent = [t for b in self.blocks.get(name, {}).values() if (t := typed(b))]
                 box.past[:0], box.at = sent, box.at + len(sent)
             await self.show_session(name)
+            if not (here or self.sessions or self.choose is not None):  # the last ones have just ended with another window
+                self.send("new", name="main")
             self.left_over()
             self.over()
             for x in [x for x in self.faults if not x["file"]]:
@@ -1028,9 +1036,7 @@ class LaneApp(App):
             self.menu.paths("")  # reads the names of the files, so that the first @ need not wait
             for n in m["notes"]:
                 self.notify(n, timeout=10, markup=False)
-            early, self.early = self.early, []
-            for x in early:
-                self.submit(*x)
+            self.run_worker(self.catch_up())
             if self.choose is not None:
                 words, self.choose = self.choose, None
                 self.run_command(f"/history --all {words}")
@@ -1102,7 +1108,8 @@ class LaneApp(App):
             if a := self.asking.pop(m["id"], None):
                 for name in self.whose(a):
                     began = self.base.query_one(Prompt).began if name == self.current else self.drafts.get(name, ("", None))[1]
-                    began and self.answers(a, began) and self.gone.add(began)
+                    if began and self.answers(a, began):
+                        self.gone[began] = time.time()
             self.asked_now()
         elif op == "ui.set":
             self.values[f"{m['session']}:{m['name']}"] = m["value"]
@@ -1123,6 +1130,29 @@ class LaneApp(App):
         for w in list(api.watchers):
             if w["op"] in (op, "*"):
                 self.call(w["do"], m, what=f"on({op!r})")
+
+    def renamed(self, old, new):
+        """An agent has another name, as lane says from then on with all it says of it. What is kept here for it goes along: what you write to it, where you read."""
+        if old not in (self.current, *self.sessions, *self.drafts):  # that is known
+            return
+        put, move = lambda x: new if x == old else x, lambda d: {new if k == old else k: v for k, v in d.items()}
+        self.sessions, self.blocks, self.pinned, self.drafts, self.places = map(move, (self.sessions, self.blocks, self.pinned, self.drafts, self.places))
+        self.came = {put(k): put(v) for k, v in self.came.items()}
+        self.values = {re.sub(rf"\A{re.escape(old)}:", f"{new}:", k): v for k, v in self.values.items()}
+        self.told = {k: (put(n), files) for k, (n, files) in self.told.items()}
+        self.sent = [(text, [*map(put, names)]) for text, names in self.sent]
+        for s in self.sessions.values():
+            s |= {"name": put(s["name"]), "parent": put(s.get("parent"))}
+        for a in self.asking.values():
+            a |= {"session": put(a.get("session")), "maybe": [*map(put, a.get("maybe") or ())]}
+        self.pane.all, self.pane.new, self.pane.sight = map(move, (self.pane.all, self.pane.new, self.pane.sight))
+        for t in self.pane.all.get(new, {}).values():
+            t.agent = new
+        for w in [w for w in api.watchers if w["op"] == "renamed"]:
+            self.call(w["do"], {"op": "renamed", "old": old, "new": new}, what="on('renamed')")
+        self.current, self.stale = put(self.current), True
+        self.heading()
+        self.keep()
 
     def take_settings(self, new):
         """A theme that you chose with /theme stays until the setting changes."""
@@ -1208,7 +1238,8 @@ class LaneApp(App):
     def before(self, name):
         """Where you go from a conversation of yours that ends: to the one that it is a copy of, else to the one from which you came to it. None: there is no other."""
         mine = [n for n, s in self.sessions.items() if s.get("parent") not in self.sessions and n != name]
-        copied = (b["id"].rsplit("-", 2)[0] for b in reversed(self.blocks.get(name, {}).values()))
+        made = {s.get("ids", n): n for n, s in self.sessions.items()}
+        copied = (made.get(b["id"].rsplit("-", 2)[0]) for b in reversed(self.blocks.get(name, {}).values()))
         return next((n for n in (*copied, self.came.get(name), *mine) if n in mine), None)
 
     def heading(self):
@@ -1542,7 +1573,8 @@ class LaneApp(App):
         box.fill([x for x in docks if x])
         below, prompt = " and ".join(name for name, _, rows, _ in box.parts if rows), self.base.query_one(Prompt)
         self.show_keys()
-        hints = [*prompt.what.split(", "), *[f"↓ {below}"] * bool(below), *["tab conversation"] * bool(self.blocks.get(self.current)), *["ctrl+end latest"] * self.reading]
+        alone = (self.session or {}).get("screens", 1) < 2  # else what you write is the one thing that the other window does not have
+        hints = [*(prompt.what if alone else prompt.what.replace("message", "message (only in this window)", 1)).split(", "), *[f"↓ {below}"] * bool(below), *["tab conversation"] * bool(self.blocks.get(self.current)), *["ctrl+end latest"] * self.reading]
         while len(hints) > 1 and cell_len(", ".join(hints)) > self.size.width - 3:
             del hints[-1]
         prompt.placeholder = ", ".join(hints)
@@ -1820,10 +1852,23 @@ class LaneApp(App):
                 if instead and (w := instead()):
                     await w.wait()
 
+    async def catch_up(self):
+        """What you sent before the interface was there, one after the other: a message after /new is for the new conversation."""
+        while self.early:
+            w = self._submit(*self.early[0])
+            with contextlib.suppress(WorkerFailed, WorkerCancelled):
+                w and await w.wait()
+            del self.early[0]
+        self.ready = True
+
     def submit(self, text, later=False, began=None):
         """What you wrote in the message box, and when you began to."""
-        if self.home is None:  # nobody knows yet whom it is for
+        if not self.ready:  # nobody knows yet whom it is for
             return self.early.append((text, later, began))
+        self._submit(text, later, began)
+
+    def _submit(self, text, later, began):
+        """Returns the worker of a command, if it takes one."""
         self.hint("")
         names, rest, one = self.recipients(text)
         self.sent.append((rest if names else text, names or [self.current]))
@@ -1853,7 +1898,7 @@ class LaneApp(App):
         elif re.match(r"/skill\s+\S", text) and "skill" in self.commands():  # a message; the agent puts the skill in
             self.send("user", text=text, **more)
         elif command:
-            self.run_command(text, later)
+            return self.run_command(text, later)
         elif text[0] == "!":
             text[1:].strip() and self.send("bash", text=text[1:].strip(), **more)
         elif text[0] == ">" and text[1:2] != " ":  # with a space it is a quote
@@ -2167,12 +2212,14 @@ class LaneApp(App):
     def waiting(self):
         """The agents that have not read what arrow up takes back: those that your last message went to, else that on screen."""
         text, names = self.sent[-1] if self.sent else ("", [])
-        mine = [self.current] if any(not b.get("sender") for b in self.unread()) else []
+        mine = [self.current] if any(not b.get("sender") and b.get("window") in (None, self.window) for b in self.unread()) else []
         return [n for n in names if any(b["text"] == text for b in self.unread(n))] or mine
 
     async def unqueue(self, names):
-        """Take back what these agents were sent last and have not read yet, to change it."""
+        """Take back what these agents were sent last and have not read yet, to change it. A command only into an empty box: with other text it would be another one."""
         to = self.current
+        if self.base.query_one(Prompt).text and any(self.unread(n)[-1]["text"][:1] in ("/", "!", ">") for n in names if self.unread(n)):
+            return self.notify("a command waits; empty the message box to take it back", timeout=3)
         got = {n: a for n in names if (a := await self.ask("unqueue", session=n, last=True))["text"]}
         text, began = "\n".join(dict.fromkeys(a["text"] for a in got.values())), min((a["time"] for a in got.values()), default=None)
         self.sent = [x for x in self.sent if not (set(x[1]) <= {*names} and f"\n{x[0]}\n" in f"\n{text}\n")]
@@ -2182,12 +2229,13 @@ class LaneApp(App):
         text = text if names == [to] else f"{' '.join(f'@{n}' for n in got)} {text}"
         if to == self.current:
             box = self.base.query_one(Prompt)
-            box.move_cursor(box.document.end)
             box.began = min(began, box.began or began)  # what came up since then is not what it answers
-            self.insert("\n" * bool(box.text) + text)
+            box.move_cursor((0, 0))  # you wrote it before what stands there
+            self.insert(text + "\n" * bool(box.text))
+            box.move_cursor(box.document.end)
         else:  # you went on to another agent
             own, since = self.drafts.get(to, ("", None))
-            self.drafts[to] = own + "\n" * bool(own) + text, min(began, since or began)
+            self.drafts[to] = text + "\n" * bool(own) + own, min(began, since or began)
 
     def leave(self, *said):
         """Leave the interface; what runs goes on. What you have not sent stays in the terminal."""
@@ -2199,8 +2247,9 @@ class LaneApp(App):
         if self.quitting or not self.client:  # it takes too long
             return self.leave()
         self.quitting = True
+        self.notify("ending what is open here …", timeout=30)
         try:
-            await self.client.ask("leave")  # then lane hangs up, see ended()
+            self.stays = (await self.client.ask("leave")).get("stays") or ()  # then lane hangs up, see ended()
         except RuntimeError:  # it has ended by now, or is an older lane
             self.send("quit")
 
@@ -2211,11 +2260,12 @@ class LaneApp(App):
         self.asked, what = time.monotonic(), "quit"
         with contextlib.suppress(RuntimeError, TimeoutError, AttributeError):  # lane is away
             r = await asyncio.wait_for(self.client.ask("leave", dry=True), 1)
+            stays = f"; {' and '.join(r['stays'])} {'goes' if len(r['stays']) == 1 else 'go'} on" if r.get("stays") else ""
             runs = " and ".join(f"{n} {x}{'s' * (n != 1)}" for x, n in (("agent", r["agents"]), ("job", r["jobs"])) if n)
             if not r["here"]:
-                what = f"close this window{f' and end {runs}' * bool(runs)}; this conversation stays open in another one"
-            elif runs:
-                what = f"quit and end {runs}; /detach keeps {'it' if r['agents'] + r['jobs'] == 1 else 'them'} running"
+                what = f"close this window{f' and end {runs}' * bool(runs)}; this conversation stays open in another one{stays}"
+            elif runs or stays:
+                what = f"quit{f' and end {runs}' * bool(runs)}{stays}" + f"; /detach keeps {'it' if r['agents'] + r['jobs'] == 1 else 'them'} running" * bool(runs)
         if not self.quitting:
             self.notify(f"{key} again to {what}", timeout=3)
 
@@ -2265,8 +2315,14 @@ class LaneApp(App):
     def copy_to_clipboard(self, text):
         """To the terminal (which also works over ssh and in herdr), to tmux, which by itself does not pass that on, and to the desktop
         for terminals that do not take it."""
-        super().copy_to_clipboard(text)
         tool = "SSH_CONNECTION" not in os.environ and self.clipboard_tool()
+        if not tool and "HERDR_ENV" in os.environ and len(text.encode()) > HERDR:
+            f = self.home / "copied.txt"
+            with open_own(f, "w") as out:
+                out.write(text)
+            self.notify(f"it is too long for the clipboard of herdr; you have copied the name of a file with it: {f}", timeout=10)
+            text = str(f)
+        super().copy_to_clipboard(text)
         for cmd in () if self.is_headless else filter(None, ("TMUX" in os.environ and ["tmux", "load-buffer", "-w", "-"], tool and tool[0])):
             with contextlib.suppress(OSError):
                 p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -2294,7 +2350,8 @@ class LaneApp(App):
             if b"image/png" not in there or {b"UTF8_STRING", b"text/plain"} & {*there}:  # a spreadsheet offers both and means the text
                 return ""
             data = subprocess.run([*tool[1], *as_png], capture_output=True, timeout=5).stdout
-            f = self.home / "s" / self.current / "images" / f"{hashlib.sha256(data).hexdigest()[:16]}.png"
+            f = self.home / "s" / self.current
+            f = (f.with_name(os.readlink(f)) if f.is_symlink() else f) / "images" / f"{hashlib.sha256(data).hexdigest()[:16]}.png"
             f.parent.mkdir(exist_ok=True)  # the folder of the conversation is there, or the project is gone
             f.write_bytes(data)
         except (OSError, subprocess.SubprocessError) as e:
@@ -2510,8 +2567,17 @@ class LaneApp(App):
         if a["id"] in self.asking:
             if answer is None or "field" not in a:
                 del self.asking[a["id"]]
-            a["do"](answer) if "do" in a else self.send("answer", id=a["id"], answer=answer)
+            a["do"](answer) if "do" in a else self.call(self.give, a, answer)
             self.asked_now()
+
+    async def give(self, a, answer):
+        """Send an answer. If somebody else was faster, what you wrote is in the message box again."""
+        try:
+            await self.ask("answer", id=a["id"], answer=answer)
+        except RuntimeError as e:
+            self.notify(str(e), severity="error")
+            if answer and answer not in (a.get("options") or ()) and not self.base.query_one(Prompt).text:
+                self.begin(answer)
 
     def ring(self, title, text, urgent=False):
         """Something for you: if the terminal is not in front, the desktop says so."""

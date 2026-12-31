@@ -20,6 +20,7 @@ from lane.ui.lines import Growing, dim, marked, paragraphs
 from lane.ui.pane import Few
 
 THEME = "ansi_dark"
+WIDE = 1000  # characters of one line of a change that are drawn, as of data in one line
 LONG = 200_000  # characters of your message that are drawn; more would hold up the interface
 LANG = {"python": "python", "bash": "bash"}
 MARKS = {"running": "◌", "done": "✓", "failed": "✗", "working": "◌", "idle": "○", "starting": "…", "waiting": "…", "stopped": "■", "frozen": "❄", "paused": "‖"}
@@ -74,7 +75,7 @@ def user(b):
     if b.get("state") in ("queued", "later"):
         status = (app.session or {}).get("status", "")
         note = "waits for a free place" if status == "waiting" else "waits until it has started" if status == "starting" else "waits until you write to it" if status == "paused" else "waits until it starts again" if status not in ("working", "frozen", "idle") else (
-            "waits until Python is free" if b.get("by") else "waits until it has finished" if b["state"] == "later" else "arrives with its next step" + "; enter again: now" * (not app.base.query_one("Prompt").text))
+            "waits until Python is free" if b.get("by") and text[:1] != "/" else "waits until it has finished" if b["state"] == "later" else "arrives with its next step" + "; enter again: now" * (not app.base.query_one("Prompt").text))
         out.append(f"\n  {note}" + ("" if b.get("sender") else f"{',' if ';' in note else ';'} ↑: take it back"), "dim")
     if b.get("state") == "withdrawn":
         out.stylize("dim strike")
@@ -243,6 +244,7 @@ def file(b):
 @render("diff")
 def diff(b):
     lines = re.sub(r"(?m)^--- .*\n\+\+\+ .*(\n(?=@@ )|\Z)", "", b.get("diff", "")).splitlines()  # without the names; "--- x" may also be a "-- x" that went
+    lines = [x if len(x) <= WIDE else f"{x[:WIDE]} … {len(x) - WIDE:,} more characters" for x in lines]
     plus, minus = (sum(x.startswith(c) for x in lines) for c in "+-")
     out = [Text(x, "green" if x[:1] == "+" else "red" if x[:1] == "-" else "cyan" if x[:2] == "@@" else "dim") for x in lines]
     for was, new in changed(lines):  # the words that differ stand out
@@ -408,8 +410,10 @@ def escape():
         app.close_whole()
     elif asked and not (asked.get("free") and working()):  # this one and nothing else; what a turn asks goes with the turn
         app.reply(asked, None)
-    elif working() or at_work():
+    elif working() or at_work() or any(b["state"] == "queued" for b in app.unread()):  # a hook has it, which may hang
         app.send("stop")
+    else:
+        app.send("stop", maybe=True)  # what you sent just now may have begun, and lane knows it before we hear of it
 
 
 def scroll(n):

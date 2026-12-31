@@ -1,6 +1,7 @@
 """Settings: defaults, then the user's, then a trusted project's, then the command line. Key names follow pi's settings.json."""
 import contextlib
 import fcntl
+import hmac
 import json
 import os
 import re
@@ -356,19 +357,25 @@ def rewrite(file, change, mode=0o666):
         os.close(lock)
 
 
-def _mark():
-    """A random word only this user's lanes know; it is put into the session folders they make."""
-    f = user_dir() / "mark"
+def _mark(folder):
+    """What only this user's lanes can put into this very session folder, also after it was moved: an agent can read the mark, but not use it for another one."""
+    f = user_dir() / "secret"
     if not f.exists():
         f.parent.mkdir(parents=True, exist_ok=True)
-        new = f.with_name(f"mark.{secrets.token_hex(4)}")
+        new = f.with_name(f"secret.{secrets.token_hex(4)}")
         try:
             with _names(f), contextlib.suppress(FileExistsError):  # another lane was faster
                 new.write_text(secrets.token_hex(16))
                 os.link(new, f)
         finally:
             new.unlink(missing_ok=True)
-    return f.read_text()
+    return hmac.new(f.read_bytes(), str(os.stat(folder, follow_symlinks=False).st_ino).encode(), "sha256").hexdigest()[:32]
+
+
+def _old_mark(root):
+    """The mark was the same in all projects once. It still counts where you have said that you trust the project."""
+    f = user_dir() / "mark"
+    return f.read_text() if known(root) and f.exists() else None
 
 
 def foreign(root):
@@ -378,7 +385,7 @@ def foreign(root):
         return s.is_symlink()
     try:
         with open_own(s / ".mark", "r") as f:  # a link or a pipe there could hold us for ever
-            return f.read(99) != _mark()
+            return f.read(99) not in (_mark(s), _old_mark(root))
     except OSError:
         return any(s.iterdir())
 
@@ -398,11 +405,24 @@ def sessions(root, own=False):
         if own or not (s / ".mark").exists():
             (new := s.parent / ".mark").unlink(missing_ok=True)
             with _names(new), open_own(new, "x") as f:
-                f.write(_mark())
+                f.write(_mark(s))
             os.replace(new, s / ".mark")  # at once, as another window may ask foreign() now; if it is a link, what it leads to stays as it is
     finally:
         os.close(lock)
     return notes
+
+
+def sandbox(root, *kind):
+    """The sandbox that the command line of the last lane here had asked for, for `lane -c`; with a `kind`: from now on this one, None for none.
+    It is kept with your settings, where no agent in a sandbox can write."""
+    f, me = user_dir() / "sandbox.json", str(Path(root).resolve())
+    try:
+        now = read_json(f).get(me)
+        if kind and kind[0] != now:
+            rewrite(f, lambda text: put(text, [me], kind[0]), mode=0o600)
+        return kind[0] if kind else now
+    except (OSError, ValueError, AttributeError):  # damaged, or a folder in which nothing can be written
+        return None
 
 
 def save(changes, project=None):

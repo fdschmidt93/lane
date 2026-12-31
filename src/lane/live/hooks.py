@@ -74,15 +74,14 @@ def run(name, value, *more):
     plugin blocks: it may be there for safety. Guards the agent made itself do not, or it could not repair them, and none
     holds up what the user runs himself, unless it says no."""
     from . import turn
-    from .display import notice
 
-    yours = name in GUARDS and turn.by_user()
+    yours = turn.by_user() if name in GUARDS else None
     if name in GUARDS and state.broken.get(name):
         turn.notice()  # it may be repaired by now
         if why := state.broken.get(name):
             if not yours:
                 raise Block(f"{why}. {_until(name)}")
-            notice(f"{why}. {UNGUARDED}")
+            _told(yours, why)
     given = value
     busy = getattr(threading.current_thread(), "lane_hooks", ())  # at work here or in what has started this thread: what a hook does itself does not start it again
     for h in hooks.now():
@@ -91,7 +90,7 @@ def run(name, value, *more):
         try:
             over = yours and threading.Event()
             late = lambda thread, h=h, over=over: over.set() if over else attention.late(h, f"the hook {name_of(h['do'])} for {name!r}", h["do"], thread, "what it was asked about waits for it")  # noqa: E731
-            value = _apart(lambda h=h, value=value: _ask(h, name, value, more), (*busy, h), late, over=over)
+            value = _apart(lambda h=h, value=value: _ask(h, name, value, more), (*busy, h), late, over=over, user=not _yours(h) and turn.by_user())
         except FAULTS as e:
             who, at = name_of(h.get("do")), attention.place(h.get("do"), e)
             if isinstance(e, Block) and name.partition(".")[0] not in ("prompt", "compact"):  # there is nothing to stop in these
@@ -104,10 +103,19 @@ def run(name, value, *more):
                 why = f"the guard {who} failed{at} ({type(e).__name__}: {e})"
                 if not yours:
                     raise Block(f"{why}. {_until(name)}") from e
-                notice(f"{why}. {UNGUARDED}")
+                _told(yours, why)
                 continue
             attention.once(h, f"[hook {who} for {name!r} failed and was skipped: {type(e).__name__}: {e}{at}]")
     return value
+
+
+def _told(yours, why):
+    """The user hears once for each of his commands that a guard was no use."""
+    from .display import notice
+
+    if why not in yours.told:
+        yours.told.add(why)
+        notice(f"{why}. {UNGUARDED}")
 
 
 def _until(name):
@@ -115,15 +123,17 @@ def _until(name):
     return "Nothing that it guards runs until it is repaired" + (", by the user" if name == "tool.call" else "")
 
 
-def _apart(fn, busy, tell, seconds=None, over=None):
-    """fn() on a thread that counts as this one: what somebody wrote may sit in one long call, and a stop must not wait for that."""
-    from . import cells, versions
+def _apart(fn, busy, tell, seconds=None, over=None, user=False):
+    """fn() on a thread that counts as this one: what somebody wrote may sit in one long call, and a stop must not wait for that. user: the command of
+    the user that it belongs to. What a hook of the agent does is never his."""
+    from . import cells, turn, versions
 
     out, here = cells.sink(), [(x, dict(vars(x))) for x in (state.loop.local, versions._here)]
 
     def work():
         me = threading.current_thread()
         me.lane_hooks, me.lane_sink = busy, out
+        turn.yours.set(user or False)
         for x, fields in here:
             vars(x).update(fields)
         with state.loop.patient(tell, seconds):

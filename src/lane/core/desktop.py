@@ -7,8 +7,10 @@ import sys
 
 def command(title, text, urgent=False):
     """The command of this machine for it, or None; over ssh the desktop is on another one."""
-    if os.environ.get("LANE_NO_DESKTOP") or "SSH_CONNECTION" in os.environ:
+    if os.environ.get("LANE_NO_DESKTOP"):
         return None
+    if "SSH_CONNECTION" in os.environ:  # herdr does not hand on what signal() sends, but takes a command
+        return [os.environ.get("HERDR_BIN_PATH") or "herdr", "notification", "show", title[:200], "--body", text[:1000]] if "HERDR_ENV" in os.environ else None
     if sys.platform == "darwin":
         return ["osascript", "-e", "on run a", "-e", "display notification (item 2 of a) with title (item 1 of a)", "-e", "end run", title[:200], text[:1000]]
     if shutil.which("notify-send"):

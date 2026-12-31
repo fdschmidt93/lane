@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from test_agents_ui import add
-from test_review_ui import burst, seen, settle, typed, ui  # noqa: F401
+from test_review_ui import burst, busy, seen, settle, typed, ui  # noqa: F401
 from test_supervisor import start, until  # noqa: F401
 from test_ui import Run, screen
 
@@ -32,7 +32,7 @@ def test_searching_stays_quick():
     for query in ("a", "module", "aaaaaaaaaaaaaaab", "srcmodule7", "module499"):
         began = time.process_time()
         names.best(query)
-        assert time.process_time() - began < 0.5  # it takes about 0.01
+        assert time.process_time() - began < 0.5 * busy()  # it takes about 0.01
     assert marks("src/App.py", ["app", "sr"]) == [(4, 7), (0, 2)]
 
 

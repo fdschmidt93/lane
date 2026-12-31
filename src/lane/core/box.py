@@ -172,7 +172,7 @@ def lane_folder(sup, s, closed):
         out += ["--ro-bind", str(p.dir), str(p.dir)]
         p = sup.sessions.get(p.parent)
     if s.conf.get("source"):  # what the user made it a copy of
-        out += ["--ro-bind", *[str(sup.home / "s" / s.conf["source"])] * 2]
+        out += ["--ro-bind", *[str(sup._at(s.conf["source"]))] * 2]
     return out
 
 

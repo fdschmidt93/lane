@@ -41,6 +41,8 @@ DESK, RUN, DISPLAY = ROOT / f".lane/desk{N or ''}", Path(f"/tmp/lane-desk-{os.ge
 HOMES, WORK, SHOTS = DESK / "homes", DESK / "work", DESK / "shots"
 SCENES = ROOT / "tools/desk/scenes", DESK / "scenes"
 ENV = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8", "DISPLAY": DISPLAY, "XDG_RUNTIME_DIR": str(RUN), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={RUN}/bus", "LIBGL_ALWAYS_SOFTWARE": "1", "KITTY_CACHE_DIRECTORY": str(RUN)}
+BUS = f"""<busconfig><type>session</type><listen>unix:path={RUN}/bus</listen><policy context="default"><allow send_destination="*" eavesdrop="true"/>
+<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>"""  # it starts no services, such as portals and gvfs, which the usual one does as soon as kitty asks
 QUIET = {"env": ENV, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
 
 
@@ -61,30 +63,37 @@ def made():
     return fake
 
 
+@contextlib.contextmanager
+def display():
+    """The display with i3, and a desktop that shows notifications."""
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    (RUN / "i3.conf").write_text(f"font pango:monospace 9\nipc-socket {RUN}/i3.sock\nfocus_follows_mouse no\nfake-outputs 1600x900+0+0\n")
+    running = [subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1600x900x24", "-nolisten", "tcp"], **QUIET)]
+    try:
+        time.sleep(1)
+        running.append(subprocess.Popen(["i3", "-c", str(RUN / "i3.conf")], **QUIET))
+        if shutil.which("dunst"):  # notifications, on a bus of its own: none reaches the user
+            (RUN / "bus").unlink(missing_ok=True)
+            (RUN / "bus.conf").write_text(BUS)
+            running.append(subprocess.Popen(["dbus-daemon", f"--config-file={RUN}/bus.conf", "--nofork"], **QUIET))
+            running.append(subprocess.Popen(["sh", "-c", f"until [ -S {RUN}/bus ]; do sleep 0.1; done; exec dunst -config /dev/null"], **QUIET))
+        yield running[0]
+    finally:
+        for p in reversed(running):
+            p.terminate()
+
+
 def up(*args):
     p = argparse.ArgumentParser(prog="desk.py up")
     p.add_argument("-m", "--model"), p.add_argument("--cap", type=float, default=5)
     a = p.parse_args(args)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())
-    RUN.mkdir(mode=0o700, exist_ok=True)
     for d in (HOMES, WORK, SHOTS):
         d.mkdir(parents=True, exist_ok=True)
-    (RUN / "i3.conf").write_text(f"font pango:monospace 9\nipc-socket {RUN}/i3.sock\nfocus_follows_mouse no\nfake-outputs 1600x900+0+0\n")
-    running = [subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1600x900x24", "-nolisten", "tcp"], **QUIET)]
-    time.sleep(1)
-    running.append(subprocess.Popen(["i3", "-c", str(RUN / "i3.conf")], **QUIET))
-    if shutil.which("dunst"):  # notifications, on a bus of its own: none reaches the user
-        (RUN / "bus").unlink(missing_ok=True)
-        running.append(subprocess.Popen(["dbus-daemon", "--session", "--nofork", f"--address=unix:path={RUN}/bus"], **QUIET))
-        running.append(subprocess.Popen(["sh", "-c", f"until [ -S {RUN}/bus ]; do sleep 0.1; done; exec dunst -config /dev/null"], **QUIET))
-    try:
-        with tempfile.TemporaryDirectory() as made_up, relay(HOMES, [a.model or SCRIPTED], a.cap, home=None if a.model else made().home(made_up, "/{run}")) as (socket, models):
-            (RUN / "desk.json").write_text(json.dumps({"socket": socket, "model": models[0], "cap": a.cap, "pid": os.getpid()}))
-            print("ready", flush=True)
-            running[0].wait()
-    finally:
-        for p in reversed(running):
-            p.terminate()
+    with display() as screen, tempfile.TemporaryDirectory() as made_up, relay(HOMES, [a.model or SCRIPTED], a.cap, home=None if a.model else made().home(made_up, "/{run}")) as (socket, models):
+        (RUN / "desk.json").write_text(json.dumps({"socket": socket, "model": models[0], "cap": a.cap, "pid": os.getpid()}))
+        print("ready", flush=True)
+        screen.wait()
 
 
 def open_(name, folder="project"):
@@ -105,14 +114,22 @@ def open_(name, folder="project"):
     cmd = h.behind([sys.executable, "-P", "/run/inside.py", "bash", "-c", "export PATH=$HOME/bin:/opt/bin:$PATH; exec bash --norc -i"],
                    {ROOT / x: f"/opt/{x}" for x in ("tools", "tests")} | ({DESK / "bin": "/opt/bin"} if (DESK / "bin").is_dir() else {}))
     cmd.remove("--new-session")  # it needs a terminal of its own
+    window(name, *cmd)
+    print("open")
+
+
+def window(name, *cmd):
+    """A kitty window with a command in it, that kitty() reaches by its name. Returns its process."""
     (RUN / f"{name}.sock").unlink(missing_ok=True)
     with open(RUN / f"{name}.log", "w") as log:
-        subprocess.Popen(["kitty", "--title", name, "-o", "allow_remote_control=socket-only", "-o", "confirm_os_window_close=0", "-o", "update_check_interval=0", "-o", "startup_session=none",
-                          "--listen-on", f"unix:{RUN}/{name}.sock", *cmd], **{**QUIET, "stderr": log}, start_new_session=True)
-    for _ in range(50):
+        p = subprocess.Popen(["kitty", "--title", name, "-o", "allow_remote_control=socket-only", "-o", "confirm_os_window_close=0", "-o", "update_check_interval=0", "-o", "startup_session=none",
+                              "--listen-on", f"unix:{RUN}/{name}.sock", *cmd], **{**QUIET, "stderr": log}, start_new_session=True)
+    for _ in range(150):  # the first time on a Mac takes long
         time.sleep(0.2)
         if (RUN / f"{name}.sock").exists():
-            return print("open")
+            return p
+        if p.poll() is not None:
+            break
     sys.exit((RUN / f"{name}.log").read_text()[-500:])
 
 

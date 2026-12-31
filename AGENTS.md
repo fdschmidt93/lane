@@ -16,6 +16,8 @@ Run lane's code only like this: there it has no network and an empty home, so no
 - `lane.fake` is a made-up model for tests, the desk and plugins: it says what a script or the message tells it, also errors and broken connections.
 - To see and use the interface: `tools/desk/desk.py`, real kitty windows on a display that nobody sees, with a made-up model. `tools/desk/crowd.py 300`
   shows hundreds of made-up agents; `tools/desk/tracker.py` is a made-up MCP server with a sign-in.
+- In real terminals: `tools/ways.py` does the same things in kitty, tmux and herdr, also over ssh, and prints a table. For changes to keys, clipboard, colours,
+  pictures, notifications and to how lane starts and ends; `-k copy` or `ssh-herdr` for a part. `tools/ways.py get` fetches the programs once.
 - How well models do with lane: `lane bench`, see docs/bench.md. That costs money: ask first.
 
 What lane is meant to be:

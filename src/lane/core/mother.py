@@ -15,6 +15,10 @@ import socket
 import sys
 import tempfile
 
+from . import procs
+
+PATIENCE = 10  # seconds in which a mother that has answered before has to fork
+
 
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())  # so that the folder below goes
@@ -88,7 +92,11 @@ class Child:
         self.gone.set()
 
     async def wait(self):
-        await self.gone.wait()
+        while self.returncode is None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.gone.wait(), 1)
+            if self.returncode is None and not procs.born(self.pid):  # the mother hangs, or it would have said so
+                self.end(-signal.SIGKILL)
         return self.returncode
 
     def kill(self):
@@ -101,6 +109,8 @@ class Mother:
     async def start(cls, cmd, env, cwd, log):
         self = cls()
         self.children, self.asked, self.ids, self.lock, self.ended = {}, {}, itertools.count(), asyncio.Lock(), False
+        self.answers = False  # has it answered yet? The first time it may have to make an environment
+        self.hangs = False  # it does not answer any more: its children go on, but the next ones are not from it
         self.sock, its = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.sock.setblocking(False)
         try:
@@ -120,9 +130,10 @@ class Mother:
             while data := await loop.sock_recv(self.sock, 2**16):
                 m = json.loads(data)
                 if "code" in m:
-                    self.children.pop(m["pid"]).end(m["code"])
+                    child = self.children.pop(m["pid"])
+                    child.gone.is_set() or child.end(m["code"])
                     continue
-                asked = self.asked.pop(m["id"])
+                asked, self.answers = self.asked.pop(m["id"]), True
                 if "error" in m:
                     asked.done() or asked.set_exception(ChildProcessError(m["error"]))
                     continue
@@ -146,12 +157,17 @@ class Mother:
     async def fork(self, fds):
         """A child with these descriptors: what it reads and writes, and its log."""
         async with self.lock:  # the socket takes only a few at once
-            if self.ended:
-                raise ChildProcessError("what forks the sessions has ended")
+            if self.ended or self.hangs:
+                raise ChildProcessError(f"what forks the sessions {'has ended' if self.ended else 'does not answer'}")
             id = next(self.ids)
             self.asked[id] = f = asyncio.get_running_loop().create_future()
             socket.send_fds(self.sock, [json.dumps({"id": id}).encode()], fds)
-            return await f
+            try:
+                return await asyncio.wait_for(asyncio.shield(f), PATIENCE if self.answers else 60)  # what comes later is ended in _read()
+            except TimeoutError:
+                f.cancel()
+                self.hangs = True
+                raise ChildProcessError("what forks the sessions does not answer") from None
 
     async def end(self):
         for sig in (signal.SIGTERM, signal.SIGKILL):  # after the first, `uv run` and the mother remove their folders

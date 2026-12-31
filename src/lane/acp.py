@@ -216,6 +216,8 @@ class LaneAgent:
                 await self.cancel(session_id)
             if session_id in self.begun:
                 await self.request("end", session=session_id)
+            else:
+                await self.send("open", session=session_id, open=False)
             self.leave(o)
         self.threads.pop(session_id, None)
         return sc.CloseSessionResponse()
@@ -288,6 +290,7 @@ class LaneAgent:
         o.prompts = old.prompts if old else []
         o.config = self.options(name)
         self.open[name], self.threads[name] = o, mcp_servers
+        await self.send("open", session=name)
         return o
 
     def sent(self, event):

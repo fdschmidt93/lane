@@ -59,6 +59,16 @@ def begun(blocks):
     return {id: blocks[id] for id in sorted(blocks, key=place.get)}
 
 
+NAMED = "[You are now {new}, as the user has given you another name]"
+LOST = "[ended with the old one: "  # what a new process says of the jobs of the one before
+
+
+def name_in(messages):
+    """The name by which the agent of a conversation knows itself: what the last of its messages that speaks of it says, or None."""
+    said = "\n".join(str(m.get("content")) for m in messages)
+    return (re.findall(r"(?:\bYou are|\[You are now) ([\w-]+), (?:an agent working in|a copy of|as the user has given)", said) or [None])[-1]
+
+
 def since(every, kept):
     """(when the last message of these blocks began, when what came after them did, also if that was cut before); None if there is none."""
     said = [(id, b.get("time")) for id, b in every.items() if b.get("kind") in ("user", "text")]  # others may have a time of their own

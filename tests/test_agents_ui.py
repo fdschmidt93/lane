@@ -659,8 +659,8 @@ async def test_an_agent_that_waits_for_its_job(ui):  # noqa: F811
     fake.status("kid", "working")
     await settle(pilot)
     await pilot.press("escape")
-    await until(lambda: fake.of("stop"))
-    assert [m["session"] for m in fake.of("stop")] == ["kid"]
+    await until(lambda: any(not m.get("maybe") for m in fake.of("stop")))
+    assert [m["session"] for m in fake.of("stop") if not m.get("maybe")] == ["kid"]
 
 
 async def test_long_names_in_few_columns(ui):  # noqa: F811
@@ -932,17 +932,17 @@ async def test_the_terminal_says_that_you_are_needed(ui, monkeypatch, what):  # 
     await until(lambda: not app.query_one(Dock).open)
 
 
-@pytest.mark.parametrize("where", ["here", "ssh", "tmux"])
+@pytest.mark.parametrize("where", ["here", "ssh", "tmux", "herdr"])
 async def test_the_desktop_says_what_happened(ui, monkeypatch, tmp_path, where):  # noqa: F811
     """This one, or over ssh that of your terminal, and only while you look at something else; the text cannot end the signal."""
-    tool, out = tmp_path / "bin/notify-send", tmp_path / "told"
+    tool, out = tmp_path / ("bin/herdr" if where == "herdr" else "bin/notify-send"), tmp_path / "told"
     tool.parent.mkdir()
     tool.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {out}\n')
     tool.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tool.parent}:{os.environ['PATH']}")
-    for k in ("LANE_NO_DESKTOP", "SSH_CONNECTION", "TMUX"):
+    for k in ("LANE_NO_DESKTOP", "SSH_CONNECTION", "TMUX", "HERDR_ENV", "HERDR_BIN_PATH"):
         monkeypatch.delenv(k, raising=False)
-    for k in {"here": [], "ssh": ["SSH_CONNECTION"], "tmux": ["SSH_CONNECTION", "TMUX"]}[where]:
+    for k in {"here": [], "ssh": ["SSH_CONNECTION"], "tmux": ["SSH_CONNECTION", "TMUX"], "herdr": ["SSH_CONNECTION", "HERDR_ENV"]}[where]:
         monkeypatch.setenv(k, "x")
     fake, app, pilot = await ui()
     sent = []
@@ -960,7 +960,7 @@ async def test_the_desktop_says_what_happened(ui, monkeypatch, tmp_path, where):
     await turn()
     await until(lambda: sent or out.exists() and "Bye" in out.read_text())
     said = sent[0] if sent else out.read_text()
-    assert "main has finished" in said and "All tests pass." in said and out.exists() == (where == "here")
+    assert "main has finished" in said and "All tests pass." in said and out.exists() == (where in ("here", "herdr"))
     if sent:
         assert "\x07" not in said and said.count("\x1b") == {"ssh": 2, "tmux": 6}[where]
 
@@ -1042,7 +1042,7 @@ async def test_keys_do_not_hit_a_question_that_just_came(ui):  # noqa: F811
 
 async def test_escape_declines_the_question_on_screen_and_nothing_else(start):  # noqa: F811
     """The cells that ask are in the background: the turn is over, and the agent hears of the one that you declined."""
-    code = "from lane.api import ask, bg\nfor q in ['Release?', 'Tell them?']: bg(lambda q=q: print(q, ask(q, ['yes', 'no'])), name=q[:4])"
+    code = "import time\nfrom lane.api import ask, bg\nfor q in ['Release?', 'Tell them?']: bg(lambda q=q: print(q, ask(q, ['yes', 'no'])), name=q[:4]); time.sleep(0.3)"  # one after the other
     sup = await start({"main": [{"python": code}, "I wait", "I heard", {"python": "ask('And now?')"}, "never"]})
     s = sup.new()
     async with Run(sup) as (app, pilot):

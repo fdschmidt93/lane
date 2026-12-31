@@ -225,6 +225,7 @@ def test_unused_chats_end_and_come_back(serve, model):
     while web.chats and time.time() < end:
         time.sleep(0.2)
     assert not web.chats and not web.family
+    web.idle = 600
     after = v.get(f"/chats/{id}")  # from disk, no process is started for it
     for agent in (None, "helper"):  # the order between two agents does not matter
         assert [b for b in after["blocks"] if b.get("agent") == agent] == [b for b in before["blocks"] if b.get("agent") == agent] != []
@@ -233,7 +234,6 @@ def test_unused_chats_end_and_come_back(serve, model):
     assert not web.chats[id].open
     cost = web.known[id]["cost"]
     assert cost == pytest.approx(0.006)
-    web.idle = 600
     v.post(f"/chats/{id}", text="second")
     c = v.done(id)
     assert [b["md"] for b in c["blocks"] if b["kind"] == "text" and b.get("final") and "agent" not in b] == ["one", "two"]

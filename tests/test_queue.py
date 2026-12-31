@@ -2,11 +2,12 @@
 import asyncio
 import json
 
+import pytest
 from test_agents_ui import Run, log, screen
 from test_keys import status
 from test_supervisor import Ui, start, until  # noqa: F401
 
-from lane.ui.app import Prompt
+from lane.ui.app import LaneApp, Prompt
 
 WORK = {"bash": "until test -e go; do sleep 0.05; done"}
 
@@ -108,6 +109,7 @@ async def test_the_rest_is_answered_when_a_hook_stops_the_last(start, tmp_path):
     await until(lambda: len(s.unread) == 2)
     (sup.root / "go").touch()
     await until(lambda: texts(s) == ["first", "second"] and not s.unread and s.rests)
+    assert [b["text"] for b in s.blocks.values() if b.get("state") == "withdrawn"] == ["two"]  # it does not vanish
 
 
 async def test_what_waits_when_you_pause_waits_on(start):  # noqa: F811
@@ -124,7 +126,7 @@ async def test_what_waits_when_you_pause_waits_on(start):  # noqa: F811
     ui.send("user", text="go on")
     await until(lambda: not s.unread and s.rests)
     out = "\n".join(str(json.loads(x)["content"]) for x in (s.dir / "messages.jsonl").read_text().splitlines()[1:])
-    places = [out.index(x) for x in ("also this", "go on", "the user ran bash", "at the end")]
+    places = [out.index(x) for x in ("also this", "the user ran bash", "at the end", "go on")]  # as it was sent
     assert places == sorted(places) and out.count("also this") == 1
 
 
@@ -168,8 +170,12 @@ async def test_opening_it_again_starts_nothing(start):  # noqa: F811
     await asyncio.sleep(0.5)
     assert waits(s) == ["and this"] and not texts(s) and not (sup.root / "ran").exists()
     assert [b["text"] for b in s.blocks.values() if b.get("state") == "withdrawn"] == ["!echo ran > ran"]
+    app = LaneApp(str(sup.socket))
+    async with app.run_test(size=(100, 40)):  # what did not run is there as you wrote it
+        await until(lambda: app.ready and "did not run" in screen(app))
+        assert "!echo ran > ran" in app.query_one(Prompt).past and not [n for n in app._notifications if "failed" in n.message]
     ui.send("user", text="go on")
-    await until(lambda: texts(s) == ["one", "two"] and not s.unread)
+    await until(lambda: texts(s) == ["one"] and not s.unread)  # both are read together
 
 
 async def test_arrow_up_takes_back_what_you_sent_last(start):  # noqa: F811
@@ -189,6 +195,56 @@ async def test_arrow_up_takes_back_what_you_sent_last(start):  # noqa: F811
             box.text = ""
         (sup.root / "go").touch()
         await until(lambda: texts(s) == ["done"])
+
+
+async def test_what_you_take_back_stands_where_you_wrote_it(start):  # noqa: F811
+    sup = await start({"main": [WORK, "done"]})
+    s = sup.new()
+    async with Run(sup) as (app, pilot):
+        box = app.query_one(Prompt)
+        await send(app, pilot, "go", "enter")
+        await working(s)
+        for x in "!ls", "one":
+            await send(app, pilot, x)
+        await until(lambda: len(s.unread) == 2)
+        box.text = "and two"
+        await pilot.press("ctrl+home", "up")
+        await until(lambda: box.text == "one\nand two" and waits(s) == ["!ls"])
+        await pilot.press("ctrl+home", "up", "up")
+        await pilot.pause(0.3)
+        assert box.text == "one\nand two" and waits(s) == ["!ls"]  # with other text it would be another command
+
+
+async def test_a_command_that_waits_for_a_window_holds_up_nobody_else(start):  # noqa: F811
+    sup = await start({"main": [{"python": "a = agent('x', name='kid')\nprint(a.wait(60))"}, "main done"], "kid": [WORK, "kid done"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until(lambda: "kid" in sup.sessions)
+    kid = sup.sessions["kid"]
+    await working(kid)
+    ui.send("command", session="kid", line="/thinking low", later=True, window=True)
+    await until(lambda: kid.unread)
+    (sup.root / "go").touch()
+    await until(lambda: texts(s) == ["main done"])
+    assert waits(kid) == ["/thinking low"]
+
+
+@pytest.mark.parametrize("later", [False, True])
+async def test_esc_ends_a_hook_that_hangs_with_your_message(start, tmp_path, later):  # noqa: F811
+    d = tmp_path / "home/plugins"
+    d.mkdir(parents=True)
+    (d / "hangs.py").write_text("import time\nfrom lane.api import hook\n@hook('input')\ndef f(text):\n    if 'HANG' in text: time.sleep(60)\n")
+    sup = await start({"main": ["hi", "answer"]})
+    s = sup.new()
+    async with Run(sup) as (app, pilot):
+        await send(app, pilot, "hello", "enter")
+        await until(lambda: texts(s) == ["hi"])
+        await send(app, pilot, "one HANG", "alt+enter" if later else "enter"), await send(app, pilot, "two", "enter")
+        await until(lambda: len(s.unread) == 2)
+        await pilot.pause(0.5)
+        await pilot.press("escape")
+        await until(lambda: texts(s) == ["hi", "answer"] and not s.unread)
+        assert [b["text"] for b in s.blocks.values() if b.get("state") == "withdrawn"] == ["one HANG"]
 
 
 async def test_arrow_up_goes_to_the_agent_you_wrote_to_last(start):  # noqa: F811

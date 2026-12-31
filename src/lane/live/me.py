@@ -107,7 +107,7 @@ class Me:
 
 
 def _now():
-    return next(s for s in state.call("agent.list")["agents"] if s["name"] == state.id)
+    return state.call("agent.list", own=True)["agents"][0]
 
 
 

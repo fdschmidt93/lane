@@ -534,9 +534,11 @@ def test_a_job_that_ends_during_a_restart_is_told(lane, tmp_path):
     s = lane(tmp=tmp_path)
     s.py("bg(bash, 'sleep 0.3; echo later', name='later')")
     s.proc.kill(), s.proc.wait(), time.sleep(0.4)
-    u = lane(tmp=tmp_path, restarted="lane was ended", run="r2")  # goes on another day
+    u = lane(["ok"], tmp=tmp_path, restarted="lane was ended", run="r2")  # lane was killed, and goes on another day
+    told(u, "[shell later finished]\nlater")
+    v = lane(tmp=tmp_path, restarted="lane was ended", run="r3", lost=["later"])
     time.sleep(0.3)
-    assert "[shell" not in str(u.messages) + str(u.sent)
+    assert "[shell" not in str(v.sent)
 
 
 def test_a_command_may_delete_the_folder_of_the_session(lane, tmp_path):

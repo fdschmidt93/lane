@@ -5,11 +5,13 @@ from pathlib import Path
 from lane.core import box
 
 id = "main"  # this agent's name
+ids = "main"  # what the ids of its blocks begin with, also when the user has given it another name
 root = Path.cwd()  # the project
 home = Path.cwd() / ".lane"  # lib/, notes/, ui/
 dir = home / "s" / "main"  # this session's own files
 loop = live = shell = wire = None
 config = {}
+ended = []  # jobs that have ended in the processes before this one: {"name", "ended", "how", …}
 broken = {}  # {hook: why nothing passes it}, as a plugin that guards there cannot be loaded, see Session.guarded()
 plugins = {}  # plugin modules with something for the agent (__all__)
 parent = None

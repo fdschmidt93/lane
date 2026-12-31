@@ -314,4 +314,4 @@ async def test_an_answer_is_as_wide_as_the_window(start):  # noqa: F811
         await say(app, pilot, "go")
         for width in (180, 70, 180):
             await pilot.resize_terminal(width, 40)
-            await until(lambda w=width: w - 12 < max(len(x.rstrip()) for x in screen(app).splitlines() if "word word" in x) < w)
+            await until(lambda w=width: w - 12 < max(len(x.rstrip()) for x in ["", *screen(app).splitlines()] if "word word" in x or not x) < w)

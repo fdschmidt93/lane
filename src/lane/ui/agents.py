@@ -141,14 +141,14 @@ def does(s):
 
 
 def whose(b):
-    """The conversation in which a block was made: a copy has those of another one."""
+    """What the ids of the conversation begin with in which a block was made: a copy has those of another one."""
     return b["id"].rsplit("-", 2)[0]
 
 
 def about(s):
     """How a conversation of yours began, or how a copy went on: that tells it from the others."""
     said_ = [] if s.get("parent") else [b for b in app.blocks.get(s["name"], {}).values() if b["kind"] == "user" and b.get("text")]
-    return plain(next((b["text"] for b in said_ if whose(b) == s["name"]), said_[0]["text"] if said_ else ""))
+    return plain(next((b["text"] for b in said_ if whose(b) == s.get("ids", s["name"])), said_[0]["text"] if said_ else ""))
 
 
 def outline(value):
@@ -769,6 +769,18 @@ def follow(m):
         app.dirty.update({x["id"]: x for x in together(app.blocks[name][m["block"]["id"]])})
 
 
+@on("renamed")
+def renamed(m):
+    old, new = m["old"], m["new"]
+    for d in (cards, signs, listed):
+        if old in d:
+            d[new] = d.pop(old)
+    for k in [k for k in unfolded if k.startswith(f"{old} #")]:
+        unfolded[new + k[len(old):]] = unfolded.pop(k)
+    box, put = app.base.query_one("#dock"), lambda x: tuple(map(put, x)) if isinstance(x, tuple) else new if x == old else x
+    box.at, box.view = put(box.at), {k: {*map(put, v)} if isinstance(v, set) else v for k, v in box.view.items()}
+
+
 @on("ask")
 @on("asked")
 def answered(m):
@@ -855,8 +867,20 @@ async def close(args):
         raise RuntimeError(f"{name} is not a conversation of your own; there are {', '.join(mine)}. /stop ends subagents")
     if app.origin() == name and (to := app.before(name)):
         await app.show_session(to)
-    await app.ask("end", session=name, others=True)  # a call that runs may take seconds to stop
-    app.notify(f"{name} is closed; the history (ctrl+r, tab) opens it again")
+    r = await app.ask("end", session=name, others=True)  # a call that runs may take seconds to stop
+    ended = " and ".join(f"{n} {x}{'s' * (n != 1)}" for x, n in (("agent", r.get("agents")), ("job", r.get("jobs"))) if n)
+    app.notify(f"{name} is closed{f', and with it {ended} ended' if ended else ''}; the history (ctrl+r, tab) opens it again")
+
+
+@command("name", "another name for the agent on screen, or for one that you name: /name [agent] new-name", words=lambda before: {} if before else {n: s["status"] for n, s in app.sessions.items()})
+async def name(args):
+    *old, new = [w.lstrip("@") for w in args.split()] or [""]
+    if not new or len(old) > 1:
+        raise RuntimeError("Usage: /name new-name, or /name agent new-name")
+    old = old[0] if old else app.current
+    if old not in app.sessions:
+        raise RuntimeError(f"no agent {old}; there are {', '.join(app.sessions)}")
+    app.notify(f"{old} is called {(await app.ask('name', session=old, name=new))['name']} now")
 
 
 @command("pause", "hold agents back, also from what ends in the background; each goes on when you write to it: /pause [names | #tag | all], all with the one you talk to", words=others)

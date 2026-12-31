@@ -20,7 +20,7 @@ from test_supervisor import NoMcp, Ui, start, texts, until  # noqa: F401
 
 from lane import cli, embed
 from lane.client import Client
-from lane.core import config
+from lane.core import config, procs
 from lane.core import supervisor as sv
 
 boxed = pytest.mark.skipif(not shutil.which("bwrap") or subprocess.run(["bwrap", "--ro-bind", "/", "/", "true"], capture_output=True).returncode != 0, reason="no bwrap")
@@ -123,7 +123,7 @@ async def test_lanes_that_start_at_once_agree_on_the_session_folder(tmp_path, mo
     env = {**os.environ, "PYTHONPATH": str(Path(cli.__file__).parent.parent)}
     many = [subprocess.Popen([sys.executable, "-c", code, str(tmp_path / "p")], env=env, stdout=subprocess.PIPE, text=True) for _ in range(6)]
     assert [p.communicate()[0] for p in many] == ["[]\n"] * 6
-    assert [p.name for p in (tmp_path / "p/.lane").iterdir()] == ["s"] and [p.name for p in (tmp_path / "home").iterdir()] == ["mark"]
+    assert [p.name for p in (tmp_path / "p/.lane").iterdir()] == ["s"] and [p.name for p in (tmp_path / "home").iterdir()] == ["secret"]
 
 
 async def test_logs_do_not_follow_links(start, tmp_path):
@@ -700,6 +700,8 @@ async def test_an_agent_keeps_its_task_until_it_has_it(start, monkeypatch):
     def then_nothing(self, s, m):
         if s.name == "kid" and not taken:
             taken.append(os.kill(s.proc.pid, signal.SIGSTOP))
+            while procs.look(s.proc.pid)[0] not in ("T", ""):  # with other tests beside this one it may take a moment
+                time.sleep(0.001)
         return read(self, s, m)
 
     monkeypatch.setattr(sv.Supervisor, "on_read", then_nothing)

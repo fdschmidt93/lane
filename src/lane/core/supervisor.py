@@ -7,6 +7,7 @@ import base64
 import contextlib
 import errno
 import fcntl
+import glob
 import hashlib
 import importlib
 import itertools
@@ -134,7 +135,8 @@ class Session:
 
     def __init__(self, sup, name, root, parent=None, task=None, **conf):
         self.sup, self.name, self.root, self.parent, self.task, self.conf = sup, name, Path(root), parent, task, conf
-        self.dir = sup.home / "s" / name
+        self.dir = sup.home / "s" / name  # that stays as long as it is open, see Supervisor.rename()
+        self.ids, self.was = name, []  # what the ids of its blocks begin with, the name it was made with; names it had since it was opened
         self.status, self.report, self.python = "waiting", None, ""
         self.usage, self.earlier = ({"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0} for _ in range(2))  # since it was opened, and before that
         self.old = 0.0  # dollars, before lane was started
@@ -214,9 +216,9 @@ class Session:
         return {
             "name": self.name, "status": self.status, "parent": self.parent, "task": (self.task or "")[:200], "root": str(self.root),
             "model": name, "alone": not m or bool(self.sup.fake_model) or self.sup.registry.alone(m), "thinking": level(m, self.thinking) if m else self.thinking, "levels": fit, "change": change, "usage": self.usage, "earlier": self.earlier,
-            "context": self.context, "hit": self.hit, "window": self.window(m), "input": (m or {}).get("input") or ["text"], "python": self.python, "jobs": self.jobs, "ended": self.jobs_ended, "timers": self.timers, "waiting": self.waiting_for, "heard": self.heard if self.alive else self.told, "rests": self.rests, "since": self.since, "unread": self.unread,
-            "tags": self.conf.get("tags") or [], "report": (self.report or "")[:300], "began": self.began, "done_at": self.ended, "seen": self.seen, "alive": self.running,
-            **({"error": self.report or "", "trouble": self.trouble} if self.status == "failed" or self.failed and self.status in ("idle", "starting") else {}),
+            "screens": len({c.id for c in self.sup.clients if c.shows == self.name}), "context": self.context, "hit": self.hit, "window": self.window(m), "input": (m or {}).get("input") or ["text"], "python": self.python, "jobs": self.jobs, "ended": self.jobs_ended, "timers": self.timers, "waiting": self.waiting_for, "heard": self.heard if self.alive else self.told, "rests": self.rests, "since": self.since, "unread": self.unread,
+            "ids": self.ids, "was": self.was, "tags": self.conf.get("tags") or [], "report": (self.report or "")[:300], "began": self.began, "done_at": self.ended, "seen": self.seen, "alive": self.running,
+            **({"error": self.report or self.failed or "", "trouble": self.trouble} if self.status == "failed" or self.failed and self.status in ("idle", "starting") else {}),
         }
 
     def choice(self):
@@ -260,7 +262,8 @@ class Session:
     @property
     def waiting_for(self):
         """How much will still begin a turn by itself."""
-        return self.wakes + (len(self.queue) if self.alive and not self.halt else 0)
+        due = itertools.takewhile(lambda p: not p["kw"].get("window"), self.queue)  # a command of the interface, and what comes after it, waits for a window
+        return self.wakes + (len([*due]) if self.alive and not self.halt else 0)
 
     @property
     def rests(self):
@@ -278,7 +281,7 @@ class Session:
     def unread(self):
         """What the user has sent and it has not read or run, as blocks; by: a cell or command. The task of an agent is from the one that started it."""
         its = lambda p: {"sender": self.parent} if p.get("task") and self.parent else {}  # noqa: E731
-        return [{"id": p["kw"]["id"], "kind": "user", **its(p), **({"by": "user"} if p["op"] != "user" else {}), "text": SENT[p["op"]] + p["text"], "time": p["time"], "state": "later" if p["kw"].get("later") else "queued"}
+        return [{"id": p["kw"]["id"], "kind": "user", **its(p), **({"by": "user"} if p["op"] != "user" else {}), "text": SENT[p["op"]] + p["text"], "time": p["time"], "window": p.get("by"), "state": "later" if p["kw"].get("later") else "queued"}
                 for p in self.pending if p["op"] in SENT and not p.get("runs")]
 
     def keep(self, op, text, /, **kw):
@@ -286,7 +289,7 @@ class Session:
         that the agent has not read yet: the end of a job, a wake(), what the user ran. Then also: out, a process has it,
         or this window, see Supervisor.flow(); shown and block, what the process has made of a message; read: from now on it cannot be taken back;
         runs: it is a cell or command that has begun, and the agent has not heard yet what came of it; ran: its block, if there is one."""
-        more = {"from": kw.pop("client", None)}
+        more = {"from": kw.pop("client", None), "by": kw.pop("by", None)}  # by: the window that has sent it
         if op in SENT:
             self.sup.n += 1
             kw |= {"id": f"sent-{self.sup.run_id}-{self.sup.n}", "line" if op == "command" else "text": text}
@@ -311,13 +314,14 @@ class Supervisor:
         self.given, self.fake_model = {k: v for k, v in (given or {}).items() if v is not None}, ask_model
         (self.settings, self.notes), self.wrong = config.load(self.root, self.given), []  # `wrong`: what is wrong with the model files
         self.sessions, self.clients, self.asks, self.ui = {}, set(), {}, {}
+        self.holders = set()  # connections that only say which windows there are, see Client.do_hold()
         self.updated = False  # whether lane's files are others than those that run
         self.reopening = asyncio.Lock()
         self.run_id = str(time.time_ns() // 10**6)  # block ids start with it, also those that are on disk already
         self.spent, self.reserved, self.capped = 0.0, 0.0, 0  # capped: how many calls wait until you raise the cap
         self.signed = Counter()  # {provider: how often it got another key}
         self.registry, self.read = None, None  # which state of its files the sessions and clients know
-        self.mothers = {}
+        self.mothers, self.old_mothers = {}, []
         self.clean = {self.root} if self.settings["trusted"] else set()  # see trusts()
         self.mcp_wrong = []  # what the user was told of the files that name the MCP servers
         self.mcp, self.mcp_task, self.unsigned, self.once = None, None, [], []  # once: notes for the first interface that comes
@@ -352,6 +356,7 @@ class Supervisor:
                     raise RuntimeError(f"a lane already runs in {self.root}; `kill {f.read().strip()}` ends it") from None
             self.lock.truncate(0)
             print(os.getpid(), file=self.lock, flush=True)
+        self._settle()
         self.log(f"lane {await asyncio.to_thread(version.version)} starts, Python {sys.version.split()[0]}, {sys.platform}")
         self.load_models()
         if not self.settings["python"] and python_for(self.root, self.settings)[1] == box.NO_UV:
@@ -455,7 +460,7 @@ class Supervisor:
             self._save(s)
         for t in self.tasks - {asyncio.current_task()}:
             t.cancel()
-        for t in self.mothers.values():
+        for t in (*self.mothers.values(), *self.old_mothers):
             with contextlib.suppress(OSError):
                 await (await t).end()
         if self.mcp_task:
@@ -480,10 +485,11 @@ class Supervisor:
         """End these conversations as if lane ended, while it goes on for others. `lane -c` opens them again."""
         names, last = [s.name for s in its if self._counts(s)], self.seen
         self._closed([x for s in its for x in self.family(s)])
-        await asyncio.gather(*(self.drop(s, "closed") for s in its))
-        self.missed = [*(n for n in self.missed if n not in names), *names]
-        self._note_open()
-        self.wanted = last if last in names else None
+        async with self.reopening:  # `lane -c` waits until they have ended
+            await asyncio.gather(*(self.drop(s, "closed") for s in its))
+            self.missed = [*(n for n in self.missed if n not in names), *names]
+            self._note_open()
+            self.wanted = last if last in names else None
 
     def spawn_task(self, coro):
         t = asyncio.get_running_loop().create_task(coro)
@@ -538,9 +544,9 @@ class Supervisor:
         """(name, lock) of an empty folder for a new conversation. One that was used before is set aside, but with `fresh`, or if it is
         that of an agent, left alone. None is called "all", which means all of them, or "user"."""
         name, n = base, 2
-        its = lambda: any(x.get("name") == name for f in (self.home / "s").glob("*/agents.jsonl") for x in self._rows(f.parent.name, f.name))
         while True:
-            if name.lower() not in ("all", "user") and name not in self.sessions and not ((self.home / "s" / name / "messages.jsonl").exists() and (fresh or its())):
+            d = self.home / "s" / name
+            if name.lower() not in ("all", "user") and name not in self.sessions and not d.is_symlink() and not ((d / "messages.jsonl").exists() and (fresh or self._an_agents(name))):
                 d = self._folder(name)
                 lock = _lock(d)
                 if lock is not None and not any(d.iterdir()):
@@ -551,13 +557,22 @@ class Supervisor:
                     continue
             name, n = f"{base}-{n}", n + 1
 
+    def _an_agents(self, name):
+        """Is this the name of an agent that another one has started?"""
+        return any(x.get("name") == name for f in (self.home / "s").glob("*/agents.jsonl") for x in self._rows(f.parent.name, f.name))
+
+    def _at(self, name):
+        """The folder of a conversation, open or not."""
+        return s.dir if (s := self.sessions.get(name)) else self.home / "s" / name
+
     def _reclaim(self, name):
         """The lock of the folder of a conversation that goes on."""
         if name in self.sessions:
             its = self.top(self.sessions[name])
             raise RuntimeError(f"the conversation {name} is open in " + ("another program" if its.host else "an editor; go on with it there, or close it" if its.editor else "`lane`; go on with it there, or end it with /close"))
-        d = self._folder(name)
-        lock = _lock(d)
+        if self._at(name).is_symlink():
+            self._settle()
+        lock = None if self._at(name).is_symlink() else _lock(d := self._folder(name))
         if lock is None:
             raise RuntimeError(f"the conversation {name} is open in another program")
         old = None if _used(d) else max(filter(_used, d.parent.glob(f"{name}.*")), default=None, key=lambda p: p.name)
@@ -579,8 +594,9 @@ class Supervisor:
             root = box.inside(root, self.root, "folder")
         for k in ("lib", "fork"):  # the new session copies them itself, in its own sandbox
             if conf.get(k):
-                box.inside(conf[k], self.real / "s" / (parent or conf["source"]), k)
+                box.inside(conf[k], self.real / "s" / self._at(parent or conf["source"]).name, k)
         name, lock = (name, self._reclaim(name)) if resume else self._claim(name, bool(parent or host or conf.get("source") and not conf.get("aside")))
+        self.missed = [n for n in self.missed if n != name]
         s = Session(self, name, root or self.root, parent, task, **conf)
         s.lock, s.host, s.editor = lock, host, editor
         model, thinking, gone = self._last(s) if resume else (None, None, conf.get("gone"))
@@ -599,7 +615,7 @@ class Supervisor:
             s.closing, s.pending = "asleep", [] if s.spoken else s.pending
         s.model = self._whole(s.model)
         if resume and (kept := self._state(s)):
-            s.kept, s.used = kept, kept["used"]
+            s.kept, s.used, s.ids = kept, kept["used"], kept["ids"] or name
         if resume and not host:  # a program begins anew
             s.seen = kept["seen"] if kept else time.time()
             if kept and kept["ended"]:
@@ -613,9 +629,9 @@ class Supervisor:
             self._pin(s, {**b, "state": "gone"})  # of a job, also of one of its agents, which has ended with lane
         for n, r in enumerate(rows):
             i = r.get("id")
-            if r.get("of") == name or str(i).startswith(f"{name}-"):  # a copy did not pay for what it copied
+            if r.get("of") == s.ids or str(i).startswith(f"{s.ids}-"):  # a copy did not pay for what it copied
                 if isinstance(u := r.get("usage"), dict):
-                    paid[i or n] = u, r.get("run") == self.run_id or str(i).startswith(f"{name}-{self.run_id}.")
+                    paid[i or n] = u, r.get("run") == self.run_id or str(i).startswith(f"{s.ids}-{self.run_id}.")
                     if i in s.blocks:
                         s.last(u)
                 elif i in s.blocks and isinstance(r.get("context"), int):  # it was shortened
@@ -624,7 +640,12 @@ class Supervisor:
             for k in s.earlier:
                 s.earlier[k] += u.get(k) or 0
             s.old += 0 if now else u.get("cost") or 0
+        for b in s.blocks.values():
+            if b.get("kind") == "picture":
+                b["path"] = str(self._image(b["path"]))
         self.sessions[name] = s
+        for x in self.sessions.values():
+            x.was = [n for n in x.was if n != name]  # from now on that means this one
         if resume:
             self._take_up(s)
         for b in [b for b in s.blocks.values() if b.get("unsaved")]:
@@ -664,6 +685,11 @@ class Supervisor:
         """When the user did something last in this conversation or with an agent of it; 0: never."""
         return max((b.get("time") or 0 for x in self.family(s) for b in (*x.blocks.values(), *x.unread) if _by_user(b)), default=0) or int(s.spoken)  # he may have gone back to before all he had said
 
+    @staticmethod
+    def at_it(s):
+        """Would something of its work be cut off if it ended now?"""
+        return s.status in ("working", "frozen") or bool(s.timers or s.calls_for and not s.halt)
+
     def _counts(self, s):
         """Is this a conversation of the user, or an agent of one, in which he has done something?"""
         return self.top(s) in self._yours() and self._touched(self.top(s))
@@ -678,12 +704,17 @@ class Supervisor:
 
     def _note_open(self):
         """Write down which conversations the user has open, for reopen(). One in which he has done nothing yet is left out."""
+        self.private or config.sandbox(self.root, self.asked_for())
         self.wanted = None  # by now another one is
-        names, there = [s.name for s in self._yours() if self._touched(s)], self.home / "s"
+        names = [s.name for s in self._yours() if self._touched(s)]
         with contextlib.suppress(OSError):
-            with self.file(there / "open.new", "w") as f:
-                json.dump({"open": [*names, *self.missed], "last": self._latest().name if names else None, "sandbox": self.given.get("sandbox")}, f)
-            os.replace(there / "open.new", there / "open.json")
+            self._write_open({"open": [*names, *self.missed], "last": self._latest().name if names else None})
+
+    def _write_open(self, now):
+        there = self.home / "s"
+        with self.file(there / "open.new", "w") as f:
+            json.dump(now, f)
+        os.replace(there / "open.new", there / "open.json")
 
     def reopen(self):
         """lane -c: the conversations that were open when lane ended are open again. Returns the name of the one seen last. In a lane
@@ -708,13 +739,9 @@ class Supervisor:
             self.new()
         return self._latest().name
 
-    @staticmethod
-    def sandbox_before(root):
-        """{"sandbox": the one that the command line of the last lane here had asked for}, or {}. No agent in a sandbox can write that file."""
-        with contextlib.suppress(OSError, ValueError, TypeError, LookupError, RecursionError):  # none yet, or damaged
-            if kind := json.loads((Path(root) / ".lane/s/open.json").read_text())["sandbox"]:
-                return {"sandbox": kind}
-        return {}
+    def asked_for(self):
+        """The sandbox that the command line has asked for, now or, with -c, before; None also for `off`: then the settings count."""
+        return kind if (kind := self.given.get("sandbox")) != "off" else None
 
     def _were_open(self):
         """(names, the one used last) of the conversations that were open when lane ended."""
@@ -749,6 +776,134 @@ class Supervisor:
     def _past(self, name, at):
         return past.upto(self._rows(name, "messages.jsonl"), self._rows(name, "blocks.jsonl"), at)
 
+    def rename(self, s, name):
+        """Another name for `s`. Its process, its jobs and the sandbox need the folder that they began in, so that stays, and a link with the new name
+        leads to it, until nobody has the conversation open: see _settle(). If lane is killed meanwhile, the link says what is so, and all else follows it."""
+        new, old, top, there = box.plain(name), s.name, self.top(s), self.home / "s"
+        if new == "agent" != name.strip().lower():  # what is left of a text without a letter
+            raise ValueError(f"{name!r} is no name: it takes letters, digits, - and _")
+        if new.lower() in ("all", "user"):
+            raise ValueError(f"no agent can be called {new}: that means {'all of them' if new.lower() == 'all' else 'you'}")
+        if new == old:
+            raise ValueError(f"{old} has this name already")
+        if top.host or top.editor or any(c.editor and c.id in top.windows for c in self.clients):
+            raise RuntimeError(f"{old} is open in {'a program' if top.host else 'an editor'}, which knows it by this name")
+        if top.closing not in (None, "asleep"):
+            raise RuntimeError(f"{old} is being closed")
+        if new != s.dir.name:
+            self._vacate(new)
+            try:
+                (there / new).symlink_to(s.dir.name)
+            except OSError as e:
+                raise RuntimeError(f"{old} cannot be called {new}: {e.strerror}") from None
+        put = lambda x: new if x == old else x  # noqa: E731
+        self.sessions = {put(n): x for n, x in self.sessions.items()}
+        s.name, s.was = new, [n for n in (*s.was, old) if n != new]
+        for x in self.sessions.values():
+            x.parent, x.was = put(x.parent), [n for n in x.was if n != new]
+            if "source" in x.conf:
+                x.conf["source"] = put(x.conf["source"])
+            for p in x.pending:
+                p["kw"] |= {k: put(p["kw"][k]) for k in ("sender", "name") if k in p["kw"]}
+                if p["op"] == "agent" and p["kw"]["name"] == new:
+                    p["text"] = self._seen(p["kw"])
+        for a in self.asks.values():
+            a["session"], a["maybe"] = put(a["session"]), [*map(put, a["maybe"])]
+        for c in self.clients:
+            c.shows = put(c.shows)
+        for names in self.mcp.holders.values() if self.mcp else ():
+            if old in names:
+                names.symmetric_difference_update((old, new))
+        self.seen, self.wanted = put(self.seen), put(self.wanted)
+        self.ui = {re.sub(rf"\A{old}:", f"{new}:", k): v for k, v in self.ui.items() if k not in (f"{old}:commands:{old}", f"{old}:words:{old}")}
+        self.tell_clients("session", session=s.public())  # first, as they learn the name from it
+        for x in self.family(s)[1:]:
+            if x.parent == new:
+                self.tell_clients("session", session=x.public())
+        self._commands(s)
+        for x in self.known_to(s):
+            x.send("renamed", old=old, new=new)
+            if card := next((b for b in reversed(x.blocks.values()) if b.get("kind") == "agent" and b.get("name") == old), None):
+                self.block(x, {"id": card["id"], "name": new})
+        if up := self.sessions.get(s.parent):
+            self.write(up, "agents.jsonl", {"name": new, "was": old})
+            self._tell_name(up, s, old, "[your agent {old} is called {new} now]")
+        self._tell_name(s, s, old, past.NAMED)
+        if self._counts(s):
+            self._note_open()
+        if old != s.dir.name:
+            (there / old).unlink(missing_ok=True)
+        return new
+
+    def _tell_name(self, to, s, old, text):
+        """`to` reads once with its next message that `s` has another name, and nothing if it has the old one again by then."""
+        if not (to.begun or to.writer):  # it reads its name when it begins
+            return
+        for p in [p for p in to.pending if p.get("named") is s]:
+            old = p["old"]
+            self._arrived(to, lambda q, p=p: q is p)
+            to.send("forget", ids=[p["kw"]["id"]])
+        if s.name != old:
+            self.tell_agent(to, text.format(old=old, new=s.name), about="name()" if to is s else "hold()", named=s, old=old)
+        self._note_now(to)
+
+    def _vacate(self, name):
+        """Is this name free? A folder that lane has made for it, and in which nobody has said anything, is set aside."""
+        d = self.home / "s" / name
+        if name in self.sessions:
+            raise RuntimeError(f"the name {name} is taken")
+        if of := next((x.name for x in self.sessions.values() if x.dir == d), None):
+            raise RuntimeError(f"the name {name} is taken until {of} is closed, which was called so before and still has the folder of this name")
+        if d.is_symlink() or d.exists() and (_used(d) or self._an_agents(name)):
+            raise RuntimeError(f"the name {name} is taken by a conversation in the history")
+        if d.exists():
+            if (lock := _lock(d)) is None:
+                raise RuntimeError(f"the name {name} is taken by a conversation in another program")
+            _set_aside(d)
+            os.close(lock)
+
+    def _settle(self):
+        """Give the folders of renamed conversations their new names, if nobody has them open. lane may be killed at each step: the next one that starts does
+        what is left. The link is out of the way first, with a dot before its name, and goes last."""
+        there, plain, links = self.home / "s", re.compile(r"\.?[\w-]+", re.A), {}
+        for x in [there / x.name for x in os.scandir(there) if x.is_symlink()]:
+            if plain.fullmatch(x.name) and plain.fullmatch(os.readlink(x)):
+                links.setdefault(os.readlink(x), []).append(x)
+        for old, its in links.items():
+            d, link = there / old, max(its, key=lambda x: (x.name[0] == ".", x.lstat().st_mtime_ns))  # two if it was killed in rename(): the last one counts
+            new = there / link.name.lstrip(".")
+            copied = any(not s.begun and str(s.conf.get("lib") or "").startswith(f"{d}/") for s in self.sessions.values())  # a new agent still reads there
+            with contextlib.suppress(OSError):
+                lock = _lock(d) if d.exists() else None
+                try:
+                    if d.exists():
+                        if lock is None or copied:
+                            continue
+                        link = link.rename(there / f".{new.name}")
+                        d.rename(new)
+                    if new.is_dir():
+                        self._follow_names(new, {old, *(x.name.lstrip(".") for x in its)} - {new.name})
+                finally:
+                    lock is None or os.close(lock)
+                for x in [x for x in its if x.name.lstrip(".") != new.name] + [link]:
+                    x.unlink(missing_ok=True)
+
+    def _follow_names(self, folder, was):
+        """What is written down under the names that this conversation had. Most often rename() has done all of it."""
+        there, new = folder.parent, folder.name
+        with contextlib.suppress(OSError, ValueError, TypeError, LookupError), self.file(there / "open.json", "r") as f:
+            kept = json.load(f)
+            now = {"open": [new if n in was else n for n in kept["open"]], "last": new if kept["last"] in was else kept["last"]}
+            if now != kept:
+                self._write_open(now)
+        for f in [f for f in there.glob("*/agents.jsonl") if not f.parent.is_symlink()]:
+            if (its := self._read(types.SimpleNamespace(dir=f.parent), f.name, "name").keys()) & {new, *was}:  # who has started it
+                cards = [{"id": i, "name": new} for i, b in self._ever(f.parent.name).items() if b.get("kind") == "agent" and b.get("name") in was]
+                for file, rows in (f, [{"name": new, "was": old} for old in was & its]), (f.with_name("blocks.jsonl"), cards[-1:]):
+                    if rows:
+                        with self.file(file) as out:
+                            out.writelines(json.dumps(x) + "\n" for x in rows)
+
     def request(self, s, op, **kw):
         """Ask a session to do something for the user. Returns a future, which has what came of it when it is done."""
         self.n += 1
@@ -778,7 +933,7 @@ class Supervisor:
     async def fork(self, old, at=None, aside=""):
         """(another agent of the user, text): it has the conversation `old`, open or not, as it was at a block. That one is not touched.
         aside: a question for it. It gets the conversation only, no variables: an agent that works need not stop for that."""
-        s, folder = self.sessions.get(old), self.home / "s" / old
+        s, folder = self.sessions.get(old), self._at(old)
         runs = self._runs(s, at) if s else []
         said, rows, text = await asyncio.to_thread(self._past, old, at)
         if not said:
@@ -788,6 +943,7 @@ class Supervisor:
         rows += [b for b in runs if b["id"] not in there]
         has = await self.request(s, "fork") if s and not aside else {"lib": str(folder / "lib"), "fork": str(folder)}
         model, thinking, gone = (s.model, s.thinking, None) if s else self._last(types.SimpleNamespace(name=old, dir=folder))
+        old = s.name if s else old  # it may have got another one meanwhile
         name = old.partition(".")[0]
         base = re.sub(r"-\d+$", "", name)  # main of main-2, but lr-3 is a name of its own
         a = self.new("btw" if aside else base if (self.home / "s" / base).exists() else name, root=s and s.root, source=old, aside=bool(aside), runs=bool(runs), since=since, lib=has["lib"], fork=has["fork"], model=model, thinking=thinking, gone=gone)
@@ -811,7 +967,7 @@ class Supervisor:
         """The pane of another conversation and the rows of its tables."""
         src, sha = types.SimpleNamespace(dir=folder), lambda id: hashlib.sha256(id.encode()).hexdigest()[:16]
         for b in self._read_pane(src).values():
-            id = f"{a.name}-pane-{b['pane']}"
+            id = f"{a.ids}-pane-{b['pane']}"
             with contextlib.suppress(OSError):
                 if b.get("all"):
                     self._copy_rows(folder, b["all"], a.dir, b2 := f"{sha(id)}.json")
@@ -828,19 +984,22 @@ class Supervisor:
 
     def history(self, name=None):
         """What was said in one conversation, or in all of this project, also what was cut."""
-        folders = [name] if name else sorted(d.name for d in (self.home / "s").iterdir() if d.is_dir() and not d.is_symlink())
+        every = [*(self.home / "s").iterdir()]
+        now = {os.readlink(d): d.name for d in every if d.is_symlink()}  # see rename()
+        folders = [name] if name else sorted(now.get(d.name, d.name) for d in every if d.is_dir() and not d.is_symlink())
         kids, out = set(), []
         for n in folders:
             with contextlib.suppress(OSError):
-                kids |= {x.get("name") for x in self._rows(n, "agents.jsonl")}
+                kids |= self._read(types.SimpleNamespace(dir=self._at(n)), "agents.jsonl", "name").keys()
                 shown, every = past.blocks(self._rows(n, "blocks.jsonl"))
                 said = [{k: b[k] for k in ("id", "kind", "text", "md", "time", "state") if k in b} | {"cut": i not in shown} for i, b in every.items() if b.get("kind") in ("user", "text")]
-                out.append({"name": n, "open": n in self.sessions, "blocks": said})
+                its = self.sessions[n].ids if n in self.sessions else (self._state(types.SimpleNamespace(dir=self._at(n))) or {}).get("ids")
+                out.append({"name": n, "ids": its or n, "open": n in self.sessions, "blocks": said})
         return [{**c, "agent": c["name"] in kids} for c in out if c["blocks"]]
 
     def _read(self, s, name, key):
         """{key: dict} of a file with one dict per line, of which a later one with the same key replaces fields. "news": the reports of
-        an agent that `s` was not told yet."""
+        an agent that `s` was not told yet. "was": it had this name until then."""
         out = {}
         if (s.dir / name).exists():
             for line in self.file(s.dir / name, "r"):
@@ -848,7 +1007,7 @@ class Supervisor:
                     x = json.loads(line)
                     if "told" in x:
                         x["news"] = [] if x["told"] else [*out[x[key]].get("news", []), {"status": x["status"], "report": x["report"]}]
-                    out[x[key]] = {**out.get(x[key], {}), **x}
+                    out[x[key]] = {**(x.get("was") and out.pop(x["was"], None) or out.get(x[key], {})), **x}
         return out
 
     def _read_pane(self, s):
@@ -861,6 +1020,8 @@ class Supervisor:
         if not (self.home / "s" / old["name"]).is_dir():
             return
         conf = {"lib": str(s.dir / "lib"), **{k: old.get(k) for k in ("tags", "model", "thinking", "fork", "returns")}}  # copies are made if it had not begun
+        if conf["fork"]:
+            conf["fork"] = str(s.dir / "fork" / Path(conf["fork"]).name)  # the folder may have got another name
         a = self.new(old["name"], old["task"], s.name, old["root"], resume=True, **conf)
         a.status, a.report, a.data = old.get("status"), old.get("report"), old.get("data")
         times = [b["time"] for b in a.blocks.values() if b.get("time")] + [a.left] * bool(a.left)
@@ -882,7 +1043,8 @@ class Supervisor:
     @staticmethod
     def _seen(news):
         """How these news begin in the conversation of an agent that has read them, see keep()."""
-        return f"[agent {news['name']} {news['status']}]\n{news['report'].strip()[:100]}"
+        said = news["report"].strip()[:100]
+        return f"[agent {news['name']} {news['status']}]\n{said}" if said or news["status"] != "done" else f"[agent {news['name']} done, without an answer]"
 
     def _note(self, a, **fields):
         """Keep how an agent stands with the conversation of the one that started it, for _bring_back()."""
@@ -895,7 +1057,7 @@ class Supervisor:
         if s.kept is None and not (s.begun or s.parent or s.conf.get("source")) and (s.model, s.thinking) == (self._whole(self.default_model()), self.settings.get("defaultThinkingLevel")):
             return
         now = {"model": s.model, "thinking": s.thinking, "used": s.used, "began": s.began, "ended": s.ended, "seen": s.seen,
-               "failed": s.failed, "trouble": s.failed and s.trouble}
+               "failed": s.failed, "trouble": s.failed and s.trouble, "ids": s.ids}
         if now != s.kept:
             s.kept = now
             self.write(s, "state.json", now)
@@ -907,7 +1069,7 @@ class Supervisor:
             for k in "began", "ended", "seen":
                 x[k] = x[k] and float(x[k])
             model, level = x["used"] or (None, None)
-            return {**x, "used": (model, level) if model else None, "failed": None if x["failed"] is None else str(x["failed"])}
+            return {**x, "ids": x.get("ids") and str(x["ids"]), "used": (model, level) if model else None, "failed": None if x["failed"] is None else str(x["failed"])}
 
     def _last(self, s):
         """The model and level of a conversation, to go on with them; and that model if there is none like it now."""
@@ -988,12 +1150,12 @@ class Supervisor:
         s.pong = math.inf  # uv may have to make an environment first; set before the watcher can see the process
         if resume and not any(p["text"] == GO_ON for p in s.pending):
             s.keep("message", GO_ON, sender="lane", text=GO_ON)
-        first, now, top, s.settings = not s.begun, s.choice(), self.top(s), self.settings
         self.n += 1
         try:
+            first, now, top, s.settings = not s.begun, s.choice(), self.top(s), self.settings
             conf = {
-                "id": s.name, "run": f"{self.run_id}.{self.n}", "root": str(s.root), "home": str(self.base(s) / ".lane"), "dir": str(s.dir), "parent": s.parent,
-                **({"fork": s.conf.get("fork"), "lib": s.conf.get("lib"), "source": s.conf.get("source"), "aside": s.conf.get("aside"), "runs": s.conf.get("runs"), "since": s.conf.get("since")} if first else {"restarted": restarted, "lost": s.lost, "yours": [b for b in self._going(s) if b.get("job")], "unsaved": [x.decode() for x in s.unsaved.get("messages.jsonl", ())], **(old or {})}),
+                "ids": s.ids, "run": f"{self.run_id}.{self.n}", "root": str(s.root), "home": str(self.base(s) / ".lane"), "dir": str(s.dir),
+                **({"fork": s.conf.get("fork"), "lib": s.conf.get("lib"), "source": s.conf.get("source"), "aside": s.conf.get("aside"), "runs": s.conf.get("runs"), "since": s.conf.get("since")} if first else {"restarted": restarted, "lost": s.lost, "ended": s.jobs_ended, "yours": [b for b in self._going(s) if b.get("job")], "unsaved": [x.decode() for x in s.unsaved.get("messages.jsonl", ())], **(old or {})}),
                 "tools": top.conf.get("tools"), "instructions": top.conf.get("instructions"),
                 "config": {**self.told(), "trusted": self.trusts(self.base(s)), **now["config"]},
                 "turn": now["turn"], "guards": self.guards(),
@@ -1010,7 +1172,8 @@ class Supervisor:
             self._break_off(s, self._going(s))
             return self._status(s, "failed", f"cannot start: {e}")
         proc = s.proc
-        s.send("start", **conf, python=s.python, halted=s.halt)  # not in the environment, where a long task has no room
+        s.pending = [p for p in s.pending if p["kw"].get("about") != "name()"]  # it looks itself whether the agent knows its name
+        s.send("start", **conf, id=s.name, parent=s.parent, python=s.python, halted=s.halt)  # not in the environment, where a long task has no room
         if s.settings is not self.settings:  # you have changed some while the process started
             self.tell(s)
         s.send("config", **s.choice())  # and maybe the model
@@ -1088,8 +1251,8 @@ class Supervisor:
         if not any(x.kind == s.kind and x is not s and (x.proc is None or x.proc.returncode is None) for x in self.sessions.values()):
             return None
         for kind, task in list(self.mothers.items()):
-            if task.done() and (task.exception() or task.result().ended):
-                del self.mothers[kind]
+            if task.done() and (task.exception() or task.result().ended or task.result().hangs):
+                self.old_mothers.append(self.mothers.pop(kind))
         if s.kind not in self.mothers:
             log = self.file(self.home / "s" / "mother.log", "w")
             self.mothers[s.kind] = asyncio.create_task(Mother.start([*cmd, str(HERE / "core" / "boot.py")], env, self.root, log))
@@ -1187,7 +1350,7 @@ class Supervisor:
     def _note_now(self, s):
         """Keep in now.json what would be missing if lane were killed: whether it works, the blocks that are not through, the names of its jobs, and
         what it has not read."""
-        now = {"busy": s.busy, "blocks": self._going(s) if s.going else [], "jobs": [*s.lost, *(j["name"] for j in s.jobs), *self._questions(s)], "news": [{**p["kw"]} for p in s.pending if p["op"] == "news"],
+        now = {"busy": s.busy, "blocks": self._going(s) if s.going else [], "jobs": [*s.lost, *(j["name"] for j in s.jobs), *self._questions(s)], "ended": s.jobs_ended, "news": [{**p["kw"]} for p in s.pending if p["op"] == "news"],
                **({"sandbox": box.name(self.settings["sandbox"])} if self.boxed else {})}
         if now != s.noted:
             s.noted = now
@@ -1199,7 +1362,7 @@ class Supervisor:
             with self.file(s.dir / "now.json", "r") as f:
                 now = s.noted = json.load(f)
                 s.left = os.fstat(f.fileno()).st_mtime  # see _watch()
-            s.lost = [*map(str, now["jobs"])]
+            s.lost, s.jobs_ended = [*map(str, now["jobs"])], [j for j in now.get("ended") or () if isinstance(j["ended"], (int, float))]
             s.blocks |= {b["id"]: b for b in now["blocks"]}
             for x in now.get("news") or ():  # it waits until he writes, as looking at a conversation starts nothing
                 s.keep("news", x["text"], **{**x, "wake": False})
@@ -1305,6 +1468,7 @@ class Supervisor:
     async def end(self, s, why="stopped"):
         """End an agent's process, and also the agents it started if it does not only go to sleep."""
         s.closing, proc, launching = why, s.proc, s.launching
+        over = [j["name"] for j in s.jobs if j["kind"] == "shell" and (s.dir / "out" / Path(j["path"]).with_suffix(".code").name).exists()]  # its process has not said so yet
         below = [c for c in self.sessions.values() if c.parent == s.name and not c.closing and why != "asleep"]
         for c in below:
             c.closing = why  # so that none starts now
@@ -1329,9 +1493,9 @@ class Supervisor:
             if c.status == why == "stopped" != c.reported:  # if `s` comes back, it must not wait for them
                 self._status(c, "stopped", f"stopped with {s.name}")
         if s.closing:
-            names = [j["name"] for j in s.jobs]
+            names = [j["name"] for j in s.jobs if j["name"] not in over]
             s.lost += [*names, *(f"`{textwrap.shorten(x['script'], 60, placeholder=' …')}`" for x in left if x["name"] not in names)]
-            s.busy, s.jobs, s.jobs_ended, s.timers, s.wakes = False, [], [], 0, 0
+            s.busy, s.jobs, s.timers, s.wakes = False, [], 0, 0
             self._break_off(s, self._going(s))  # it had no process when it was ended
             self._note_now(s)
             if s.at_work or s.status == "paused":
@@ -1356,6 +1520,8 @@ class Supervisor:
                 if host:  # of a program, which may make thousands; one of yours has it again when you open it again
                     self.ui = {k: v for k, v in self.ui.items() if not k.startswith(f"{x.name}:")}
                 self.tell_clients("gone", name=x.name, spent=self.cost)
+                if x.name != x.dir.name:
+                    self._settle()
         if used:
             self._note_open()
         self._fill()
@@ -1430,7 +1596,7 @@ class Supervisor:
         rid = m.pop("rid")
 
         async def answer():
-            mcp_config.caller.set(s.name)
+            mcp_config.caller.set(s)
             try:
                 out = handler(s, m)
                 out = await out if asyncio.iscoroutine(out) else out
@@ -1459,7 +1625,7 @@ class Supervisor:
         s.pong = time.monotonic()
         s.python = f"{m['python']}, {s.python}"
         s.usage.setdefault("cost", 0.0)
-        if (copy := Path(s.conf.get("fork") or "")).parent == self.home / "s" / (s.parent or s.conf.get("source") or "") / "fork":  # it was made for this start
+        if (copy := Path(s.conf.get("fork") or "")).parent == self._at(s.parent or s.conf.get("source") or "") / "fork":  # it was made for this start
             with contextlib.suppress(OSError):
                 at = os.open(copy.parent, os.O_DIRECTORY | os.O_NOFOLLOW)  # an agent writes there and could have made it a link
                 shutil.rmtree(copy.name, ignore_errors=True, dir_fd=at)
@@ -1485,23 +1651,20 @@ class Supervisor:
     def guards(self):
         """{plugin file: the hooks with which it is a guard}, as sessions have last loaded them, also in an earlier lane."""
         try:
-            with self.file(self.home / "s" / "guards.json", "r") as f:
-                return {str(k): [*map(str, v)] for k, v in json.load(f).items()}
+            return {str(k): [*map(str, v)] for k, v in config.read_json(config.user_dir() / "guards.json").items()}
         except (OSError, ValueError, TypeError, AttributeError, RecursionError):  # none yet, or damaged
             return {}
 
     def on_guards(self, s, m):
-        there = self.home / "s"
-        with contextlib.suppress(OSError):
-            with self.file(there / "guards.new", "w") as f:
-                json.dump({**{k: v for k, v in self.guards().items() if v}, m["file"]: m["names"]}, f)
-            os.replace(there / "guards.new", there / "guards.json")
+        with contextlib.suppress(OSError, ValueError):  # for all projects: a plugin of the user is a guard also where it has never loaded
+            config.rewrite(config.user_dir() / "guards.json", lambda text: config.put(text, [str(m["file"])], [*map(str, m["names"])] or None), mode=0o600)
 
     def on_kept(self, s, m):
         """A hook has kept a message from the agent."""
         kept = next((p for p in s.pending if p["op"] in ("user", "message") and p["text"] == m["text"]), None)
         self._arrived(s, lambda p: p is kept)
         if kept and kept["op"] == "user":
+            self.unread(s, "user", kept["text"], kept["kw"]["id"])
             self.tell_clients("dropped", session=s.name)
         s.send("ping")  # its state may be the same as before
 
@@ -1594,15 +1757,17 @@ class Supervisor:
 
     def _news(self, s):
         unread = sum(p["op"] == "message" and p["kw"]["sender"] == s.parent for p in s.pending)
-        return {"name": s.name, "status": s.at_work and s.reported or s.status, "report": s.report or "", "data": s.data, "task": (s.task or "")[:200], "root": str(s.root), "tags": s.conf.get("tags") or [],
+        return {"name": s.name, "status": s.at_work and s.reported or s.status, "report": s.report or "", "data": s.data, "task": (s.task or "")[:200], "root": str(s.root), "tags": s.conf.get("tags") or [], "ended": s.ended,
                 "sent": s.sent, "read": s.sent - unread}
 
     def post(self, s, op, text, /, **kw):
         """Send what must not get lost: kept until `text` is in the conversation, and sent again if the session dies before that."""
         was = s.status
+        if s.halt and not s.busy and op in SENT and any(p["kw"].get("later") for p in s.queue):  # it goes on, in the order in which all of it was sent
+            kw["later"] = True
         if op not in ("agent", "bash", "python") and not kw.get("window"):
             s.halt = s.stopped = False
-        if s.halt and not s.busy and not kw.get("window"):  # there is no work to wait for
+        if s.halt and not s.busy and not s.queue and not kw.get("window"):  # there is no work to wait for
             kw["later"] = False
         s.keep(op, text, **kw)
         if op in SENT:
@@ -1729,7 +1894,7 @@ class Supervisor:
         if "reset" in m["message"]:  # until the provider counts again
             s.context = size // 4
             self.tell_clients("session", session=s.public())
-        if s.lost and m["message"].get("role") == "user":  # it reads there which jobs have ended
+        if s.lost and m["message"].get("role") == "user" and past.LOST in str(m["message"].get("content")):  # it reads there which jobs have ended
             s.lost = []
             self._note_now(s)
         if s.pending and m["message"].get("role") in ("user", "tool"):
@@ -1909,10 +2074,10 @@ class Supervisor:
             await asyncio.wait_for(p.wait(), 5)
 
     def on_ui_set(self, s, m):
-        if m["name"] == f"commands:{s.name}":
+        if m["name"] in [f"commands:{n}" for n in (s.name, *s.was)]:
             s.commands = m["value"]
             return self._commands(s)
-        if m["name"] == f"words:{s.name}":  # the commands follow
+        if m["name"] in [f"words:{n}" for n in (s.name, *s.was)]:  # the commands follow
             s.words = m["value"]
             return None
         self.ui[f"{s.name}:{m['name']}"] = m["value"]
@@ -1980,9 +2145,9 @@ class Supervisor:
 
     def _callers(self, form):
         """(agent, agents): whose question a form of an MCP server is, or whose it may be. Who talks to an embedded agent may be a stranger, so it is not told."""
-        names = {*form.calls.values()} - {None}
-        mine = [n for n in self.sessions if n in names and not self.top(self.sessions[n]).host]
-        return (mine[0], []) if mine and len(names) == 1 else (None, mine)
+        its = {*form.calls.values()} - {None}
+        mine = [n for n, s in self.sessions.items() if s in its and not self.top(s).host]
+        return (mine[0], []) if mine and len(its) == 1 else (None, mine)
 
     def _form(self, a):
         """A call that this form may be for has ended, or the form."""
@@ -2157,6 +2322,8 @@ class Supervisor:
         if name := m.get("name"):  # one, with its whole report
             x = self._known(s, name)
             return {"agents": [{**x.public(), "report": x.report or "", "data": x.data}]}
+        if m.get("own"):
+            return {"agents": [s.public()]}
         return {"agents": [x.public() for x in self.known_to(s)]}
 
     # -- models ------------------------------------------------------------------------------------------------------------
@@ -2314,6 +2481,11 @@ class Supervisor:
         reply["message"]["model"] = f"{model['provider']}/{model['id']}"
         return reply
 
+    def _image(self, path):
+        """Where a picture is now: its name says what is in it, and the folder it is in may have got another name, see rename()."""
+        p = Path(path)
+        return p if p.exists() else next((self.home / "s").glob(f"*/images/{glob.escape(p.name)}"), p)
+
     def _with_pictures(self, model, body):
         """The messages name their pictures by path in .lane; the model gets what is in the files, if it reads pictures."""
         out = []
@@ -2321,7 +2493,7 @@ class Supervisor:
             paths, m = m.get("images") or [], {k: v for k, v in m.items() if k != "images"}
             for p in paths if "image" in (model.get("input") or []) else ():
                 try:
-                    with self.file(self.home / p, "rb") as f:
+                    with self.file(self._image(self.home / p), "rb") as f:
                         data = f.read()
                     m.setdefault("images", []).append({"mime": mimetypes.guess_type(p)[0], "data": base64.b64encode(data).decode()})
                 except OSError:
@@ -2475,7 +2647,7 @@ class Supervisor:
         if body is not None:
             s.last(u)
         elif u:  # no block of its own has it
-            self.write(s, "blocks.jsonl", {"of": s.name, "run": self.run_id, "usage": u})
+            self.write(s, "blocks.jsonl", {"of": s.ids, "run": self.run_id, "usage": u})
         self.tell_clients("session", session=s.public())
 
     # -- MCP -----------------------------------------------------------------------------------------------------------------
@@ -2493,8 +2665,8 @@ class Supervisor:
     async def _mcp_asks(self, question, options, **about):
         """A server or its permission, in the conversation of the agent that uses it. A sign-in stands below the message box of all, and who
         talks to an embedded agent may be a stranger."""
-        s = None if "form" in about else self.sessions.get(mcp_config.caller.get())
-        return await self.ask(s.name if s and not self.top(s).host and "sign" not in about else None, question, options, **about)
+        s = None if "form" in about else mcp_config.caller.get()
+        return await self.ask(s.name if s and self.sessions.get(s.name) is s and not self.top(s).host and "sign" not in about else None, question, options, **about)
 
     def no_mcp(self):
         """Is there no MCP server, and nothing wrong with the files that would name one?"""

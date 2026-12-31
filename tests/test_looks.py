@@ -21,6 +21,7 @@ async def test_the_message_at_the_top_when_the_list_of_agents_opens(ui):  # noqa
     await pilot.press("down")
     await until(lambda: app.log_view.size.height < was)
     await settle(pilot)
+    await pilot.pause(0.5)  # it looks again after the next drawing
     said = str(line.render())
     app.asked_above()  # what it says after another look
     assert line.visible and str(line.render()) == said

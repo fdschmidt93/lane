@@ -42,7 +42,9 @@ class Client:
         self.write((json.dumps({"op": op, **kw}, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
 
     def close(self):
-        self.sup.clients.discard(self)
+        self.sup.clients.discard(self), self.sup.holders.discard(self)
+        if s := self.sup.sessions.get(self.shows):
+            self.sup.tell_clients("session", session=s.public())
         for s in self.sup.sessions.values():
             self.sup.ran(s, lambda p: p["out"] is self)  # it may have been that which ended the window
         if self.out and not self.writer.is_closing():
@@ -87,19 +89,17 @@ class Client:
             self.send("answer", rid=rid, error=str(e) or type(e).__name__, kind=getattr(e, "kind", None))
 
     def session(self, m):
-        name = m.get("session") or "main"
-        if name not in self.sup.sessions:
+        name, all = m.get("session") or "main", self.sup.sessions
+        if not (s := all.get(name) or next((s for s in all.values() if name in s.was), None)):  # a window may have sent this before it heard of another name
             raise LookupError(f"no agent {name!r}")
-        return self.sup.sessions[name]
+        return s
 
     def do_hello(self, m):
         sup = self.sup
         sup.look_at_settings()
         self.answers, self.editor, self.id = m.get("answers", True), m.get("kind") == "acp", m.get("window") or self.id
-        there = self.others()
-        for s in sup.sessions.values() if self.window else ():
-            if not (s.parent or s.host or s.windows and there):  # it goes on with what was left running, and with what has had no window yet
-                s.windows = {self.id}
+        for s in self.open(with_nobody=True) if self.window else ():  # it goes on with what was left running, and with what has had no window yet
+            s.windows, s.editor = {self.id}, False
         self.send(
             "state", root=str(sup.root), spent=sup.cost, last=sup.on_screen(), sessions=[s.public() for s in sup.sessions.values()],
             blocks={s.name: [{**b, **s.notes.get(b["id"], {})} for b in s.blocks.values()] for s in sup.sessions.values()}, ui=sup.ui, notes=sup.notes + sup.wrong + (sup.once if self.window else []),
@@ -110,13 +110,16 @@ class Client:
 
     def do_user(self, m):
         s = self.session(m)
-        self.sup.steer(s, m["text"], bool(m.get("later")))
+        self.sup.steer(s, m["text"], bool(m.get("later")), by=self.id)
         return {"n": s.told}
 
+    def do_name(self, m):
+        return {"name": self.sup.rename(self.session(m), m["name"])}
+
     def do_unqueue(self, m):
-        """Take back what the agent has not read yet; last: only what was sent last, one command or the messages after it."""
+        """Take back what the agent has not read yet and this window has sent, or nobody knows who; last: only what was sent last, one command or the messages after it."""
         s = self.session(m)
-        its = self.sup.open(s)
+        its = [p for p in self.sup.open(s) if p.get("by") in (None, self.id)]
         if m.get("last") and its:
             n = next((n for n, p in enumerate(reversed(its)) if not self.sup.plain(p)), len(its))
             its = its[-max(n, 1):]
@@ -134,7 +137,10 @@ class Client:
         await self.sup.stop_agent(s, "by the user")
 
     async def do_stop(self, m):
+        """maybe: only if it is at work, or is about to be."""
         s = self.session(m)
+        if m.get("maybe") and not s.busy and s.heard == s.told:
+            return {"n": s.told}
         await self.sup.stop_turn(s, below=m.get("all"), hold=m.get("hold", False), why=m.get("why") or "by the user")
         return {"n": s.told}
 
@@ -154,6 +160,8 @@ class Client:
     async def do_fork(self, m):
         """Another agent with the conversation as it was at `block`, or all of it. aside: a question that it answers while the first one goes on."""
         s, text = await self.sup.fork(m["session"], m.get("block"), m.get("aside") or "")
+        if self.window:
+            s.windows.add(self.id)
         if m.get("aside"):
             self.sup.steer(s, m["aside"], False)
         return {"name": s.name, "text": text}
@@ -171,36 +179,38 @@ class Client:
         self.sup.restart(self.session(m))
 
     def do_python(self, m):
-        self.sup.reach(self.session(m), "python", text=m["text"], quiet=m.get("quiet", False), later=m.get("later", False))
+        self.sup.reach(self.session(m), "python", text=m["text"], quiet=m.get("quiet", False), later=m.get("later", False), by=self.id)
 
     def do_show(self, m):
         s = self.session(m)
-        self.sup.close_pane(s, f"{s.name}-pane-{m.get('name') or m['path']}", closed=False)
+        self.sup.close_pane(s, f"{s.ids}-pane-{m.get('name') or m['path']}", closed=False)
         self.sup.reach(s, "show", path=m["path"], name=m.get("name"))
 
     def do_unshow(self, m):
         self.sup.close_pane(self.session(m), m["id"])
 
     def do_bash(self, m):
-        self.sup.reach(self.session(m), "bash", text=m["text"], quiet=m.get("quiet", False), later=m.get("later", False))
+        self.sup.reach(self.session(m), "bash", text=m["text"], quiet=m.get("quiet", False), later=m.get("later", False), by=self.id)
 
     async def do_command(self, m):
         s, line = self.session(m), m["line"]
         name, word, said = (*line.lstrip("/").split(maxsplit=2), "", "", "")[:3]
-        mcp_config.caller.set(s.name)
+        mcp_config.caller.set(s)
         if m.get("window"):  # it is one of the interface, for when the agent has finished
-            self.sup.post(s, "command", line, later=True, window=True, client=self)
+            self.sup.post(s, "command", line, later=True, window=True, client=self, by=self.id)
         elif name not in (s.commands or {}) and (its := await self.sup.prompts_of(s, name)):
             if word not in its:
                 raise LookupError(f"/{name} needs one of its prompts: {', '.join(its)}")
             text = await self.sup.mcp.prompt(name, its[word], said.strip())
-            self.sup.steer(s, line, bool(m.get("later")), full=f'<prompt server="{name}" name="{its[word].name}">\n{text}\n</prompt>\n\n{line}')
+            self.sup.steer(s, line, bool(m.get("later")), by=self.id, full=f'<prompt server="{name}" name="{its[word].name}">\n{text}\n</prompt>\n\n{line}')
         else:
-            self.sup.reach(s, "command", text=line, later=m.get("later", False))
+            self.sup.reach(s, "command", text=line, later=m.get("later", False), by=self.id)
         return {"n": s.told}
 
     def do_shows(self, m):
-        sup, self.shows = self.sup, m["session"]
+        sup, before, self.shows = self.sup, self.shows, m["session"]
+        for x in (sup.sessions.get(before), sup.sessions.get(self.shows)):
+            before != self.shows and x and sup.tell_clients("session", session=x.public())  # on how many screens it is
         if (s := sup.sessions.get(self.shows)) and sup.top(s) in sup._yours() and sup.top(s).name != sup.seen:
             sup.seen = sup.top(s).name
             if sup._touched(sup.top(s)) and not sup.wanted:  # else the user may still want that one
@@ -208,7 +218,7 @@ class Client:
         if s and s.ended and s.seen < s.ended:
             sup.tell_clients("session", session=s.public())
         if s and self.window:
-            sup.top(s).windows.add(self.id)
+            self.do_open(m)
         s and sup.flow(s)  # a command may wait for a window that shows it
 
     def do_seen(self, m):
@@ -240,7 +250,7 @@ class Client:
             sup.registry.find(m["model"])  # says what is wrong now, not at the first call
         conf = {k: m[k] for k in ("model", "thinking", *(("root", "tools", "instructions", "cap", "answers", "mcp") if own else ())) if m.get(k) is not None}
         s = sup.new(name, m.get("task"), resume=m.get("resume", False), host=self if own else None, editor=self.editor, **conf)
-        if self.editor:
+        if self.window or self.editor:
             s.windows.add(self.id)
         if not own:
             for x in sup.family(s):
@@ -251,12 +261,16 @@ class Client:
 
     async def do_reopen(self, m):
         sup = self.sup
-        async with sup.reopening:
+        async with sup.reopening:  # what ends with its window has ended by then
+            old = []
             if not any(map(sup._touched, sup._yours())) and sup._were_open()[0]:  # a plain `lane` in which nobody has done anything yet does not count
                 for s in sup._yours():
+                    old += [s.name] * bool(s.windows & self.others())
                     await sup.drop(s)
             before = {*sup.sessions}
             name = sup.reopen()
+        for n in old:
+            sup.tell_clients("notify", session=n, title="lane", text="`lane -c` in another window has opened the earlier conversations again", urgent=False)
         for s in sup.sessions.values():
             if s.name not in before:
                 self._show_again(s)
@@ -280,8 +294,12 @@ class Client:
         """others: only if there are others, as two windows may each close one."""
         s, yours = self.session(m), self.sup._yours()
         if m.get("others") and s in yours and not any(x is not s and not x.closing for x in yours):
-            raise RuntimeError("this is your only conversation: /new opens another one, /quit ends lane")
+            raise RuntimeError("this is your only conversation: /new opens another one, /quit leaves")
+        self.sup.missed = [n for n in self.sup.missed if n != s.name]
+        its = self.sup.family(s)
+        ended = {"agents": sum(map(self.sup.at_it, its)), "jobs": sum(len(x.jobs) for x in its)}
         await self.sup.drop(s)
+        return ended
 
     async def do_delete(self, m):
         """End a conversation, if it is open, and set its folder aside, where no list shows it. `new` with `resume` would bring it back."""
@@ -375,7 +393,7 @@ class Client:
         what, name = m["what"], m.get("name")
         if what == "give" and not m["servers"] and not self.sup.mcp:
             return {"wrong": []}
-        mcp_config.caller.set(m.get("session"))
+        mcp_config.caller.set(m.get("session") and self.session(m))
         h = None if what == "list" and self.sup.no_mcp() else await self.sup.mcp_host()
         if what == "list":
             servers, errors = (h.servers(), h.load()[1]) if h else ([], [])
@@ -408,24 +426,45 @@ class Client:
         """Everything ends, whoever has it open."""
         self.sup.spawn_task(self.sup.close())
 
-    def others(self):
-        """The other windows and editors that are connected."""
-        return {c.id for c in self.sup.clients if c.window or c.editor} - {self.id}
+    def do_hold(self, m):
+        """The process of a window, from before the interface comes until after the last one has gone: a window that starts or begins anew counts, too."""
+        self.id = m["window"]
+        self.sup.holders.add(self), self.sup.clients.discard(self)
+
+    def do_open(self, m):
+        """This window or editor has the conversation open; open=False: no longer."""
+        s = self.sup.top(self.session(m))
+        s.windows.add(self.id) if m.get("open", True) else s.windows.discard(self.id)
+
+    def others(self, terminals=False):
+        """The other windows and editors that are there; terminals: only windows."""
+        return {c.id for c in (*self.sup.holders, *self.sup.clients) if c in self.sup.holders or c.window or c.editor and not terminals} - {self.id}
+
+    def open(self, with_nobody=False):
+        """The conversations of windows and editors, not those of programs; or only those that no other one has open now."""
+        return [s for s in self.sup.sessions.values() if not (s.parent or s.host) and not (with_nobody and s.windows & self.others())]
 
     async def do_leave(self, m):
         """The user quits this window or editor. What no other one has open ends, and lane if nothing is left. What was left running, by /detach or as its
-        window was lost, goes on. dry: only say what would end."""
-        sup, there, every = self.sup, self.others(), [s for s in self.sup.sessions.values() if not s.parent]
-        its = [s for s in every if self.id in s.windows and not s.windows & there]
+        window was lost, goes on, which the answer says: `stays`. dry: only say what would happen."""
+        sup, there, last = self.sup, self.others(), self.window and not self.others(terminals=True)
+        free = self.open(with_nobody=True)
+        its = [s for s in free if self.id in s.windows or last and not s.windows]
+        stays = [s.name for s in free if s not in its and any(sup.at_it(x) or x.jobs or x.name in {a["session"] for a in sup.asks.values()} for x in sup.family(s))]
         if m.get("dry"):
-            all = [x for s in its for x in sup.family(s)]
-            return {"here": self.shows in sup.sessions and sup.top(sup.sessions[self.shows]) in its, "agents": sum(x.status in ("working", "frozen") or bool(x.timers or x.calls_for) for x in all), "jobs": sum(len(x.jobs) for x in all)}
-        for s in every:
+            all, seen = [x for s in its for x in sup.family(s)], sup.sessions.get(self.shows)
+            return {"here": not seen or sup.top(seen) in its, "agents": sum(map(sup.at_it, all)), "jobs": sum(len(x.jobs) for x in all), "stays": stays}
+        sup.holders = {c for c in sup.holders if c.id != self.id}
+        for s in self.open():
             s.windows.discard(self.id)
-        if its == every and not sup.clients - {self}:
+            s.editor = s.editor and not s.windows & self.others(terminals=True)  # it is the user's now, who has it in a window
+        alone = lambda: not there and not sup.clients - {self}  # noqa: E731
+        if alone() and len(its) == sum(not s.parent for s in sup.sessions.values()):
             sup.spawn_task(sup.close())
             return {"lane": True}
         sup.clients.discard(self)  # it need not hear how they go
         await sup.quit(its)
         asyncio.get_running_loop().call_soon(self.close)  # after the answer
-        return {}
+        if not sup.sessions and not sup.clients and not sup.holders:  # another one has left meanwhile
+            sup.spawn_task(sup.close())
+        return {"stays": stays}

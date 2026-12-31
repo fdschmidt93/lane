@@ -1004,7 +1004,7 @@ async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
         await settle(pilot)
         assert app.focused is tile and "train-2" in seen(app)
         await pilot.press("-" if n == 1001 else "enter")
-        assert tile.table.query_ == "-" and tile.has_class("large") == (n == 1002) and "1 of 4 rows" in seen(app)  # the keys go on into it
+        await until(lambda n=n: tile.table.query_ == "-" and tile.has_class("large") == (n == 1002) and "1 of 4 rows" in seen(app))  # the keys go on into it
     await pilot.press("escape", "tab", "tab")  # over the message box
     await until(lambda: "step 1002" in seen(app))
     await pilot.press("tab")

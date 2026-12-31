@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import sys
@@ -100,7 +101,8 @@ class Session:
         ns = shell.user_ns
         import lane.live.state as state
 
-        state.id, state.root, state.home, state.dir = conf["id"], root, home, dir
+        state.id, state.ids, state.root, state.home, state.dir = conf["id"], conf.get("ids") or conf["id"], root, home, dir
+        state.ended = conf.get("ended") or []
         state.run, state.parent, state.config = conf["run"], conf.get("parent"), conf.get("config") or {}
         state.python_source = conf.get("python", "")
         state.bash_tool = bool(state.config.get("bashTool"))
@@ -157,21 +159,21 @@ class Session:
 
     def follow_threads(self):
         """What a thread prints belongs to the cell or function that started it, and it is stopped with that."""
-        cells, start, submit = self.cells, threading.Thread.start, ThreadPoolExecutor.submit
+        cells, by_user, start, submit = self.cells, self.api.turn.by_user, threading.Thread.start, ThreadPoolExecutor.submit
 
         def begin(thread):
-            thread.lane_hooks = getattr(threading.current_thread(), "lane_hooks", ())
+            thread.lane_hooks, thread.lane_yours = getattr(threading.current_thread(), "lane_hooks", ()), by_user()
             by = sys._getframe(1).f_globals.get("__name__", "")
             if not by.startswith("lane.") and by != "concurrent.futures.thread":  # the worker of a pool belongs to its task, see below
                 thread.lane_sink = cells.sink()
             start(thread)
 
         def hand_on(self, fn, /, *args, **kw):
-            sink, busy = cells.sink(), getattr(threading.current_thread(), "lane_hooks", ())
+            sink, busy, his = cells.sink(), getattr(threading.current_thread(), "lane_hooks", ()), by_user()
 
             def run():
                 me = threading.current_thread()
-                me.lane_sink, me.lane_hooks = sink, busy
+                me.lane_sink, me.lane_hooks, me.lane_yours = sink, busy, his
                 try:
                     return sink.job.part(lambda: fn(*args, **kw)) if sink else fn(*args, **kw)
                 finally:
@@ -250,14 +252,19 @@ class Session:
         s.ui_changed = lambda: self.plugins(dirs)  # every sync() calls it
         if not turn.messages:
             turn.add({"role": "system", "content": api.prompt.build()})
+        from lane.core import past
         from lane.live import agents, attention, jobs, versions
 
         if why := self.conf.get("restarted"):
             turn.engine["halted"], lost = bool(self.conf.get("halted")), self.conf.get("lost")
-            text = self.cells.anew(why) + (f"\n[ended with the old one: {', '.join(lost)}]" if lost else "")
+            text = self.cells.anew(why) + (f"\n{past.LOST}{', '.join(lost)}]" if lost else "")
+            if past.name_in(turn.messages) not in (s.id, None):
+                text += f"\n{past.NAMED.format(new=s.id)}"
+            if (here := s.rel(s.dir)) not in (was := re.findall(r"\bme\.folder,? is (?:now )?(\S+?)[.,\]](?=\s|$)", "\n".join(str(m.get("content")) for m in turn.messages)))[-1:] and was:
+                text += f"\n[me.folder is now {here}]"
             self.of_itself(text, wake=self.conf.get("wake", False) or self.conf.get("timers", 0) > len(s.loop.timers))  # it may be at rest and wait for one of them
         yours = {b["job"]: b for b in self.conf.get("yours") or ()}
-        for j in jobs.adopt({k: b["id"] for k, b in yours.items()}):
+        for j in jobs.adopt({k: b["id"] for k, b in yours.items()}, self.conf.get("lost") or ()):
             if j.block:
                 self.apart(self.by_hand, yours.pop(j.name), j)
             else:
@@ -296,6 +303,8 @@ class Session:
                     turn.background()
                 elif op == "agent":
                     agents.update(m)
+                elif op == "renamed":
+                    agents.renamed(m["old"], m["new"])
                 elif op == "news":  # what the process before this one had not read
                     with attention.cv:
                         attention.inbox.append({**m, "wake": m["wake"] and not turn.engine["halted"], "said": m["text"], "seen": None, "team": None, "block": None})
@@ -364,11 +373,11 @@ class Session:
         s = self.state
         if s.live.own_mistake(e):
             self.wire.send("fault", text="".join(traceback.format_exception(type(e), e, e.__traceback__)))
-        self.wire.send("block", block={"id": f"{s.id}-{s.run}-err{next(self.ids)}", "kind": "notice", "level": "error", "text": f"{op}: {type(e).__name__}: {e}\n{s.live.take_back(e)}".rstrip()})
+        self.wire.send("block", block={"id": f"{s.ids}-{s.run}-err{next(self.ids)}", "kind": "notice", "level": "error", "text": f"{op}: {type(e).__name__}: {e}\n{s.live.take_back(e)}".rstrip()})
 
     def user(self, text, sender=None, full=None, sent=None, more=False):
         """Hand on a message, in order but beside the rest: a hook may ask you or a model about it. more: another one follows, to be read with it."""
-        from lane.core.loop import Guard
+        from lane.core.loop import Guard, Stop
         from lane.live import attention
 
         self.said = time.time()
@@ -381,7 +390,9 @@ class Session:
             _, e = self.guard.run(lambda: self.api.turn.user(text, sender, **({"full": full} if full else {}), **({"wake": False} if more else {})))
             if not more:  # also if a hook has kept this one back
                 attention.rouse()
-            if e is not None:
+            if isinstance(e, Stop):  # a hook had it, which has not said yes
+                self.wire.send("kept", text=text)
+            elif e is not None:
                 self.failed("this message was not delivered", e)
             if not sender:
                 self.state.loop.emit("user", text=text)
@@ -454,9 +465,9 @@ class Session:
         if self.taken_back(its.get("sent")):
             return
         name, self.hand.sent = its["tool"], its.get("sent")
-        self.last, call = None, {"id": "user", "name": name, "args": its["args"], "quiet": its.get("quiet"), "block": its.get("id")}
+        self.last, call = None, {"id": "", "name": name, "args": its["args"], "quiet": its.get("quiet"), "block": its.get("id")}
         try:
-            text = self.api.turn.run_tool(call, *([job] if job else []))
+            text = self.api.turn.run_tool(call, job, True)
             if self.api.display.tables.table(self.last, self.api.display.tables.FEW):  # you asked for it, so you get it as a table
                 self.api.show(self.last)
         except Exception as e:

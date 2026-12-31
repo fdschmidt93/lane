@@ -37,7 +37,7 @@ either the result fields or `error`.
 - A hook runs on a thread of its own, while the code that it was asked by waits. So a stop also ends one that sits in a long call. A guard that
   was stopped has not said yes: what it was asked about does not run.
 - Neither does it if a guard (`tool.call`, `shell`, `write`) of a plugin fails, or cannot be loaded, also as its package is gone; the error names the
-  file and the line. `s/guards.json` has which plugin files are guards, as they last loaded, so that a new process knows it, too. A guard that the
+  file and the line. `guards.json` beside your settings has which plugin files are guards, as they last loaded, so that a new process knows it, too, in every project. A guard that the
   agent has made itself is skipped then, or it could not repair it. What the user runs himself goes on without a guard that fails, is not loaded or does
   not end within `loop.patience`, so he can repair it from inside lane; a notice says so.
 - When something waits for code that does not end, the user and the agent hear after 10 s where that is (`loop.patient()`): a hook, a file that
@@ -77,7 +77,7 @@ Tools: `[{"name", "description", "parameters": json-schema}]`.
 conversation as it was then (`core/past.py`). A line `{"reset": […]}` replaces what came before it: with messages after a shortening or
 when the user goes back, with the ids of the blocks that are left.
 `tokens` in a reply is the length of the conversation up to there, as the provider has counted it. A line
-`{"of": session, "usage": …}` in `blocks.jsonl` is a call that has no block, such as one that was tried again or asked for notes. That is all there
+`{"of": ids, "usage": …}` in `blocks.jsonl` is a call that has no block, such as one that was tried again or asked for notes. That is all there
 is to resuming and forking from a message, also from before a shortening or in a part that was cut. In logs without `blocks` in the messages these are found by their text and order.
 
 `now.json` in the same folder has what these files do not have yet: `{"busy": does it work?, "blocks": those that are not through, "jobs": the names of those
@@ -93,12 +93,18 @@ that, the terminal says which conversations are not whole, and with the next `la
 `seen` (below), and if its last turn has failed, why (`failed`, `trouble`). The supervisor writes it whenever it tells the clients of a change (`_keep_state()`), so `lane -c` shows what the
 screen showed, whatever still came of a request before. A conversation in which nothing was said or chosen has none, and begins with the default of then. An older lane wrote rows with the model into `messages.jsonl`.
 
-`open.json` beside these folders has the names of the conversations that the user has `open`, and which one was on the screen `last`, and the `sandbox` that the command line asked for, which `lane -c` keeps. A window that opens gets
+The folder of a conversation is called like it. When it gets another name (`Supervisor.rename()`), its process, its jobs and the sandbox still need the folder in which
+they began, so that stays, and a link with the new name leads to it. Once nobody has the conversation open, or when lane starts, the folder gets the name (`_settle()`), and
+until then nothing else can have the old one. If lane is killed meanwhile, the link says what is so, and what is written down elsewhere follows it. `ids` in `state.json` is
+what the ids of its blocks begin with, the first name it had. A new process looks in the conversation whether the agent knows its name and its folder.
+
+`open.json` beside these folders has the names of the conversations that the user has `open`, and which one was on the screen `last`. The sandbox that the command line asked for, which `lane -c` keeps, is in `sandbox.json` beside your settings, where no agent in a sandbox can write. A window that opens gets
 the name of that one with the `state`, however it was opened. `lane -c` (the op `reopen`) opens them again and shows that one. Those of an editor or a program are not in it, one that `/close` has ended is no longer in it,
 and one in which the user has done nothing yet changes nothing: `lane -c` ends it if it still runs.
 
-The supervisor knows which windows and editors have a conversation open (`Session.windows`): those that have shown or made it. With the last of them that sends `leave` it ends.
-One that goes without that, with `/detach`, a hangup or a crash, leaves everything running, and the next window that opens when there is no other has all of that open. A hangup is the same
+The supervisor knows which windows and editors have a conversation open (`Session.windows`): those that have shown, made or loaded it. With the last of them that sends `leave` it ends.
+One that goes without that, with `/detach`, a hangup or a crash, leaves everything running, and the next window that opens has all of that open. A window that was there already does not: when it
+quits as the last one, it says what goes on. A hangup is the same
 signal for a closed terminal and for a lost connection, so lane does not tell them apart. What has ended with its window is open again with the next `lane -c`, also in a lane that still runs.
 
 ## Room in the window
@@ -179,15 +185,16 @@ is saved. The screen is `ui/mcp.py`; it asks for the list twice a second. `login
 ## Client protocol
 
 Client → supervisor: `hello {answers?, window?}` (whether it can answer questions; yes if not said; the id of its window or editor, the same when it connects again), `user {session, text, later?}` (`later`: when the agent has finished; also of `bash`, `python` and `command`, in the order in which they were sent, and the messages up to the next of these together),
-`seen {session, done_at}` (the user has seen in a list how it stood then; what is on a screen, `shows {session}`, counts by itself), `unqueue {session, last?}` → `{text, time}` (takes back what the agent has not read yet: messages, cells and commands, as they were written; `last`: only the last command, or the messages after it; `time`: when the first of them was sent), `agent.stop {session}`, `now {session}` (the agent reads at once what waits for its next step), `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path, name?}`, `unshow {session, id}`,
-`command {session, line}`, `answer {id, answer}`, `event {session, event, fields}` (the interface sends `ui.error`, `ui.wake` and `ui.look`, each with a `text`; `ui.mended` takes back the error with the same `about`, if the agent has not read it yet), `set {session, model?, thinking?, cap?, save?, settings?, project?}` (below), `quit` (everything ends), `leave {rid?, dry?}` → `{lane?}` (the user quits this window or editor: what no other one has open ends, and lane if nothing is left, then with `lane: true`; `dry`: it only says what would end: `{here: does the conversation on its screen?, agents, jobs}`),
+`seen {session, done_at}` (the user has seen in a list how it stood then; what is on a screen, `shows {session}`, counts by itself), `unqueue {session, last?}` → `{text, time}` (takes back what the agent has not read yet and this window has sent: messages, cells and commands, as they were written; `last`: only the last command, or the messages after it; `time`: when the first of them was sent), `agent.stop {session}`, `now {session}` (the agent reads at once what waits for its next step), `stop|background|restart {session}`, `python|bash {session, text, quiet}`, `show {session, path, name?}`, `unshow {session, id}`,
+`command {session, line}`, `answer {id, answer}`, `event {session, event, fields}` (the interface sends `ui.error`, `ui.wake` and `ui.look`, each with a `text`; `ui.mended` takes back the error with the same `about`, if the agent has not read it yet), `set {session, model?, thinking?, cap?, save?, settings?, project?}` (below), `quit` (everything ends), `leave {rid?, dry?}` → `{lane?, stays?}` (the user quits this window or editor: what no other one has open ends, and lane if nothing is left, then with `lane: true`; `stays`: conversations that work on although nobody has them open any more; `dry`: it only says what would happen: `{here: does the conversation on its screen end?, agents, jobs, stays}`), `open {session, open?}` (an editor has loaded a conversation, or closed it), `hold {window}` (instead of `hello`: the process of a window, which counts from before its interface comes until it ends),
 `back {rid, session, block}` → `{text}` (it stops and goes on from this block: before a message of the user, whose text comes back, or after an answer and its calls; what it had not read comes back below it; what runs beside the turn goes on, but nothing begins a turn before the next message),
 `fork {rid, session, block?}` → `{name, text}` (another agent of the user goes on from there; `session` may be a conversation that is not open, and does not change; the blocks of the copy keep their ids, which begin with the name of the conversation in which they were made),
-`history {rid, session?}` → `{conversations: [{name, open, agent, blocks}]}` (what was said, of all conversations or one; blocks with `cut: true` are no longer in it),
+`name {rid, session, name}` → `{name}` (another name; an error if it is taken, or if a program or an editor has it open),
+`history {rid, session?}` → `{conversations: [{name, ids, open, agent, blocks}]}` (what was said, of all conversations or one; blocks with `cut: true` are no longer in it),
 `models {rid}` (each with `available`), `mcp {rid, what, …}`, `new {rid, name, task?, model?, thinking?, resume?, own?, …}` → `{name}`,
 `result {id, value | raised}`, `end {session, others?}` (others: not if it is the only conversation of the user), `delete {name}`, `login {provider, key}`, `logout {provider}`, `trust {yes}`. A request with `rid` always
 gets an answer or `error`, then with `kind` if it is known (`cap`, `model`, or that of a ProviderError). `stop {session, all: true}`
-also ends the agents below it, and `why` replaces "by the user" in what the agent reads: `[stopped by the user]`. `end` ends a session and those below it and forgets them (`gone`); the conversation stays on disk. `delete` also sets its folder aside, as `NAME.DATE`.
+also ends the agents below it, and `why` replaces "by the user" in what the agent reads: `[stopped by the user]`. With `maybe: true` it is only for an agent that is at work, or about to be: `Esc` right after a message. `end` ends a session and those below it and forgets them (`gone`); the conversation stays on disk. `delete` also sets its folder aside, as `NAME.DATE`.
 Supervisor → client: first `state {root, spent: dollars since lane was started, and what the open conversations had cost before, notes, settings, sessions: [session], blocks: {session: [block]}, ui: {name: value}, asks: [ask], unsigned: [server]}`, then
 `session {session, spent}`, `gone {name, spent}`, `block {session, block}`, `blocks {session, blocks}` (these are all it has now; `lane web` and ACP clients see that only when they load it again), `delta {session, block, text?, reasoning?, tool?, reset?, note?, again?}` (each says all that holds now. `note`: why the reply does not come yet; `again`: the time of the next try; without a note the request is out. `reset`: what came of the reply before is replaced by what comes now; until then it stands. Who connects meanwhile gets note and time with the block in `state`), `settings {settings}`,
 `notify {session, text, title, urgent}` (what comes while no window is connected stands in the `notes` of the first one that comes), `mcp {unsigned: [{name, provider}]}` (the servers that wait for a sign-in), `ask {id, session, maybe: [session], question, options, free, sign?, field?, wrong?}`
@@ -200,7 +207,7 @@ answer then has `settings {key: {value, from, yours, late}}` as the files say no
 With `project: true` both go to `.lane/settings.json`. All that a setting is stands in `GROUPS` in `core/config.py`: the screen (`ui/settings.py`),
 the checks and docs/settings.md come from there.
 
-A `session` is `{"name", "status": "waiting|starting|idle|working|failed|stopped|frozen|done", "parent", "task", "model", "alone": is there no other provider with a key that has a model of this name?, "thinking",
+A `session` is `{"name", "was": [the names it had before, since it was opened: a client that knows it by one of them takes over the new one], "ids": what the ids of its blocks begin with, "status": "waiting|starting|idle|working|failed|stopped|frozen|done", "parent", "task", "model", "alone": is there no other provider with a key that has a model of this name?, "thinking",
 "usage": {input, cached, written, output, cost}, "earlier": the same before it was opened this time, "context": tokens, "hit": the part of the last request that came from the cache, 0 to 1, "window": tokens that fit, fewer than models.json says if the provider has refused so many, "input": ["text", "image"?] (what the model reads), "root", "python", "jobs": [{name, title, kind, since, path, …}], "ended": the same with "ended" and "how" ("" if it went well): the last 20 jobs that have ended since its last message, "timers": n, "waiting": n, "since": when this status began, "tags": [str], "report": the first 300 characters,
 "levels": [level], "change": {"from": level, "tokens": n, "cost": usd|None, "rereads": [level]}|None, "began", "done_at", "seen", "alive": does its process run?}`. `status` can also be `paused`: an agent of another one that was stopped, or a conversation that is held back. `began` and `done_at` are the times of its
 present work, without pauses; what has ended after `seen` nobody has had on a screen yet. `change` compares with the last request: `rereads` are the levels at which the next turn makes the provider read `tokens` again, for about `cost` more.
@@ -263,7 +270,7 @@ Blocks are dicts `{"id", "kind", "time", …}`; a later block with the same id r
 session with up to 10,000 rows, a JSON list; only the terminal reads it. `stamp` is another one when these rows are.
 
 A block with `pane`, a name, comes from `show(value, name)` and stands beside the conversation. It can be of any kind, and its id is always
-the same for a name, `<session>-pane-<name>`. Each time it comes it replaces the earlier one as a whole, also by another kind. With
+the same for a name, `<ids>-pane-<name>`. Each time it comes it replaces the earlier one as a whole, also by another kind. With
 `state: "gone"` it is to be removed, with `closed: true` the user has closed it (`unshow {session, id}`); it stays so while only its file changes, and opens when it is shown again, which says `closed: false`. `follows` is the file it shows; it comes
 again when that changes, at most once a second, and with `trouble`, a text for the title, if the file is gone or stays unreadable: the rest is then what was read last. `of`
 says which curves of the file: `{y, x?, by?}`, else it is empty or null. Of a log it is the end (`end: true`), `last` lines of it if there are more. `damaged`: so many of its lines could not be read. `time` says in which order they stand. These blocks are not in `blocks.jsonl`: each has a file in `pane/` as it is now.

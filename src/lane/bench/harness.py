@@ -159,7 +159,8 @@ class Lane(Harness):
 def lane_runs(folder):
     """The conversations in a .lane/s folder as Runs, subagents below those that started them."""
     folder, runs, below = Path(folder), {}, set()
-    for d in sorted((p.parent for p in folder.glob("*/messages.jsonl")), key=lambda d: (len(d.name), d.name)):
+    old = {d.readlink().name for d in folder.glob("*") if d.is_symlink()}  # one that is open under another name than that of its folder
+    for d in sorted((p.parent for p in folder.glob("*/messages.jsonl") if p.parent.name not in old), key=lambda d: (len(d.name), d.name)):
         runs[d.name] = lane_run(d)
     for name in runs:
         for a in {a["name"]: a for b in rows(folder / name / "blocks.jsonl") if b.get("kind") == "agent" for a in [b]}.values():

@@ -205,16 +205,17 @@ async def test_your_answer_can_be_read_afterwards(start):  # noqa: F811
 
 
 async def test_a_word_in_between_does_not_replace_the_result(start):  # noqa: F811
-    go = asyncio.Event()
+    go, asked = asyncio.Event(), asyncio.Event()
 
     async def result(body):
+        asked.set()
         await go.wait()
         return "The sum is 42."
 
     cell = "a = agent('add', name='calc'); print('sum:', a.wait())"
     sup, s, ui = await begin(start, {"python": cell, "wait": 60}, "ok", calc=[lambda b: result(b), "You are welcome."])
     ui.send("user", text="go")
-    await until(lambda: "calc" in sup.sessions and sup.sessions["calc"].busy)
+    await asyncio.wait_for(asked.wait(), 15)
     ui.send("user", session="calc", text="thanks")
     await until(lambda: any("thanks" in x["text"] for x in sup.sessions["calc"].unread))
     await asyncio.sleep(0.2)

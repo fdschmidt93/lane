@@ -1772,7 +1772,7 @@ async def test_a_prompt_waits_for_its_server(screen, tmp_path):
         os.killpg(pid, signal.SIGKILL)
         await until(lambda: sup.mcp.conns["x"].state == "disconnected")
         app.run_command("/x review that")
-        await until(lambda: "again" in seen(app), 15)
+        await until(lambda: len(got) == 2 and "again" in seen(app), 15)
         assert "Please review this well." in got[0] and "Please review that well." in got[1] and not app._notifications
 
 

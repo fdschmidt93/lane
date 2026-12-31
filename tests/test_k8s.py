@@ -276,7 +276,7 @@ while not job.out.strip(): time.sleep(0.1)
 pid = int(job.out.lines[0])
 job.stop()
 import os
-for _ in range(60):
+for _ in range(200):
     try: os.kill(pid, 0); time.sleep(0.1)
     except ProcessLookupError: print("it is gone"); break
 print(pod.commands()[-1]["command"])

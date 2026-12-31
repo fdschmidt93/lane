@@ -10,6 +10,7 @@ import threading
 import time
 import types
 import typing
+import weakref
 from pathlib import Path
 
 from lane.core import box
@@ -57,6 +58,7 @@ class Agents(dict):
 
 
 agents = Agents()
+_objects = weakref.WeakValueDictionary()  # every Agent that somebody here holds, also those that others have started
 
 
 class Agent:
@@ -83,6 +85,7 @@ class Agent:
         self.value = None  # the last message that fits returns=, as JSON, also after the user has asked it something
         self.done, self.quiet = threading.Event(), False
         self.turn = turn  # those started in the same turn report together
+        _objects[id(self)] = self
         if known:
             agents[name] = self
 
@@ -353,6 +356,28 @@ def everyone():
     return state.call("agent.list")["agents"]
 
 
+def renamed(old, new):
+    """The user has given an agent another name: this one, or one that somebody here knows."""
+    from . import attention
+
+    state.id, state.parent = (new if x == old else x for x in (state.id, state.parent))
+    with _starting:  # perhaps start() is just about to enter it
+        a = agents.mine(old)
+    if a:  # what the loop still has to tell of it is told before that
+        e, end = state.loop.emit("agent.renamed", agent=new, was=old), time.monotonic() + 1
+        while not e._given and time.monotonic() < end:
+            time.sleep(0.002)
+        agents[new] = a
+        agents.pop(old, None)
+    for x in _objects.valuerefs():
+        if (x := x()) and x.name == old:
+            x.name = new
+    with attention.lock:
+        for x in attention.inbox if a else ():
+            if type(x["about"]) is str and x["about"] == old:
+                x["about"], x["text"] = new, x["text"].replace(f"[agent {old} ", f"[agent {new} ", 1)
+
+
 def update(msg):
     """The supervisor reports on one of our agents."""
     a = agents.mine(msg["name"])
@@ -372,7 +397,7 @@ def update(msg):
         a.said, a.value = msg["report"], msg.get("data")
     if a.status in ("done", "failed", "stopped"):
         new = not msg.get("known")
-        a.told = a.told and not new
+        a.told, a.ended = a.told and not new, a.ended or msg.get("ended")
         a.done.set()
         if new:
             a.ended = time.time()

@@ -24,7 +24,7 @@ renderers = Registry(state.live)
 
 def block(kind, id=None, **fields):
     """Send or update a block. Kinds: user, text, tool, say, file, event, notice, or your own."""
-    b = {"id": id or f"{state.id}-{state.run}-{next(_ids)}", "kind": kind, **fields}
+    b = {"id": id or f"{state.ids}-{state.run}-{next(_ids)}", "kind": kind, **fields}
     for r in list(renderers):
         if r["kind"] in (kind, "*"):
             try:
@@ -41,7 +41,7 @@ def block(kind, id=None, **fields):
 
 def notice(text, id=None, **fields):
     """The same for a line of lane itself that no renderer may hold up. Returns the id."""
-    id = id or f"{state.id}-{state.run}-{next(_ids)}"
+    id = id or f"{state.ids}-{state.run}-{next(_ids)}"
     state.send("block", block={"id": id, "kind": "notice", "text": text, **fields})
     return id
 
@@ -85,7 +85,7 @@ def _show(value, name, y=None, x=None, by=None):
     from .cells import sink
     from .jobs import Output
 
-    where = {"id": f"{state.id}-{state.run}-{next(_ids)}"} if name is None else {"id": f"{state.id}-pane-{name}", "pane": str(name)}
+    where = {"id": f"{state.ids}-{state.run}-{next(_ids)}"} if name is None else {"id": f"{state.ids}-pane-{name}", "pane": str(name)}
     of = {k: v for k, v in (("y", y), ("x", x), ("by", by)) if v}
     if of and not y:
         raise TypeError("curves need y, the column or the list of columns to draw")
@@ -138,7 +138,7 @@ def shown(value, text):
 def beside(path, name=None):
     """/show of the user, who always means a file: one that is there, or a table or log still to come."""
     name = name or path
-    p = state.dir / "pane" / _rows_of(id := f"{state.id}-pane-{name}").name
+    p = state.dir / "pane" / _rows_of(id := f"{state.ids}-pane-{name}").name
     of = {}
     with suppress(OSError, ValueError, AttributeError):  # there is no tile of this name
         old = json.loads(p.read_text())

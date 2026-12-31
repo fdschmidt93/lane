@@ -3,6 +3,7 @@ import inspect
 import itertools
 import sys
 import threading
+import time
 import traceback
 
 from lane.core.loop import name_of
@@ -181,6 +182,16 @@ def fetch(later=False):
     return [x for x in items if not x.get("block") or x["block"] not in back]
 
 
+def settle():
+    """Jobs that have ended during a call are told with its result, not one step later: a moment for the loop, which tells of them."""
+    from .jobs import jobs
+
+    end = time.monotonic() + 0.5
+    news = lambda j: j.backgrounded and not (j.running or j.quiet or j.told) and time.time() - j.ended < 1  # noqa: E731
+    while any(map(news, list(jobs.values()))) and time.monotonic() < end:
+        time.sleep(0.005)
+
+
 def release():
     """Agents started in one turn are a team: the first reports only wait, and wake you when none of the team works any more."""
     from .turn import engine
@@ -306,7 +317,9 @@ def _deliver(e):
             earlier(a.name)
     if who := job or a:
         who.told = True
-    if job and job.kind == "shell":  # see jobs.adopt()
+    from .jobs import jobs
+
+    if job and job.kind == "shell" and not any(j.running and job in j.had for j in list(jobs.values())):  # see jobs.adopt()
         job.path.with_suffix(".vars").unlink(missing_ok=True)
     return failed
 

@@ -11,6 +11,7 @@ from test_supervisor import start, until  # noqa: F401
 
 from lane.live import pictures, state
 from lane.providers import anthropic_messages, google_generative_ai, openai_completions, openai_responses
+from lane.ui.dialogs import Line, Pick
 from lane.ui.images import HOLDER, MARKS
 
 SEES = {"config": {"limits": {"context": 100_000, "input": ["text", "image"]}}}
@@ -185,6 +186,22 @@ async def test_it_is_drawn_where_the_terminal_can(ui, tmp_path):  # noqa: F811
     assert app.picked == "above\nbelow"
     fake.block(**{**b, "path": str(tmp_path / "gone.png")})
     await until(lambda: "No such file" in seen(app))
+
+
+@pytest.mark.parametrize("screen", [lambda: Pick("which", [("a", "a")]), lambda: Line("name")])
+async def test_a_dialog_leaves_the_picture_behind_it(ui, tmp_path, screen):  # noqa: F811
+    """The colour of the placeholders says which picture stands there."""
+    (tmp_path / "a.png").write_bytes(png(90, 90))
+    fake, app, pilot = await ui()
+    app.pictures, app.to_terminal = {}, lambda codes: None
+    fake.block(kind="picture", path=str(tmp_path / "a.png"), width=90, height=90)
+    colours = lambda: {s.style.color for line in app.screen._compositor.render_strips() for s in line if HOLDER in s.text}  # noqa: E731
+    await until(colours)
+    before = colours()
+    app.push_screen(screen())
+    await until(lambda: app.screen is not app.base)
+    await settle(pilot)
+    assert colours() == before
 
 
 @pytest.mark.parametrize("data", [b"hello", png()[:20]])

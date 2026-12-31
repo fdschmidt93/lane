@@ -11,6 +11,7 @@ import re
 import select
 import shutil
 import signal
+import socket as sockets
 import stat
 import subprocess
 import sys
@@ -28,13 +29,13 @@ RESET = "\x1b[?1049l\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1015l\x1b[?1000l\x1b[?1002
 LARGEST = 2 * 10**6  # bytes of stdin that `lane run` takes
 HUNG = 8  # seconds without a sign of life from the interface
 BESIDE = 5  # seconds in which another lane that started here at the same moment has to listen
-HELP = """lane [message]         work with an agent here, or join the lane that runs here
+HELP = """lane [message]         work with an agent; a lane that runs here is joined
+lane @name message     write to an agent that runs here; nothing opens
 lane -c, lane -r       go on with what was open last, or choose from the history
 lane run "task"        do the task, print the answer, end; stdin is material
 lane ls, attach, stop  which lanes are running; join or end the one here
 lane models [text]     models you have a key for, or all with this in the name
-lane add, remove       plugins, skills: github.com/x/y (again: update), ./x
-lane mcp               add, list and sign in to MCP servers; see lane mcp --help
+lane add, remove, mcp  plugins and skills: github.com/x/y, ./x; MCP servers
 lane serve             agents for web pages and other programs, over HTTP
 lane acp               for editors: Agent Client Protocol on stdin and stdout
 lane bench             how well a model works with lane; see lane bench --help
@@ -106,7 +107,11 @@ def start(root, given, resume=False, late=0):
 async def serve(root, opts):
     from lane.core.supervisor import Supervisor
 
-    sup = await Supervisor(root, {**(Supervisor.sandbox_before(root) if opts["resume"] else {}), **opts["given"]}).start()
+    if opts["resume"] and (kind := config.sandbox(root)):
+        opts["given"] = {"sandbox": kind, **opts["given"]}
+    sup = await Supervisor(root, opts["given"]).start()
+    if "sandbox" in opts["given"]:  # also if nothing is done in this lane
+        config.sandbox(root, sup.asked_for())
     sup.notes += opts.get("notes") or []
     if opts["given"].get("defaultModel"):  # of the command line: it says what is wrong now, not at the first message
         try:
@@ -678,10 +683,20 @@ def command(a, what, words):
         fail(f"no lane runs in {here}; {'`lane -c` goes on with what was open last, ' * (what == 'attach')}`lane ls` shows where some do")
     if what == "stop":
         return asyncio.run(tell(socket, "quit"))
+    to, text = addressed(words) if not (what or a.resume or a.choose) else (None, None)
+    if to:
+        if not socket:
+            fail(f"no lane runs in {here}, so there is no {to}; `lane -c` goes on with what was open last")
+        try:
+            print(asyncio.run(write(socket, to, text)))
+        except (RuntimeError, OSError, StopAsyncIteration) as e:
+            fail(str(e) or "lane is just ending here")
+        return 0
     if what != "acp" and not (sys.stdin and sys.stdin.isatty()):
         fail('the interface needs a terminal; without one use `lane run "task"`', 2)
-    if socket and a.sandbox and asyncio.run(sandbox_of(socket)) != a.sandbox:
-        fail(f"the lane that runs in {here} has another sandbox; end it with `lane stop`, then start again", 2)
+    asked = a.sandbox or a.resume and config.sandbox(root)
+    if socket and asked and asyncio.run(sandbox_of(socket)) != asked:
+        fail(f"the lane that runs in {here} does not have the sandbox `{asked}`{'' if a.sandbox else ', which it had when you left'}; end it with `lane stop`, then start again", 2)
     if socket and a.cap:
         fail(f"a lane already runs in {here}, and --cap only counts when it starts; use /cap there, or end it with `lane stop`", 2)
     given = {"defaultModel": a.model, "defaultThinkingLevel": a.thinking, "spendingCap": a.cap, "sandbox": a.sandbox}
@@ -750,12 +765,18 @@ def command(a, what, words):
         if yes("Are they yours?"):
             config.sessions(root, own=True)
     with ahead():
+        for _ in range(3):
+            joined, socket = socket, socket or start(root, given, None if a.choose else a.resume)
+            if held := hold(socket):  # noqa: F841 - as long as we are here
+                break
+            socket = None  # it was just ending
+        else:
+            fail("lane is just ending here; start it again")
         if a.choose:
-            return interface(socket or start(root, given, None), a.plain, choose=" ".join(words))
-        joined, socket = socket, socket or start(root, given, a.resume)
+            return interface(socket, a.plain, choose=" ".join(words))
         try:
             if joined or words or a.resume or chosen:
-                asyncio.run(first(socket, " ".join(words), a.resume, chosen))
+                asyncio.run(first(socket, " ".join(words), a.resume, chosen, bool(joined)))
         except (RuntimeError, StopAsyncIteration) as e:  # it is just ending
             fail(str(e) or "lane has just ended here; start it again")
         return interface(socket, a.plain)
@@ -805,8 +826,50 @@ def run(a, task):
         return 1
 
 
-async def first(socket, text, resume, chosen=None):
-    """Give `text` to the conversation that was on screen last; `resume`: after those of the last time are open again; `chosen`: with this model and level."""
+def hold(socket):
+    """Tell lane that a window is here, until this process ends; else lane could end while the interface starts or begins anew. None: it is just ending."""
+    s = sockets.socket(sockets.AF_UNIX)
+    try:
+        s.settimeout(10)
+        s.connect(str(socket))
+        s.sendall(json.dumps({"op": "hold", "rid": 1, "window": f"window-{os.getpid()}"}).encode() + b"\n")
+        return s if s.recv(4096) else s.close()
+    except OSError:
+        return s.close()
+
+
+def addressed(words):
+    """(name, message) of `lane @name message`, as in the message box; (None, None) if it is for nobody."""
+    m = re.fullmatch(r"@([^\s@#/]+?)[:,]?\s+(\S.*)", " ".join(words), re.S)
+    return m.groups() if m and not Path(m[1]).exists() else (None, None)  # @notes.md is a file
+
+
+async def write(socket, name, text):
+    """`lane @name message`, from a shell: it is sent, or answers what that agent asks, and nothing opens. Returns what becomes of it."""
+    from lane.client import Client
+
+    c = await Client.open(socket)
+    try:
+        state = await anext(c)
+        there = {s["name"].lower(): s for s in state["sessions"]}
+        if not (s := there.get(name.lower())):
+            fail(f"no agent {name} here; there {'is' if len(there) == 1 else 'are'} {', '.join(s['name'] for s in state['sessions']) or 'none'}")
+        name = s["name"]
+        if a := next((a for a in state["asks"] if a["session"] == name), None):
+            options = {**{str(n): o for n, o in enumerate(a["options"], 1)}, **{o.lower(): o for o in a["options"]}}
+            if not a["free"] and text.lower() not in options:
+                fail(f"{name} asks: {a['question']}\nThe answer is one of: {', '.join(a['options'])}")
+            await c.ask("answer", id=a["id"], answer=options.get(text.lower(), text))
+            return f"answered {name}: {a['question']}"
+        await c.ask("user", session=name, text=text)
+        return f"{name} {'reads it with its next step' if s['status'] == 'working' else 'has it'}"
+    finally:
+        await c.close()
+
+
+async def first(socket, text, resume, chosen=None, joined=False):
+    """Give `text` to a conversation: in a lane that ran already (joined) to a new one, and with `resume` to the last one, after those of the last time
+    are open again. chosen: with this model and level."""
     from lane.client import Client
 
     c = await Client.open(socket)
@@ -819,8 +882,9 @@ async def first(socket, text, resume, chosen=None):
         if text and r["missing"]:
             fail(f"the conversation used last, {r['missing']}, could not be opened, so your message was not sent; `lane` shows the others")
         name = r["name"]
-    if not name:  # an editor has started this lane
+    if not name or joined and text and not resume:  # an editor has started this lane, or somebody else may be at work in that one
         name = (await c.ask("new"))["name"]
+        c.send("shows", session=name)  # the window that comes now begins there
     if chosen:  # also in a lane that ran already
         await c.ask("set", session=name, **chosen)
     if text:

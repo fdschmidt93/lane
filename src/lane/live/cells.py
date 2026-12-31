@@ -102,7 +102,10 @@ def owner(guess=False):
 
 def capture(job, fn):
     """Run fn() with this thread's output going to the job's file."""
+    from . import turn
+
     me = threading.get_ident()
+    turn.yours.set(job.his or False)
     try:
         f = open(job.path, "a", encoding="utf-8", errors="replace")
     except OSError as e:  # too many open files, for example; who waits for the job must hear of it

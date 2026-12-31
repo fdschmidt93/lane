@@ -8,7 +8,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Input, Static
 
 from lane.ui.agents import plain, span, whose
-from lane.ui.api import app, command, key
+from lane.ui.api import app, command, key, on
 from lane.ui.choices import Choices, safe
 from lane.ui.code import Marked
 from lane.ui.dialogs import Search
@@ -18,13 +18,13 @@ SLICE = 0.03  # seconds to search for letters at a time; then you see what there
 
 
 # -- searching -------------------------------------------------------------------------------------------------
-def entry(name, b, cut=False, open=True, agent=False):
-    """One thing that was said. "open": its conversation is; "cut": it is no longer in it."""
+def entry(name, b, cut=False, open=True, agent=False, ids=None):
+    """One thing that was said. "open": its conversation is; "cut": it is no longer in it; "ids": see whose()."""
     text = str((b.get("text") if b["kind"] == "user" else b.get("md")) or "")
     old = re.search(r"-(\d{13})[.-]", str(b["id"]))  # of a log without times: when that lane was started
     when = b["time"] if isinstance(b.get("time"), (int, float)) else int(old[1]) / 1000 if old else 0
     return {"at": (name, b["id"]), "name": name, "id": b["id"], "mine": b["kind"] == "user", "text": text, "when": when,
-            "cut": cut, "open": open, "agent": agent}
+            "cut": cut, "open": open, "agent": agent, "ids": ids or known(name)}
 
 
 def said(name, blocks, **more):
@@ -145,9 +145,9 @@ class History(Search):
             self.coming = self.coming and bool(name)
         if self not in app.screen_stack:  # closed meanwhile
             return
-        all_, best = [said(c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name) for c in got], {}
+        all_, best = [said(c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name, ids=c.get("ids")) for c in got], {}
         # a copy has the same blocks: a search finds them once, where they still are, on screen, open, or where they were said
-        for r in sorted((r for x in all_ for r in x), key=lambda r: (r["cut"], r["name"] != app.current, not r["open"], whose(r) != known(r["name"]))):
+        for r in sorted((r for x in all_ for r in x), key=lambda r: (r["cut"], r["name"] != app.current, not r["open"], whose(r) != known(r["ids"]))):
             r["again"] = best.setdefault(r["id"], r) is not r
         rows = [r for x in sorted(filter(None, all_), key=lambda x: (x[0]["name"] == app.current, max(r["when"] for r in x))) for r in x]
         if not name or any(r["cut"] for r in rows):
@@ -315,6 +315,17 @@ class History(Search):
 
     def typed(self, words):
         self.find(words)
+
+
+@on("renamed")
+def renamed(m):
+    """The list is open."""
+    for s in app.screen_stack:
+        if isinstance(s, History):
+            for r in {id(r): r for rows in s.rows.values() for r in rows}.values():
+                if r["name"] == m["old"]:
+                    r |= {"name": m["new"], "at": (m["new"], r["id"])}
+            s.find(s.words, stay=True)
 
 
 # -- what the keys do ------------------------------------------------------------------------------------------

@@ -305,6 +305,59 @@ def test_only_a_no_of_a_guard_holds_up_what_you_run_yourself(lane, tmp_path, nam
         assert not (tmp_path / "ran").exists()
 
 
+BROKEN = "from lane.api import hook\n@hook('shell')\ndef careful(script): raise KeyError('x')\n"
+
+
+@pytest.mark.parametrize(("agent", "you"), [
+    ("import asyncio\nasync def f():\n    await asyncio.sleep(0.4)\n    bash('touch slipped')\nt = asyncio.create_task(f())\nawait asyncio.sleep(0)", "import asyncio; await asyncio.sleep(1)"),  # both run on one loop
+    ("from lane.api import hook\n@hook('write')\ndef f(file): bash('touch slipped')", "open('u.txt', 'w').write('1')"),
+    ("from lane.api import loop\n@loop.on('mine')\ndef f(e): bash('touch slipped')", "loop.emit('mine'); import time; time.sleep(0.6)"),
+    ("import time, threading\ndef f():\n    time.sleep(0.5)\n    bash('touch slipped')\nthreading.Thread(target=f).start()", "import time; time.sleep(1)")])
+def test_an_agent_does_not_get_past_a_broken_guard_with_your_help(lane, tmp_path, agent, you):
+    put(tmp_path / ".lane/plugins", "careful", BROKEN)
+    s = lane([{"python": agent}, "a"])
+    s.turn("go")
+    s.py(you)
+    time.sleep(0.5)
+    assert not (tmp_path / "slipped").exists()
+    assert "goes on without it" not in str(texts(s, "notice"))
+
+
+def test_all_that_your_command_starts_is_yours(lane, tmp_path):
+    put(tmp_path / ".lane/plugins", "careful", BROKEN)
+    put(tmp_path / ".lane/plugins", "branch", "from lane.api import bash, hook\n@hook('tool.call')\ndef f(call): bash('touch asked')\n")  # a guard that looks something up
+    s = lane([{"python": "bash('touch no')"}, "a"])
+    s.py("r = bg(lambda: bash('touch one')); r.wait(5)")
+    s.py("import threading; t = threading.Thread(target=lambda: bash('touch two')); t.start(); t.join()")
+    s.py("from concurrent.futures import ThreadPoolExecutor\npool = ThreadPoolExecutor(1); pool.submit(bash, 'touch three').result()")
+    assert all((tmp_path / x).exists() for x in ("asked", "one", "two", "three"))
+    n = len(texts(s, "notice"))
+    s.py("for i in range(5): bash(f'touch f{i}')")
+    assert (tmp_path / "f4").exists() and len(texts(s, "notice")) == n + 1  # once for each command
+    s.turn("go")
+    assert not (tmp_path / "no").exists()
+    s.py("pool.submit(bash, 'touch four').result()")  # its thread is an old one
+    s.script[:] = [{"python": "print(pool.submit(bash, 'touch slipped').exception())"}, "b"]
+    s.turn("and now?")
+    assert (tmp_path / "four").exists() and not (tmp_path / "slipped").exists()
+
+
+async def test_a_guard_of_yours_counts_in_a_project_where_it_has_never_loaded(start, tmp_path):  # noqa: F811
+    guard = put(tmp_path / "home/plugins", "careful", GUARD.format("prod"))
+    sup = await start()
+    sup.new()
+    await until(lambda: sup.guards())
+    await sup.close()
+    guard.write_text(guard.read_text() + "def broken(:\n")
+    (tmp_path / "project").rename(tmp_path / "first")
+    (tmp_path / "project").mkdir()
+    sup = await start({"main": [{"bash": "echo ran > ran"}, "done"]})
+    s, c = sup.new(), await Ui.open(sup)
+    c.send("user", text="go")
+    await until(lambda: "done" in texts(s))
+    assert not (sup.root / "ran").exists() and "is not loaded" in str(s.blocks)
+
+
 async def test_the_guard_of_a_package_that_is_gone(start, tmp_path):  # noqa: F811
     from lane.core import packages
 

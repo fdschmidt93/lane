@@ -11,7 +11,8 @@ lane runs on Linux and macOS. With [uv](https://docs.astral.sh/uv/) (`curl -LsSf
 
     uv tool install git+https://github.com/fdschmidt93/lane      # later: uv tool upgrade lane
     lane                       # in your project; then /login and /model
-    lane "fix the failing test"
+    lane "fix the failing test"  # a new conversation, also beside one that runs
+    lane @main "also the docs" # write to an agent that runs, without opening anything
     lane -c                    # go on with the conversations that were open last
     lane -r                    # choose one from the history
     lane ls, lane attach, lane stop
@@ -23,6 +24,7 @@ New here? Start lane in a project of yours and type `/skill guide`: the agent sh
 them, and says what was cut off. `/detach` leaves everything running, and so does a closed terminal or a lost connection: `lane` returns to it. `lane stop` ends everything in the project. Without a model you can still work by hand: `!command` runs in the agent's shell,
 `>code` in its interpreter; `> ` with a space begins a quote.
 
+Two windows can show the same agent: they share all but what you are typing, and `↑` takes back only what this window has sent.
 A project has one lane, which each terminal in it joins: a project is a git repository, else the folder where lane was started, with all folders below it.
 
 ## Without the interface
@@ -68,7 +70,8 @@ another agent goes on from there, with the files, variables and pane as they are
 
 While you look at another window, a notification of your desktop says when the agent has finished, failed or asks something. Over ssh your
 terminal has to show it (kitty, foot, iTerm2, Ghostty and WezTerm do), and tmux needs `set -g focus-events on` and `set -g allow-passthrough on`; for `Shift+Enter` in tmux also
-`set -g extended-keys always` and `set -g extended-keys-format csi-u`. Over ssh `Ctrl+V` pastes what you last copied in lane, and the key of your
+`set -g extended-keys always` and `set -g extended-keys-format csi-u`, and in kitty.conf `map shift+enter send_text all \x1b[13;2u`; `Ctrl+J` begins a new line everywhere. In herdr
+over ssh notifications need `delivery = "terminal"` under `[ui.toast]` in its settings. `Ctrl+B` is the first key of tmux and herdr themselves: press it twice there. Over ssh `Ctrl+V` pastes what you last copied in lane, and the key of your
 terminal, such as `Ctrl+Shift+V`, what is in your clipboard.
 
 `/btw question` asks something on the side: another agent, `btw`, knows this conversation and answers, while the one here goes on with its work.
@@ -110,7 +113,8 @@ it follows, `Delete` stops it. A job that has ended stays with how it ended unti
 
 At the beginning of a message `@tests use python 3.12` writes to an agent from anywhere, `@tests @docs …` to several, and in the conversation you are in `@all …` to
 all that have not finished and `@#review …` to those with the tag `review`. `@` completes their names there, too.
-`/new [name]` opens another conversation of your own beside this one, `/close` ends it and its agents and goes back to the one it came from, and the history (`Ctrl+R`, `Tab`) opens it
+`/name docs` gives the agent on screen another name, `/name tests docs` another one, and all go on under it.
+From a shell, `lane @tests use python 3.12` does the same. `/new [name]` opens another conversation of your own beside this one, `/close` ends it and its agents and goes back to the one it came from, and the history (`Ctrl+R`, `Tab`) opens it
 again; `Ctrl+PgUp` and `Ctrl+PgDn` go from one to the next. One that was closed in another window or by its script stays on your screen until you go elsewhere. `/agents`, `/pause`, `/restart` and `/stop` take the same names and tags; with `/pause` and `/restart`
 `all` is also the agent you talk to. What you stop yourself does not wake the agent that had started it: it reads of it with its next turn. An agent that asks stands first in the line. Inside it the
 question is above the message box: write a number or your own answer. `Esc` stops the agent, and its question goes with that; if it only asks in the background, `Esc` declines this one question. `/answer` shows all of a long one, and sends as an answer what begins with `!`, `>` or `/`.

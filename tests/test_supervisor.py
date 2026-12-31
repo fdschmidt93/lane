@@ -240,6 +240,19 @@ async def test_stop_during_a_model_call(start):
     assert time.time() - t < 2
 
 
+async def test_escape_right_after_a_message_stops_it(start):
+    """The interface has not heard yet that the agent works. An agent at rest is not touched."""
+    sup = await start({"main": ["hello", lambda b: asyncio.sleep(60)]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="hi")
+    await until(lambda: "hello" in texts(s) and s.rests)
+    ui.send("stop", maybe=True)
+    await asyncio.sleep(0.3)
+    assert s.status == "idle" and not s.stopped
+    ui.send("user", text="go"), ui.send("stop", maybe=True)
+    await until(lambda: s.status == "stopped" and s.rests)
+
+
 async def test_keys_do_not_reach_a_session(start, monkeypatch, tmp_path):
     from lane.providers import store_key
 

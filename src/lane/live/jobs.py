@@ -250,9 +250,11 @@ class Job:
     lost, cause = "", ""  # why output is missing, and what stopped it: a time limit, the user, a failed input=
     told = False  # its end has gone through attention.policy
     block = None  # the command of the user that it is, on the screen
+    his = None  # the one that it belongs to, see turn.by_user()
     reports = ()  # those that it has from wait() of agents; if this process dies before its end, you are told of them again
     cut = False  # whether such a wait() was broken off
     waits = False  # whether it has waited for a job or an agent
+    had = ()  # commands whose result it has from wait(); if this process dies before its end, the next one tells of them, see adopt()
 
     def __init__(self, name, path, backgrounded=False):
         from . import cells, turn
@@ -265,7 +267,9 @@ class Job:
         # backgrounded: its end is told, unless it is quiet because somebody waits for it or stopped it
         self.seen, self.skipped, self.quiet, self.backgrounded = 0, 0, False, backgrounded
         self.done, self.failures = threading.Event(), []
-        self.block = (getattr(turn.hand, "block", None) or {}).get("id")
+        self.block, self.his = (getattr(turn.hand, "block", None) or {}).get("id"), turn.by_user()
+        if self.his:
+            self.his.jobs.append(self)
         by = cells.owner()
         self.starter, self.rule = (None, by) if isinstance(by, dict) else (by, by and by.rule)
         jobs.pop(name, None)
@@ -321,6 +325,7 @@ class Job:
         self.quiet = True  # you get the result here, so you are not told again
         if isinstance(by := cells.owner(), Job):
             by.waits = True
+            by.had += (self,) * (self.kind == "shell")
         try:
             while not self.done.wait(0.05):
                 self.quiet = True  # also after another wait() has given up
@@ -328,6 +333,8 @@ class Job:
                     raise TimeoutError(f"{self.name} still runs after {_span(timeout)}; only the waiting has ended. .out has its output so far")
         except BaseException:
             self.quiet = False
+            if isinstance(by, Job):
+                by.had = tuple(j for j in by.had if j is not self)
             raise
         attention.drop(self)
         return self._result()
@@ -376,6 +383,8 @@ class Job:
                 else:
                     state.send("waited", **r)
         finally:  # describe() may be the agent's own, and wrong
+            for j in self.had:
+                j.told and j.path.with_suffix(".vars").unlink(missing_ok=True)
             self.done.set()
             with attention.lock:
                 waiting = bool(attention.held)
@@ -781,8 +790,8 @@ class Adopted(Shell):
             self._ended(-1, "an exit code that is not known")
 
 
-def adopt(yours=()):
-    """Take back shell jobs that are still running. Those that ended while only this session was restarted are told as well.
+def adopt(yours=(), lost=()):
+    """Take back shell jobs that are still running. Those that have ended without a word are told as well, but not the `lost`, which lane has ended.
     yours: {name: block} of the commands that the user waits for; they come back also if they have ended."""
     out, recs, log = [], {}, state.dir / "jobs.jsonl"
     for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
@@ -797,7 +806,7 @@ def adopt(yours=()):
             continue
         elif _ours(rec):
             out.append(Adopted(rec))
-        elif rec.get("lane") == _lane():
+        elif rec.get("lane") == _lane() or rec["name"] not in lost and Path(rec["code"]).exists():
             Adopted(rec)
         else:
             untold.unlink(missing_ok=True)

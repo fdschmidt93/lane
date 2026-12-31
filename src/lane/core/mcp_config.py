@@ -15,7 +15,7 @@ EXPOSURES = ("codemode", "deferred", "direct", "hidden")
 OVERRIDE = ("enabled", "exposure", "toolExposure")  # what .lane/mcp.json may change of a server that another file defines
 LOOPBACK = ("localhost", "127.0.0.1", "::1")
 STATELESS = "2026-07-28"
-caller = contextvars.ContextVar("caller", default=None)  # the agent for which a server is used now: what has to be asked is asked in its conversation
+caller = contextvars.ContextVar("caller", default=None)  # the agent (Session) for which a server is used now: what has to be asked is asked in its conversation
 
 
 @dataclass(frozen=True)

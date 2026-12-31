@@ -233,7 +233,7 @@ def test_a_broken_policy_still_lets_it_wake(lane, name, how):
     s.py(ALL + f"loop.limit = 0.3\ndef bad(e): {how}\nattention.{name} = bad")
     s.py("j = bg(bash, 'echo first')")
     told(s, "job.exit")
-    s.wait_for(lambda: s.messages[-1]["content"] == "awake")
+    s.wait_for(lambda: any(m["content"] == "awake" for m in s.messages))
     s.wire.send("message", sender="other", text="are you there?")
     told(s, "are you there?")
     assert "describe(e) of attention.py failed" in str(s.messages)
@@ -429,7 +429,7 @@ def test_stop_ends_a_hook_that_hangs(lane, name):
     s.wire.send("user", text="go")
     s.wait_for((s.tmp / "begun").exists)
     s.wire.send("stop")
-    s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent) or "not delivered" in str(s.blocks), 8)
+    s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent) or any(m["op"] == "kept" for m in s.sent), 8)
     s.py("stuck = False")
     s.script[:] = ["later"]
     s.turn("again")

@@ -27,7 +27,6 @@ from lane.client import Client
 from lane.core import procs
 
 
-
 @pytest.fixture
 def place(tmp_path):
     run = tempfile.mkdtemp(prefix="lane-", dir="/tmp")  # socket paths must be short
@@ -480,7 +479,7 @@ def test_run_beside_a_running_lane(model, run, tmp_path):
             model.script["run-3"] = [{"python": "import os; print(os.path.exists('/etc/hostname'))"}, "three"]
             assert run("--sandbox=closed", "z").stdout == "three\n" and "False" in model.text()
             t = Term(["--sandbox=closed"], tmp_path / "project", os.environ)
-            t.until("another sandbox")
+            t.until("does not have the sandbox `closed`")
             assert t.end() == 2
         assert cli.find(tmp_path / "project") == socket
     finally:
@@ -491,12 +490,13 @@ def test_run_beside_a_running_lane(model, run, tmp_path):
 def test_going_on_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
     root = tmp_path / "project"
 
-    async def one(given, resume):
+    async def one(given, resume, act=True):
         """The sandbox of a lane that was started so, and in which you then do something."""
         c = await Client.open(cli.start(root, given, resume))
         if not resume:
             await c.ask("new", name="main")
-        await c.ask("user", session="main", text="hello")
+        if act:
+            await c.ask("user", session="main", text="hello")
         kind = await cli.sandbox_of(cli.find(root))
         c.send("quit")
         async for _ in c:
@@ -505,6 +505,37 @@ def test_going_on_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
 
     kinds = [asyncio.run(one(*x)) for x in (({"sandbox": "on"}, None), ({}, True), ({}, True), ({"sandbox": "off"}, True), ({}, True), ({"sandbox": "on"}, True), ({}, None))]
     assert kinds == ["on", "on", "on", "off", "off", "on", "off"]
+    kinds = [asyncio.run(one(*x)) for x in (({"sandbox": "on"}, None, False), ({}, None, False), ({}, True), ({}, None), ({}, True))]
+    assert kinds == ["on", "off", "on", "off", "off"]  # also if nothing was done; a lane in which nothing was done changes nothing
+    asyncio.run(one({"sandbox": "on"}, None))
+    socket = cli.start(root, {}, None)  # as an editor does
+    try:
+        t = Term(["-c"], root, os.environ)
+        t.until("does not have the sandbox `on`")
+        assert t.end() == 2 and cli.find(root) == socket
+    finally:
+        asyncio.run(cli.tell(socket, "quit"))
+
+
+def test_a_session_folder_that_an_agent_made_elsewhere_is_not_yours(tmp_path, monkeypatch):
+    """It can read the mark of its own project, and write in a folder below, which is a project of its own if there is a .lane."""
+    from lane.core import config
+
+    monkeypatch.setenv("LANE_HOME", str(tmp_path / "home"))
+    sub = tmp_path / "project/sub"
+    (sub / ".lane/s").mkdir(parents=True)
+    config.sessions(tmp_path / "project")
+    assert not config.foreign(tmp_path / "project")
+    (sub / ".lane/s/.mark").write_text((tmp_path / "project/.lane/s/.mark").read_text())
+    (sub / ".lane/s/open.json").write_text('{"open": ["main"], "last": "main", "sandbox": "off"}')
+    assert config.foreign(sub) and config.sandbox(sub) is None
+    (tmp_path / "home/mark").write_text("one for all")  # of an older lane
+    (sub / ".lane/s/.mark").write_text("one for all")
+    assert config.foreign(sub)
+    config.trust(sub)
+    assert not config.foreign(sub)
+    (tmp_path / "project").rename(tmp_path / "moved")
+    assert not config.foreign(tmp_path / "moved")
 
 
 def test_it_says_in_one_line_why_it_does_not_start(model, tmp_path):
@@ -620,7 +651,7 @@ def test_a_model_for_a_lane_that_runs(model, tmp_path):
     its[:] = [{**its[0], "id": id} for id in ("m", "small")]
     file.write_text(json.dumps(models))
     cli.start(tmp_path / "project", {})
-    model.script["main"] = ["the answer"]
+    model.script["*"] = ["the answer"]
     t = Term(["-m", "nonsense-9", "hello"], tmp_path / "project", os.environ)
     t.until("no model 'nonsense-9'")
     assert t.end() and not model.requests
@@ -729,6 +760,47 @@ def test_two_windows_at_once(model, tmp_path):
     assert ts[0].end() == 0 and cli.running()
     ts[1].type("still here?\r"), ts[1].until("done"), ts[1].type("\x03\x03")
     assert ts[1].end() == 0 and not cli.running()
+
+
+@pytest.mark.parametrize("wait", [0.2, 0.6, 1.0, 1.5])
+def test_a_window_that_starts_while_the_only_other_one_quits(model, tmp_path, wait):
+    a = Term([], tmp_path / "project", os.environ)
+    a.until("main idle")
+    b = Term([], tmp_path / "project", os.environ)
+    time.sleep(wait)
+    a.type("/quit\r")
+    assert a.end() == 0
+    b.until("main idle"), b.type("hello?\r"), b.until("done")
+    b.type("\x03\x03")
+    assert b.end() == 0 and not cli.running()
+
+
+def test_writing_to_one_that_runs(model, tmp_path):
+    root = tmp_path / "project"
+    say = lambda *words: subprocess.run([sys.executable, "-P", "-m", "lane.cli", *words], cwd=root, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)  # noqa: E731
+    r = say("@main", "hello")
+    assert r.returncode == 1 and "no lane runs" in r.stderr
+    model.script["main"] = [{"python": "from lane.api import ask\nx = ask('Which one?', ['red', 'blue']); open('said', 'w').write(x)"}, "thanks", "as you say"]
+    t = Term(["go"], root, os.environ)
+    t.until("1 red")
+    r = say("@nobody", "hello")
+    assert r.returncode == 1 and "main" in r.stderr
+    r = say("@main 2")
+    assert (r.returncode, r.stdout) == (0, "answered main: Which one?\n"), r
+    t.until("thanks")
+    assert (root / "said").read_text() == "blue"
+    r = say("@main", "and", "this")
+    assert r.returncode == 0 and "main" in r.stdout
+    t.until("and this"), t.until("as you say")
+    model.script["main-2"] = ["the second one"]
+    u = Term(["something else"], root, os.environ)  # beside it, not into it
+    u.until("the second one")
+    t.type("\x03\x03"), u.type("\x03\x03")
+    assert t.end() == u.end() == 0 and not cli.running()
+    (root / "notes.md").write_text("x")
+    model.script["main"] = ["I have read it"]
+    t = Term(["@notes.md", "what is in it?"], root, os.environ)  # a file, as in the message box
+    t.until("I have read it"), t.type("\x03\x03"), t.end()
 
 
 def test_a_message_for_a_lane_that_is_ending(model, tmp_path, monkeypatch, capsys):
@@ -857,6 +929,7 @@ def test_the_first_question_breaks_at_words(place):
     t = Term([], p, {**env, "COLUMNS": "60"}, trust=False)
     t.until("If you trust it, lane uses what\r\nit brings: its Python (.venv), and its settings, plugins,\r\nmodels and MCP servers for lane. All of these can run\r\n"
             "commands on this computer. If not, agents work here without\r\nthem.\r\n\r\nDo you trust this folder?")
+    time.sleep(0.3)  # Python does not see it in the moment in which it begins to ask
     t.type("\x03")
     t.end()
 

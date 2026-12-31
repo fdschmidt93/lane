@@ -166,7 +166,8 @@ def test_output_limits_and_stray_output(lane):
     s = lane()
     out = s.py("print('\\n'.join(map(str, range(100000))))")
     assert len(out) < 51_000 and out.startswith("0\n") and out.endswith("99999") and "left out" in out
-    assert s.py("import subprocess\nsubprocess.run(['echo', 'direct'])").startswith("direct")
+    out = s.py("import subprocess\nsubprocess.run(['echo', 'direct'])")  # it comes through a pipe, so perhaps after what the cell returns
+    assert "direct" in out.replace("['echo', 'direct']", "") and "returncode=0" in out
     assert s.py("import threading\nt = threading.Thread(target=lambda: print('from thread')); t.start(); t.join()") == "from thread"
 
 

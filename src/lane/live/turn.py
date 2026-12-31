@@ -1,4 +1,5 @@
 """One agent's conversation: ask the model, run its tools, repeat. Every function here can be patched live."""
+import contextvars
 import json
 import re
 import threading
@@ -152,11 +153,21 @@ def mine():
     return threading.current_thread().name == "lane-turn"
 
 
-def by_user():
-    """Does this thread do what the user runs himself?"""
-    from . import cells
+class Yours:
+    """A command of the user. What it starts is his, too, as long as the command or a job of it runs."""
 
-    return bool(getattr(hand, "block", None) or getattr(cells.owner(), "block", None))
+    def __init__(self):
+        self.over, self.jobs, self.told = False, [], set()  # told: which guards he has been told of
+
+
+yours = contextvars.ContextVar("lane_yours", default=None)  # the command of the user that this code belongs to, False: none; a task keeps that of its maker
+
+
+def by_user():
+    """The command of the user that this code belongs to, or None: jobs, threads and tasks that it starts have it, too."""
+    y = yours.get()
+    y = getattr(threading.current_thread(), "lane_yours", None) if y is None else y
+    return y if y and (not y.over or any(j.running for j in y.jobs)) else None
 
 
 def follow(job, wait):
@@ -273,14 +284,14 @@ def stoppable(fn):
         guards.remove(guard)
 
 
-def run_tool(call, job=None):
-    """Run one call {"id", "name", "args"} and return its text. job: it runs already, since a process before this one."""
+def run_tool(call, job=None, user=False):
+    """Run one call {"id", "name", "args"} and return its text. job: it runs already, since a process before this one. user: he runs it himself."""
     name = OLD.get(call["name"], call["name"])
     shown = "python" if name == "ipython" else name  # interfaces draw it by its language
-    yours = {"by": "user", **({"quiet": True} if call.get("quiet") else {})} if call.get("id") == "user" else {}
-    begun = {"tool": shown, "args": call["args"], "state": "running", "output": "", **yours}
+    by, his = {"by": "user", **({"quiet": True} if call.get("quiet") else {})} if user else {}, user and Yours()
+    begun = {"tool": shown, "args": call["args"], "state": "running", "output": "", **by}
     bid = call["block"] = call["block"] if job else block("tool", **begun)
-    start, hand.block = job.started if job else time.time(), yours and {"id": bid, **begun}
+    start, hand.block = job.started if job else time.time(), by and {"id": bid, **begun}
 
     def work():
         nonlocal ok
@@ -299,8 +310,15 @@ def run_tool(call, job=None):
         text = text if isinstance(text, str) else repr(text)
         return hooks.run("tool.result", text, c)
 
-    ok = False
-    text, e = stoppable(work)
+    ok, before = False, yours.set(his)
+    try:
+        text, e = stoppable(work)
+    finally:
+        yours.reset(before)
+        if his:
+            his.over = True
+        else:
+            attention.settle()
     ok = ok and e is None
     if isinstance(e, Stop):
         text = f"[stopped {engine['why']}]"
@@ -692,6 +710,7 @@ def beside(since):
     news = lambda about: any(type(x) is type(about) and x == about for x in waits)  # noqa: E731  (a job equals its name)
     its = [(f"job {j.name}", j, j) for j in list(jobs.jobs.values()) if j.backgrounded] + [(f"agent {a.name}", a, a.name) for a in agents.agents]
     ended = [f"{name} ({x.status})" for name, x, about in its if not x.running and (x.ended or 0) >= since and not news(about)]
+    ended += [f"job {j['name']} ({j['how'] or 'ok'})" for j in state.ended if j["ended"] >= since and j["name"] not in jobs.jobs]  # by the process before this one
     ended += [f"{timer} (rang)" for at, src, timer in list(state.loop.rang) if at >= since and src in mine]
     runs = [name for name, x, _ in its if x.running] + [f"{t!r}" for t in list(state.loop.timers) if not (t.get("off") or t.get("fired")) and t["src"][0] in mine]
     return "".join(f"; {what}: {', '.join(x)}" for what, x in (("ended since", ended), ("running now", runs)) if x)
@@ -713,9 +732,9 @@ def go_back(block, id):
             return
         while says():
             msgs.pop()
-        if msgs and msgs[0]["role"] == "system" and not re.search(rf"\bYou are (now )?{re.escape(state.id)},", "\n".join(str(m.get("content")) for m in msgs)):
-            # it is a copy, and goes back to before it was made; perhaps to when it was another copy
-            msgs = [{"role": "system", "content": prompt.build()}, *(m for m in msgs[1:] if not str(m.get("content")).startswith("[You are now "))]
+        if msgs and msgs[0]["role"] == "system" and past.name_in(msgs) != state.id:
+            # it is a copy, and goes back to before it was made; perhaps to when it was another copy. Or the user has given it another name since
+            msgs = [{"role": "system", "content": prompt.build()}, *(m for m in msgs[1:] if not re.match(r"\[You are now \S+ a copy of", str(m.get("content"))))]
         reset(msgs)
         for j in list(engine["own"]):
             if j.block in engine["cut"]:  # what the user runs goes on like any other job

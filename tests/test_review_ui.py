@@ -39,8 +39,8 @@ class Fake:
 
     def add(self, name, blocks=(), **kw):
         self.sessions[name] = {"name": name, "status": "idle", "parent": None, "task": "", "model": "demo/m", "alone": True, "thinking": None, "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0},
-                               "context": 0, "window": 1000, "root": str(self.root), "python": "", "jobs": [], "ended": [], "timers": 0, "waiting": 0, "heard": 0, "rests": True, "unread": [], "levels": [], "change": None, "earlier": dict.fromkeys(("input", "cached", "written", "output", "cost"), 0), "hit": None, "input": ["text"],
-                               "since": time.time(), "alive": True, "tags": [], "report": "", "began": None, "done_at": None, "seen": 0, **kw}
+                               "context": 0, "screens": 1, "window": 1000, "root": str(self.root), "python": "", "jobs": [], "ended": [], "timers": 0, "waiting": 0, "heard": 0, "rests": True, "unread": [], "levels": [], "change": None, "earlier": dict.fromkeys(("input", "cached", "written", "output", "cost"), 0), "hit": None, "input": ["text"],
+                               "since": time.time(), "alive": True, "ids": name, "was": [], "tags": [], "report": "", "began": None, "done_at": None, "seen": 0, **kw}
         self.blocks[name] = [{"id": f"{name}{i}", **b} for i, b in enumerate(blocks)]
 
     async def open(self):
@@ -629,6 +629,13 @@ async def test_ui_do_cannot_decide_for_the_user(ui):
     assert {m["op"] for m in fake.got} == {"hello", "shows"} and len(app.screen_stack) == 2
 
 
+def busy():
+    """How many times slower this computer is just now, with other tests beside this one: also the time of a process on its own gets longer then."""
+    t = time.process_time()
+    sum(i * i for i in range(2_000_000))  # 0.15 s if it does nothing else
+    return max(1, (time.process_time() - t) / 0.15)
+
+
 async def test_huge_blocks_do_not_hold_up_the_interface(ui):
     fake, app, pilot = await ui()
     slow, code = [0], "x = foo(1, 'a')  # c\n" * 9500
@@ -646,7 +653,7 @@ async def test_huge_blocks_do_not_hold_up_the_interface(ui):
     task = asyncio.create_task(lag())
     await until(lambda: "after" in seen(app), 30)
     task.cancel()
-    assert slow[0] < 4  # it was almost 6; the watcher gives up at 8
+    assert slow[0] < 4 * busy()  # it was almost 6; the watcher gives up at 8
 
 
 # -- small terminals ----------------------------------------------------------------------------------------------------
@@ -1103,7 +1110,7 @@ async def test_messages_taken_back_do_not_run_into_the_draft(ui):
     fake.unread("message a", "message b")
     await until(lambda: "message b" in seen(app))
     await pilot.press(*"draft", "up")
-    await until(lambda: app.query_one(Prompt).text == "draft\nmessage a\nmessage b")
+    await until(lambda: app.query_one(Prompt).text == "message a\nmessage b\ndraft")
 
 
 async def test_enter_again_has_a_waiting_message_read_now(ui):
@@ -1134,7 +1141,7 @@ async def test_a_message_taken_back_replaces_nothing(ui):
     fake.unread("message a")
     await until(lambda: "message a" in seen(app))
     await pilot.press(*"my draft", "f7", "up")  # all of it is selected
-    await until(lambda: box.text == "my draft\nmessage a")
+    await until(lambda: box.text == "message a\nmy draft")
     fake.unread("message b")
     await until(lambda: "message b" in seen(app))
     back = asyncio.create_task(app.unqueue(["main"]))  # the answer comes when you are elsewhere
@@ -1143,7 +1150,7 @@ async def test_a_message_taken_back_replaces_nothing(ui):
     await back
     assert box.text == ""
     await app.show_session("main")
-    assert box.text == "my draft\nmessage a\nmessage b"
+    assert box.text == "message b\nmessage a\nmy draft"
 
 
 async def test_what_you_took_back_from_another_agent(ui):
@@ -1320,7 +1327,7 @@ async def test_what_comes_is_seen_in_a_short_conversation(ui):
         await settle(pilot)
         fake.block(kind="text", md=f"after {key}", state="done")
         await settle(pilot)
-        assert f"after {key}" in seen(app)
+        await until(lambda k=key: f"after {k}" in seen(app))
 
 
 async def test_page_up_and_down_past_a_long_turn_that_is_folded(ui):
@@ -1610,8 +1617,9 @@ async def test_another_width_keeps_your_place(ui):
     assert place[0] == "p15"
     for width in (60, 50, 100, 140, 40):
         await pilot.resize_terminal(width, 30)
+        await until(lambda w=width: app.size.width == w)
         await settle(pilot)
-        assert app.reading and app.top() == place, width
+        await until(lambda: app.reading and app.top() == place)
     await app.go_out()
     await settle(pilot)
     await pilot.resize_terminal(100, 30)
@@ -1690,7 +1698,7 @@ async def test_a_thought_opens_by_itself(ui):
         assert w.size.height == 1
         await pilot.press("enter")
         await settle(pilot)
-        assert w.size.height > 10 and "THEEND" in seen(app)
+        await until(lambda: w.size.height > 10 and "THEEND" in seen(app))
         await pilot.press("enter")
         await settle(pilot)
     fake.block(id="b", kind="text", state="done", reasoning=thought, md="ANSWER")  # one with an answer, too
@@ -2203,3 +2211,11 @@ async def test_what_you_have_not_sent_stays_in_the_terminal(ui, how):
         await until(lambda: any("ctrl+d again" in n.message for n in app._notifications))
         await pilot.press(how)
     await until(lambda: told[1:] and told[1].endswith("you were writing:\nhalf a thought"))
+
+
+async def test_data_in_one_line_does_not_fill_the_conversation(ui):
+    fake, app, pilot = await ui()
+    fake.block(kind="diff", path="a.json", diff="@@ -0,0 +1 @@\n+" + "[1, 2], " * 5000)
+    fake.block(kind="user", text="after")
+    await until(lambda: "after" in seen(app))
+    assert "more characters" in seen(app) and app.log_view.max_scroll_y < 40

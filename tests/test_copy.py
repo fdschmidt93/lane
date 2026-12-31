@@ -1,6 +1,7 @@
 """Selecting with the mouse, copying, pasting and quoting."""
 import os
 import time
+from pathlib import Path
 
 import pytest
 from rich.cells import cell_len
@@ -166,6 +167,15 @@ async def test_a_thought_can_be_copied_and_quoted(ui):  # noqa: F811
     assert app.clipboard == LONG
     await pilot.press("q")
     assert app.query_one(Prompt).text == f"> {LONG}\n\n"
+
+
+async def test_a_text_that_herdr_would_drop_goes_to_a_file(ui, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("HERDR_ENV", "1"), monkeypatch.setenv("SSH_CONNECTION", "x")
+    fake, app, pilot = await ui()
+    app.home.mkdir(exist_ok=True)
+    for text in "ä" * 90_000, "ä" * 100_000:
+        app.copy_to_clipboard(text)
+        assert text == (app.clipboard if len(text) < 95_000 else Path(app.clipboard).read_text())
 
 
 async def test_copying_nothing_leaves_the_clipboard(ui):  # noqa: F811

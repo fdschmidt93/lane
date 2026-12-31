@@ -1,0 +1,40 @@
+# lane in a real terminal, directly and over ssh, in tmux and in herdr: tools/ways.py says what is checked, and which versions it takes.
+name: ways
+on:
+  push:
+    branches: [main]
+    paths: &paths [src/lane/ui/**, src/lane/cli.py, src/lane/client.py, src/lane/core/desktop.py, src/lane/core/supervisor.py, tools/ways.py, tools/desk/desk.py, tools/desk/hop.sh, README.md, uv.lock, .github/workflows/ways.yml]
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        ways: [plain tmux herdr, ssh-plain ssh-tmux ssh-herdr]
+    env:
+      WAYS_BIN: /home/runner/ways
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb i3-wm dunst dbus libnotify-bin xclip imagemagick bubblewrap openssh-server libgl1 libegl1 libgl1-mesa-dri libxcursor1 libxkbcommon-x11-0 fonts-dejavu-core ripgrep
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # for the wall around lane, as in check.yml
+      - run: uv sync
+      - uses: actions/cache@v6
+        with:
+          path: /home/runner/ways
+          key: ways-linux-${{ hashFiles('tools/ways.py') }}
+          restore-keys: ways-linux-
+      - run: uv run tools/ways.py get
+      - run: uv run tools/ways.py ${{ matrix.ways }} -n 2
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: seen ${{ strategy.job-index }}
+          path: .lane/ways/seen
+          include-hidden-files: true

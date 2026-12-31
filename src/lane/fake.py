@@ -324,9 +324,10 @@ def replay(folder):
     """The conversations in a .lane/s folder as a script: {agent: its replies}. The calls run again, so what they give may differ."""
     out = {}
     for f in Path(folder).glob("*/messages.jsonl"):
+        its = next(past.rows(open(f.with_name("state.json"))), {}).get("ids") if f.with_name("state.json").exists() else None  # what its blocks begin with
         rows, said = [*past.rows(f.open(encoding="utf-8", errors="replace")), {}], out.setdefault(f.parent.name, [])
         for m, then in pairwise(rows):
-            if m.get("role") == "assistant" and all(b.rsplit("-", 2)[0] == f.parent.name for b in m.get("blocks") or []):  # a copy has those of its original, too
+            if m.get("role") == "assistant" and all(b.rsplit("-", 2)[0] == (its or f.parent.name) for b in m.get("blocks") or []):  # a copy has those of its original, too
                 step = {"message": {k: v for k, v in m.items() if k in ("role", "content", "reasoning_content", "tool_calls")}}
                 said.append(step | ({"finish": "length"} if str(then.get("content")).startswith(CUT) else {}))
     return out
