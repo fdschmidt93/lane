@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from test_supervisor import start, texts, until  # noqa: F401
 
-from lane.core.mother import Child
+from lane.core.mother import Child, Mother
 
 
 def alive(pid):
@@ -174,6 +174,23 @@ async def test_those_that_start_when_the_mother_ends_start_again(start):  # noqa
     os.killpg(m.proc.pid, signal.SIGKILL)
     await until(lambda: all(k.status in ("done", "failed") for k in kids), 30)
     assert {k.status for k in kids} == {"done"}
+
+
+async def test_a_mother_that_dies_between_forking_and_saying_so(start, monkeypatch):  # noqa: F811
+    """The child that nobody knows of must not read what is meant for the process that takes its place."""
+    sup, main, [a] = await several(start, 1)
+    m, fork, lost = await mother(sup), Mother.fork, []
+
+    async def dies(self, fds):
+        lost.append(await fork(self, fds))
+        raise ChildProcessError("it has ended")
+
+    monkeypatch.setattr(Mother, "fork", dies)
+    kids = [sup.new(f"n{i}", "x", "main") for i in range(4)]
+    await until(lambda: all(k.status in ("done", "failed") for k in kids))
+    assert [k.status for k in kids] == ["done"] * 4 and not any(isinstance(k.proc, Child) for k in kids)
+    await until(lambda: all(c.returncode is not None for c in lost))
+    assert len(lost) == 4 and "crashed" not in (sup.home / "s/lane.log").read_text() and not m.ended
 
 
 async def test_a_mother_of_a_lane_with_many_open_files(start):  # noqa: F811

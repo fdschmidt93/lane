@@ -2,6 +2,7 @@
 import shutil
 
 import conftest
+import pytest
 from test_supervisor import start, until  # noqa: F401
 from test_ui import Run, say
 from test_review_ui import seen
@@ -9,6 +10,7 @@ from test_review_ui import seen
 from lane.core import version
 
 
+@pytest.mark.faults("main failed")
 async def test_a_fault_of_lane_is_written_down(start):  # noqa: F811
     """With the traceback and the version; a mistake of the agent's own code is not one."""
     sup = await start({"main": [{"python": "from lane.live import turn\nturn.engine['now'] = 1\n1 / 0"}, "ok", "ok"]})

@@ -26,6 +26,7 @@ from urllib.parse import parse_qsl, urlsplit
 import anyio
 import httpx2
 import mcp_types as types
+from jsonschema import Draft202012Validator, FormatChecker
 from mcp.client.client import Client
 from mcp.client.oauth import (AuthorizationRequiredError, AuthorizationServerMetadata, Discovery, OAuthApp, OAuthError, OAuthSteps, OAuthUnavailableError,
                               RegisteredClient, ServerSettings, authorize_in_browser)
@@ -47,6 +48,8 @@ from .mcp_config import STATELESS, Server, caller
 BRACES = re.compile(r"()\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}()", re.A)  # all of a definition in .mcp.json, as in Claude Code
 VALUE = re.compile(r"\$([$!])|\$\{([A-Za-z_]\w*)(?::-([^}]*))?\}|\$([A-Za-z_]\w*)", re.A)  # in the values of env and headers of mcp.json, as in pi
 LOG_LIMIT = 5 * 2**20  # bytes of mcp.log
+LIMITS = {"minimum": "at least {}", "exclusiveMinimum": "more than {}", "maximum": "at most {}", "exclusiveMaximum": "less than {}", "multipleOf": "a multiple of {}",
+          "minLength": "at least {} characters", "maxLength": "at most {} characters", "pattern": "like {}", "format": "{}"}  # of a field of a form, in words
 TELL = 5  # seconds until you hear which servers have failed so far
 RESOURCES = [  # tools that lane adds to a server that has something to read
     {"name": "list_resources", "description": "What this server has to read, and templates for more addresses.", "inputSchema": {"type": "object", "properties": {}}},
@@ -276,6 +279,18 @@ def find(e, kind):
     return None
 
 
+class Form:
+    """What a server asks the user. Old servers do not say for which call: it is one of those that ran when it came, and when they have ended nobody waits for it."""
+
+    def __init__(self, calls):
+        self.calls, self.scope, self.over = calls, anyio.CancelScope(), False  # calls: {call: its agent}
+        self.changed = lambda: None  # who shows it hears here that calls have ended, or the form
+
+    def ended(self, call):
+        if self.calls.pop(call, self) is not self:
+            self.changed() if self.calls else self.scope.cancel()
+
+
 class Connection:
     """One run of one server. When it is over, the next use makes a new one."""
 
@@ -284,7 +299,7 @@ class Connection:
         self.state, self.error, self.client, self.tools, self.prompts, self.fresh, self.listing = "connecting", None, None, [], [], False, asyncio.Lock()
         self.secrets, self.words, self.code, self.pid, self.instructions = set(), collections.deque(maxlen=40), None, None, ""
         self.gone, self.scope, self.closing = asyncio.Event(), anyio.CancelScope(), False
-        self.users, self.forms, self.lost = [], set(), False  # for whom requests run; questions to the user; the server does not know us any more
+        self.users, self.forms, self.lost = {}, set(), False  # {request: the agent it runs for}; questions to the user; the server does not know us any more
         self.timeout, self.clocks = server.timeout, set()
         self.store, self.had = None, None  # the file with its sign-in, and what that held when the server wanted a new one
         self.ready = asyncio.get_running_loop().create_future()  # None, or the text of a problem
@@ -301,17 +316,16 @@ class Connection:
 
     @contextlib.contextmanager
     def used(self):
-        """Nobody waits for a form when the last request has ended, and nobody needs a lost connection."""
-        self.users.append(who := caller.get())
+        """Forms hear that a request has ended, and nobody needs a lost connection after the last one."""
+        self.users[call := object()] = caller.get()
         try:
             yield
         finally:
-            self.users.remove(who)
-            if not self.users:
-                for scope in self.forms:
-                    scope.cancel()
-                if self.lost:
-                    self.stop()
+            del self.users[call]
+            for form in list(self.forms):
+                form.ended(call)
+            if self.lost and not self.users:
+                self.stop()
 
     @contextlib.contextmanager
     def patient(self):
@@ -344,7 +358,7 @@ class Connection:
             was = self.ready.done()
             self.gone.set()
             if self.closing:
-                text = "it was closed. Try again"
+                text = f"it was closed; {self.then()}"
             elif error is None and not was:
                 text = self.failed(f'it did not answer within {self.timeout:g} s. The next use tries again; a larger "timeout" in {self.file} gives it more{self.last_words()}')
             elif error is None:
@@ -627,6 +641,10 @@ class Connection:
             return self.clean(f"{x}. Run /mcp login {self.name}")
         return self.clean(self.describe(e))
 
+    def then(self):
+        now = self.host.load()[0].get(self.name)
+        return "the next use connects again" if now and now.enabled else "the user has disabled the server" if now else "the server is no longer configured"
+
     def describe(self, e):
         if x := find(e, (McpProblem, OAuthUnavailableError)):
             return str(x)
@@ -635,7 +653,7 @@ class Connection:
         if isinstance(x, httpx2.LocalProtocolError):
             return f"one of its headers cannot be sent. Look for a line break or the like in \"headers\" in {self.file}, and in the values they use"
         if self.ready.done() and (x or find(e, ConnectionClosedError)) and not isinstance(x, (httpx2.ConnectError, httpx2.ConnectTimeout)):
-            return f"the connection ended before the answer came. The request may have been carried out; the next use connects again{self.last_words()}"
+            return f"the connection ended before the answer came. The request may have been carried out; {self.then()}{self.last_words()}"
         if x:
             return f"cannot reach {url} ({type(x).__name__}). Check the address, the network, and that the server runs"
         if url and self.code and not self.ready.done():
@@ -658,43 +676,41 @@ class Connection:
     # -- questions of the server --
 
     async def form(self, context, params):
-        """The server asks the user something. Old servers do not say for which call; if several agents use it now, nobody can know whom it is about."""
-        if caller.get() is None and len({*self.users}) == 1:
-            caller.set(self.users[0])
-        with anyio.CancelScope() as scope:
-            self.forms.add(scope)
+        """The server asks the user something."""
+        form = Form({call: who for call, who in self.users.items() if caller.get() in (None, who)})
+        with form.scope:
+            self.forms.add(form)
             self.heartbeat()
             try:
-                if params.mode == "url":
-                    return await self.page(params)
-                async with self.host.locks["form", caller.get()]:  # one to its end, then the next
-                    return await self.fill(params)
+                return await (self.page if params.mode == "url" else self.fill)(params, form)
             except (AttributeError, KeyError, TypeError, ValueError) as e:
                 self.host.log(f"mcp {self.name}: declined its form, which is damaged: {type(e).__name__}: {e}")
                 return types.ElicitResult(action="decline")
             finally:
-                self.forms.discard(scope)
+                self.forms.discard(form)
+                form.over = True
+                form.changed()
                 self.heartbeat()
         return types.ElicitResult(action="cancel")
 
-    async def page(self, params):
+    async def page(self, params, form):
         """The server wants the user to open a page, as to sign in to a third party. It is opened only if the user says so, and what happens there is not ours."""
         to = mcp_config.split(params.url)
         if not to or not params.url.isprintable():
             self.host.log(f"mcp {self.name}: declined to open {params.url!r}")
             return types.ElicitResult(action="decline")
-        answer = await self.host.ask(f"MCP server {self.name} asks you to open a page at {to.hostname}: {params.message}\n{params.url}", ["open", "decline"],
+        answer = await self.host.ask(f"MCP server {self.name} asks you to open a page at {to.hostname}: {params.message}\n{params.url}", ["open", "decline"], form=form,
                                      sign={"server": self.name, "url": params.url, "back": None, "opened": False, "page": to.hostname, "why": params.message})
         if answer == "open":
             await self.host.open_url(params.url)
         return types.ElicitResult(action={"open": "accept", "decline": "decline"}.get(answer, "cancel"))
 
-    async def fill(self, params):
-        """One question per field."""
+    async def fill(self, params, form):
+        """One field after the other. Its name stands last, as a long question is cut."""
         fields, need = params.requested_schema.get("properties") or {}, params.requested_schema.get("required") or []
         head, content = f"MCP server {self.name} asks: {params.message}", {}
         if not fields:
-            answer = await self.host.ask(head, ["accept", "decline"])
+            answer = await self.host.ask(head, ["accept", "decline"], form=form)
             return types.ElicitResult(action=answer if answer in ("accept", "decline") else "cancel", content={} if answer == "accept" else None)
         for key, f in fields.items():
             kind = f.get("type", "string")
@@ -710,10 +726,11 @@ class Connection:
                 self.host.log(f"mcp {self.name}: declined its form, because lane cannot ask for {key!r} of type {kind!r}")
                 return types.ElicitResult(action="decline")
             skip = [] if key in need else ["skip"]
-            text = f"{head}\n{f.get('title') or key}" + (f": {f['description']}" if f.get("description") else "") + (" (or: skip)" if skip and not choices else "")
-            note = ""
-            for _ in range(3):
-                answer = await self.host.ask(text + note, [*choices, *skip] if choices else [])
+            takes = [] if choices else [says.format(f[k]) for k, says in LIMITS.items() if k in f] + ["or: skip"] * bool(skip)
+            name, check = f"{f.get('title') or key}" + f" ({', '.join(takes)})" * bool(takes), Draft202012Validator(f, format_checker=FormatChecker())
+            wrong = ""
+            while True:
+                answer = await self.host.ask("\n".join(filter(None, [head, f.get("description"), wrong, name])), [*choices, *skip] if choices else [], form=form, field=key, wrong=bool(wrong))
                 if not answer:  # nobody is there, or you pressed Escape
                     return types.ElicitResult(action="cancel")
                 if skip and answer.strip() == "skip":
@@ -721,12 +738,14 @@ class Connection:
                         content[key] = f["default"]
                     break
                 try:
-                    content[key] = choices[answer] if choices else {"integer": int, "number": float}.get(kind, str)(answer)
-                    break
+                    value = choices[answer] if choices else {"integer": int, "number": float}.get(kind, str)(answer)
                 except (KeyError, ValueError):
-                    note = f"\n{answer!r} is not {'one of the choices' if choices else f'a valid {kind}'}"
-            else:
-                return types.ElicitResult(action="decline")
+                    wrong = f"{first(answer)[:60]!r} is not {'one of the choices' if choices else f'a valid {kind}'}"
+                    continue
+                if choices or not (e := next(check.iter_errors(value), None)):
+                    content[key] = value
+                    break
+                wrong = e.message if len(e.message) < 100 else f"it breaks the {e.validator} of {e.validator_value}"
         return types.ElicitResult(action="accept", content=content)
 
 
@@ -894,6 +913,9 @@ class McpHost:
         """What the agents of a conversation hear of: servers that are not hidden, or show a few of their tools."""
         seen = {s.name for s in self.load()[0].values() if s.enabled and self.open_to(s, session) and {s.exposure, *s.config.get("toolExposure", {}).values()} != {"hidden"}}
         return [{k: x[k] for k in ("name", "status", "description")} for x in self.servers() if x["name"] in seen]
+
+    def disabled(self, session=None):
+        return [s.name for s in self.load()[0].values() if not s.enabled and self.open_to(s, session)]
 
     def environment(self, server):
         """What a program gets beside its `env`: all, as in pi, but no model keys. What anybody may have written gets PATH, HOME and the like."""

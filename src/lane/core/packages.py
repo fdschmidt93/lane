@@ -19,6 +19,11 @@ def folders(user, part):
     return [Path(user or "/nonexistent") / part, *(p for p in sorted(Path(user or "/nonexistent").glob(f"packages/*/{part}")) if p.is_dir())]
 
 
+def missing(user):
+    """{a package: the folder of yours that it was, and that is gone}"""
+    return {p: os.readlink(p) for p in sorted(Path(user or "/nonexistent").glob("packages/*")) if p.is_symlink() and not p.is_dir()}
+
+
 def files(folder):
     """What lane would use of it."""
     return [str(p.relative_to(folder)) for part, names in PARTS.items() for p in sorted((folder / part).glob(names)) if p.is_file()]
@@ -131,6 +136,8 @@ def remove(user, name):
 def show(user):
     for p in sorted(p for p in (user / "packages").glob("*") if p.is_dir()):
         print(f"{p.name}: {p.resolve() if p.is_symlink() else git('remote', 'get-url', 'origin', at=p)}", *(f"  {x}" for x in files(p)), sep="\n")
+    for p, there in missing(user).items():
+        print(f"{p.name}: {there} is missing")
     if not any((user / "packages").glob("*")):
         print("lane: no packages yet; lane add github.com/someone/lane-kubectl, or lane add ./folder", file=sys.stderr)
     return 0

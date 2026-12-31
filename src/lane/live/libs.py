@@ -102,7 +102,10 @@ def copy_of(module):
 def sync():
     """Take over every file that was changed. Returns ({module: names}, {module: error})."""
     if not state.dir.exists():  # `git clean -dfx` deletes it
-        state.dir.mkdir(parents=True)
+        try:
+            state.make(state.dir)
+        except FileNotFoundError:  # with the project: whoever wants to do something there hears of it
+            return {}, {}
         (state.dir / "kit.py").write_text(state.live.units[state.kit].source)
     if not (state.dir / "kit.py").exists():
         whole(state.dir / "kit.py", (HERE / "kit.py").read_bytes())

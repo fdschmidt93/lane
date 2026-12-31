@@ -299,7 +299,7 @@ async def test_two_reports_of_one_agent_survive_the_end_of(start, how):  # noqa:
     ui.send("user", text="go")
     await until(lambda: "started" in texts(s) and sup.sessions["a"].status == "done")
     ui.send("user", session="a", text="more")
-    await until(lambda: sup.sessions["a"].report == "second" and len(s.pending) == 2)
+    await until(lambda: sup.sessions["a"].report == "second" and sum(p["op"] == "agent" for p in s.pending) == 2)
     if how == "lane":
         await sup.close()
         sup = await start({"main": ["ok"]})
@@ -410,7 +410,7 @@ async def test_a_message_to_an_agent_that_you_wait_for_beside(start):  # noqa: F
     code = "a.tell('one'); j = bg(lambda: a.wait(9)); time.sleep(.15); a.tell('two'); out.append(j.wait()); time.sleep(.3)"
     got = await cell(ui, s, f"out = []\nfor i in range(3):\n    {code}\nout", 30)
     await asyncio.sleep(1)
-    assert len(found := re.findall(r"REP-\d-E", got)) == 3 and not [x for x in found if x in log(s)]
+    assert (found := re.findall(r"REP-\d-E", got)) == [f"REP-{i}-E" for i in range(6)] and not [x for x in found if x in log(s)]
 
 
 async def test_an_answer_to_the_parent_wakes_it_also_after_you_wrote_to_the_agent(start):  # noqa: F811
@@ -451,7 +451,7 @@ async def test_a_look_into_an_agent_that_was_stopped_at_work(start):  # noqa: F8
     sup = await start({"main": [{"python": "agent('go', name='kid')"}, "ok"], "kid": [slow(60, "never"), "ok"]})
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
-    await until(lambda: "ok" in texts(s) and sup.sessions["kid"].status == "working")
+    await until(lambda: "ok" in texts(s) and not sup.sessions["kid"].pending)  # else its task still waits for it
     await ui.ask("agent.stop", session="kid")
     assert await cell(ui, sup.sessions["kid"], "1 + 1") == "2"
     await until(lambda: sup.sessions["kid"].status == "stopped")  # it does not seem to work
@@ -597,7 +597,7 @@ async def test_agents_and_their_reports_come_back(start):  # noqa: F811
     sup = await start({"main": ["ok"], "early": [lambda b: "again " + news(b)[-5:]], "late": ["finished now"]})
     s, ui = sup.new(resume=True), await Ui.open(sup)
     assert {x.name: (x.status, x.parent, x.root.name, x.model) for x in sup.sessions.values() if x.parent} == {
-        "read": ("done", "main", "project", "demo/demo"), "early": ("done", "main", "sub", "demo/cheap"), "late": ("stopped", "main", "sub", "cheap"), "below": ("done", "early", "sub", "demo/cheap")}
+        "read": ("done", "main", "project", s.model), "early": ("done", "main", "sub", "cheap"), "late": ("stopped", "main", "sub", "cheap"), "below": ("done", "early", "sub", "cheap")}
     assert not [x for x in sup.sessions.values() if x.parent and x.proc]  # they sleep
     assert worked <= sup.sessions["late"].ended - sup.sessions["late"].began < worked + 5
     late = sup.sessions["late"]  # its call ended with lane, so it may just have read that
@@ -684,6 +684,10 @@ def test_worktrees(lane, tmp_path, sub):
     assert "no diff: " in s.py("a.root = '/'; a.diff()")
     s.handlers["spawn"] = lambda m: {"error": "no model 'typo'"}
     assert "typo" in s.py("agent('x', fork=True, model='typo')") and not list(s.dir.glob("fork/*"))
+    assert s.py("from lane.live import agents; [agents._name('', n) for n in ('Überprüfung der Größen', 'Jürgen Müller', '--')]") == "['Uberprufung-der-Grossen', 'Jurgen-Muller', 'agent']"  # as the supervisor calls them
+    git(tmp_path, "config", "filter.full.smudge", "false"), git(tmp_path, "config", "filter.full.required", "true"), (tmp_path / ".git/info/attributes").write_text("*.py filter=full\n")
+    assert "no worktree" in s.py("agent('x', name='wrong', worktree=True)") and "wrong" not in git(tmp_path, "branch") + git(tmp_path, "worktree", "list")  # as on a full disk
+    (tmp_path / ".git/info/attributes").unlink()
     assert "typo" in s.py("agent('x', name='wrong', worktree=True, model='typo')") and "wrong" not in git(tmp_path, "branch") + git(tmp_path, "worktree", "list")
 
 
@@ -697,7 +701,7 @@ async def test_an_agent_that_starts_slowly_does_not_give_its_old_report_again(st
     sup.post(kid, "message", "again", sender="main", text="again")
     kid.reported, kid.status = False, "idle"
     for _ in range(5):  # the pings from while it was starting, all answered in the moment in which it gets the message
-        sup.on_pong(kid, {"busy": False, "jobs": [], "ended": [], "timers": 0, "waiting": 0, "heard": before, "unread": []})
+        sup.on_pong(kid, {"busy": False, "jobs": [], "ended": [], "timers": 0, "waiting": 0, "heard": before, "waking": False, "unread": []})
     assert kid.pending and not kid.reported
 
 
@@ -801,11 +805,11 @@ async def test_a_parent_whose_turn_failed_is_woken_once_when_the_others_have_fai
     ui.send("user", text="go")
     await until(lambda: "started" in texts(s) and s.status == "idle")
     first.set()
-    await until(lambda: s.status == "failed")
+    await until(lambda: s.failed)
     second.set()
     await until(lambda: sup.sessions["b"].status == "failed")
     await asyncio.sleep(0.5)
-    assert s.status == "failed" and not seen
+    assert s.failed and s.status == "idle" and not seen
     third.set()
     await until(lambda: seen)
     await asyncio.sleep(0.5)
@@ -854,3 +858,77 @@ async def test_new_work_before_the_report_has_come(start):  # noqa: F811
     ui.send("user", text="go")
     await until(lambda: "end" in texts(s))
     assert "GOT second" in log(s) and "[agent kid done]\\nfirst" in log(s)
+
+
+# -- an agent and those below it -----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("how", ["its agent reports", "you stop its agent"])
+async def test_a_leader_whose_turn_failed_is_not_through_while_its_agents_work(start, how):  # noqa: F811
+    def bad(body):
+        raise RuntimeError("no credit")
+
+    end = asyncio.Event()
+    sup = await start({"lead": [{"python": "agent('go', name='low')"}, bad, "all is well"], "low": [after(end, "report of low")]})
+    s, ui = sup.new(), await Ui.open(sup)
+    await cell(ui, s, "agent('go', name='lead')")
+    await until(lambda: "lead" in sup.sessions and "error" in sup.sessions["lead"].public())
+    lead = sup.sessions["lead"]
+    now = lead.public()
+    assert (now["status"], now["waiting"], now["error"], now["rests"]) == ("idle", 1, "no credit", False)
+    await until(lambda: s.public()["waiting"] == 1)
+    await asyncio.sleep(0.4)
+    assert "[agent lead" not in log(s)
+    if how == "its agent reports":
+        end.set()
+        await until(lambda: "[agent lead done]\\nall is well" in log(s))
+        assert "report of low" in log(lead) and "error" not in lead.public()
+    else:
+        await ui.ask("agent.stop", session="low")
+        await until(lambda: "[agent lead failed]\\nno credit" in log(s))
+
+
+async def test_names_that_others_have_get_one_number(start):  # noqa: F811
+    sup = await start()
+    s, other, ui = sup.new(), sup.new("other"), await Ui.open(sup)
+    names = [await cell(ui, x, "agent('go', name='kid').name") for x in (s, other, s, s)]
+    assert names == ["'kid'", "'kid-2'", "'kid-3'", "'kid-4'"]
+    assert await cell(ui, s, "agent('go', name='user').name") == "'user-2'"  # tell('user') is you
+
+
+async def test_one_message_to_many_is_told_once(start):  # noqa: F811
+    sup, text = await start(), "Use the new parser, " * 20
+    s, ui = sup.new(), await Ui.open(sup)
+    await cell(ui, s, "for n in 'abc': agent('go', name=n).wait(9)")
+    for n in "abc":
+        ui.send("user", session=n, text=text)
+    await until(lambda: all(text in texts(sup.sessions[n], "user") and sup.sessions[n].reported for n in "abc"))
+    ui.send("user", session="main", text="what did I say?")
+    await until(lambda: "what did I say?" in log(s))
+    said = next(m["content"] for m in map(json.loads, log(s).splitlines()) if "what did I say?" in m.get("content", ""))
+    assert said.count(text) == 1
+    names = re.search(r"your agents (.*?): Use", said)[1]
+    assert sorted(names.split(", ")) == ["a", "b", "c"]
+
+
+async def test_another_agent_is_found_in_every_way(start):  # noqa: F811
+    sup = await start({"main": [{"python": "a = agent('x', name='ann'); b = agent('y', name='bob')"}, "ok"], "ann": ["hi"], "bob": ["hi"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", session="main", text="go")
+    await until(lambda: len(sup.sessions) == 3 and all(x.rests for x in sup.sessions.values()))
+    ann = sup.sessions["ann"]
+    assert await cell(ui, ann, "[me.agents['bob'].name, me.agents.get('bob').name, 'bob' in me.agents, me.agents['bob'] in me.agents]") == "['bob', 'bob', True, True]"
+    assert await cell(ui, ann, "[me.agents.get('zoe'), 'zoe' in me.agents, [a.name for a in me.agents]]") == "[None, False, []]"
+    assert await cell(ui, s, "[x in me.agents for x in (a, b, 'ann', 'zoe')]") == "[True, True, True, False]"
+
+
+async def test_an_agent_with_new_work_was_not_done_when_lane_ended(start):  # noqa: F811
+    sup = await start({"main": [{"python": "agent('go', name='kid').wait(9)"}, "started"], "kid": ["first", slow(60, "never")]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until(lambda: "started" in texts(s) and s.status == "idle")
+    ui.send("user", session="kid", text="and now this")
+    await until(lambda: sup.sessions["kid"].status == "working")
+    await sup.close()
+    sup = await start({})
+    sup.new(resume=True)
+    assert sup.sessions["kid"].status == "stopped"

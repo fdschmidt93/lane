@@ -32,11 +32,12 @@ def tools(s):
 def test_permission_gate(lane, tmp_path, answer, ran):
     install(tmp_path, "permission_gate")
     s = lane([{"bash": "mkdir d; rm -r d; echo ran"}, {"python": "bash('rm -rf d; echo ran')"}, {"bash": "echo safe"}, "ok"])
-    s.handlers["ask"] = lambda m: {"answer": answer}
+    s.handlers["ask"] = lambda m: {"answer": answer, "declined": answer is None}  # None: you press Esc
     s.turn("go")
     a, b, c = tools(s)
     assert ("ran" in a, b == "ran") == (ran, ran) and c == "safe"
-    assert ran or "did not allow" in a and "did not allow" in b
+    why = "did not allow" if answer else "the user declined to answer"
+    assert ran or why in a and why in b
 
 
 def test_a_broken_guard_blocks_unless_it_is_the_agents_own(lane, tmp_path):

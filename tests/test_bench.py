@@ -49,6 +49,7 @@ def days(c):
 @pytest.fixture
 def cases(tmp_path, monkeypatch):
     """A folder with my.py. What a test registers is forgotten after it."""
+    run.load(["*"])  # those that come with lane register only once in a process
     before = dict(CASES)
     (tmp_path / "here").mkdir()
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
@@ -344,6 +345,12 @@ def test_one_run_does_not_end_the_others(cases, model):
     bench("my.py", "-n", "3", "-t", "high", "--at-once", "1", "--out", "out")
     assert sorted((r["status"], r["outcome"]["a.txt"]) for r in rows("out")) == [("done", False), ("done", True), ("done", True)]
     bench("show", "out")
+
+
+@bwrap
+def test_answers_of_the_cases_that_come_with_lane(cases, capsys):
+    """They use what agents use. `lane bench '*' --scripted` runs all of them, which takes minutes."""
+    assert bench("agents.long_report", "--scripted", "--out", "out") == 0, capsys.readouterr().out
 
 
 @bwrap

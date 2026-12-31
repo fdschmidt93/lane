@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import resource
 import shutil
 import signal
@@ -133,10 +134,12 @@ async def test_an_event_from_before_the_process_runs_arrives(start):
     sup = await start({"main": ["ok"]})
     ui = await Ui.open(sup)
     sup.new()
-    ui.send("event", session="main", event="ui.error", fields={"text": "plugin x failed"})
+    for x in "xyz":
+        ui.send("event", session="main", event="ui.error", fields={"text": f"plugin {x} failed", "about": x})
+    ui.send("event", session="main", event="ui.mended", fields={"about": "y"})
     ui.send("user", session="main", text="go")
     await until(lambda: "ok" in texts(sup.sessions["main"]))
-    assert "plugin x failed" in (sup.sessions["main"].dir / "messages.jsonl").read_text()
+    assert re.findall("plugin . failed", (sup.sessions["main"].dir / "messages.jsonl").read_text().split('"role": "user"')[1]) == ["plugin x failed", "plugin z failed"]
 
 
 async def test_agents_run_report_and_wake_the_parent(start):

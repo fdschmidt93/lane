@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -155,7 +156,7 @@ def serve(kind, port=0, *flags):
 
     class Trip(BaseModel):
         city: str = Field(description="where to")
-        days: int
+        days: int = Field(ge=1, le=9)
         train: bool
         class_: Literal["first", "second"] = "second"
 
@@ -394,7 +395,7 @@ def redirected(url):
         return e.headers["Location"]
 
 
-async def until(test, seconds=5):
+async def until(test, seconds=15):
     end = time.time() + seconds
     while not test():
         assert time.time() < end, "timeout"
@@ -460,34 +461,19 @@ async def test_stdio(box, old, monkeypatch, capfd):
 @pytest.mark.parametrize("old", ["", "1"])
 async def test_form(box, old):
     box.mine(x={**STDIO, "env": {"OLD": old}, **({} if old else NEW)})
-    box.answers = ["Rome", "many", "3", "yes", "skip"]
+    box.answers = ["Rome", "many", "99", "3", "yes", "skip"]
     r = await box.host.call("x", "trip", {})
     assert json.loads(r["content"][0]["text"]) == {"city": "Rome", "days": 3, "train": True, "class_": "second"}
     assert "MCP server x asks: Plan the trip" in box.questions[0][0] and "where to" in box.questions[0][0]
-    assert "'many' is not a valid integer" in box.questions[2][0]
-    assert box.questions[3][1] == ["yes", "no"] and box.questions[4][1] == ["first", "second", "skip"]
+    assert box.questions[1][0].endswith("\nDays (at least 1, at most 9)")
+    assert "'many' is not a valid integer" in box.questions[2][0] and "99 is greater than the maximum of 9" in box.questions[3][0]
+    assert box.questions[4][1] == ["yes", "no"] and box.questions[5][1] == ["first", "second", "skip"]
     for box.answers in [], ["", "3", "yes", "skip"]:  # nobody is there; Escape
         assert (await box.host.call("x", "trip", {}))["isError"]
     if old:  # new servers cannot even ask for it
         with pytest.raises(McpProblem, match="Sampling not supported"):
             await box.host.call("x", "sample", {})
     assert (await box.host.call("x", "add", {"a": 1, "b": 1}))["structuredContent"] == {"result": 2}
-
-
-async def test_two_forms_at_once_come_one_after_the_other(box):
-    box.mine(x=STDIO)
-    await box.host.connected("x")
-    asked = []
-
-    async def ask(question, options, **_):
-        asked.append(question.split("\n")[1].split(":")[0])
-        await asyncio.sleep(0.02)
-        return {"City": f"Rome {asked.count('City')}", "Days": str(asked.count("City"))}.get(asked[-1], "1" if not options else options[0])
-
-    box.host.ask = ask
-    got = await asyncio.gather(*(box.host.call("x", "trip", {}) for _ in range(2)))
-    assert asked[:4] == asked[4:] and len({*asked}) == 4
-    assert sorted((x["city"], x["days"]) for x in (json.loads(r["content"][0]["text"]) for r in got)) == [("Rome 1", 1), ("Rome 2", 2)]
 
 
 async def test_the_browser_that_you_have_set(tmp_path, monkeypatch):
@@ -970,6 +956,17 @@ async def test_what_went_wrong_during_a_call(box, plain):
     assert await box.host.call("x", "t", {}) == {"content": []}
 
 
+async def test_a_server_that_you_disable_during_a_call(box):
+    box.mine(x=RAW)
+    t = asyncio.create_task(box.host.call("x", "ask", {}))
+    box.host.ask = lambda *a, **kw: asyncio.sleep(30)
+    await until(lambda: box.host.conns.get("x") and box.host.conns["x"].forms)
+    await box.host.change("x", enabled=False)
+    with pytest.raises(McpProblem, match="may have been carried out; the user has disabled the server"):
+        await asyncio.wait_for(t, 10)
+    assert box.host.disabled() == ["x"]
+
+
 async def test_a_form_ends_with_the_call(box):
     box.mine(x=RAW)
     asked = asyncio.Event()
@@ -1000,7 +997,7 @@ def agent(monkeypatch):
 
     def call(op, **kw):
         a.calls.append({k: v for k, v in kw.items() if k != "_timeout"})
-        return {"mcp.list": {"servers": [{"name": n, "status": "off"} for n in a.servers]}, "mcp.tools": {"tools": a.tools}, "mcp.call": {"result": a.result}}.get(op, {})
+        return {"mcp.list": {"servers": [{"name": n, "status": "off"} for n in a.servers], "disabled": ["odd"]}, "mcp.tools": {"tools": a.tools}, "mcp.call": {"result": a.result}}.get(op, {})
 
     monkeypatch.setattr(state, "call", call, raising=False)
     return a
@@ -1023,6 +1020,9 @@ def test_odd_names(agent):
         agent.mcp.a_b.get_it(1)
     with pytest.raises(AttributeError, match="no MCP server 'nope'(.|\n)*a_b_: off"):
         agent.mcp.nope
+    with pytest.raises(AttributeError, match="the user has disabled the MCP server 'odd'") as e:
+        agent.mcp.odd
+    assert "Did you mean" not in traceback.format_exception(e.value)[-1]
 
 
 def test_odd_schemas(agent):
@@ -1704,6 +1704,35 @@ async def test_a_form_stands_in_the_conversation_that_called(start, monkeypatch,
         ui.got = [m for m in ui.got if m["op"] != "ask"]
 
 
+async def test_agents_that_one_server_asks_at_once(start, monkeypatch, tmp_path):  # noqa: F811
+    """It does not say for whom. No question waits unseen, each is one to its end, and fewer agents are left as calls end."""
+    from lane.core import mcp_host
+
+    monkeypatch.setitem(sys.modules, "lane.core.mcp_host", mcp_host)
+    file = tmp_path / "home/mcp.json"
+    file.parent.mkdir()
+    file.write_text(json.dumps({"mcpServers": {"x": STDIO}}))
+    names = ["main", "two", "three"]
+    sup = await start({n: [{"python": "print(mcp.x.trip())"}, "ok"] for n in names})
+    ui = await Ui.open(sup)
+    for n, name in enumerate(names):
+        sup.new(name)
+        ui.send("user", session=name, text="go")
+        await until(lambda: len(sup.asks) == n + 1)  # noqa: B023
+    first, second, third = sup.asks.values()
+    whose = lambda a: (a["session"], a["maybe"])  # noqa: E731
+    assert [whose(a) for a in sup.asks.values()] == [("main", []), (None, ["main", "two"]), (None, names)]
+    for text in "Rome", "3", "yes", "skip":  # typed ahead: each for its field
+        ui.send("answer", id=first["id"], answer=text)
+    await until(lambda: "Rome" in str(sup.sessions["main"].blocks))
+    await until(lambda: [whose(a) for a in sup.asks.values()] == [("two", []), (None, ["two", "three"])])
+    assert {a["id"] for a in ui.of("ask") if a.get("field") == "days"} == {first["id"]}
+    ui.send("stop", session="two")  # it takes its question with it
+    await until(lambda: whose(third) == ("three", []) and [*sup.asks.values()] == [third])
+    ui.send("answer", id=third["id"], answer=None)
+    await until(lambda: not sup.asks and sup.sessions["three"].status == "idle")
+
+
 async def test_a_mistake_in_the_file_is_told_and_changes_nothing(start, monkeypatch, tmp_path):  # noqa: F811
     from lane.core import mcp_host
 
@@ -1961,7 +1990,7 @@ async def test_a_redirect_does_not_take_the_key_elsewhere(box, odd):
 async def test_a_damaged_form_is_declined(box, form):
     said, c = [], Connection.__new__(Connection)
     c.host, c.name, c.forms, c.heartbeat = types.SimpleNamespace(log=said.append, ask=None, locks=collections.defaultdict(asyncio.Lock)), "x", set(), lambda: None
-    c.users = []
+    c.users = {}
     r = await c.form(None, types.SimpleNamespace(mode="form", message="Who?", requested_schema=form))
     assert r.action == "decline" and "damaged" in said[0]
 

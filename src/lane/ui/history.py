@@ -122,7 +122,7 @@ class History(Search):
             self.call_after_refresh(self.action_everywhere)
 
     def have(self, everywhere, rows):
-        self.rows[everywhere], self.texts[everywhere] = rows, Texts(r["text"] for r in reversed(rows))
+        self.rows[everywhere], self.texts[everywhere] = rows, Texts(f"{known(r['name'])} {r['text']}" if everywhere else r["text"] for r in reversed(rows))  # in the list of all it begins with that
 
     def compose(self):
         with Container(id="found"):
@@ -173,7 +173,9 @@ class History(Search):
         hits = [r for i in reversed(search(texts, query)) if not (r := rows[~i]).get("again")] if query.strip() and texts else [r for r in rows if not r["agent"]]
         self.titles = {}
         if self.everywhere and not query.strip():
-            mine = [r for r in hits if r["mine"] and not r["cut"]]
+            mine = [r for r in hits if r["mine"]]
+            left = {r["name"] for r in mine if not r["cut"]}  # one that went back to before its first message has a row, too
+            mine = [r for r in mine if r["name"] not in left or not r["cut"]]
             last, begin = {r["name"]: r for r in mine}, {r["name"]: r["text"] for r in reversed(mine)}
             hits, self.titles = [r for r in mine if last[r["name"]] is r], {r["at"]: begin[n] for n, r in last.items()}
         self.list.show(hits, next((i for i, r in enumerate(hits) if r["at"] == at), len(hits) - 1) if stay else len(hits) - 1)
@@ -218,7 +220,7 @@ class History(Search):
 
     async def leave(self, do, row):
         where = f" {row['name']} to “{plain(row['text'], 60)}”" * self.everywhere  # it may be another one than that on screen
-        if do != "back" or await app.pick(f"Rewind{where}? Files, variables, jobs and agents stay as they are now, and what is cut stays in the history.", [(True, "rewind"), (False, "no")]):
+        if do != "back" or await app.pick(f"Rewind{where}? Files, variables, jobs, agents and the pane stay as they are now, and what is cut stays in the history.", [(True, "rewind"), (False, "no")], search=False):
             self.dismiss((do, row, self.words.lower().split()))
 
     def keys(self):
@@ -227,8 +229,9 @@ class History(Search):
         out = [*[("tab", None, "back to this conversation" if self.everywhere else "all conversations")] * bool(app.sessions), ("esc", None, "close")]
         if not r:
             return out
-        there = [] if r["cut"] else [("go", "go there")] if r["open"] else [("open", "open it")]
-        take = r["at"] not in self.titles and app.sessions  # with lane -r there is no message yet to take it into
+        whole = r["at"] in self.titles
+        there = [] if r["cut"] and not whole else [("go", "go there")] if r["open"] else [("open", "open it")]
+        take = not whole and app.sessions  # with lane -r there is no message yet to take it into
         first = [("enter", "take", "take it"), *(("ctrl+g", *x) for x in there)] if take else [("enter", *x) for x in there]
         return [*first, ("ctrl+f", "fork", "fork from there"), *[("ctrl+b", "back", "rewind to there")] * r["open"], *out]
 
@@ -345,35 +348,41 @@ async def wait_for(hint, op, **fields):
 
 async def act(do, r, words):
     """take: put it into the message you are writing, an answer as a quote; go: to that place; back: its conversation goes on from there; fork: another agent goes on from there; open: one that is closed goes on.
-    With "whole" a conversation was chosen, not a place in it: you are at its end and can write."""
-    box = app.base.query_one("#prompt")
+    With "whole" a conversation was chosen, not a place in it: you are at its end and can write.
+    An answer that takes a while is for the conversation in which you asked: if you have gone on meanwhile, the screen stays."""
+    box, name = app.base.query_one("#prompt"), r["name"]
+    where = lambda: (app.current, app.screen, box.text)  # noqa: E731
+    here = where()
     if do == "take":
         if not r["mine"]:
             return app.cite(r["text"])
         start, end = (box.document.get_index_from_location(x) for x in sorted(box.selection))
         before, after = (" " * bool(x.strip()) for x in (box.text[:start][-1:], box.text[end:][:1]))  # it is no part of the word beside it
         return app.insert(before + r["text"] + after)
-    text = r["text"] * r["mine"]
-    if do in ("go", "back") and r["name"] not in app.sessions:
-        raise RuntimeError(f"{r['name']} was closed meanwhile")
-    if do in ("go", "back") and r["name"] != app.current:
-        await app.show_session(r["name"])
+    if do in ("go", "back") and name not in app.sessions:
+        raise RuntimeError(f"{name} was closed meanwhile")
     if do == "back":
-        box.rewrite(text)  # at once
-        got = await wait_for("going back …", "back", session=r["name"], block=r["id"])
-        if got["text"] != text:  # several messages came as one
-            box.rewrite(got["text"])
-    elif do == "open" and not r["agent"] and re.fullmatch(r"[\w-]+", r["name"]):
-        await app.show_session((await app.ask("new", name=r["name"], resume=True))["name"])
+        if name != app.current:
+            await app.show_session(name)
+        queued = [b["text"] for b in app.unread(name) if not (b.get("by") or b.get("sender") or b["text"][:1] in ("/", "!", ">"))]  # as Supervisor.plain()
+        app.bring(name, text := "\n".join([r["text"]] * r["mine"] + queued))  # at once
+        got = (await wait_for("going back …", "back", session=name, block=r["id"]))["text"]
+        return got != text and app.bring(name, got, instead=text)  # several messages came as one
+    if do == "open" and not r["agent"] and re.fullmatch(r"[\w-]+", name):
+        name = (await app.ask("new", name=name, resume=True))["name"]
     elif do != "go":  # also the conversation of a subagent, and one whose name another has now
-        got = await wait_for("forking …", "fork", session=r["name"], block=None if do == "open" else r["id"])
-        await app.show_session(got["name"])
-        box.rewrite(got["text"])
-    if r.get("whole") and do in ("go", "open"):
+        got = await wait_for("forking …", "fork", session=name, block=None if do == "open" else r["id"])
+        name = got["name"]
+        app.bring(name, got["text"])
+    if where() != here:
+        return app.notify(f"{name} is there now")
+    if name != app.current:
+        await app.show_session(name)
+    if do == "fork" or r.get("whole") or app.current != name:
         return
-    if do == "go" and r["id"] not in app.blocks[app.current]:
+    if do == "go" and r["id"] not in app.blocks[name]:
         raise RuntimeError("this message is no longer in the conversation")
-    if do in ("go", "open") and (w := await app.visit(app.blocks[app.current].get(r["id"]), top=r["mine"])):
+    if w := await app.visit(app.blocks[name].get(r["id"]), top=r["mine"]):
         await app.drawing()
         rows, view = [w.render_line(y).text for y in range(w.content_size.height)] if words else [], app.log_view.region
         y = max(range(len(rows)), key=lambda y: count(rows[y], words), default=0)

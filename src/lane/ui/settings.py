@@ -199,7 +199,7 @@ BOX = {
     "tab": "complete commands, names and paths; in an empty box: into the conversation, and on into the pane", "@": "a file; at the beginning the agent you write to",
     "!command": "run it yourself, in the agent's shell", ">python": "run it yourself, in the agent's interpreter; > and a space is a quote", "↑": "take back what the agent has not read yet, else the earlier message you sent",
     "↓": "the later one, and below the last line the list of agents and jobs", "ctrl+y": "bring back what ctrl+u, ctrl+w or ctrl+k deleted",
-    "ctrl+c": "copy what is selected, or clear the message; if it is empty, twice to leave", "ctrl+d": "leave, if the message is empty"}
+    "ctrl+c": "copy what is selected, or clear the message; if it is empty, twice to quit", "ctrl+d": "twice to quit, if the message is empty"}
 PANEL = {"↑↓": "choose an agent or a job", "enter": "go to the agent; show what the job prints", "@": "write to it", "delete": "stop it, on a Mac fn+delete",
          "ctrl+x": "copy the last answer, or the output of the job", "tab": "the next one that needs you", "1 2 3": "answer its question"}
 PANE = {"enter": "large, or small again", "↑↓": "scroll, or choose a row", "letters": "search in a table", "←→": "choose a column", "shift+↑↓": "sort the table by the column",

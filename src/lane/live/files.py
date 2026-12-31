@@ -48,9 +48,9 @@ class Place:
 
     def __init__(self, path, new=False):
         path = os.path.expanduser(str(path))
-        self.file, self.part = state.root / path, None
+        self.file, self.part = state.path(path), None
         if not self.file.exists() and (m := re.search(r":(\d+)(?:-(\d+))?$", path)):
-            file = state.root / path[: m.start()]
+            file = state.path(path[: m.start()])
             if file.is_file() or file.suffix or not new:
                 self.file, self.part = file, (int(m[1]), int(m[2] or m[1]))
         self.name = min(state.rel(self.file), str(self.file), key=len)
@@ -59,7 +59,7 @@ class Place:
         if self.file.is_fifo():
             raise OSError(f"{self.name} is a pipe, which may never end")
         self.exists = self.file.exists()
-        if new and not self.exists and (file := re.split("[:#]", path)[0]) != path and (state.root / file).is_file():
+        if new and not self.exists and (file := re.split("[:#]", path)[0]) != path and state.path(file).is_file():
             raise LookupError(f"{path} is no place; lines are given as in a.py:10-40")
         if not self.exists and (self.part or not new):
             near = difflib.get_close_matches(self.file.name, os.listdir(self.file.parent), 3) if self.file.parent.is_dir() else []
@@ -69,6 +69,7 @@ class Place:
         self.text, self.end = self._decode(self.data)
         self.start, self.stop = self._span(self.text)
         self.todo, self.anew = [], False  # (start, stop, new text), and whether that is all of the place
+        self.pairs = []  # what replace() was asked for
 
     def _decode(self, data):
         """(the text with \\n, the line end that the file has)"""
@@ -94,6 +95,7 @@ class Place:
         """Note changes [(old, new)]. Each `old` is looked for in the text as it is now: a text that is there once, or a compiled
         pattern, of which every match changes. If one is wrong, all are refused."""
         pairs, wrong = [_pair(x) for x in ([pairs] if isinstance(pairs, dict) else pairs)], []
+        self.pairs += pairs
         clean = lambda x: x if "\r" in self.text else x.replace("\r\n", "\n")  # noqa: E731
         for n, (old, new) in enumerate(pairs, 1):
             which = f"change {n}: " if len(pairs) > 1 else ""
@@ -134,33 +136,44 @@ class Place:
 
     def save(self):
         """Write the changes, unless they would undo what somebody else has done. Returns the changed lines."""
+        whole, file, asked = self.anew and self.part is None, versions.place(self.file), False
+        while (text := self._text()) != self.text or not self.exists:
+            with versions.quiet():
+                if file and not asked:
+                    if self.anew and self.part:
+                        self._check(file)
+                    versions.before_write(file, whole)
+                asked, done = True, self._write(file, text, whole)
+            if done:
+                return self._report(text, whole)
+            pairs = self.pairs
+            self.__init__(f"{self.file}{self._lines()}")
+            self.replace(pairs)
+        return Report(f"{self.name}: no change, this is its text already")
+
+    def _text(self):
+        """The text of the whole file with the changes."""
         out, at = [], 0
         for a, b, new in self.todo:
             out += [self.text[at:a], new]
             at = b
-        text = "".join(out) + self.text[at:]
-        if text == self.text and self.exists:
-            return Report(f"{self.name}: no change, this is its text already")
-        whole = self.anew and self.part is None
-        with versions.quiet():
-            self._write(text, whole)
-        return self._report(text, whole)
+        return "".join(out) + self.text[at:]
 
-    def _write(self, text, whole):
-        file, theirs, lost = versions.place(self.file), "" if whole else self._news(), ""
-        if file:
-            if self.anew and self.part:
-                self._check(file)
-            versions.before_write(file, whole)
+    def _write(self, file, text, whole):
+        """False if somebody else has written it since it was read here: a change is then looked for in the text that it has now."""
+        theirs, lost = "" if whole else self._news(), ""
         with _alone():
             if self.file.exists() != self.exists or self.exists and self.file.read_bytes() != self.data:
-                raise versions.FileChanged(f"{self.name} was changed at this very moment; do it again")
+                if self.anew:
+                    raise versions.FileChanged(f"{self.name} was changed at this very moment; do it again")
+                return False
             _store(self.file, (BOM if self.data.startswith(BOM) else b"") + text.replace("\n", self.end).encode(), self.exists)
             if file:
                 lost = versions.wrote(file, whole)
         for x in (theirs, lost if self.anew else ""):  # who names the old text knows what goes
             if x:
                 print(x)  # a loop or `x = edit(…)` shows no results
+        return True
 
     def _report(self, text, whole):
         """Show the user the change, let live code follow it, and say which lines are new."""
@@ -195,11 +208,14 @@ class Place:
         file = versions.place(self.file)
         with versions.quiet():
             k = file and versions.look(file)
-        return f"[{self.name} was also changed by {versions.OTHERS} since you read it:\n{versions.difference(k.text, self.data)}]" if k and k.by == "others" else ""
+        return f"[{self.name} was also changed by {k.who} since you read it:\n{versions.difference(k.text, self.data)}]" if k and k.by == "others" else ""
 
     # -- what errors and results say -----------------------------------------------------------------------------------------
     def __str__(self):
-        return self.name + (f":{'-'.join(map(str, sorted({*self.part})))}" if self.part else "")
+        return self.name + self._lines()
+
+    def _lines(self):
+        return f":{'-'.join(map(str, sorted({*self.part})))}" if self.part else ""
 
     def _line(self, at):
         return self.text.count("\n", 0, at) + 1
@@ -267,13 +283,13 @@ def _alone():
 
 def _store(file, data, exists):
     """Beside the file first, then in its place, so that no half of it is ever there. A link stays a link."""
+    state.standing(file)
     real = Path(os.path.realpath(file))
     real.parent.mkdir(parents=True, exist_ok=True)
     if exists:
         old = real.stat()
         if old.st_nlink > 1 or (old.st_uid, old.st_gid) != (os.geteuid(), os.getegid()) or not os.access(real, os.W_OK) or not os.access(real.parent, os.W_OK):
-            real.write_bytes(data)  # a new file would have another owner or lose its links; raises if this one is read-only
-            return
+            return _over(real, data)  # a new file would have another owner or lose its links; raises if this one is read-only
     new = real.with_name(f".{real.name[:50]}.{os.getpid()}-{threading.get_ident()}")
     try:
         new.write_bytes(data)
@@ -283,6 +299,27 @@ def _store(file, data, exists):
         os.replace(new, real)
     finally:
         new.unlink(missing_ok=True)
+
+
+def _over(file, data):
+    """In the file itself. First comes what is longer than the old text, behind it, so that a full disk is met while that is still whole."""
+    def put(at, data):
+        while data:
+            n = os.pwrite(fd, data, at)
+            at, data = at + n, data[n:]
+
+    old, fd = file.read_bytes(), os.open(file, os.O_WRONLY)
+    try:
+        try:
+            put(len(old), data[len(old) :])
+            put(0, data[: len(old)])
+            os.ftruncate(fd, len(data))
+        except BaseException:
+            os.ftruncate(fd, len(old))
+            put(0, old)
+            raise
+    finally:
+        os.close(fd)
 
 
 def _count(text):

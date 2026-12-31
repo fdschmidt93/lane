@@ -12,6 +12,8 @@ import types
 import typing
 from pathlib import Path
 
+from lane.core import box
+
 from . import state
 
 
@@ -35,6 +37,19 @@ class Agents(dict):
         if a.status in ("done", "failed", "stopped", "idle"):
             a.done.set()
         return a
+
+    def get(self, name, default=None):
+        try:
+            return self[name]
+        except KeyError:
+            return default
+
+    def __contains__(self, x):
+        return self.get(getattr(x, "name", x)) is not None
+
+    def mine(self, name):
+        """The agent of this name that you started, or None."""
+        return super().get(name)
 
     def tagged(self, tag):
         """Those with a tag: for a in agents.tagged("review"): a.tell("…")"""
@@ -86,7 +101,7 @@ class Agent:
         from . import attention, cells, turn
         from .jobs import Job
 
-        if self.name not in agents:
+        if not agents.mine(self.name):
             raise RuntimeError(f"you did not start {self.name}, so its report does not come to you; ask it with tell(), its answer will wake you")
         end = None if timeout is None else time.monotonic() + timeout
         self.quiet = True  # you get the report here, so you are not told again
@@ -134,6 +149,8 @@ class Agent:
 
     def diff(self):
         """What an agent with its own worktree changed since it began: commits, changes and new files."""
+        if why := box.gone(Path(self.root), state.home):
+            raise RuntimeError(f"no diff: {why}")
         own = state.home / "trees" in Path(self.root).parents
         r = subprocess.run(["bash", "-c", DIFF, "bash", "own" if own else ""], cwd=self.root, capture_output=True, text=True, errors="replace")
         if r.returncode:
@@ -145,10 +162,12 @@ class Agent:
         return f"<agent {' #'.join([self.name, *self.tags])}: {self.status}, {time.time() - self.started:.0f}s: {first[0][:80]}>"
 
 
-# The index is a copy, so that the agent finds its own as it left it, and gets only the names (-N), as git would keep what is in the files. A worktree's first entry in the log is where it began.
+# The index is a copy, so that the agent finds its own as it left it, and what git notes for this goes into a folder that is gone afterwards.
+# A worktree's first entry in the log is where it began.
 DIFF = """set -e
-new=$(mktemp); trap 'rm -f "$new"' EXIT
-cp "$(git rev-parse --git-path index)" "$new"; export GIT_INDEX_FILE=$new
+new=$(mktemp -d); trap 'rm -rf "$new"' EXIT
+cp "$(git rev-parse --git-path index)" "$new/index"; export GIT_ALTERNATE_OBJECT_DIRECTORIES=$(cd "$(git rev-parse --git-path objects)" && pwd)
+export GIT_INDEX_FILE=$new/index GIT_OBJECT_DIRECTORY=$new
 base=HEAD
 [ -z "$1" ] || base=$(git log -g --format=%H HEAD | tail -n 1)
 git add -AN :/ && git diff --no-ext-diff --no-color "$base"
@@ -159,11 +178,7 @@ _starting = threading.Lock()
 
 def _name(task, name):
     base = name or "-".join(re.findall(r"[a-z0-9]+", task.lower())[:3])[:24] or "agent"
-    base = re.sub(r"[^A-Za-z0-9_-]+", "-", base).strip("-") or "agent"
-    out, n = base, 2
-    while out in agents or out in (state.id, "user"):
-        out, n = f"{base}-{n}", n + 1
-    return out
+    return box.plain(base)
 
 
 def start(task, name=None, *, tags=None, model=None, thinking=None, worktree=False, cwd=None, fork=False, returns=None):
@@ -174,7 +189,7 @@ def start(task, name=None, *, tags=None, model=None, thinking=None, worktree=Fal
         raise ValueError("the task is empty")
     from . import turn
 
-    at = root = Path(state.root, cwd or "")
+    at = root = state.path(cwd) if cwd else Path(state.root)
     with _starting:  # two at once would get the same name
         name = _name(task, name)
         if worktree:
@@ -185,14 +200,14 @@ def start(task, name=None, *, tags=None, model=None, thinking=None, worktree=Fal
         try:
             tags = tags if isinstance(tags, str) else [*(tags or ())]
             returns = returns and schema(returns)
-            copies = _inherit(fork, root)
+            copies = _inherit(fork)
             new = state.call("spawn", name=name, task=task, root=str(root), model=model, thinking=thinking, tags=tags, returns=returns, **copies)
         except BaseException:  # it was refused, or returns= is no type
             shutil.rmtree(copies.get("fork", ""), ignore_errors=True)
             if worktree:
-                _git(at, "worktree", "remove", "--force", str(tree)), _git(at, "branch", "-D", f"lane/{tree.name}")
+                _no_worktree(at, tree)
             raise
-        a = Agent(new["name"], task, root, new.get("tags") or (), turn=turn.turns)  # with a number if an earlier run had this name
+        a = Agent(new["name"], task, root, new.get("tags") or (), turn=turn.turns)  # with a number if there is or was one of this name
         a.status = new.get("status", a.status)
         return a
 
@@ -249,21 +264,27 @@ def _worktree(at, name):
     while (trees / tree).exists() or not _git(at, "show-ref", "-q", "--verify", f"refs/heads/lane/{tree}").returncode:
         tree, n = f"{base}-{n}", n + 1
     r = _git(at, "worktree", "add", "-q", "-b", f"lane/{tree}", str(trees / tree), "HEAD")
-    if r.returncode:
+    if r.returncode:  # after a full disk, for example, git leaves the branch
+        _no_worktree(at, trees / tree)
         raise RuntimeError(f"no worktree: {r.stderr.strip()}")
     return trees / tree
 
 
-def _inherit(full, root=None):
+def _no_worktree(at, tree):
+    """Take back what _worktree() has made."""
+    _git(at, "worktree", "remove", "--force", str(tree)), _git(at, "branch", "-D", f"lane/{tree.name}")
+
+
+def _inherit(full):
     """What a new agent gets from this one: always its kit.py, lib/ and live/; in a fork also the conversation and namespace."""
-    out = {"lib": str(state.dir / "lib")}
+    out = {"lib": str(state.make(state.dir / "lib"))}
     if full:
         from . import cells, turn
 
         snap = state.dir / "fork" / f"{state.run}.{next(_n)}"  # one that waits for a place may still need that of an earlier run
         snap.mkdir(parents=True)
         turn.save(snap / "messages.jsonl", turn.closed(turn.messages, "[while this ran, the copy was made]"))
-        for name in ("cells.jsonl", "known.jsonl", "env.sh", "env.json", *["cwd"] * (root in (None, Path(state.root)))):
+        for name in ("cells.jsonl", "known.jsonl", "cwd", "env.sh", "env.json"):
             if (state.dir / name).exists():
                 shutil.copy(state.dir / name, snap)
         if source := getattr(cells.owner(), "source", None):  # the cell that runs now
@@ -311,7 +332,7 @@ def tell(name, text):
         from .display import show
 
         return show(text)
-    a = agents.get(name) or Agent(name, "", known=False)
+    a = agents.mine(name) or Agent(name, "", known=False)
     finished, before = a.done.is_set(), a.status
     if finished:
         a.status = "working"
@@ -334,15 +355,13 @@ def everyone():
 
 def update(msg):
     """The supervisor reports on one of our agents."""
-    a = agents.get(msg["name"])
+    a = agents.mine(msg["name"])
     if a is None:  # perhaps start() is just about to enter it
         with _starting:
-            a = agents.get(msg["name"])
+            a = agents.mine(msg["name"])
     if a is None:  # started before this session was restarted
         a = Agent(msg["name"], msg.get("task", ""), msg.get("root"), msg.get("tags") or ())
         a.sent = msg.get("sent", 0)
-    if msg.get("told"):
-        state.hold(f"[the user wrote to your agent {a.name}: {msg['told']}]")
     from . import attention
 
     if msg["status"] in ("done", "failed", "stopped") and msg.get("read", a.sent) < a.sent and not msg.get("known"):

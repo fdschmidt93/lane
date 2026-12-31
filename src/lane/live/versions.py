@@ -6,8 +6,8 @@ When a cell opens a file for writing that somebody else has changed since, that 
 the difference; to read the file again is all it takes. Not refused: files this session never read, changes that its own
 cells and commands made, appending, what git ignores, binary and large files, files outside the project, files that were
 renamed with mv or deleted. After a restart the last 2000 files are known.
-Whose change was it? Its own if a cell or command of this session ran at that time and took less than 10 s. That may be wrong,
-so if such a change is lost, that is told afterwards.
+Whose change was it? That of another agent if this has noted it as its own, with edit(), write() or open(). Else that of this session if a cell or
+command of it ran at that time and took less than 10 s. That may be wrong, so if such a change is lost, that is told afterwards.
 A script in bash writes unseen, so nothing refuses that.
 """
 import collections
@@ -32,8 +32,10 @@ from . import hooks, state
 MOST, ROOM = 1_000_000, 100_000_000  # bytes of one file, and of all that are kept
 SKIP = {".git", ".venv", "node_modules", "__pycache__"}
 OTHERS = "somebody else (or a job of yours)"
+CUT = "you or somebody else, in the part of the conversation that was cut,"
 LOST = b"(what you had read is not known any more)"
 known = {}  # path -> Known, the newest last
+texts = {}  # hash -> what this process has read or written, for when the user goes back
 writing = {}  # path -> (text before, thread and line of code that opened it, stamp before): what is being written with open()
 told = []  # what the next one who asks should know about that
 commands = []  # (began, ended) of the commands that this session waited for
@@ -53,6 +55,7 @@ class Known:
         self.text, self.stamp = text, stamp  # as this session last read or wrote it, or its own commands have made it
         self.seen = text  # as it last read it, or wrote it with write(): line numbers count in this
         self.by = by  # who has changed it since: "own" commands or "others"
+        self.who = OTHERS  # these, as the agent reads it
         self.change = None  # (before, after) of the last such change, to notice if it is taken back
 
 
@@ -70,7 +73,10 @@ def quiet():
 
 def place(file):
     """Its real path, or None if it is not in the project or belongs to lane's records."""
-    root, p = os.path.realpath(state.root), os.path.abspath(os.fsdecode(file))
+    try:
+        root, p = os.path.realpath(state.root), os.path.abspath(os.fsdecode(file))
+    except FileNotFoundError:  # a name without a folder, in a folder that is gone
+        return None
     if not p.startswith((f"{root}/", f"{state.root}/")):
         return None
     p = os.path.realpath(p)
@@ -124,6 +130,33 @@ def _own(at):
     return any(a - 0.005 <= at <= b and b - a < 10 for a, b in spans)  # the clock of the file system is a little behind
 
 
+_noted, _began = {}, time.time()  # {known.jsonl of another agent: (how much of it was read, {(file, when it has written it)})}
+
+
+def _of_another(file, at):
+    """Has another agent here written this file at that very time? In a closed sandbox one cannot see that."""
+    for log in state.dir.parent.glob("*/known.jsonl"):
+        if log.parent == state.dir:
+            continue
+        with contextlib.suppress(OSError):
+            (begin, wrote), s = _noted.get(log, (0, set())), log.stat()
+            if s.st_size < begin:  # it has gone back in its conversation
+                begin, wrote = 0, set()
+            if s.st_size > begin and s.st_mtime > _began:
+                with open(log, "rb") as f:
+                    f.seek(begin)
+                    data = f.read()
+                data = data[: data.rfind(b"\n") + 1]
+                for line in data.splitlines():
+                    with contextlib.suppress(ValueError, TypeError):
+                        if len(row := json.loads(line)) > 3:
+                            wrote.add((row[0], row[3]))
+                _noted[log] = begin + len(data), wrote
+            if (file, at) in wrote:
+                return True
+    return False
+
+
 def look(file):
     """What is known of this file, after a look at the disk; None if nothing is."""
     k = known.get(file)
@@ -134,8 +167,8 @@ def look(file):
         k.by, k.change = "", None
     else:
         k.change = (k.text, now)
-        if k.by == "others" or not _own(stamp[0] / 1e9):
-            k.by = "others"
+        if k.by == "others" or not _own(stamp[0] / 1e9) or _of_another(file, stamp[0]):
+            k.by, k.who = "others", k.who if k.by == "others" else OTHERS
         else:
             k.by, k.text = "own", now
             _note(file, now)
@@ -146,7 +179,7 @@ def check(file):
     """Raise FileChanged if a new text for the whole file would undo what somebody else has changed."""
     k = look(file)
     if k and k.by == "others" and not _ignored(_name(file)):
-        raise FileChanged(f"{_name(file)} was changed by {OTHERS} after you had read it, so nothing was written. The change:\n"
+        raise FileChanged(f"{_name(file)} was changed by {k.who} after you had read it, so nothing was written. The change:\n"
                           f"{difference(k.text, _text(file) or b'')}\nRead the file again and make your change in the text it has now.")
 
 
@@ -165,9 +198,7 @@ def read(file):
     new = known[file] = Known(text, stamp)
     new.change = k.change if k and k.by == "others" else None  # it may still write its old text
     _note(file, text)
-    size = sum(len(x.text) for x in list(known.values())) if len(known) % 100 == 0 else 0
-    while size > ROOM:
-        size -= len(known.pop(next(iter(known))).text)
+    _fit(known, lambda k: len(k.text))
 
 
 def wrote(file, whole):
@@ -178,7 +209,7 @@ def wrote(file, whole):
     if now is None:
         return ""
     new = known[file] = Known(now, _stamp(file))
-    _note(file, now)
+    _note(file, now, *(new.stamp or ())[:1])
     if k:
         new.seen, new.change = now if whole else k.seen, k.change
         if k.change and (lost := _undone(*k.change, now)):
@@ -187,16 +218,27 @@ def wrote(file, whole):
     return ""
 
 
-def _note(file, text):
-    """What this session knows of a file and since when, for its next process."""
+def _note(file, text, *how):
+    """What this session knows of a file and since when, for its next process and for going back, and when it wrote it, for other agents."""
+    mark = hashlib.md5(text).hexdigest()
+    texts.pop(mark, None)
+    texts[mark] = text
+    _fit(texts, len)
     with contextlib.suppress(OSError), open_own(state.dir / "known.jsonl", "a") as f:
-        f.write(json.dumps([file, hashlib.md5(text).hexdigest(), time.time()]) + "\n")
+        f.write(json.dumps([file, mark, time.time(), *how]) + "\n")
+
+
+def _fit(kept, size):
+    """The oldest go if all of them take too much room."""
+    much = sum(map(size, list(kept.values()))) if len(kept) % 100 == 0 else 0
+    while much > ROOM:
+        much -= size(kept.pop(next(iter(kept))))
 
 
 def restore(source, before=None):
     """The conversation goes on in a new process, or from an earlier place: there it knows nothing that it has read or written since `before`.
-    A file that has another text by now is one that somebody else has changed."""
-    marks = {}
+    A file that has another text by now is one that somebody else has changed, or if it had this text then, the part that is cut."""
+    marks, later = {}, set()
     with contextlib.suppress(OSError), open(source, errors="replace") as f:
         for line in f:
             with contextlib.suppress(ValueError, TypeError):  # a line that was cut off
@@ -204,6 +246,8 @@ def restore(source, before=None):
                 if not before or at < before:
                     marks.pop(file, None)
                     marks[file] = mark, at
+                else:
+                    later.add((file, mark))
     if before:
         known.clear()
         with contextlib.suppress(OSError), open_own(state.dir / "known.jsonl", "w") as f:
@@ -211,8 +255,9 @@ def restore(source, before=None):
     with quiet():
         for file, (mark, _) in list(marks.items())[-2000:]:
             if (text := _text(file)) is not None:
-                same = hashlib.md5(text).hexdigest() == mark
-                known[file] = Known(text if same else LOST, _stamp(file), "" if same else "others")
+                now = hashlib.md5(text).hexdigest()
+                k = known[file] = Known(text, _stamp(file)) if now == mark else Known(texts.get(mark, LOST), _stamp(file), "others")
+                k.who = CUT if (file, now) in later else OTHERS
 
 
 # -- open() in a cell -----------------------------------------------------------------------------------------------------

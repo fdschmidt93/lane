@@ -2,12 +2,15 @@
 import asyncio
 import json
 import os
+import shutil
 import time
 from types import SimpleNamespace
 
 import pytest
+from test_agents_ui import dock
 from test_history import sent
 from test_history import talk as says
+from test_keys import status
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 from test_ui import Prompt, Run, say
 
@@ -58,7 +61,7 @@ async def test_all_that_was_open(start):  # noqa: F811
 
     sup = await start(scripts())
     assert sup.reopen() == "exp" and mine(sup) == ["main", "exp"] and "kid" in sup.sessions
-    async with Run(sup, session="exp") as (app, _):
+    async with Run(sup) as (app, _):
         await until(lambda: "main" in str(app.sessions) and app.current == "exp")
     assert sup.reopen() == "exp" and mine(sup) == ["main", "exp"]  # attached to one that runs: nothing is opened twice
     ui = await Ui.open(sup)
@@ -251,10 +254,10 @@ def now(s):
 
 async def end(sup, s, how):
     """lane ends, or is killed: then its files stay as they are at this moment."""
-    files = {f: f.read_bytes() for f in s.dir.glob("*.json*")} if how == "killed" else {}
+    files = {f: (f.read_bytes(), f.stat().st_mtime) for f in s.dir.parent.glob("*/*.json*")} if how == "killed" else {}
     await sup.close()
-    for f, data in files.items():
-        f.write_bytes(data)
+    for f, (data, at) in files.items():
+        f.write_bytes(data), os.utime(f, (at, at))
 
 
 @pytest.mark.parametrize("how", ["ended", "killed"])
@@ -310,6 +313,21 @@ async def test_a_conversation_that_was_closed_at_work_says_so(start):  # noqa: F
 
 
 @pytest.mark.parametrize("how", ["ended", "killed"])
+async def test_how_long_an_agent_had_worked(start, how):  # noqa: F811
+    """Also the time in which it only waited."""
+    sup = await start({"main": [{"python": "agent('go', name='kid')"}, "started"], "kid": [{"python": "agent('go', name='low')"}, "I wait"], "low": [lambda b: asyncio.sleep(60, "never")]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until(lambda: "low" in sup.sessions and sup.sessions["kid"].status == "idle" and sup.sessions["kid"].waiting_for)
+    await asyncio.sleep(2)  # the times of blocks are whole seconds
+    await end(sup, s, how)
+    sup = await start()
+    sup.new(resume=True)
+    kid = sup.sessions["kid"]
+    assert kid.status == "stopped" and 1.5 < kid.ended - kid.began < 5
+
+
+@pytest.mark.parametrize("how", ["ended", "killed"])
 async def test_jobs_that_ended_with_lane_are_named(start, how):  # noqa: F811
     code = "bg(bash, 'echo on; sleep 60', name='train'); bg(lambda: __import__('time').sleep(60), name='watch'); agent('go', name='kid')"
     sup = await start({"main": [{"python": code}, "started"], "kid": [{"python": "bg(bash, 'echo on; sleep 60', name='tests')"}, "runs"]})
@@ -326,11 +344,11 @@ async def test_jobs_that_ended_with_lane_are_named(start, how):  # noqa: F811
     for _ in range(2):  # until the agent has read it
         sup = await start({"main": [sent([])]})
         s = sup.new(resume=True)
-        assert ["The Python process of main is a new one" in x and f"these jobs have ended: {ended}." in x for x in texts(s, "notice")][-1] and len(texts(s, "notice")) == 1
+        assert ["The Python process of main is a new one" in x and f"Ended with the old one: {ended}." in x for x in texts(s, "notice")][-1] and len(texts(s, "notice")) == 1
         assert not any("pane" in b for b in s.blocks.values())
         await until(lambda: s.status == "idle")  # noqa: B023
         await sup.close()
-    assert "these jobs have ended: tests." in texts(sup.sessions["kid"], "notice")[-1]
+    assert "Ended with the old one: tests." in texts(sup.sessions["kid"], "notice")[-1]
     sup = await start({"main": [sent([]), sent([])]})
     s, ui = sup.new(resume=True), await Ui.open(sup)
     await until(lambda: s.status == "idle")
@@ -375,3 +393,242 @@ async def test_arrow_up_has_all_that_you_wrote(start):  # noqa: F811
     async with Run(sup) as (app, pilot):
         await until(lambda: app.query_one(Prompt).past)
         assert app.query_one(Prompt).past == ["hello", "!echo hist", ">print('it')"]
+
+
+async def on_screen(sup):
+    async with Run(sup) as (app, _):
+        return app.current
+
+
+@pytest.mark.parametrize("before", [False, True])
+async def test_you_come_back_to_what_was_on_the_screen(start, before):  # noqa: F811
+    """With `lane`, `lane attach` and `lane -c` alike, whatever you did in the others."""
+    sup = await start(scripts())
+    main, ui = sup.new(), await Ui.open(sup)
+    await talk(ui, main, "one")
+    if before:  # lane -c, and another one begun there
+        await sup.close()
+        sup = await start(scripts())
+        sup.reopen()
+    async with Run(sup) as (app, pilot):
+        assert app.current == "main"
+        await say(app, pilot, "/new exp")
+        await until(lambda: app.current == "exp")
+        ui = await Ui.open(sup)
+        assert sup.on_screen() == "exp"  # nothing has been said there yet
+        await talk(ui, sup.sessions["exp"], "two")
+    assert await on_screen(sup) == "exp"
+    ui.send("user", session="main", text="from elsewhere")  # as a question with /btw
+    await until(lambda: "from elsewhere" in str(sup.sessions["main"].blocks) and sup.sessions["main"].rests)
+    assert await on_screen(sup) == "exp"
+    await sup.close()
+    sup = await start(scripts())
+    assert sup.reopen() == "exp" == await on_screen(sup)
+
+
+async def test_one_that_you_went_back_in_to_the_beginning_is_still_open(start):  # noqa: F811
+    sup = await start(scripts())
+    main, ui = sup.new(), await Ui.open(sup)
+    await talk(ui, main, "one")
+    await ui.ask("new", name="exp")
+    exp = sup.sessions["exp"]
+    await talk(ui, exp, "two")
+    ui.send("shows", session="exp")
+    await ui.ask("back", session="exp", block=next(b["id"] for b in exp.blocks.values() if b["kind"] == "user"))
+    assert not [b for b in exp.blocks.values() if b["kind"] == "user"]
+    await sup.close()
+    for _ in range(2):
+        sup = await start(scripts())
+        assert sup.reopen() == "exp" and mine(sup) == ["main", "exp"]
+        await sup.close()
+
+
+async def test_a_window_whose_conversation_is_gone_says_where_you_can_go(start):  # noqa: F811
+    """`lane -c` in another window ends one in which nobody has done anything."""
+    sup = await start(scripts())
+    main, ui = sup.new("exp"), await Ui.open(sup)
+    await talk(ui, main, "one")
+    await sup.close()
+    sup = await start(scripts())
+    sup.new()
+    async with Run(sup) as (app, pilot):
+        app.query_one(Prompt).text = "a draft"
+        other = await Ui.open(sup)
+        await other.ask("reopen")
+        await until(lambda: list(app.sessions) == ["exp"] and "main is closed; you see it until" in str([n.message for n in app._notifications]))
+        assert app.current == "main" and app.query_one(Prompt).text == "a draft"
+        await pilot.press("ctrl+pageup")
+        await until(lambda: app.current == "exp" and "one" in str(app.blocks["exp"]))
+        await say(app, pilot, "hello")
+        await until(lambda: "hello" in str(sup.sessions["exp"].blocks))
+        assert any("a draft" in t for t in app.query_one(Prompt).past)
+
+
+async def test_what_was_not_answered_is_no_news(start):  # noqa: F811
+    """A question on the side has the answers of the conversation it is a copy of; opening it again is no work."""
+    from lane.ui.agents import news, tree
+    from test_agents_ui import dock
+
+    sup = await start({"main": ["red heron"], "btw": [lambda body: asyncio.sleep(60)]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="which bird?")
+    await until(lambda: "red heron" in texts(s) and s.status == "idle")
+    await ui.ask("fork", session="main", aside="and why?")
+    await until(lambda: "btw" in sup.sessions and sup.sessions["btw"].status == "working")
+    ui.send("shows", session="main")
+    await sup.close()
+    sup = await start()
+    sup.reopen()
+    async with Run(sup) as (app, pilot):
+        await app.show_session("main")
+        await until(lambda: [s["status"] for s in app.sessions.values()] == ["idle"] * 2 and "btw" in dock(app))
+        await pilot.pause()
+        assert news(tree()) is None and "red heron" not in dock(app)
+
+
+# -- what you chose, read and saw --------------------------------------------------------------------------------------
+
+@pytest.fixture
+def two(monkeypatch, tmp_path):
+    """Two models, m and b, with three levels each. two(model, level) makes these the default in your settings."""
+    known = {f"demo/{n}": {"provider": "demo", "id": n, "contextWindow": 10**6, "maxTokens": 8000, "cost": {}, "reasoning": True, "thinkingLevelMap": {"off": None, "minimal": None, "xhigh": None}} for n in "mb"}
+    find = lambda self, name: known.get(name if "/" in str(name) else f"demo/{name}")  # noqa: E731
+    monkeypatch.setattr(sv.Supervisor, "find_model", find)
+    monkeypatch.setattr(sv.Supervisor, "load_models", lambda self: setattr(self, "registry", SimpleNamespace(find=lambda name: find(None, name), has_key=lambda name: True, seen=None, providers={}, alone=lambda m: True, variables=set)))
+
+    def default(model, level):
+        (tmp_path / "home").mkdir(exist_ok=True)
+        (tmp_path / "home/settings.json").write_text(json.dumps({"defaultModel": f"demo/{model}", "defaultThinkingLevel": level}))
+
+    default("m", "high")
+    return default
+
+
+def has(s):
+    return s.public()["model"], s.public()["thinking"]
+
+
+async def test_what_you_choose_is_kept_at_once(start, two):  # noqa: F811
+    """Also while it answers, whose answer comes later and is of the model before; for an agent, too; and nobody has to write after it."""
+    waits = asyncio.Event()
+
+    async def slow(body=None):
+        await waits.wait()
+        return {"message": {"role": "assistant", "content": "late", "model": "demo/m"}, "finish": "stop", "usage": {"input": 1000}}
+
+    sup = await start({"main": [KID, slow], "kid": [lambda body: slow()]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until(lambda: "kid" in sup.sessions and sup.sessions["kid"].status == "working")
+    for name in ("main", "kid"):
+        await ui.ask("set", session=name, model="demo/b", thinking="low")
+    waits.set()
+    await until(lambda: "late" in texts(s) and s.status == "idle")
+    c = s.public()["change"]
+    assert has(s) == has(sup.sessions["kid"]) == ("demo/b", "low") and c["from"] == "high" and c["rereads"]
+    await sup.close()
+    sup = await start()
+    sup.reopen()
+    s, ui = sup.sessions["main"], await Ui.open(sup)
+    assert has(s) == has(sup.sessions["kid"]) == ("demo/b", "low") and s.public()["change"] == c  # it still says what the change costs
+    assert "no thinking level" in (await ui.ask("set", model="demo/m", thinking="hgh"))["error"] and has(s) == ("demo/b", "low")
+    await ui.ask("set", settings={"defaultThinkingLevel": None})  # back to the default, in /settings
+    assert has(s) == ("demo/b", "medium")
+    await sup.close()
+    sup = await start()
+    assert sup.reopen() == "main" and has(sup.sessions["main"]) == ("demo/b", "medium")
+    await sup.close()
+    sup = await start(defaultModel="demo/m", defaultThinkingLevel="low")  # lane -c -m m -t low
+    sup.reopen()
+    await sup.close()
+    sup = await start()
+    sup.reopen()
+    assert has(sup.sessions["main"]) == ("demo/m", "low")
+
+
+async def test_one_in_which_nothing_was_done_begins_with_the_default_of_then(start, two):  # noqa: F811
+    sup = await start()
+    sup.new()
+    await sup.close()
+    two("b", "low")
+    sup = await start()
+    assert sup.reopen() == "main" and has(sup.sessions["main"]) == ("demo/b", "low")
+
+
+async def test_what_you_have_read_stays_read_and_what_failed_failed(start):  # noqa: F811
+    async def refuses():
+        raise RuntimeError("no credit")
+
+    sup = await start({"main": ["the first"], "two": ["the second", lambda body: refuses()], "three": ["the third"], "four": ["the fourth"]})
+    sup.new()
+    async with Run(sup) as (app, pilot):
+        for name in ("main", "two", "three"):
+            if name != "main":
+                await say(app, pilot, f"/new {name}")
+                await until(lambda n=name: app.current == n and app.session["status"] == "idle")
+            await say(app, pilot, "go")
+            await until(lambda n=name: texts(sup.sessions[n]) and app.session["status"] == "idle" and app.session["done_at"])
+        await say(app, pilot, "/new empty")
+        await until(lambda: app.current == "empty" and app.session["status"] == "idle")
+        await say(app, pilot, "/agents main")
+        await until(lambda: app.current == "main")
+        app.send("user", session="two", text="again")
+        await until(lambda: "✗ two" in dock(app))
+        assert "●" not in dock(app)
+        await pilot.press("down")
+        await until(lambda: "no credit" in dock(app))
+        await pilot.press("escape")
+        await until(lambda: "✗" not in dock(app))
+    async with Run(sup) as (app, pilot):  # another window, or after /reload
+        await until(lambda: "two" in dock(app))
+        assert "●" not in dock(app) and "✗" not in dock(app) and app.sessions["two"]["error"] == "no credit"
+    ui = await Ui.open(sup)
+    await ui.ask("new", name="four")
+    ui.send("user", session="four", text="go")
+    await until(lambda: "the fourth" in texts(sup.sessions["four"]) and sup.sessions["four"].status == "idle")
+    await sup.close()
+
+    sup = await start({"two": ["credit again"]})
+    sup.reopen()
+    async with Run(sup) as (app, pilot):
+        await until(lambda: "● four: the fourth" in dock(app))  # this one you have not read
+        assert "✗" not in dock(app) and app.sessions["two"]["error"] == "no credit"
+        await say(app, pilot, "/agents four")
+        await until(lambda: "●" not in dock(app))
+        app.send("user", session="two", text="and now?")
+        await until(lambda: "● two: credit again" in dock(app) and "error" not in app.sessions["two"])
+
+
+async def test_the_dollars_are_those_that_the_cap_counts(start):  # noqa: F811
+    paid = {"message": {"role": "assistant", "content": "done"}, "finish": "stop", "usage": {"input": 1000, "output": 10, "cost": 0.51}}
+    sup = await start({"big": [paid]})
+    sup.new(), sup.new("big")
+    async with Run(sup) as (app, pilot):
+        app.send("user", session="big", text="go")
+        await until(lambda: "$0.51" in status(app))
+        await say(app, pilot, "/close big")
+        await until(lambda: "big" not in app.sessions)
+        await pilot.pause()
+        assert "$0.51" in status(app)
+        app.send("new", name="big", resume=True, parent=None)
+        await until(lambda: "big" in app.sessions)
+        await pilot.pause()
+        assert "$0.51" in status(app)  # and it does not count twice
+    await sup.close()
+    sup = await start()
+    sup.reopen()
+    async with Run(sup) as (app, pilot):
+        await until(lambda: "$0.51" in status(app))  # what the open ones had cost is still there, but the cap begins anew
+        assert not sup.spent and app.spent
+
+
+@pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
+async def test_a_conversation_that_loses_its_sandbox_says_so(start):  # noqa: F811
+    sup = await start(sandbox="on")
+    sup.steer(sup.new(), "go")
+    await until(lambda: "done" in texts(sup.sessions["main"]))
+    for kind, told in ("on", 0), ("off", 1), ("off", 1):  # once
+        await sup.close()
+        sup = await start(sandbox=kind)
+        sup.reopen()
+        assert sum("was on, and is off now" in x for x in texts(sup.sessions["main"], "notice")) == told

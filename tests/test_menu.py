@@ -371,6 +371,32 @@ async def test_going_through_a_text_opens_no_list(ui):  # noqa: F811
     await until(lambda: [(m["session"], m["text"]) for m in fake.of("user")] == [("tests", "be quick\nthen")])
 
 
+async def test_show_offers_the_tiles_that_there_are(ui):  # noqa: F811
+    make(ui.fake.root, "c.csv", "abc.csv")
+    fake, app, pilot = await ui()
+    fake.block(kind="say", md="LOSS", id="p1", pane="c", closed=True)
+    await until(lambda: app.pinned["main"])
+    await typed(app, pilot, *"/show c")
+    await until(lambda: app.menu.open and "c.csv" in [r[1] for r in app.menu.rows])
+    assert "c " in seen(app) and app.menu.row == ("c", "c", "closed")
+    await pilot.press("enter")
+    await until(lambda: "LOSS" in seen(app))
+    assert fake.of("show")[0]["path"] == "c"
+
+
+async def test_the_names_of_agents_at_the_beginning(ui):  # noqa: F811
+    make(ui.fake.root, "parse.py")
+    add(ui.fake, "parser", "working", tags=["fix"])
+    fake, app, pilot = await ui()
+    names = lambda: [r[1] for r in app.menu.rows]  # noqa: E731
+    await typed(app, pilot, *"@pa")
+    await until(lambda: names() == ["parser", "parse.py"] and "working" in seen(app))
+    await pilot.press("tab")
+    await typed(app, pilot, *"@fi", "tab", *"look at @pa")
+    await until(lambda: names() == ["parse.py"])
+    assert app.query_one(Prompt).text == "@parser @#fix look at @pa"
+
+
 async def test_what_tab_completes(ui):  # noqa: F811
     fake, app, pilot = await ui()
     make(fake.root, "gpt.md", "high.md", "@types/index.ts", "odd;name.log", *(f"runs/run-{i:03}/log.txt" for i in range(45)))
@@ -409,7 +435,7 @@ async def test_what_tab_completes(ui):  # noqa: F811
     ('>print(open("@top', '").read())', '>print(open("top.txt").read())'), ('!cat "@top', '"', '!cat "top.txt"'), ("look at @top", "and", "look at top.txt and"),
     ("see docs/my notes/me", "", "see 'docs/my notes/meeting one.md' "), ("see 'docs/my notes/me", "'", "see 'docs/my notes/meeting one.md'"),
     ("!cat docs/my\\ notes/me", "", "!cat 'docs/my notes/meeting one.md' "), ("see re\u0301sume\u0301", "", "see re\u0301sume\u0301.md "), ("see @résumé", "", "see re\u0301sume\u0301.md "),
-    ("!cat @-dash", "", "!cat ./-dash.txt ")])
+    ("!cat @-dash", "", "!cat ./-dash.txt "), ('>open("to', '")', '>open("top.txt")'), (">f(x, f'docs/my notes/me", "')", ">f(x, f'docs/my notes/meeting one.md')")])
 async def test_a_completed_path_can_be_used_as_it_is(ui, typed, then, want):  # noqa: F811
     fake, app, pilot = await ui()
     make(fake.root, "top.txt", "docs/my notes/meeting one.md", "re\u0301sume\u0301.md", "-dash.txt")

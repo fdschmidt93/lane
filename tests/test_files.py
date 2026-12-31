@@ -87,6 +87,16 @@ def test_a_change_during_an_own_command_is_told_when_it_is_lost(s, tmp_path):
     assert "took back" not in s.py("write('f.txt', text.replace('dora\\n', ''))")
 
 
+def test_a_change_of_another_agent_during_an_own_command_is_refused(s, lane, tmp_path):
+    """That agent has noted that it was its work."""
+    f, other = put(tmp_path / "f.txt", OLD), lane(id="kid")
+    for n, change in enumerate(("edit('f.txt', 'cid\\n', 'cid\\ndora\\n')", "x = open('f.txt', 'a').write('emil\\n')")):
+        s.py("text = open('f.txt').read()")
+        s.wire.send("python", text="x = bash('sleep 0.6')", quiet=True)
+        time.sleep(0.2), other.py(change), time.sleep(0.6)
+        assert "FileChanged" in s.py("write('f.txt', text)") and f.read_text() == OLD + "dora\nemil\n"[: 5 * (n + 1)]
+
+
 def test_a_change_while_a_long_job_ran_is_refused(s, tmp_path):
     f = put(tmp_path / "f.txt", OLD)
     s.py("text = open('f.txt').read(); j = bg(bash, 'sleep 0.5'); j.started -= 60")  # as if it ran a minute, in which the user works on the file
@@ -125,8 +135,7 @@ from lane.live.versions import FileChanged
 def work(i):
     n = 0
     while n < 30:
-        try: edit("f.txt", f"{i}: {n}\\n", f"{i}: {n + 1}\\n")
-        except FileChanged: continue
+        edit("f.txt", f"{i}: {n}\\n", f"{i}: {n + 1}\\n")  # its text is still there once, so it is no matter what others did
         n += 1
 with ThreadPoolExecutor(6) as p: x = list(p.map(work, range(6)))""", 30)
     assert "Error" not in out and (tmp_path / "f.txt").read_text() == "".join(f"{i}: 30\n" for i in range(6))

@@ -159,7 +159,7 @@ async def test_a_change_counts_at_once_and_says_where_it_comes_from(start, home,
     assert got["compaction.enabled"] == {"value": True, "from": "this project", "yours": False, "late": ""} and config.trusted(tmp_path / "project")
     assert config.read_json(file) == {"compaction": {"enabled": True}} and config.read_json(home)["compaction"] == {"enabled": False}
     assert [m["text"] for m in ui.of("notify")] == ["this project is trusted from now on; /trust off takes it back"]
-    sup.registry = SimpleNamespace(alone=lambda m: True, find=lambda name: {"provider": "demo", "id": name}, providers={}, seen=None, variables=set)
+    sup.registry = SimpleNamespace(alone=lambda m: True, find=lambda name: {"provider": "demo", "id": name}, providers={}, seen=None, variables=set, has_key=lambda name: True)
     got = (await put(model="big", save=True, project=True))["settings"]
     assert got["defaultModel"] == {"value": "demo/big", "from": "this project", "yours": None, "late": ""} and s.model == sup.default_model() == "demo/big"
     await ui.ask("trust", yes=False)
@@ -518,6 +518,7 @@ async def test_trust(start, home, tmp_path):  # noqa: F811
     sup = await start()
     s, other = sup.new(), sup.new("other", model="my/own")
     assert s.model is None
+    sup.seen = "main"
     async with Run(sup) as (app, pilot):
         for word in "no", "Off":
             app.run_command(f"/trust {word}")
@@ -564,3 +565,34 @@ async def test_the_editor(start, home, tmp_path, monkeypatch, editor):  # noqa: 
 
 def test_an_empty_text_in_a_list():
     assert config.merge({"skills": ["a"]}, {"skills": [""]}) == {"skills": [""]} and config.merge({"skills": ["a"]}, {"skills": ["+b"]}) == {"skills": ["a", "b"]}
+
+
+@pytest.mark.parametrize("env, folder", [({"LANE_HOME": "/a", "XDG_CONFIG_HOME": "/b"}, "/a"), ({"XDG_CONFIG_HOME": "/b"}, "/b/lane"), ({"HOME": "/c"}, "/c/.config/lane")])
+def test_where_your_files_are(monkeypatch, env, folder):
+    for k in ("LANE_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    assert str(config.user_dir()) == folder
+
+
+async def test_a_theme_that_is_gone(start, home):  # noqa: F811
+    home.write_text('{"theme": "of-a-plugin"}')
+    sup = await start()
+    sup.new()
+    async with Run(sup) as (app, pilot):
+        app.run_command("/settings")
+        await until(lambda: "of-a-plugin  there is no" in seen(app))
+
+
+async def test_a_new_theme_counts_at_once_and_only_as_long_as_the_setting_stays(start, home):  # noqa: F811
+    sup = await start()
+    sup.new()
+    async with Run(sup) as (app, pilot):
+        ui = await Ui.open(sup)
+        await ui.ask("set", settings={"theme": "nord"})
+        await until(lambda: app.theme == "nord")
+        app.theme = "dracula"  # for this window
+        await ui.ask("set", settings={"maxAgents": 3})
+        await until(lambda: app.settings.get("maxAgents") == 3)
+        assert app.theme == "dracula"

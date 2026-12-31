@@ -471,7 +471,7 @@ class Web:
                 if chat.busy and self.timeout and now - chat.began > self.timeout:
                     chat.began = now
                     self._block(chat, chat.id, {"id": f"timeout-{chat.n}", "kind": "notice", "text": "Stopped, because it took too long."})
-                    await self._halt(chat)
+                    await self._halt(chat, why=f"as its time of {self.timeout:g} s was over")
                 if now - chat.seen > self.idle:
                     for i in [i for i, c in self.asks.items() if c is chat and not chat.watchers]:  # nobody is going to answer
                         self.client.send("answer", id=i, answer=None)
@@ -480,13 +480,13 @@ class Web:
                     if not chat.open and not chat.watchers and not chat.lock.locked():
                         self.chats.pop(chat.id, None)
 
-    async def _halt(self, chat):
+    async def _halt(self, chat, **why):
         if chat.open and self.client:
             chat.halt = chat.sent is None or chat.state["heard"] < chat.sent and chat.state["status"] != "working"  # then again when it has begun
             for i in [i for i, c in self.asks.items() if c is chat]:
                 self.client.send("answer", id=i, answer=None)
             with contextlib.suppress(RuntimeError):
-                await self.client.ask("stop", session=chat.id, all=True)
+                await self.client.ask("stop", session=chat.id, all=True, **why)
 
     # -- requests ------------------------------------------------------------------------------------------------------------------
     def check(self, request):

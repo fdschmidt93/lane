@@ -191,7 +191,7 @@ React and others: keep `chat` outside of the component and draw from `chat.block
 Standard output is the answer and nothing else. If the agent answers again, as when a job that it started has ended, that stands below it. An answer
 that is there is printed also when the time is over or you interrupt the command. `--json` gives one JSON object per line: each step when it is done, and at the end
 `{"kind": "result", "ok", "answer", "data", "cost", "tokens", "session", "error"}`. Exit codes: 0 done, 1 failed, 2 wrong use, 3 no model or
-key, 4 cap or timeout, 130 interrupted (143 by SIGTERM). If standard input is not a terminal it is read to its end, so a program that has nothing to
+key, 4 cap or timeout (the time also counts while it reads standard input), 130 interrupted (143 by SIGTERM). If standard input is not a terminal it is read to its end, so a program that has nothing to
 send there closes it or uses `/dev/null`.
 
 ## GitHub

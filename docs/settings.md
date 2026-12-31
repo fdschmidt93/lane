@@ -51,7 +51,7 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 | Setting | Value | Default | |
 |---|---|---|---|
 | `sandbox`\* | "off" or "on" or "closed" or "readonly" | `"off"` | What agents can reach. Needs bwrap. `"off"`: all that you can. `"on"`: write only in the project. `"closed"`: also see nothing else, no network. `"readonly"`: closed, and write nothing. Counts when lane starts again. |
-| `spendingCap`\* | a number of dollars from 0 on | none | For each run of lane; calls that could pass it wait for those that run, or are refused. /cap changes only this run. |
+| `spendingCap`\* | a number of dollars from 0 on | none | For each run of lane; calls that could pass it wait until there is room or you raise it, those of scripts and editors are refused. /cap changes only this run. |
 | `passEnv`\* | a list of texts, ["…"] | `[]` | Names of variables with model keys, such as OPENAI_API_KEY. Counts after /restart. |
 
 ## Display

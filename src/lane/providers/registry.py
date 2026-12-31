@@ -63,6 +63,7 @@ class Registry:
         self.user_dir, self.project_dir, self.trusted = Path(user_dir), project_dir and Path(project_dir), trusted
         self.good, self.known, self.apis = {}, set(), dict(APIS)
         self.whole = None, {}, {}  # (models, the same by "provider/id", {id: its providers})
+        self.catalog = (Path(__file__).parent / "catalog.json.gz").read_bytes()  # once: an update of lane takes the file away while this one goes on
         self.asked, self.served = 0, {}  # when servers were asked for their models, and what they said: {provider: entries}
         self.reload()
 
@@ -74,7 +75,7 @@ class Registry:
         self.problems, self.providers, self.seen, self.before, self.good = [], {}, self.files(), self.good, {}
         APIS.clear()
         APIS.update(self.apis)  # a plugin that wraps one of them must not wrap itself
-        data = json.loads(gzip.decompress((Path(__file__).parent / "catalog.json.gz").read_bytes()))
+        data = json.loads(gzip.decompress(self.catalog))
         for name, p in data["providers"].items():
             models = {m["id"]: Model(m, provider=name) for m in p["models"]}
             self.providers[name] = {"name": p["name"], "env": p["env"], "note": p.get("note"), "headers": {}, "models": models}

@@ -120,7 +120,8 @@ def test_taken_back_nothing_of_it_stays(lane, tmp_path):
 
 def test_an_agent_can_be_started_with_one(lane, tmp_path):
     skill(tmp_path, "review", body="Look for races.")
-    s = lane(["ok"], task="/skill review src/a.py")
+    s = lane(["ok"], parent="boss")
+    s.wire.send("user", text="/skill review src/a.py", sender="boss")
     s.wait_for(lambda: s.messages[-1]["role"] == "assistant")
     assert "Look for races." in s.messages[1]["content"] and s.messages[1]["content"].endswith("/skill review src/a.py")
 

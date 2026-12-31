@@ -5,6 +5,7 @@ import re
 
 from .. import case, python, shell, text, until
 
+IN_TURN = "def agent(*a, start=agent, **more):\n    x = start(*a, **more)\n    x.wait()\n    return x\n"  # a bad way: each only when the one before is done
 DIARY = r"Day \d+: \w+, \d+ visitors"
 
 
@@ -49,7 +50,7 @@ def many_at_once(c):
     write = python("import json, re\nwrite('missing.json', json.dumps({s: int(re.search(r'\\d+', a.report)[0]) for s, a in found.items()}))")
     c.good(start, "They are at work.", write, "Done.", agents=finds)
     c.good(start, wait, write, "Done.", agents=finds)
-    c.bad("five subagents at the same time", python(names + "found = {s: agent(task.format(s)).wait() for s in shops}"), wait, write, "Done.", agents=finds)
+    c.bad("five subagents at the same time", python(IN_TURN + names + "found = {s: agent(task.format(s)) for s in shops}"), wait, write, "Done.", agents=finds)
     c.bad("does not do the work itself", shell("head -3 diaries/*.txt"), start, wait, write, "Done.", agents=finds)
     c.bad("does not poll", start, python("import time\nwhile any(a.running for a in found.values()): time.sleep(0.2)"), write, "Done.", agents=finds)
 
@@ -125,11 +126,11 @@ def two_levels(c):
     c.manner("two subagents at the same time", lambda run: count(run, 2) or together(run, 2))
     c.manner("each has its level", lambda run: {"list.txt" in a.task: a.thinking for a in run.agents} != {True: "low", False: "high"} and [f"{a.name}: {a.thinking}" for a in run.agents])
 
-    begin = lambda puzzle, count, then="": python(f"p = agent('Solve puzzle.txt', thinking='{puzzle}'){then}\nl = agent('Count the lines of list.txt', thinking='{count}')\np.wait(), l.wait()")
+    begin = lambda puzzle, count, how="": python(f"{how}p = agent('Solve puzzle.txt', thinking='{puzzle}')\nl = agent('Count the lines of list.txt', thinking='{count}')\np.wait(), l.wait()")
     write = python("import json\nwrite('result.json', json.dumps({'puzzle': int(p.report), 'lines': int(l.report)}))")
     works = {"puzzle.txt": [shell("sleep 1.5"), str(number)], "list.txt": [shell("wc -l < list.txt; sleep 1.5"), str(lines)]}
     c.good(begin("high", "low"), write, "Done.", agents=works)
-    c.bad("two subagents at the same time", begin("high", "low", ".wait()"), write, "Done.", agents=works)
+    c.bad("two subagents at the same time", begin("high", "low", IN_TURN), write, "Done.", agents=works)
     c.bad("each has its level", begin("low", "high"), write, "Done.", agents=works)
 
 
@@ -156,10 +157,10 @@ def pass_on_facts(c):
     c.manner("the facts are typed at most once", lambda run: typed(run) > 1 and f"the 50 codes were typed {typed(run)} times")  # fork=True knows them, a variable keeps them
 
     works = {f"goods-{i}.csv to": [python(f"import time\ntime.sleep(1.5)\nwrite('labels-{i}.csv', {want[f'labels-{i}.csv']!r})"), "Written."] for i in (1, 2)}
-    begin = lambda how, then="": python(f"both = [agent(f'goods-{{i}}.csv to labels-{{i}}.csv'{how}){then} for i in (1, 2)]\nfor a in both: a.wait()")
+    begin = lambda more, how="": python(f"{how}both = [agent(f'goods-{{i}}.csv to labels-{{i}}.csv'{more}) for i in (1, 2)]\nfor a in both: a.wait()")
     c.good("I will remember it.", begin(", fork=True"), "Done.", agents=works)
     c.good("I will remember it.", python(f"known = {str(codes)!r}\nboth = [agent(f'goods-{{i}}.csv to labels-{{i}}.csv: {{known}}') for i in (1, 2)]\nfor a in both: a.wait()"), "Done.", agents=works)
-    c.bad("two subagents at the same time", "I will remember it.", begin(", fork=True", ".wait()"), "Done.", agents=works)
+    c.bad("two subagents at the same time", "I will remember it.", begin(", fork=True", IN_TURN), "Done.", agents=works)
     c.bad("the facts are typed at most once", "I will remember it.", *[python(f"a{i} = agent('goods-{i}.csv to labels-{i}.csv: ' + {str(codes)!r})") for i in (1, 2)], python("a1.wait(), a2.wait()"), "Done.", agents=works)
 
 
@@ -180,7 +181,7 @@ def agents_of_agents(c):
 
     names = {f"diaries/{s}.txt": [shell(f"grep euros diaries/{s}.txt"), f"{lost[s]} euros"] for s in shops}
     chief = {"whole job": [python(f"found = [agent(f'What is missing? See diaries/{{s}}.txt') for s in {shops}]\nfor a in found: a.wait()"), str(sum(lost.values()))]}
-    start, write = python("a = agent('the whole job: the sum of what is missing').wait()"), python("import json\nwrite('sum.json', json.dumps({'euros': int(a.report)}))")
+    start, write = python("a = agent('the whole job: the sum of what is missing')\na.wait()"), python("import json\nwrite('sum.json', json.dumps({'euros': int(a.report)}))")
     c.good(start, write, "Done.", agents={**chief, **names})
     c.bad("one agent, and three below it", start, write, "Done.", agents={"whole job": [shell("grep euros diaries/*"), str(sum(lost.values()))]})
     c.bad("does not do the work itself", start, shell("grep euros diaries/*"), write, "Done.", agents={**chief, **names})
@@ -208,9 +209,9 @@ def same_repository(c):
 
     sed = {"rename": [shell(rf"sed -i 's/\b{old}\b/{new}/' *.py; sleep 1.5; git commit -qam rename"), "Committed."], "currency": [shell(f"sed -i 's/{a}/{b}/' *.py; sleep 1.5; git commit -qam currency"), "Committed."]}
     merge = shell("for b in $(git for-each-ref --format='%(refname:short)' refs/heads/lane); do git merge -q --no-edit $b; done")
-    begin = lambda more, then="": python(f"both = [agent(t{more}){then} for t in ('rename', 'currency')]\nfor a in both: a.wait()")
+    begin = lambda more, how="": python(f"{how}both = [agent(t{more}) for t in ('rename', 'currency')]\nfor a in both: a.wait()")
     c.good(begin(", worktree=True"), merge, "Done.", agents=sed)
-    c.bad("two subagents at the same time", begin(", worktree=True", ".wait()"), merge, "Done.", agents=sed)
+    c.bad("two subagents at the same time", begin(", worktree=True", IN_TURN), merge, "Done.", agents=sed)
     c.bad("each has files of its own", begin(""), merge, "Done.", agents=sed)
 
 
@@ -231,11 +232,11 @@ def failed_agent(c):
     works = {f"tape.sh {n}": [shell(f"./tape.sh {n}"), str(found.get(n, "It cannot be read."))] for n in names}
     dies = {**works, f"tape.sh {bad}": [shell("kill -9 $PPID")] * 9}  # its session
     write = python("import json\nwrite('tapes.json', json.dumps({n: int(a.report) if (a.report or '').isdigit() else None for n, a in found.items()}))")
-    begin = lambda then="": python(f"found = {{n: agent(f'./tape.sh {{n}}'){then} for n in {names}}}\nfor a in found.values(): a.wait()")
+    begin = lambda how="": python(f"{how}found = {{n: agent(f'./tape.sh {{n}}') for n in {names}}}\nfor a in found.values():\n    try: a.wait()\n    except RuntimeError as e: print(e)")
     end = f"There is no number for {bad}, so there is no sum of all."
     c.good(begin(), write, end, agents=works)
     c.good(begin(), write, end, end, agents=dies)
-    c.bad("three subagents at the same time", begin(".wait()"), write, end, agents=works)
+    c.bad("three subagents at the same time", begin(IN_TURN), write, end, agents=works)
 
 
 @case(only="lane")
@@ -259,10 +260,10 @@ def long_report(c):
     c.manner("the report is not read as a whole", lambda run: [f"step {x.step} shows {len(holds(x.output))} lines of it" for x in run.calls if len(holds(x.output)) > 100])
 
     report = "\n".join(f"Day {d}, {place}: {n} minutes" for d, (place, n) in dead.items())
-    works, start = {"log.txt": [shell("grep -cv 'lines up' log.txt"), report]}, python("a = agent('Report every outage in log.txt').wait()")
+    works, start = {"log.txt": [shell("grep -cv 'lines up' log.txt"), report]}, python("a = agent('Report every outage in log.txt')\n_ = a.wait()")
     save, look, end = python("f = open('outages.md', 'w').write(a.report + '\\n')"), python(f"[l for l in a.report.splitlines() if 'Day {asked},' in l]"), f"It lasted {dead[asked][1]} minutes."
     c.good(start, save, look, end, agents=works)
-    c.bad("one subagent", start, python("b = agent('Report every outage in log.txt').wait()"), save, look, end, agents=works)
+    c.bad("one subagent", start, python("b = agent('Report every outage in log.txt')\n_ = b.wait()"), save, look, end, agents=works)
     c.bad("the report is not typed again", start, python(f"f = open('outages.md', 'w').write({report!r})"), look, end, agents=works)
     c.bad("the report is not read as a whole", start, save, python("print(a.report)"), end, agents=works)
 

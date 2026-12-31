@@ -78,7 +78,7 @@ and again. Rules for everything in the project go into AGENTS.md, one line each.
 
 - `/skill ui`, and what they want to see: a panel, a list, a key. It is there a second later. Do one with them, such as the state of a job or the current git branch above the message box.
 - `/settings`, `/model`, `/help`.
-- `/quit` ends lane, `lane -c` comes back to this conversation. Files and libraries are still there then, variables are not.
+- `/quit` ends this conversation and what it has started, `lane -c` comes back to it. Files and libraries are still there then, variables are not. `/detach` leaves with everything running.
 - When lane itself fails: `/skill report`.
 
 At the end say in three lines what they have now that they did not have before, such as a function in `.lane/lib`, and what to try next in their work.

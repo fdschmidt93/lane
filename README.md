@@ -19,8 +19,8 @@ lane runs on Linux and macOS. With [uv](https://docs.astral.sh/uv/) (`curl -LsSf
 
 New here? Start lane in a project of yours and type `/skill guide`: the agent shows you around, and how to get the most out of it ([what it goes by](src/lane/skills/guide/SKILL.md)).
 
-Leaving with `/detach` or closing the terminal keeps agents running; `/quit` ends them and all that runs in the background. `lane -c` then
-says what was cut off and which jobs have ended. Without a model you can still work by hand: `!command` runs in the agent's shell,
+`/quit`, or `Ctrl+C` or `Ctrl+D` twice, ends the conversations of this window with their agents and jobs, except those that another window has open. `lane -c` goes on with
+them, and says what was cut off. `/detach` leaves everything running, and so does a closed terminal or a lost connection: `lane` returns to it. `lane stop` ends everything in the project. Without a model you can still work by hand: `!command` runs in the agent's shell,
 `>code` in its interpreter; `> ` with a space begins a quote.
 
 A project has one lane, which each terminal in it joins: a project is a git repository, else the folder where lane was started, with all folders below it.
@@ -46,14 +46,15 @@ To build agents into a Python program, a web page or GitHub: [docs/embedding.md]
 
 `Enter` sends, `Ctrl+J` starts a new line, `Esc` stops the agent; what it has started goes on, and wakes it when it ends. While the agent works, it reads your
 message with its next step. Press `Enter` again and it reads it now: it stops thinking, and what runs goes on in the background. With `Alt+Enter`
-it reads it when it has finished, and `↑` takes back what it has not read. That stands below the conversation until then, and `lane -c` still has it, but no `!` or `>` that had not begun. `Ctrl+Y` brings back what `Ctrl+U`,
+it waits until the agent has finished, also a command. The agent then reads all messages up to the next command together. They stand below the conversation until then, and `↑` takes back the last of them, up to a command, or that command.
+`/pause` holds all of it back until you write again, and so does the end of lane: `lane -c` still has your messages, but no command. `Ctrl+Y` brings back what `Ctrl+U`,
 `Ctrl+W` or `Ctrl+K` deleted, `↑` what `Ctrl+C` cleared. When you leave, what you have written and not sent is printed in the terminal.
 
 `Tab` goes from the empty message box into the conversation, from there into the pane beside it, and back to the message box. In the conversation:
 `↑` `↓` go from block to block, `Shift+↑` `Shift+↓` from message to message, yours and the last answer to each; `Shift+↑` also goes there from the first line
 of the message box. `Enter` opens a block, `Z` shows only the messages, the answers and what went wrong, `y` copies, `q` quotes, `Esc` returns to the message box and leaves the conversation where you read it, `Ctrl+End` goes to its end.
 `Ctrl+X` copies what you are in: a block, the last answer of an agent in the list, the output of a job, a table.
-`Alt+T` changes how much the model thinks, `Ctrl+P` takes the next model; `/thinking high!` and `/model NAME!` also make it the default.
+`Alt+T` changes how much the model thinks, `Ctrl+P` takes the next model; `/thinking high!` and `/model NAME!` also make it the default, and `/theme NAME!` keeps the colours.
 `Ctrl+O` opens the last tool call, then all, then none, `Ctrl+T` does so with the thinking. `Ctrl+B` sends a running call to the
 background, `Ctrl+G` opens the prompt in your editor. `↓` goes to the agents and jobs below the message, always to the agent
 you are in, whose tokens stand there, `Ctrl+↓` into a pane from everywhere. The line above the message shows the keys of where you are; `?` or `/help` has all, also those of plugins, and typing searches them.
@@ -61,8 +62,8 @@ you are in, whose tokens stand there, `Ctrl+↓` into a pane from everywhere. Th
 `Ctrl+R` (or `/history`) opens the history with your last message chosen: `Ctrl+R` again goes to the one
 before, or, when you search, to the next match, as in a shell. `Ctrl+↑` and `Ctrl+↓` step through your messages, `↑` `↓` `PgUp` `PgDn` through all, and typing searches them, also with letters left out. `Shift+↑` and `Shift+↓` scroll the
 message beside the list. `Enter` takes the message into the one you are writing, an answer as a quote, and you stay where you were. `Ctrl+G` goes there. `Ctrl+B` rewinds to there, and asks first: the conversation goes on before a message of yours, which comes
-back into the message box, or after an answer. What came later is cut from the conversation, but stays in the history. `Ctrl+F` forks:
-another agent goes on from there, with the files and variables as they are now, and this one stays as it is.
+back into the message box, or after an answer. What came later is cut from the conversation, but stays in the history; files, variables, the pane, jobs, agents and what they ask you stay as they are. `Ctrl+F` forks:
+another agent goes on from there, with the files, variables and pane as they are now, and this one stays as it is.
 `Tab` shows all conversations of the project, also those that are not open, whose names are dim: one row for each until you search, and `Enter` opens it. `lane -r` starts with this list.
 
 While you look at another window, a notification of your desktop says when the agent has finished, failed or asks something. Over ssh your
@@ -91,7 +92,7 @@ conversation. `>df` shows you a variable, and `display(df, display_id="results")
 
 `Ctrl+↓` goes into the pane and back, `Tab` to the next tile, and after the last one to the message box. In a table letters search, `←` `→` choose a column, `Shift+↑`
 `Shift+↓` sort by it, `Enter` makes it large and shows all of a row, where `PgDn` reads on in a long one, `Ctrl+X` copies what you see as
-CSV, `Delete` closes the tile until the agent shows it again or you type its `/show`. What you send makes a large one small again. `Enter` on a table in the conversation opens it in the same way. Of long tables you see the
+CSV, `Delete` closes the tile until the agent shows it again or you type its `/show`. When you come back to a conversation, its pane is as you left it. What you send makes a large one small again. `Enter` on a table in the conversation opens it in the same way. Of long tables you see the
 first 10,000 rows and 200 columns, and the agent that shows one reads the first 50 rows.
 
 ## Agents
@@ -108,10 +109,11 @@ What runs in the background stands in the same place, with the last line that ea
 it follows, `Delete` stops it. A job that has ended stays with how it ended until you write again. What still runs in agents below the one on screen is listed, too.
 
 At the beginning of a message `@tests use python 3.12` writes to an agent from anywhere, `@tests @docs …` to several, and in the conversation you are in `@all …` to
-all that have not finished and `@#review …` to those with the tag `review`.
+all that have not finished and `@#review …` to those with the tag `review`. `@` completes their names there, too.
 `/new [name]` opens another conversation of your own beside this one, `/close` ends it and its agents and goes back to the one it came from, and the history (`Ctrl+R`, `Tab`) opens it
-again; `Ctrl+PgUp` and `Ctrl+PgDn` go from one to the next. `/agents`, `/pause` and `/stop` take the same names and tags. An agent that asks stands first in the line. Inside it the
-question is above the message box: write a number or your own answer; `Esc` pauses the agent and takes the question back.
+again; `Ctrl+PgUp` and `Ctrl+PgDn` go from one to the next. One that was closed in another window or by its script stays on your screen until you go elsewhere. `/agents`, `/pause`, `/restart` and `/stop` take the same names and tags; with `/pause` and `/restart`
+`all` is also the agent you talk to. What you stop yourself does not wake the agent that had started it: it reads of it with its next turn. An agent that asks stands first in the line. Inside it the
+question is above the message box: write a number or your own answer. `Esc` stops the agent, and its question goes with that; if it only asks in the background, `Esc` declines this one question. `/answer` shows all of a long one, and sends as an answer what begins with `!`, `>` or `/`.
 
 ## Models
 
@@ -121,7 +123,8 @@ agents do not get them, but without a sandbox one that looks for them can find t
 found by itself; elsewhere its address is enough: `{"providers": {"vm": {"baseUrl": "http://HOST:8000/v1", "apiKey": "none"}}}`.
 APIs: OpenAI chat completions and responses, Anthropic messages, Google generative AI; others through a small plugin.
 
-`--cap 5` or `/cap 5` stops model calls that could take this run over $5.
+`--cap 5` or `/cap 5` holds back model calls that could take this run over $5, with all `lane run` in the project that use it. Your agents wait and go on as soon as you raise it;
+a script or an editor gets an error.
 
 ## Your project's Python
 
@@ -155,7 +158,7 @@ soon as it is saved. So does a hook in `.lane/s/<agent>/plugins/`:
 - `/skill compose your task`: for longer work; the agent builds small functions and uses them again, and tests and long jobs run in the background ([the skill](src/lane/skills/compose/SKILL.md)).
 - `/skill delegate your task`: agents build, others check, and only what stands comes back; also a survey of a whole project, area by area ([the skill](src/lane/skills/delegate/SKILL.md)).
 - `/skill report what went wrong`: when lane itself fails, the agent finds the cause in `.lane/s/lane.log`, where versions and tracebacks are, and drafts an issue; nothing is sent before you have read it ([the skill](src/lane/skills/report/SKILL.md)).
-- Long conversations: the agent notes down goal, decisions, open work and a map of the places that matter; that and a digest of what was said take the place of the old part. `/compact` does it now, `/compact words` says what to mind; if the notes fail, nothing is changed. Only a conversation that the model no longer takes is shortened without them. `me.history` keeps everything. The hooks `compact.ask` and `compact.notes` change what it asks itself and what is always put in
+- Long conversations: the agent notes down goal, decisions, open work and a map of the places that matter; that and a digest of what was said take the place of the old part. `/compact` does it now, `/compact words` says what to mind; if the notes fail, nothing is changed. Only a conversation that the model no longer takes is shortened without them, if the model you had before cannot write them either. `me.history` keeps everything. The hooks `compact.ask` and `compact.notes` change what it asks itself and what is always put in
 - Interface plugins (rendering, keys, panels, colours): `ui/` beside those, `/skill ui a monitor for my kubectl jobs` has the agent write one, [the skill](src/lane/skills/ui/SKILL.md) says how
 - To try a plugin without a real model: `lane.fake` has one that says and does what you tell it, in a script or in the message itself.
 - Plugins, skills and libraries of others: `lane add github.com/someone/lane-kubectl` shows what it brings and asks; the same again updates it, `lane add ./folder` uses a folder where it is, `lane remove NAME`. Such a repository has some of the folders `plugins/`, `ui/`, `providers/`, `skills/` and `lib/`
@@ -169,7 +172,7 @@ soon as it is saved. So does a hook in `.lane/s/<agent>/plugins/`:
 ## Safety
 
 Agents run with your permissions. `--sandbox on` (needs `bwrap`) lets them write only in the project; with `--sandbox closed`
-they also see nothing else and have no network, and with `--sandbox readonly` they write nothing.
+they also see nothing else and have no network, and with `--sandbox readonly` they write nothing. `lane -c` keeps what you chose; `--sandbox off` ends it.
 
 The first time in a folder, `lane` asks whether you trust it. If you do, it uses the folder's Python and its settings, plugins, models and MCP servers
 for lane. If not, agents run on lane's own Python and nothing of that is loaded; `/trust` changes it. `lane run`, editors and programs cannot ask: they use the

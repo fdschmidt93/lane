@@ -26,8 +26,8 @@ import threading
 from pathlib import Path
 
 import lane
-from lane.core.live import Registry
-from lane.core.loop import aside, awaited, name_of, identity, replaces, signature
+from lane.core.live import FAULTS, Registry
+from lane.core.loop import Stop, aside, awaited, name_of, identity, replaces, signature
 from lane.core.packages import command_name
 
 from . import attention, state
@@ -35,6 +35,8 @@ from . import attention, state
 
 class Block(Exception):
     """Raised by a hook to stop what it was asked about."""
+
+    by = ""  # the guard that did it, and where that stands
 
 
 HOOKS = {"input": str, "prompt": str, "context": list, "request": dict, "tool.call": dict, "shell": str, "write": str,
@@ -57,6 +59,7 @@ def hook(name, do=None):
 
 
 GUARDS = ("tool.call", "shell", "write")
+UNGUARDED = "What you run yourself goes on without it"
 
 
 def _yours(h):
@@ -68,37 +71,65 @@ def _yours(h):
 
 def run(name, value, *more):
     """Pass a value through all hooks of that name. A broken hook is reported and skipped, but a broken guard from a
-    plugin blocks: it may be there for safety. Guards the agent made itself do not, or it could not repair them."""
+    plugin blocks: it may be there for safety. Guards the agent made itself do not, or it could not repair them, and none
+    holds up what the user runs himself, unless it says no."""
+    from . import turn
+    from .display import notice
+
+    yours = name in GUARDS and turn.by_user()
+    if name in GUARDS and state.broken.get(name):
+        turn.notice()  # it may be repaired by now
+        if why := state.broken.get(name):
+            if not yours:
+                raise Block(f"{why}. {_until(name)}")
+            notice(f"{why}. {UNGUARDED}")
+    given = value
     busy = getattr(threading.current_thread(), "lane_hooks", ())  # at work here or in what has started this thread: what a hook does itself does not start it again
     for h in hooks.now():
         if h.get("on") != name or h.get("off") or any(h is x for x in busy):
             continue
         try:
-            value = _apart(h, busy, name, value, more)
-        except Exception as e:
+            over = yours and threading.Event()
+            late = lambda thread, h=h, over=over: over.set() if over else attention.late(h, f"the hook {name_of(h['do'])} for {name!r}", h["do"], thread, "what it was asked about waits for it")  # noqa: E731
+            value = _apart(lambda h=h, value=value: _ask(h, name, value, more), (*busy, h), late, over=over)
+        except FAULTS as e:
+            who, at = name_of(h.get("do")), attention.place(h.get("do"), e)
             if isinstance(e, Block) and name.partition(".")[0] not in ("prompt", "compact"):  # there is nothing to stop in these
+                if name in GUARDS:
+                    e.by = f"{who}{at}"
                 raise
-            who = name_of(h.get("do"))
             if name in GUARDS and not _yours(h):
-                raise Block(f"the plugin hook {who} failed, so nothing runs until it is repaired: {type(e).__name__}: {e}") from e
-            attention.once(h, f"[hook {who} for {name!r} failed and was skipped: {type(e).__name__}: {e}]")
+                if turn.notice():  # some file is another one by now, perhaps this one
+                    return run(name, given, *more)
+                why = f"the guard {who} failed{at} ({type(e).__name__}: {e})"
+                if not yours:
+                    raise Block(f"{why}. {_until(name)}") from e
+                notice(f"{why}. {UNGUARDED}")
+                continue
+            attention.once(h, f"[hook {who} for {name!r} failed and was skipped: {type(e).__name__}: {e}{at}]")
     return value
 
 
-def _apart(h, busy, *args):
-    """_ask() on a thread that counts as this one: a hook may sit in one long call, and a stop must not wait for that."""
+def _until(name):
+    """How it goes on when a guard cannot say what it allows."""
+    return "Nothing that it guards runs until it is repaired" + (", by the user" if name == "tool.call" else "")
+
+
+def _apart(fn, busy, tell, seconds=None, over=None):
+    """fn() on a thread that counts as this one: what somebody wrote may sit in one long call, and a stop must not wait for that."""
     from . import cells, versions
 
     out, here = cells.sink(), [(x, dict(vars(x))) for x in (state.loop.local, versions._here)]
 
     def work():
         me = threading.current_thread()
-        me.lane_hooks, me.lane_sink = (*busy, h), out
+        me.lane_hooks, me.lane_sink = busy, out
         for x, fields in here:
             vars(x).update(fields)
-        return _ask(h, *args)
+        with state.loop.patient(tell, seconds):
+            return fn()
 
-    return aside(work)
+    return aside(work, over)
 
 
 def _ask(h, name, value, more):
@@ -174,5 +205,32 @@ def run_command(line):
     if c is None:
         words = next((c["words"] for c in commands if c["name"] == "skill" and "words" in c), ())
         return f"no command /{name}" + (f"; the skill is /skill {name}" if name in words else "")
-    out = c["do"](*[args.strip()][: len(signature(c["do"]).parameters)])
-    return asyncio.run(awaited(out)) if inspect.iscoroutine(out) else out
+    do = lambda: c["do"](*[args.strip()][: len(signature(c["do"]).parameters)])
+    return do() if str(c["src"][0]).startswith("lane.") else _shown(name, do)  # what lane's own do they show themselves
+
+
+def _shown(name, do):
+    """Run a command that somebody has written. If it takes a while the user sees that, and can stop it as he stops his own cells."""
+    from . import cells
+    from .display import notice
+    from .turn import engine
+
+    job, seen = cells.owner(), {}
+
+    def show(thread=None, text=None):
+        seen["id"] = notice(f"/{name} {text or '…'}", state="done" if text else "running", **seen)
+
+    def work():
+        out = do()
+        return asyncio.run(awaited(out)) if inspect.iscoroutine(out) else out
+
+    engine["own"].append(job)
+    try:
+        out = _apart(work, getattr(threading.current_thread(), "lane_hooks", ()), show, 1)
+    except BaseException as e:
+        seen and show(text="was stopped" if isinstance(e, Stop) else "failed")
+        raise
+    finally:
+        engine["own"].remove(job)
+    seen and show(text="is done")
+    return out

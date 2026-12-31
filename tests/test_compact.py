@@ -88,7 +88,7 @@ def test_if_the_notes_fail_nothing_is_changed_and_you_can_ask_again(lane):
     assert command(s, "/compact keep the birds")["text"] == "not shortened: (HTTP 401) bad key" and s.messages == before
     s.handlers.clear()
     assert "→" in command(s, "/compact keep the birds")["text"] and s.messages[1]["content"].endswith("Goal: the birds.")
-    assert command(s)["text"] == "nothing to shorten"
+    assert command(s)["text"] == "nothing to shorten: the newest part stays as it is"
 
 
 def test_notes_that_were_cut_off_say_so(lane):
@@ -97,15 +97,18 @@ def test_notes_that_were_cut_off_say_so(lane):
 
 
 def test_one_at_a_time(lane):
+    """What you say meanwhile is not lost: it is asked again with that."""
     go = threading.Event()
-    s = talk(lane, [lambda body: go.wait(9) and "Goal"])
+    s = talk(lane, [lambda body: go.wait(9) and "Goal", "Goal with birds"])
     n = len(s.sent)
     s.wire.send("command", line="/compact")
     s.wait_for(lambda: ASKED in str(s.requests[-1]["messages"][-1]))
-    assert command(s, "/compact keep the birds")["text"] == "the conversation is being shortened already"
+    assert command(s)["text"] == "the conversation is being shortened already"
+    assert "keep the birds" in command(s, "/compact keep the birds")["text"]
     go.set()
     s.wait_for(lambda: any("→" in b.get("text", "") for b in s.blocks.values()))
-    assert len({m["block"]["id"] for m in s.sent[n:] if m["op"] == "block"}) == 2  # a line for each
+    assert len({m["block"]["id"] for m in s.sent[n:] if m["op"] == "block"}) == 3  # a line for each
+    assert "above all: keep the birds" in s.requests[-1]["messages"][-1]["content"] and s.messages[1]["content"].endswith("Goal with birds")
 
 
 def test_a_message_can_come_before_the_shortening(lane):
@@ -172,9 +175,10 @@ def test_a_copy_finds_what_was_shortened_away_before(lane):
 def test_what_a_copy_takes_along(lane, tmp_path):
     s = lane()
     s.run("bash", "cd /; export RUN=7")
-    out = s.py("from pathlib import Path\nfrom lane.live import agents, state\nfor root in (state.root, '/elsewhere'):\n"
-               "    print(sorted(p.name for p in Path(agents._inherit(True, Path(root))['fork']).iterdir()))").splitlines()
-    assert "'cwd'" in out[0] and "'env.sh'" in out[0] and "'cwd'" not in out[1] and "'env.sh'" in out[1]
+    snap = s.py("from lane.live import agents; print(agents._inherit(True)['fork'])")
+    (tmp_path / "tree").mkdir()
+    for n, (root, at) in enumerate(((tmp_path, "/"), (tmp_path / "tree", tmp_path / "tree"))):  # one that works elsewhere, as in a worktree, begins there
+        assert lane(id=f"kid{n}", fork=snap, root=root).run("bash", "pwd; echo $RUN") == f"{at}\n7"
     assert s.py("import tracemalloc\nbig, small = bytearray(80_000_000), bytearray(80)\ntracemalloc.start()\nleft = agents.save_values('v')\n"
                 "print('big' in left, 'small' in left, tracemalloc.get_traced_memory()[1] < 20_000_000)") == "True False True"
 
@@ -333,3 +337,68 @@ def test_what_the_provider_has_counted_is_known_after_a_restart_and_going_back(l
             s.close()
     s.py("turn.reset([{'role': 'user', 'content': 'digest'}, turn.messages[-1]])")  # another conversation now
     assert "5010" not in s.py("print(compact.used())")
+
+
+LONG = "text = '''" + "\n".join(f"line {i} of a long file with some words in it" for i in range(2500)) + "'''\nopen('big.txt', 'w').write(text)"
+
+
+def test_one_long_call_does_not_fill_the_window_for_ever(lane):
+    """A file that the agent has written stands in its call."""
+    from test_turn import windowed
+
+    s = lane([{"python": LONG}, *({"python": f"print({i}, 'fill ' * 700)"} for i in range(8)), "end"], config={"limits": {"context": 32_000}})
+    windowed(s, 32_000)
+    s.turn("go")
+    assert last(s)["report"] == "end" and shortened(s) and valid(s.messages) and len((s.tmp / "big.txt").read_text()) > 100_000
+    s.script[:] = [{"python": LONG}, "end"]
+    s.turn("again")  # now it is among the last ones, which stay
+    assert "characters left out" in str(s.messages[-3]["tool_calls"]) and valid(s.messages)
+
+
+def test_long_thoughts_leave_room_for_more_than_one_step(lane):
+    s = lane([{"python": f"print({i})", "think": "I weigh this and that. " * 1500} for i in range(12)] + ["end"], config={"limits": {"context": 32_000}})
+    s.handlers["model"] = lambda m: reply("Goal" if ASKED in m["body"]["messages"][-1]["content"] else s.script.pop(0))
+    s.turn("go")
+    assert last(s)["report"] == "end" and 1 <= len(shortened(s)) <= 6
+
+
+def test_a_provider_that_counts_too_little_and_then_refuses(lane):
+    few = {"usage": {"input": 400, "output": 20}}
+    refused = {"error": "x: too long: 400", "kind": "context"}
+    s = lane([{**reply({"python": f"print({i}, 'part ' * 9000)"}), **few} for i in range(8)] + ["never", "one", *({"python": f"print({i}, 'more ' * 4000)"} for i in range(3)), "two"], config={"limits": {"context": 200_000}})
+    asked = s.scripted
+    s.scripted = lambda m: s.script.pop(0) and refused if m["op"] == "model" and s.script[0] == "never" else asked(m)
+    s.turn("go")
+    assert last(s)["report"] == "one" and len(shortened(s)) == 1
+    s.turn("more")
+    assert last(s)["report"] == "two" and len(shortened(s)) == 1
+
+
+def test_a_copy_answers_from_the_conversation_as_it_is(lane):
+    """The provider has it in its cache. It is shortened when no more fits, or with the next step."""
+    big = {**reply("big"), "usage": {"input": 90_000, "output": 10}}
+    s = lane([{"python": "print('y' * 9000)"}, "one", big], config={"limits": {"context": 100_000}})
+    s.turn("a"), s.turn("b")
+    snap = s.py("from lane.live import agents; print(agents._inherit(True)['fork'])").strip()
+    kid = lane(["quick"], id="kid", fork=snap, config={"limits": {"context": 100_000}, "compaction": {"keepRecentTokens": 1}})
+    kid.turn("which file was it?")
+    assert last(kid)["report"] == "quick" and len(kid.requests) == 1 and not shortened(kid)
+
+
+def test_notes_that_fail_are_asked_for_once_in_a_turn(lane):
+    big = {"usage": {"input": 90_000, "output": 10}}
+    s = lane([{**reply({"python": f"print({i}, 'z' * 2000)"}), **big} for i in range(4)] + ["end", "end"], config={"limits": {"context": 100_000}, "compaction": {"keepRecentTokens": 1}})
+    asked = s.scripted
+    s.scripted = lambda m: {"error": "no", "kind": "bad"} if m["op"] == "model" and ASKED in str(m["body"]["messages"][-1]) else asked(m)
+    failed = lambda: sum(b.get("text") == "not shortened: no" for b in s.blocks.values())  # noqa: E731
+    s.turn("go")
+    assert last(s)["report"] == "end" and failed() == 1
+    s.turn("on")
+    assert failed() == 2
+
+
+def test_the_digest_says_what_runs(lane):
+    s = talk(lane, ["Goal"])
+    s.py("bg(bash, 'sleep 30', name='ticker'); None")
+    command(s)
+    assert "running now: ticker (job).]" in s.messages[1]["content"]

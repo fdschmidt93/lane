@@ -767,3 +767,48 @@ loop.on('job.exit', ended)
 j = bg(bash, 'echo a; exit 3', name='x')""")
     until(lambda: s.py("got") == "[('a\\n', 3, 'x failed', 'x')]")
     assert s.py("j == 'x', j in ('w', 'x'), {'x': 1}[j], j == 'y', j != bg(bash, 'true', name='x')") == "(True, True, 1, False, True)"  # as a name
+
+
+def test_a_stop_never_leaves_a_lock_taken():
+    """Whatever line it hits: Python comes to that of the `with` again at its end."""
+    from lane.core.loop import Guard, force
+
+    locks = [threading.Lock(), threading.Lock()]
+
+    def work():
+        with locks[0], \
+             locks[1]:
+            done.append(1)
+        done.append(2)
+
+    for n in range(1, 9):
+        guard, done, seen = Guard(), [], iter([False] * n)  # n: at which line it comes
+        force.once(threading.get_ident(), lambda first=iter([True]), seen=seen: next(first, None) or next(seen, True))
+        guard.run(work)
+        assert not any(lock.locked() for lock in locks), n
+    assert done == [1, 2]
+
+
+def test_a_job_that_ends_during_the_cell_that_started_it_is_told_next(lane):
+    """The cell might have waited for it, so its end is held back until the cell is over, and no longer."""
+    seen = []
+    s = lane([{"python": "import time\nj = bg(lambda: 'found it', name='quick')\ntime.sleep(.5)"}, lambda b: seen.append(b["messages"][-1]["content"]) or "ok"])
+    s.turn("go")
+    assert seen == ["[function quick finished]\n'found it'"]
+
+
+def test_a_stopped_cell_does_not_go_on_in_the_next(lane):
+    s = lane()
+    s.py("import asyncio; seen = []\nasync def work():\n    await asyncio.sleep(2); seen.append(1)")
+    s.wire.send("python", text="await work()", quiet=True)
+    s.wait_for(lambda: any((b.get("args") or {}).get("code") == "await work()" and b.get("state") == "running" for b in s.blocks.values()))
+    time.sleep(0.3)
+    s.wire.send("stop")
+    s.wait_for(lambda: any((b.get("args") or {}).get("code") == "await work()" and b.get("state") != "running" for b in s.blocks.values()), 1.5)
+    assert s.py("await asyncio.sleep(2.2); seen") == "[]"
+
+
+def test_a_job_that_has_ended_lets_go_of_what_it_worked_on(lane):
+    s = lane()
+    s.py("import gc, weakref\nclass Table: pass\nt = Table(); seen = weakref.ref(t)\nj = bg(lambda x: None, t); j.wait(5); del t")
+    assert s.py("gc.collect(); seen() is None, j.running") == "(True, False)"

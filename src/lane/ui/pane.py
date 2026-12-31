@@ -17,8 +17,9 @@ from textual.widgets import Static
 
 from lane.core.box import open_own
 
+from ..live.tables import damaged
 from . import api
-from .choices import Choices, cut, safe
+from .choices import Choices, cut, letter, safe
 from .code import grid
 from .curves import Curves
 from .find import Texts, marks
@@ -189,16 +190,25 @@ class Rows(Choices):
         self.move(0)
         self.parent.name_it()
 
+    def search(self, text):
+        self.query_ = text
+        self.pick()
+
     def sort(self, i, down):
         self.column, self.by = i, (i, down)
         self.pick()
 
 
 class Beside(VerticalScroll, can_focus=False):
-    """The column beside the conversation."""
+    """The pane: a column beside the conversation, in a narrow window below it."""
 
     def on_resize(self):
         self.app.pane.share()
+
+    def on_mouse_scroll_down(self):
+        self.app.pane.sight.pop(self.app.current, None)  # you look at something else now
+
+    on_mouse_scroll_up = on_mouse_scroll_down
 
 
 class Scrolled(VerticalScroll, can_focus=False):
@@ -208,6 +218,10 @@ class Scrolled(VerticalScroll, can_focus=False):
         super().watch_scroll_y(old, new)
         self.parent.catch_up()
 
+    def on_resize(self):
+        if self.is_anchored and not self._anchor_released:  # Textual has reckoned where the end is with the height from before
+            self.anchor()
+
 
 class Tile(Vertical, can_focus=True):
     """A title and what is shown under it."""
@@ -215,7 +229,7 @@ class Tile(Vertical, can_focus=True):
     lost = False  # the file with all rows cannot be read
     held = False  # a log that you have scrolled back in is as it was, and has gone on since
     plot, room = None, (None, False)  # the curves it shows; the lines they may take, and whether they take them all
-    over = False  # whether it shows a job that has ended
+    over = ""  # why it does not change any more
 
     def __init__(self, app, b):
         super().__init__(classes="tile")
@@ -311,22 +325,36 @@ class Tile(Vertical, can_focus=True):
     def hints(self):
         """What keys do here, for the line above the message box."""
         search = [("type", "search"), ("←→", "column"), ("shift+↑↓", "sort")] if self.table else []
-        return [("enter", "small" if self.has_class("large") else "large"), *search, ("ctrl+x", "copy"), ("delete", "close")]
+        more = [("tab", "next")] * (len(self.app.pane.places()) > 1)
+        return [("enter", "small" if self.has_class("large") else "large"), *search, ("ctrl+x", "copy"), ("delete", "close"), *more, ("esc", self.out()[0])]
+
+    def out(self):
+        """(what the next Escape does, the function that does it)"""
+        t, pane = self.table, self.app.pane
+        if t and t.query_:
+            return "all rows", lambda: t.search("")
+        if self.b["id"] in pane.opened:
+            return "back", lambda: pane.close(self)
+        return ("small", lambda: pane.enlarge(self)) if self.has_class("large") else ("back", self.app.type)
 
     def ended(self):
-        """Is it the output of a job that does not run any more?"""
+        """What the title says of a file that nobody reads any more: the output of a job that has ended, or any while its agent has no process."""
         path, app = Path(self.b.get("follows") or ""), self.app_
-        return path.parent.name == "out" and path.parents[2:3] == (app.home / "s",) and not any(j["path"] == str(path) for s in app.sessions.values() for j in s.get("jobs", []))
+        if path.parent.name == "out" and path.parents[2:3] == (app.home / "s",):
+            return "" if any(j["path"] == str(path) for s in app.sessions.values() for j in s.get("jobs", [])) else "ended"
+        return "" if not self.b.get("follows") or app.sessions.get(self.agent, {}).get("alive") else f"no longer followed: {self.agent} does not run"
 
     def name_it(self):
         name, more, t = self.b.get("pane") or self.b.get("title") or "", Text(), self.table
         if self.b.get("trouble"):
             more.append(f"  {self.b['trouble']}", "not bold red")
         elif self.over:
-            more.append("  ended", "not bold dim")
+            more.append(f"  {self.over}", "not bold dim")
+        if lost := damaged(self.b):
+            more.append(f"  {lost}", "not bold dim")
         if t:
             some = f"{len(t.rows):,} of {t.total:,}" if len(t.rows) != t.total else f"{t.total:,}"
-            more.append(f"  {some} rows{', the others are lost' if self.lost else ''}", "not bold dim")
+            more.append(f"  {some} row{'s' * (t.total != 1)}{', the others are lost' if self.lost else ''}", "not bold dim")
             if t.query_:
                 more.append(f"  {t.query_}▏", "not bold yellow")
         elif self.b.get("last"):
@@ -335,7 +363,7 @@ class Tile(Vertical, can_focus=True):
             more.append("  new lines below", "not bold dim")
         if self.size and name == self.b.get("follows"):
             name = cut(name, max(20, self.size.width - more.cell_len), end=True)
-        if not self.has_focus and self is next(iter(self.app.pane.tiles.values()), None):
+        if not self.has_focus and self is self.app.pane.goal:
             more.append("  ctrl+↓", "not bold dim")
         self.head.update(Text(name, "bold", no_wrap=True, overflow="ellipsis").append_text(more))
         r = t and self.has_class("large") and t.rows and t.rows[t.at]
@@ -350,8 +378,10 @@ class Tile(Vertical, can_focus=True):
                 self.full.scroll_home(animate=False)
 
     def on_focus(self):
-        self.app.pane.times[self.b["id"]] = time.time()  # also when you leave it
+        pane = self.app.pane
+        pane.times[self.b["id"]], pane.sight[self.agent] = time.time(), self.b["id"]  # also when you leave it
         self.name_it()
+        pane.point()
         self.body.refresh()
 
     on_blur = on_focus
@@ -376,15 +406,7 @@ class Tile(Vertical, can_focus=True):
         elif k == "delete":
             pane.close(self)
         elif k == "escape":
-            if t and t.query_:
-                t.query_ = ""
-                t.pick()
-            elif self.b["id"] in pane.opened:
-                pane.close(self)
-            elif self.has_class("large"):
-                pane.enlarge(self)
-            else:
-                self.app.type()
+            self.out()[1]()
         elif k == "ctrl+x":
             self.app.copy_to_clipboard(self.text())
             self.app.notify("copied")
@@ -400,15 +422,17 @@ class Tile(Vertical, can_focus=True):
             t.refresh()
         elif t and k in ("shift+up", "shift+down"):
             t.sort(t.column, k == "shift+down")
-        elif t and (k == "backspace" or event.is_printable):
-            t.query_ = t.query_[:-1] if k == "backspace" else t.query_ + event.character
-            t.pick()
-        elif k == "question_mark":
+        elif k == "question_mark" and not (t and t.query_):  # as in an empty message
             self.app.press(k)
+        elif t and k == "backspace":
+            t.search(t.query_[:-1])
+        elif t and letter(event):
+            t.search(t.query_ + event.character)
         else:
             return
         event.stop(), event.prevent_default()
         self.name_it()
+        self.app.show_keys()
 
     def text(self):
         """What you copy: the rows you see as CSV, or the text."""
@@ -422,42 +446,65 @@ class Tile(Vertical, can_focus=True):
 
 
 class Pane:
-    """The tiles of the agent on screen, below the panels of plugins. Your place in a tile is yours, whatever changes in it. Only what somebody
-    shows moves the pane, and only while you are not in it; coming back you are in what was shown since you left, else in the tile you left."""
+    """The tiles of the agent on screen, below the panels of plugins. Your place in a tile is yours, whatever changes in it, and also while you are
+    with another agent. Only what somebody shows moves the pane, and only while you are not in it; coming back you are in what was shown since
+    you left, else in the tile you left."""
 
     def __init__(self, app):
-        self.app, self.tiles, self.opened = app, {}, {}
-        self.times, self.new = {}, None  # {id: when you were in it last, or it was shown}; the one that is to be in sight
-        self.shared = []  # the tiles and how high they can be
+        self.app, self.all, self.opened = app, {}, {}  # all: {agent: {id: Tile}}, those of the agents you were with, too
+        self.times, self.goal = {}, None  # {id: when you were in it last, or it was shown}; the tile to which ctrl+down goes
+        self.new, self.sight = {}, {}  # {agent: id}: what was shown while you were not in the pane; what stays in sight when others grow
+        self.shared = []  # the tiles, how high they can be and how high they are
+
+    @property
+    def tiles(self):
+        return self.all.get(self.app.current, {})
 
     def shown(self, session, id):
         self.times[id] = time.time()
-        if session == self.app.current and not isinstance(self.app.focused, Tile):
-            self.new = id
+        if session != self.app.current or not isinstance(self.app.focused, Tile):
+            self.new[session] = id
 
     def follow(self):
         """The tiles as they should be now."""
-        here = self.app.blocks.get(self.app.current, {})
+        app, name = self.app, self.app.current
+        self.all = {k: v for k, v in self.all.items() if k == name or k in app.sessions}
+        tiles, here = self.all.setdefault(name, {}), app.blocks.get(name, {})
         self.opened = {id: b for id, b in self.opened.items() if id in here}
-        now = {**self.opened, **{id: b for id, b in self.app.pinned.get(self.app.current, {}).items() if not b.get("closed")}}
-        for id in [x for x in self.tiles if x not in now]:
-            t, near = self.tiles[id], self.near(self.tiles[id])
-            del self.tiles[id]
+        now = {**self.opened, **{id: b for id, b in app.pinned.get(name, {}).items() if not b.get("closed")}}
+        for id in [x for x in tiles if x not in now]:
+            t, near = tiles[id], self.near(tiles[id])
+            del tiles[id]
             if t.has_class("large"):
                 self.enlarge(t, False)
             if t.has_focus:
-                self.app.base.set_focus(near) if near else self.app.type()
+                app.base.set_focus(near) if near else app.type()
         for id, b in now.items():
-            self.app.safely(self.lay, id, b, what=f"pane {b.get('pane') or id}")
-            if (t := self.tiles.get(id)) and t.over != (over := t.ended()):
+            app.safely(self.lay, id, b, what=f"pane {b.get('pane') or id}")
+            if (t := tiles.get(id)) and t.over != (over := t.ended()):
                 t.over = over
                 t.name_it()
-        if t := self.tiles.get(self.new):
-            self.new = None
-            if self.app.base.has_class("large"):
+        self.all[name] = tiles = {id: tiles[id] for id in now if id in tiles}
+        for agent, those in self.all.items():
+            for t in those.values():
+                t.set_class(agent != name, "away")
+        app.base.set_class(any(t.has_class("large") for t in tiles.values()), "large")
+        if t := tiles.get(self.new.pop(name, None)):
+            self.sight[name] = t.b["id"]
+            if app.base.has_class("large"):
                 self.enlarge(t, False)
-            self.app.call_after_refresh(t.scroll_visible, animate=False)
-        return [self.tiles[id] for id in now if id in self.tiles]
+            app.call_after_refresh(t.scroll_visible, animate=False)
+        self.point()
+
+    def point(self):
+        """The title of the tile to which ctrl+down goes says so."""
+        old, self.goal = self.goal, max(reversed(self.tiles.values()), key=self.when, default=None)
+        if old is not self.goal:
+            for t in filter(None, (old, self.goal)):
+                t.name_it()
+
+    def when(self, w):
+        return self.times.get(w.b["id"], 1) if isinstance(w, Tile) else 0
 
     def near(self, tile):
         """The one after it, or before it if it is the last."""
@@ -478,47 +525,57 @@ class Pane:
     def share(self):
         """Logs and tables get along with the room there is, so that all are in sight: small ones have the height they need, the others the
         same part of the rest. What makes no sense in part keeps its height; only curves are never higher than all of the room, and fill it when large.
-        Below the conversation the pane has less than half of the window, in a low one what LaneApp.lines_left() says, and there no tile is higher than it."""
+        Below the conversation the pane gets at most as much as that, see LaneApp.lines_left(), and there no tile is higher than the pane."""
         app, tiles = self.app, [t for t in self.tiles.values() if t.is_attached]
         if not app.is_running:  # closing
             return
-        bottom, large, high = app.base.query_one("#bottom"), app.base.has_class("large"), lambda w: w.outer_size.height + w.styles.margin.height
-        box = tiles[0].parent if tiles else bottom
-        others, most = sum(high(w) for w in box.children if w not in tiles), max(0, app.lines_left("#dock") - 1)  # without the line of your message at the top
-        room = min(app.size.height * 45 // 100 if tiles and box is bottom else app.size.height // 5, most - 2 if most > 4 else 0)
-        if app.question(app.current):  # that says itself how long it is
-            room = max(room, min(most, others + 1))
-        bottom.styles.max_height = most = None if large and app.base.has_class("below") else room
-        bottom.set_class(most == 0, "none")
+        bottom, box = app.base.query_one("#bottom"), app.base.query_one("#right")
+        large, below, high = app.base.has_class("large"), app.base.has_class("below"), lambda w: w.outer_size.height + w.styles.margin.height
+
+        def limit(box, room):
+            box.styles.max_height = room
+            box.set_class(room == 0, "none")
+
+        most = max(0, app.lines_left("#dock") - 1)  # without the line of your message at the top
+        need, room = sum(map(high, bottom.children)) + bool(tiles and not below), most - 2 if most > 4 else 0
+        limit(bottom, some := min(most, need) if app.question(app.current) else min(app.size.height // 5, room))  # a question says itself how long it is
+        most -= min(some, need)
+        if large or not below:
+            if box.styles.has_rule("max_height"):  # without it Textual lays out the whole screen again, each time
+                box.styles.max_height = None
+            box.remove_class("none")
+        else:
+            limit(box, room := min(max(3, most // 2), most - 2 if most > 4 else 0))  # 3: a title and a line
 
         def fit(t, h):
             t.styles.max_height, t.body.styles.max_height = h - 1, h - 2  # without its title and the empty line below it
 
         for t in tiles:
             some = t.table or t.plot or t.b.get("end")
-            if t.styles.has_rule("max_height") and (t.has_class("large") or box is not bottom and not some):
+            if t.styles.has_rule("max_height") and (t.has_class("large") or not below and not some):
                 t.styles.max_height = t.body.styles.max_height = None
             if t.has_class("large") and t.plot and t.body.size.height:
                 t.plot_in(t.body.size.height, True)
         if not tiles or large:
             return
-        whole = max(3, most - 1) if box is bottom else box.size.height
-        room = whole - others
+        whole = max(3, room - 1) if below else box.size.height
+        room = whole - sum(high(w) for w in box.children if not isinstance(w, Tile))
         for t in [t for t in tiles if t.plot]:
             fit(t, h := min(max(8, room), max(3, whole)))
             t.plot_in(h - 2)
         need = {t: 2 + (len(t.table.rows) + 1 if t.table else t.body.virtual_size.height) for t in tiles if t.table or t.b.get("end") and t.body.virtual_size.height}
-        for t in tiles if box is bottom else ():
+        for t in tiles if below else ():
             if t not in need and not t.plot:
                 fit(t, whole)
         room -= sum(high(t) for t in tiles if t not in need)
         for n, t in enumerate(sorted(need, key=need.get)):
             h = max(LEAST, room // (len(need) - n))  # one that needs less may grow so far, and then this is asked again
             room -= min(h, need[t])
-            fit(t, min(h, whole) if box is bottom else h)
-        if (now := [(t, t.styles.max_height) for t in tiles]) != self.shared:  # the one that has the keys stays in sight
+            fit(t, min(h, whole) if below else h)
+        if (now := [(t, t.styles.max_height, t.size.height) for t in tiles]) != self.shared:
             self.shared = now
-            app.call_after_refresh(lambda: isinstance(app.focused, Tile) and app.focused.scroll_visible(animate=False))
+            if t := self.tiles.get(self.sight.get(app.current)):
+                app.call_after_refresh(t.scroll_visible, animate=False)
 
     def places(self):
         """All that can have the keys: tiles, and what plugins have put into a panel."""
@@ -531,7 +588,7 @@ class Pane:
         if self.app.focused in (places or [dock]):
             self.app.type()
         elif places:
-            max(reversed(places), key=lambda w: self.times.get(w.b["id"], 1) if isinstance(w, Tile) else 0).focus()
+            max(enumerate(places), key=lambda x: (self.when(x[1]), x[0] * isinstance(x[1], Tile)))[1].focus()  # among widgets the first
         elif dock.rows:
             dock.enter()
         else:

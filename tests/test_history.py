@@ -141,7 +141,7 @@ async def test_resume_while_a_call_runs(start):  # noqa: F811
     await asyncio.sleep(0.6)
     assert len(log) == 1 and texts(s, "user") == ["one"] and not s.pending and not s.unread  # no half turn, and the queued one does not begin one
     await talk(ui, s, "three")
-    assert "running now: dev]" in log[-1][2] and len(log[-1]) == 4 and "queued" not in str(log[-1])
+    assert "running now: job dev]" in log[-1][2] and len(log[-1]) == 4 and "queued" not in str(log[-1])
     ui.send("python", session="main", text="print(x)")
     await until(lambda: any(b.get("output") == "5" for b in s.blocks.values()))  # values are as they are
 
@@ -442,14 +442,21 @@ async def test_what_it_had_read_after_the_place_is_not_known(start, copy):  # no
     got = await ui.ask("fork" if copy else "back", session="main", block=block(s, "two"))
     s = sup.sessions[got["name"]] if copy else s
     await talk(ui, s, "three")
-    assert a.read_text() == "mine\nand yours\n" and "a.txt was changed by somebody else" in str([x.get("output") for x in s.blocks.values()])
+    said = str([x.get("output") for x in s.blocks.values()])
+    assert a.read_text() == "mine\nand yours\n" and "a.txt was changed by you or somebody else, in the part of the conversation that was cut," in said
+    assert copy or "+and yours" in said  # the difference
 
 
 async def test_the_agent_hears_what_runs_and_what_has_ended(start):  # noqa: F811
     """After going back: also a job whose end it had waited for, an older agent, and a timer."""
     log = []
     first = "k = agent('x', name='kid'); done = bg(bash, 'until [ -e go ]; do sleep 0.05; done', name='build')\nwhile k.status != 'working': time.sleep(0.05)"
-    later = "import pathlib; pathlib.Path('go').touch(); done.wait()\ndef look(): pass\nloop.timer(500, look)"
+    later = """import pathlib; pathlib.Path('go').touch(); done.wait()
+def look(): pass
+rang = []
+def ring(): rang.append(1)
+loop.timer(500, look); loop.timer(60, look, repeat=True); loop.timer(0, ring)
+while not rang: time.sleep(0.01)"""
     sup = await start({"main": [{"python": "import time\n" + first}, "re: one", {"python": later}, "re: two", sent(log)], "kid": [{"python": "import time; time.sleep(60)", "wait": 100}]})
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="one")
@@ -461,7 +468,53 @@ async def test_the_agent_hears_what_runs_and_what_has_ended(start):  # noqa: F81
     ui.send("user", session="main", text="three")
     await until(lambda: log)
     line = next(x for x in log[-1] if x.startswith(GOES_ON))
-    assert "ended since: build (ok)" in line and "running now: kid, look]" in line
+    assert "ended since: job build (ok), timer → ring (rang); running now: agent kid, timer in " in line and line.endswith("s → look, timer every 60s → look]")
+
+
+async def test_the_line_about_going_back_is_as_things_are(start):  # noqa: F811
+    """Also before the first message, where nothing is left, and there is one line however often you go back. News that waits is not told twice."""
+    log = []
+    sup = await start({"main": [{"python": "j = bg(bash, 'until [ -e go ]; do sleep 0.05; done', name='build')"}, "re: go", *[sent(log)] * 3]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", session="main", text="go")
+    await until(lambda: "re: go" in texts(s) and s.status == "idle")
+    await ui.ask("back", session="main", block=block(s, "go"))
+    for text in "way 1", "way 2":
+        await talk(ui, s, text)
+        assert [m for m in log[-1] if m.startswith(GOES_ON)] == [log[-1][0]] and len(log[-1]) == 2
+        assert log[-1][0].endswith("as they are now; running now: job build]")
+        await ui.ask("back", session="main", block=block(s, text))
+    (sup.root / "go").touch()
+    await until(lambda: not s.jobs)
+    await ui.ask("back", session="main", block=block(s, "way 2"))
+    await talk(ui, s, "way 3")
+    assert log[-1][0].endswith("as they are now]") and log[-1][1] == "[shell build finished]\nway 3" and len(log[-1]) == 2
+
+
+async def test_what_runs_beside_the_turn_goes_on(start):  # noqa: F811
+    """A job that asks you, and a command of yours; the question of the turn that you cut goes with it."""
+    ask = "from lane.api import ask\nprint('it is', ask('{}'))"
+    sup = await start({"main": [{"python": ask.format("red?"), "wait": 0.1}, "re: one", {"python": ask.format("blue?"), "wait": 100}]})
+    s, ui = sup.new(), await Ui.open(sup)
+    asked = lambda: [a["question"] for a in sup.asks.values()]  # noqa: E731
+    await talk(ui, s, "one")
+    ui.send("bash", session="main", text="until [ -e go ]; do sleep 0.05; done; echo mine")
+    await until(lambda: any(b.get("by") == "user" for b in s.blocks.values()))
+    ui.send("user", session="main", text="two")
+    await until(lambda: asked() == ["red?", "blue?"])
+    await ui.ask("back", session="main", block=block(s, "two"))
+    await until(lambda: asked() == ["red?"])
+    ui.send("answer", id=next(iter(sup.asks)), answer="red")
+    (sup.root / "go").touch()
+    await until(lambda: {"mine"} <= {b.get("output") for b in s.blocks.values()} and [j["how"] for j in s.jobs_ended] == [""])
+
+
+async def test_held_back_with_a_timer_it_is_paused(start):  # noqa: F811
+    sup = await start({"main": ["re: one", {"python": "t = loop.timer(0.1, lambda: wake('look'), repeat=True)\nt['at'] += 9"}, "re: two"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    await talk(ui, s, "one", "two")
+    await ui.ask("back", session="main", block=block(s, "two"))
+    assert s.timers == 1 and s.status == "paused"
 
 
 async def test_an_agent_reports_into_a_cut_conversation(start):  # noqa: F811
@@ -477,7 +530,7 @@ async def test_an_agent_reports_into_a_cut_conversation(start):  # noqa: F811
     await asyncio.sleep(0.5)
     assert len(log) == 1  # it starts nothing by itself
     await talk(ui, s, "three")
-    assert "running now: kid]" in log[-1][2] and "found it" in log[-1][3]
+    assert "running now: agent kid]" in log[-1][2] and "found it" in log[-1][3]
 
 
 async def test_damaged_logs(start):  # noqa: F811
@@ -726,7 +779,7 @@ async def test_the_screen(start):  # noqa: F811
         assert chosen(app) == "re: two pears"
         await pilot.press("up", "ctrl+b")
         await until(lambda: type(app.screen).__name__ == "Pick")
-        await pilot.press("down", "enter")  # no
+        await pilot.press("x", "down", "enter")  # no; there is nothing to search in two answers
         await until(lambda: isinstance(app.screen, hs.History))
         assert chosen(app) == "two pears" and "three plums" in " ".join(texts(s))
         await pilot.press("ctrl+b")
@@ -789,6 +842,7 @@ async def test_another_interface_goes_back(start):  # noqa: F811
 
 async def test_enter_takes_it_into_your_message(start):  # noqa: F811
     sup = await start({"main": ["re: 1"], "other": ["one\n\n- two"]})
+    sup.seen = "main"
     s, ui = sup.new(), await Ui.open(sup)
     o = sup.new("other")
     for x, text in ((s, "build the parser\nand test it"), (o, "look at the logs")):
@@ -847,6 +901,12 @@ async def test_all_conversations(start):  # noqa: F811
         await pilot.press("ctrl+r", "tab", *"kites")
         await until(lambda: len(app.screen.hits) == 2)  # a copy has the same messages: they are listed once
         assert all(r["open"] for r in app.screen.hits)
+        await pilot.press("ctrl+u", *"kid")  # by the name that the row begins with
+        await until(lambda: {r["name"] for r in app.screen.hits} == {"kid"})
+        went = []
+        app.action_suspend_process = lambda: went.append(1)
+        await pilot.press("ctrl+z")
+        assert went
 
 
 @pytest.mark.parametrize("size", [(120, 35), (70, 24), (30, 10), (8, 4)])
@@ -865,6 +925,7 @@ async def test_any_terminal(start, size):  # noqa: F811
 
 async def test_while_all_conversations_are_read(start):  # noqa: F811
     sup = await start()
+    sup.seen = "main"
     s, other = sup.new(), sup.new("other")
     for x, word in (s, "apple"), (other, "pear"):
         for i in range(6):
@@ -886,6 +947,7 @@ async def test_while_all_conversations_are_read(start):  # noqa: F811
 
 async def test_what_is_gone_when_you_choose_it(start):  # noqa: F811
     sup = await start()
+    sup.seen = "main"
     s, other = sup.new(), sup.new("other")
     sup.block(s, {"id": "a", "kind": "user", "text": "an apple"}), sup.block(other, {"kind": "user", "text": "a pear"})
     ui = await Ui.open(sup)
@@ -934,6 +996,56 @@ async def test_a_copy_in_the_open_interface(start):  # noqa: F811
         go.set()
         await until(lambda: app.current == "main-2" and "forking" not in drawn(app))
         await until(lambda: "0.123" in drawn(app))  # with its pane
+        go.clear()
+        await pilot.press("ctrl+r", "ctrl+f")
+        await until(lambda: "forking …" in drawn(app))
+        await pilot.press(*"I ty")  # you go on here, so you stay here
+        go.set()
+        await until(lambda: "main-3" in app.sessions and "forking" not in drawn(app))
+        await pilot.press(*"pe")
+        assert app.current == "main-2" and app.query_one(Prompt).text == "I type"
+        await app.show_session("main-3")
+        assert app.query_one(Prompt).text == "one"
+
+
+async def test_you_go_on_while_it_goes_back(start):  # noqa: F811
+    """All that comes back is in the box of that conversation at once; what you write meanwhile, there or elsewhere, stays."""
+    sup = await start({"main": ["re: one", *[lambda body: asyncio.sleep(60)] * 2]})
+    sup.seen = "main"
+    s, ui = sup.new(), await Ui.open(sup)
+    sup.new("other")
+    await talk(ui, s, "one")
+    back, go = sup.on_back, asyncio.Event()
+
+    async def slow(*args):
+        await go.wait()
+        return await back(*args)
+
+    sup.on_back = slow
+    async with Run(sup) as (app, pilot):
+        box = app.query_one(Prompt)
+        await app.show_session("other")
+        await pilot.press(*"mine")
+        await app.show_session("main")
+        for elsewhere in True, False:
+            go.clear()
+            await say(app, pilot, "two")
+            await until(lambda: s.busy and "two" in texts(s, "user"))
+            await say(app, pilot, "queued")
+            await until(lambda: app.unread())
+            await pilot.press("ctrl+r", "ctrl+b", "enter")
+            await until(lambda: "going back …" in drawn(app) and box.text == "two\nqueued")
+            if elsewhere:
+                await app.show_session("other")
+            else:
+                await pilot.press("ctrl+c", *"new")
+            go.set()
+            await until(lambda: "going back" not in drawn(app))
+            assert box.text == ("mine" if elsewhere else "new") and texts(s, "user") == ["one"]
+            if elsewhere:
+                await app.show_session("main")
+                assert box.text == "two\nqueued"
+                await pilot.press("ctrl+c")
 
 
 async def test_a_new_conversation_with_the_name_of_a_closed_one(start):  # noqa: F811
@@ -1195,6 +1307,7 @@ async def test_a_key_acts_on_what_was_typed_before_it(start):  # noqa: F811
 
 async def test_all_conversations_have_one_row_each(start):  # noqa: F811
     sup = await start({"main": ["re: 1", "re: 2"], "other": ["re: 3"]})
+    sup.seen = "main"
     s, ui = sup.new(), await Ui.open(sup)
     o = sup.new("other")
     for x, text in ((s, "build the parser"), (o, "look at the logs"), (s, "now the tests")):
@@ -1209,3 +1322,8 @@ async def test_all_conversations_have_one_row_each(start):  # noqa: F811
         await pilot.press(*["backspace"] * 6, "ctrl+r", "enter")
         await until(lambda: app.current == "other")
         assert app.typing  # you can write at once
+        await ui.ask("back", session="main", block=block(s, "build the parser"))  # to before all that was said there
+        app.run_command("/history --all")
+        await until(lambda: isinstance(app.screen, hs.History) and not app.screen.coming and [r["name"] for r in app.screen.hits] == ["main", "other"])
+        await pilot.press("ctrl+r", "enter")
+        await until(lambda: app.current == "main")

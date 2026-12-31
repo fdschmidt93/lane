@@ -111,6 +111,11 @@ def _now():
 
 
 
+def at_work():
+    """The names of the jobs and agents that run now, besides the call that asks."""
+    return [f"{x.name} ({what})" for what, its in (("job", [j for j in jobs if j.backgrounded]), ("agent", agents.values())) for x in list(its) if x.running]
+
+
 def made():
     """What you have made yourself besides libraries, which are in the system prompt: the newest 40 of each kind."""
     mine = [(k, v) for k, v in list(state.shell.user_ns.items()) if k[:1] != "_" and k not in state.given and not isinstance(v, types.ModuleType)]

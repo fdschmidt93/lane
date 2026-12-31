@@ -3,6 +3,7 @@ import functools
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +39,7 @@ class Driver:
         from lane.core.wire import Wire
 
         self.wire = Wire(os.fdopen(r2, "rb"), os.fdopen(w1, "wb"))
+        self.limits = (conf.get("config") or {}).get("limits") or {}
         self.wire.send("start", **full)
         self.handlers = {}
         threading.Thread(target=self.read, daemon=True).start()
@@ -69,6 +71,11 @@ class Driver:
                 self.cond.notify_all()
             return
         with contextlib.suppress(OSError, ValueError):  # it has ended
+            if m["op"] == "model" and (out or {}).get("kind") == "context":
+                from lane.core.supervisor import refused_at
+
+                self.limits = {**self.limits, "context": min(self.limits.get("context") or 128_000, refused_at(m["body"]))}
+                self.wire.send("config", config={"limits": self.limits}, turn={})
             self.wire.send("answer", rid=m["rid"], **(out or {}))
 
     def scripted(self, m):
@@ -181,6 +188,20 @@ def pythons():
             if subprocess.run([*command, "-V"], capture_output=True, env={**os.environ, "UV_OFFLINE": "1"}).returncode == 0:
                 out.append(pytest.param(command, id=v))
     return out
+
+
+@pytest.fixture(autouse=True)
+def faults(request, caplog):
+    """What goes wrong inside lane stands only in lane.log, or where asyncio says it, so a test fails if it does not name it: @pytest.mark.faults("main crashed")."""
+    folder = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
+    yield
+    named = [text for m in request.node.iter_markers("faults") for text in m.args]
+    for r in caplog.get_records("call"):
+        if r.name == "asyncio" and r.exc_info:
+            assert any(text in r.getMessage() for text in named), f"{r.getMessage()} {r.exc_info[1]!r}"
+    for log in [p for deep in ("", "*/", "*/*/") for p in folder.glob(f"{deep}.lane/s/lane.log")] if folder else []:
+        for entry in re.split(r"(?m)^(?=\S)", log.read_text(errors="replace")):
+            assert "\n    " not in entry or any(text in entry for text in named), f"unexpected in lane.log: {entry}"
 
 
 __all__ = ["linux", "queue"]

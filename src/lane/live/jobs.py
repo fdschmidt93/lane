@@ -31,7 +31,6 @@ from . import attention, hooks, state, versions
 PRELUDE = """__env=$1; __cwd=$2; __code=$3; __script=$4; __vars=$5; __keep=$6; shift 6
 [ -r "$__env" ] && { __here=$PWD; . "$__env"; PWD=$__here; }
 __saved=
-[ -r "$__cwd" ] && { __here=$OLDPWD; cd -- "$(<"$__cwd")" 2>/dev/null || echo "[the folder $(<"$__cwd") is gone; this ran in $PWD]"; OLDPWD=$__here; }
 __save() {
   __c=$?; set +xa; [ -z "$__saved" ] || return "$__c"; __saved=1
   if [ -n "$__keep" ]; then
@@ -46,7 +45,7 @@ __pipe=; trap '{ __pipe=("${PIPESTATUS[@]}"); } 2>/dev/null' RETURN
 { __save "${__pipe[@]}"; } 2>/dev/null
 exit $__c
 """
-SPECIAL = {"BASHOPTS", "SHELLOPTS", "EUID", "PPID", "UID", "LANE_JOB"}  # bash refuses to set these; the last one marks our processes
+SPECIAL = {"BASHOPTS", "SHELLOPTS", "EUID", "PPID", "UID", "PWD", "LANE_JOB"}  # bash refuses to set these, or does it itself; the last one marks our processes
 ANSWERS = {"grep", "egrep", "fgrep", "rg", "test", "[", "[[", "diff", "cmp", "pgrep", "git"}  # exit 1 of these is an answer
 
 
@@ -224,8 +223,7 @@ _unsaved = []  # rows of jobs.jsonl that the disk had no room for
 
 def place(letter, end=".txt", ids=_ids):
     """The folder and a number for the files of a new job; those of an earlier process of this session stay."""
-    d = state.dir / "out"
-    d.mkdir(parents=True, exist_ok=True)
+    d = state.make(state.dir / "out")
     return d, next(n for n in ids if not (d / f"{letter}{n}{end}").exists())
 
 
@@ -251,12 +249,13 @@ class Job:
     whole = None  # how many bytes of the file are lines that stay as they are; None: all of it
     lost, cause = "", ""  # why output is missing, and what stopped it: a time limit, the user, a failed input=
     told = False  # its end has gone through attention.policy
+    block = None  # the command of the user that it is, on the screen
     reports = ()  # those that it has from wait() of agents; if this process dies before its end, you are told of them again
     cut = False  # whether such a wait() was broken off
     waits = False  # whether it has waited for a job or an agent
 
     def __init__(self, name, path, backgrounded=False):
-        from . import cells
+        from . import cells, turn
 
         base, n = name, itertools.count(2)
         while name in jobs and jobs[name].running:
@@ -266,6 +265,7 @@ class Job:
         # backgrounded: its end is told, unless it is quiet because somebody waits for it or stopped it
         self.seen, self.skipped, self.quiet, self.backgrounded = 0, 0, False, backgrounded
         self.done, self.failures = threading.Event(), []
+        self.block = (getattr(turn.hand, "block", None) or {}).get("id")
         by = cells.owner()
         self.starter, self.rule = (None, by) if isinstance(by, dict) else (by, by and by.rule)
         jobs.pop(name, None)
@@ -365,7 +365,7 @@ class Job:
             self.done.wait(0.05)
 
     def finish(self, code, error=None, how=None):
-        self.code, self.error, self.ended = code, error, time.time()
+        self.code, self.error, self.ended = code, error, self.ended or time.time()
         self.how = how if how is not None else f"exit {code}" if code else ""
         if not self.path.exists() and self.kind != "shell":  # a command has deleted .lane, such as `git clean -dfx`
             self.lost = "[output is missing: its file was deleted]"
@@ -447,6 +447,13 @@ def _venv():
     return {}
 
 
+def _stopped():
+    """How a job ends that was stopped, but not by you."""
+    from .turn import engine
+
+    return f"stopped {engine.get('why', 'by the user')}"  # an agent may have an older copy of turn.py
+
+
 class Shell(Job):
     kind, proc, timer, _got, yours = "shell", None, None, None, False  # yours: you stopped it
     broken = None  # the exception of input=, if that was why lane stopped it
@@ -455,6 +462,8 @@ class Shell(Job):
     def __init__(self, script, args=(), name=None, cwd=None, keep=False, input=None, timeout=None, split=False, backgrounded=False):
         """keep: the tool, whose folder and variables carry over. split: stdout and stderr go to files of their own; for a
         job that runs beside you they are also brought together in `path`."""
+        from . import turn
+
         script, vars = _template(script) if type(script).__module__ == "string.templatelib" else (script, {})
         if not isinstance(script, str):
             raise TypeError(f"a script is text, not a {type(script).__name__}: bash('ls \"$1\"', folder)")
@@ -471,10 +480,13 @@ class Shell(Job):
         self.outfile, self.errfile = d / f"b{n}.out" if split and backgrounded else path, d / f"b{n}.err"
         self.codefile = d / f"b{n}.code"
         self.shell_env, self.shell_cwd, self.shell_base = state.dir / "env.sh", state.dir / "cwd", state.dir / "env.json"
-        self.folder = os.fsdecode(self.shell_cwd.read_bytes()).strip() if keep and self.shell_cwd.exists() else os.path.join(state.root, cwd or "")
-        self.env = {**os.environ, **_venv(), "PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb", "PYTHONUNBUFFERED": "1", "GIT_TERMINAL_PROMPT": "0", "LANE_JOB": str(state.dir)}
+        self.last = self._last()
+        self.folder, at = self._start() if keep else (state.path(cwd or ""), None)
+        self.env = {**os.environ, **_venv(), "PWD": str(at), "PAGER": "cat", "GIT_PAGER": "cat", "TERM": "dumb", "PYTHONUNBUFFERED": "1", "GIT_TERMINAL_PROMPT": "0", "LANE_JOB": str(state.dir)}
         self.before = self._kept()
         super().__init__(name or f"b{n}", path, backgrounded)  # from here on it is in `jobs`
+        if shown := getattr(turn.hand, "block", None):  # of the user: if this process ends, it goes on as his in the next one, see Session.by_hand()
+            turn.block("tool", **shown, job=self.name)
         stdin, held = None, []
         try:
             source = _source(d / f"b{n}.sh", script if script.endswith("\n") else script + "\n", held)
@@ -485,13 +497,13 @@ class Shell(Job):
             files = [self.shell_env, self.shell_cwd if keep else "", self.codefile, source, given]
             stdin, feed = _stdin(input, d)
             with open(self.outfile, "wb") as out, open(self.errfile if split else os.devnull, "wb") as err, versions.quiet():
-                self.proc = subprocess.Popen(
+                self.proc = self._popen(
                     [shutil.which("bash") or "bash", "--noprofile", "--norc", "-c", PRELUDE, "bash", *map(str, files), "1" if keep else "", *map(str, args)],
                     stdin=stdin or subprocess.PIPE, stdout=out, stderr=err if split else subprocess.STDOUT,
-                    start_new_session=True, cwd=os.path.join(state.root, cwd or ""), env=env, pass_fds=held,
+                    start_new_session=True, env={**env, "PWD": str(self.folder)}, pass_fds=held,
                 )
                 self.pid = self.proc.pid
-            rec = {"name": self.name, "pid": self.pid, "path": str(self.path), "code": str(self.codefile), "script": script, "lane": _lane(), "born": procs.born(self.pid), "since": self.started}
+            rec = {"name": self.name, "pid": self.pid, "path": str(self.path), "code": str(self.codefile), "script": script, "folder": str(self.folder), "lane": _lane(), "born": procs.born(self.pid), "since": self.started}
             if limit is not None:
                 rec["until"] = time.time() + limit, f"stopped after {_span(timeout)}"
             _unsaved.append(json.dumps(rec) + "\n")
@@ -542,13 +554,40 @@ class Shell(Job):
             self.cause = cause
             self.stop(quiet=False)
 
+    def _last(self):
+        """The variables and the folder ("PWD") that Python had when the last %%bash cell ended, or None."""
+        with contextlib.suppress(OSError, ValueError):
+            return json.loads(self.shell_base.read_text()) if self.shell_env.exists() else None
+
+    def _start(self):
+        """(where a %%bash cell starts, where Python is). As with variables, what Python has changed since the last cell counts, else what that left."""
+        was = (self.last or {}).get("PWD")
+        try:
+            at = str(state.here())
+        except FileNotFoundError:
+            if not was:
+                raise
+            at = was
+        if at == was and self.shell_cwd.exists():
+            return Path(os.fsdecode(self.shell_cwd.read_bytes()).removesuffix("\n")), at
+        return state.here(), at
+
+    def _popen(self, command, **options):
+        """Start it in its folder, or not at all if that is gone: `rm -rf *` was meant for that one."""
+        state.standing(self.folder)
+        try:
+            return subprocess.Popen(command, cwd=self.folder, **options)
+        except FileNotFoundError:
+            if self.folder.is_dir():
+                raise
+            if self.keep:
+                self.shell_cwd.unlink(missing_ok=True)
+            raise FileNotFoundError(f"the folder {self.folder} is gone. Nothing was run; the next one starts in {state.here()}" if self.keep else f"there is no folder {self.folder}") from None
+
     def _since_last(self):
         """(environment to start with, lines that set what Python changed). Bash's own saved state supplies the rest,
         so that a variable which the last script changed or unset does not come back."""
-        try:
-            last = json.loads(self.shell_base.read_text()) if self.shell_env.exists() else None
-        except (OSError, ValueError):
-            last = None
+        last = self.last
         if last is None:
             return self.env, []
         plain = {k for k in {*self.env, *last} if re.fullmatch(r"[A-Za-z_]\w*", k, re.A) and k not in SPECIAL}
@@ -644,7 +683,8 @@ class Shell(Job):
                 gone = [f"{'some of its output may be' if self.path.exists() else 'its output is'} missing: {e.strerror}"]
             with contextlib.suppress(OSError):
                 test.unlink()
-        self.path.with_suffix(".vars").unlink(missing_ok=True)  # see adopt(); not earlier, as it makes room
+        if not self.backgrounded:
+            self.path.with_suffix(".vars").unlink(missing_ok=True)  # else when its end has been told, see adopt()
         if self.forgot:
             gone.append("folder and variables stay as they were before it")
         if gone:
@@ -690,7 +730,7 @@ class Shell(Job):
     def stop(self, grace=2.0, quiet=True):
         """End the command and everything it started. You are not told about an end that you caused; quiet=False is for the user."""
         self.quiet, self.yours = self.quiet or quiet, self.yours or quiet and self.running
-        self.cause = self.cause or ("" if quiet else "stopped by the user")
+        self.cause = self.cause or ("" if quiet else _stopped())
         for sig, t in ((signal.SIGINT, grace / 2), (signal.SIGTERM, grace / 2), (signal.SIGKILL, 1)):
             self._signal(sig)
             if self.done.wait(t):
@@ -715,8 +755,9 @@ class Shell(Job):
 class Adopted(Shell):
     """A shell job that outlived its session, or that has ended meanwhile: its pid may be another program's by now."""
 
-    def __init__(self, rec):
-        Job.__init__(self, rec["name"], rec["path"], backgrounded=True)
+    def __init__(self, rec, block=None):
+        Job.__init__(self, rec["name"], rec["path"], backgrounded=not block)
+        self.block, self.names, self.folder = block, {}, Path(rec.get("folder", state.root))
         self.rec, self.pid, self.codefile, self.script, self.started = rec, rec["pid"], Path(rec["code"]), rec["script"], rec.get("since", self.started)
         out = self.path.with_suffix(".out")
         self.outfile, self.errfile = out if out.exists() else self.path, self.path.with_suffix(".err")
@@ -732,24 +773,29 @@ class Adopted(Shell):
             self._merge()
         while not self._over():
             time.sleep(0.2)
+        with contextlib.suppress(OSError):
+            self.ended = self.codefile.stat().st_mtime  # perhaps before this process began
         try:
             self._ended(int(self.codefile.read_text().split()[0]))
         except (OSError, ValueError, IndexError):  # it was killed, ended with `exec` or had an EXIT trap of its own
             self._ended(-1, "an exit code that is not known")
 
 
-def adopt():
-    """Take back shell jobs that are still running. Those that ended while only this session was restarted are told as well."""
+def adopt(yours=()):
+    """Take back shell jobs that are still running. Those that ended while only this session was restarted are told as well.
+    yours: {name: block} of the commands that the user waits for; they come back also if they have ended."""
     out, recs, log = [], {}, state.dir / "jobs.jsonl"
     for line in log.read_text(errors="replace").splitlines() if log.exists() else []:
         with contextlib.suppress(ValueError):
             rec = json.loads(line)
             recs[rec["path"]] = rec  # the last one, as the number of a job that left no files is used again
     for rec in recs.values():
-        untold = Path(rec["path"]).with_suffix(".vars")  # it is there until a process of lane has seen the end
-        if not untold.exists():
+        untold = Path(rec["path"]).with_suffix(".vars")  # it is there until a process of lane has told the end
+        if block := dict(yours).get(rec["name"]):
+            out.append(Adopted(rec, block))
+        elif not untold.exists():
             continue
-        if _ours(rec):
+        elif _ours(rec):
             out.append(Adopted(rec))
         elif rec.get("lane") == _lane():
             Adopted(rec)
@@ -807,7 +853,7 @@ class Code(Job):
         does not end otherwise, as a library may need them later. If it sits in a long C call, it is left behind and reported."""
         if not self.running:
             return self
-        self.quiet, self.cause = self.quiet or quiet, self.cause or ("" if quiet else "stopped by the user")
+        self.quiet, self.cause = self.quiet or quiet, self.cause or ("" if quiet else _stopped())
         below, hit = set(), set()
 
         def threads():
@@ -884,7 +930,7 @@ class Thread(Code):
 def _stdin(input, folder):
     """(the file that a command reads, None), or (None, items to send it line by line)."""
     if input is None or isinstance(input, os.PathLike):
-        return open(os.devnull if input is None else state.root / input, "rb"), None
+        return open(os.devnull if input is None else state.path(input), "rb"), None
     if not isinstance(input, (str, bytes)):
         return None, iter(input)
     f = tempfile.TemporaryFile(dir=folder)
@@ -1001,7 +1047,7 @@ def _go_on():
 
 def bash(script, /, *args, input=None, cwd=None, timeout=None):
     """See kit.py. args are "$1", "$2", … or "$@"; on Python 3.14+ also bash(t"rg -l {pattern} src"). input= is text, lines or
-    a Path. It starts in the project's folder, or in cwd=. timeout=5 or "5m" stops it with a TimeoutError."""
+    a Path. It starts in the folder that Python is in, or in cwd=. timeout=5 or "5m" stops it with a TimeoutError."""
     _go_on()
     job = Shell(script, args, None, cwd, input=input, timeout=timeout, split=True)
     try:

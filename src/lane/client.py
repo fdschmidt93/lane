@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .core import procs
 
+ENDED = "lane was ended, as with `lane stop` or /quit in a terminal"
 LARGEST = 2**26  # bytes of a message that the supervisor takes
 
 
@@ -58,13 +59,14 @@ class Client:
     """await Client.open(socket); send(op, …); await ask(op, …); async for message in client."""
 
     @classmethod
-    async def open(cls, socket, kind="script", answers=False):
-        """answers=True: this client shows the agents' questions to a person."""
+    async def open(cls, socket, kind="script", answers=False, window=None):
+        """answers=True: this client shows the agents' questions to a person. window: the id of its window, the same when it connects again."""
         self = cls()
         self.reader, self.writer = await asyncio.open_unix_connection(str(socket), limit=2**31)
         self.waiting, self.ids, self.queue = {}, itertools.count(1), asyncio.Queue()
+        self.ending = False  # somebody has ended lane, so it did not fail
         if kind:
-            self.send("hello", kind=kind, answers=answers)
+            self.send("hello", kind=kind, answers=answers, window=window)
         self.task = asyncio.create_task(self._read())
         return self
 
@@ -100,6 +102,7 @@ class Client:
                     if fut and not fut.done():
                         fut.set_result(m)
                 else:
+                    self.ending = self.ending or m["op"] == "ending"
                     await self.queue.put(m)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass

@@ -75,6 +75,11 @@ class Choices(Widget, can_focus=False):
 CONTROL = {**{i: 0x2400 + i for i in range(32) if i not in (9, 10)}, 127: 0x2421, **{i: 0xFFFD for i in range(128, 160)}}
 
 
+def letter(event):
+    """Whether a key is a character of a text, also one that you do not see, such as the one that joins emoji, or joins or parts letters in Persian."""
+    return event.is_printable or len(event.character or "") == 1 and event.character >= "\xa0"
+
+
 def safe(text):
     """A text whose orders to the terminal are shown instead of sent."""
     return str(text).translate(CONTROL)

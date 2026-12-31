@@ -10,7 +10,7 @@ import time
 import pytest
 from test_mcp import RAW, STDIO, Web, alive, free_port, redirected
 
-from lane.core import config, mcp_cli, mcp_config
+from lane.core import config, mcp_cli, mcp_config, mcp_host
 
 
 @pytest.fixture
@@ -307,3 +307,25 @@ def test_an_untrusted_project_starts_nothing(place, mcp):
     for args in (("login", "c"), ("login", "d"), ("login", "b"), ("logout", "d")):
         mcp(*args)
     assert not list(flag.parent.glob("flag*"))
+
+
+def test_a_variable_that_is_empty_is_there_all_the_same(monkeypatch):
+    """In .mcp.json; one that is not set at all is a mistake."""
+    monkeypatch.setenv("LANE_TEST_EMPTY", "")
+    assert mcp_host.fill("a${LANE_TEST_EMPTY}b", "it", set(), mcp_host.BRACES) == "ab"
+    with pytest.raises(mcp_host.McpProblem, match="LANE_TEST_UNSET"):
+        mcp_host.fill("${LANE_TEST_UNSET}", "it", set(), mcp_host.BRACES)
+
+
+def test_a_damaged_list_of_trusted_projects_leaves_the_servers_as_they_were(place):
+    root, user = place
+    put(user / "mcp.json", a={"command": "x"})
+    put(root / ".lane/mcp.json", b={"command": "x"})
+    config.trust(root)
+    last = {}
+    assert list(mcp_config.load(root, user, last)[0]) == ["a", "b"]
+    (config.user_dir() / "trust.json").write_text('{"projects": [')
+    servers, errors = mcp_config.load(root, user, last)
+    assert list(servers) == ["a", "b"] and "trust.json" in errors[0]
+    servers, errors = mcp_config.load(root, user)  # a lane that has just started does not know that you trust it
+    assert list(servers) == ["a"] and "trust.json" in errors[0]

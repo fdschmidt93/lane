@@ -104,6 +104,29 @@ def test_failure_changes_nothing(lib):
     assert m.f() == "v3" and len(lib.rules) == 1
 
 
+def test_a_stop_while_lane_loads_is_no_mistake_of_a_file(lib, monkeypatch):
+    """Esc in the wrong moment: nobody hears of an error, and the edit counts with the next step."""
+    from lane.core.loop import Stop
+
+    one, two = lib.new("def f(): return 1\n"), lib.new("def g(): return 1\n")
+    for m, name in ((one, "f"), (two, "g")):
+        lib.write(f"def {name}(): return 2\n", m.__name__)
+        lib.live.stamps[m.__name__] = None
+    parse = live_module.ast.parse
+
+    def stopped(source, *args, **kw):
+        if "def g" in str(source):
+            raise Stop
+        return parse(source, *args, **kw)
+
+    monkeypatch.setattr(live_module.ast, "parse", stopped)
+    with pytest.raises(Stop):
+        lib.live.sync()
+    monkeypatch.undo()
+    assert lib.live.sync() == ({one.__name__: ["f"], two.__name__: ["g"]}, {}) and not lib.live.errors
+    assert (one.f(), two.g()) == (2, 2)
+
+
 def test_registrations_follow_their_statement(lib):
     closed = []
     sys.modules["liverules"].closed = closed
@@ -696,3 +719,9 @@ names = [c["name"] for c in api.commands]
 print(json.dumps([sorted(done), [str(e) for e in failed.values()], curves.brand_new(1), len(api.commands) - n, names.count("new"), names.count("newer")]))
 """)
     assert out[1:] == [[], 1, 0, 0, 1] and {"lane.ui.choices", "lane.ui.curves", "lane.ui.defaults"} <= set(out[0])
+
+
+def test_a_value_in_an_object_is_added_to(lib):
+    m = lib.new("import types\nconf = types.SimpleNamespace(n=1)\nconf.n += 1\nrows = {'a': 1}\nrows['a'] += 1\n")
+    lib.edit(m, "import types\nconf = types.SimpleNamespace(n=1)\nconf.n += 5\nrows = {'a': 1}\nrows['a'] += 5\n")
+    assert (m.conf.n, m.rows) == (6, {"a": 6})

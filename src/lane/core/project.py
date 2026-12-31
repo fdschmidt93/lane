@@ -257,6 +257,8 @@ def sync(live, names):
     try:
         tops, old = _again(live, texts, mine)
     except BaseException as e:
+        if live.stopped(e, *[live.units[n].path for n in texts]):
+            raise
         for n in texts:
             live._note(n, live.units[n].path, e)
             live.errors[n], live.tried[n] = e, texts[n]

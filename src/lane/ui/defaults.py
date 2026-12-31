@@ -72,13 +72,20 @@ def user(b):
     text = b.get("text", "")
     out.append(text if len(text) <= LONG else f"{text[:LONG]}\n[… {len(text) - LONG} more characters]", "bold")
     if b.get("state") in ("queued", "later"):
-        status = app.session["status"]
-        note = "waits for a free place" if status == "waiting" else "waits until it has started" if status == "starting" else "waits until it starts again" if status not in ("working", "frozen", "idle") else (
-            "waits until Python is free" if b.get("by") else "waits until it has finished" if b["state"] == "later" else "arrives with its next step; enter again: now")
-        out.append(f"\n  {note}" + ("" if b.get("sender") else f"{',' if 'enter' in note else ';'} ↑: take it back"), "dim")
+        status = (app.session or {}).get("status", "")
+        note = "waits for a free place" if status == "waiting" else "waits until it has started" if status == "starting" else "waits until you write to it" if status == "paused" else "waits until it starts again" if status not in ("working", "frozen", "idle") else (
+            "waits until Python is free" if b.get("by") else "waits until it has finished" if b["state"] == "later" else "arrives with its next step" + "; enter again: now" * (not app.base.query_one("Prompt").text))
+        out.append(f"\n  {note}" + ("" if b.get("sender") else f"{',' if ';' in note else ';'} ↑: take it back"), "dim")
     if b.get("state") == "withdrawn":
         out.stylize("dim strike")
+        out.append("\n  did not run" if b.get("by") else "\n  was not read", "dim")
     return out
+
+
+def delayed(b):
+    """Why a reply does not come yet, and when it is asked for again."""
+    left = (b.get("again") or 0) - time.time()
+    return b["note"] + (f" in {left:.0f} s" if left > 0.5 else "") if b.get("note") else ""
 
 
 @render("text")
@@ -92,8 +99,7 @@ def text(b):
     if b.get("tool"):
         parts.append(Text(f"writing a call, {len(b['tool'])} characters", "dim"))
     if b.get("note"):
-        left = (b.get("again") or 0) - time.time()
-        parts.append(Text(b["note"] + (f" in {left:.0f} s" if left > 0.5 else ""), "yellow"))
+        parts.append(Text(delayed(b), "yellow"))
     if t := b.get("took"):  # the last answer of a turn with steps
         parts += [Text(""), Text(f"{t['steps']} step{'s' * (t['steps'] != 1)} · {span(t['seconds'])}" + (f" · ${t['cost']:.2f}" if t["cost"] >= 0.005 else ""), "dim")]
     if not thought:
@@ -265,7 +271,7 @@ def event(b):
 
 @render("notice")
 def notice(b):
-    line = Text(b.get("text", "") + (f"\n{b['note']}" if b.get("note") else ""), "red" if b.get("level") == "error" else "yellow")
+    line = Text("\n".join(filter(None, (b.get("text"), delayed(b)))), "red" if b.get("level") == "error" else "yellow")
     return (line, Marked(b["md"]), True) if b.get("md") else line
 
 
@@ -318,7 +324,11 @@ def tokens(u):
 
 
 def waits(s):
-    """What an agent whose turn is over still waits for."""
+    """What an agent whose turn is over still waits for, also if that has failed."""
+    return "failed; " * ("error" in s) + awaited(s)
+
+
+def awaited(s):
     n = sum(1 for x in app.sessions.values() if x.get("parent") == s["name"] and x["status"] not in ENDED)
     if n:
         return f"waits for {n} agent{'s' * (n > 1)}"
@@ -328,8 +338,8 @@ def waits(s):
 
 
 def at_work():
-    """What lane does for the agent on screen though it has no turn, such as shortening its conversation: a notice that is not done."""
-    return next((b for b in app.blocks.get(app.current, {}).values() if b["kind"] == "notice" and b.get("state") == "running"), None)
+    """What goes on for you though the agent has no turn, such as shortening its conversation or a command of yours."""
+    return next((b for b in app.blocks.get(app.current, {}).values() if (b["kind"] == "notice" or b.get("by") == "user") and b.get("state") == "running"), None)
 
 
 @panel("status", "status")
@@ -337,15 +347,15 @@ def status():
     s = app.session
     out = Text(no_wrap=True, overflow="ellipsis")
     if not s:
-        return out
+        return out.append(f"■ {app.current} is closed", "yellow") if app.sessions else out
     works, began, what = s["status"] == "working", app.busy_since, waits(s) if s["status"] == "idle" and s.get("waiting") else s["status"]
     if not works and (b := at_work()):
         works, began, what = True, b.get("time"), "working"
     since = f" {time.time() - began:.0f}s" if works and began else ""
-    if any(a.get("session") == s["name"] for a in app.asking.values()):
+    if any(s["name"] in app.whose(a) for a in app.asking.values()):
         out.append(f"? {s['name']} asks you", "yellow")
     else:
-        out.append(f"{MARKS['working'] if works else MARKS.get(s['status'], '●')} {s['name']} {what}{since}", "yellow" if works else {"failed": "red"}.get(s["status"], "green"))
+        out.append(f"{MARKS['working'] if works else MARKS.get(s['status'], '●')} {s['name']} {what}{since}", "yellow" if works else "red" if "error" in s else "green")
         if works and app.typing:  # elsewhere it brings you back to the message
             out.append("  esc stops", "dim")
     if s.get("model"):
@@ -358,8 +368,8 @@ def status():
         out.append(f"  {count(s['context'])}" + (f"/{count(s['window'])}" if s.get("window") else ""), "dim")
     if s.get("hit") is not None and used(s)["cached"]:
         out.append(f"  cache {s['hit']:.0%}", "dim")
-    if every := sum(map(spent, app.sessions.values())):
-        out.append("  " + (f"${spent(s):.2f} of " if s.get("parent") else "") + f"${every:.2f}", "dim")
+    if app.spent:
+        out.append("  " + (f"${spent(s):.2f} of " if s.get("parent") else "") + f"${app.spent:.2f}", "dim")
     if s.get("timers"):
         out.append(f"  {s['timers']} timer{'s' if s['timers'] > 1 else ''}", "cyan")
     if app.state.get("status"):
@@ -387,16 +397,18 @@ def working():
     return s["status"] == "working" or s.get("parent") and s["status"] in ("waiting", "starting")
 
 
-@key("escape", "stop the agent, or a question; elsewhere back to the message box", typing=True, short="back")
+@key("escape", "stop the agent, else decline a question; elsewhere back to the message box", typing=True, short="back")
 def escape():
     asked = app.question(app.current)
     if asked and not app.answers(asked, time.time()):  # it came just now, so you meant something else
         asked = None
     if not app.typing:
         app.type()
-    elif asked and not asked.get("free"):  # lane itself asks: no
+    elif app.whole and app.whole[1].is_attached:
+        app.close_whole()
+    elif asked and not (asked.get("free") and working()):  # this one and nothing else; what a turn asks goes with the turn
         app.reply(asked, None)
-    elif asked or working() or at_work():
+    elif working() or at_work():
         app.send("stop")
 
 
@@ -426,7 +438,7 @@ key("K", "previous message, yours or the answer")(lambda: app.go_message(-1))
 key("alt+enter", "in the message box: send it, also a command, for when the agent has finished")(lambda: None)
 key("pageup", "scroll up", typing=True)(lambda: scroll(-1))
 key("pagedown", "scroll down", typing=True)(lambda: scroll(1))
-key("ctrl+home", "beginning of the conversation")(lambda: app.go_first())
+key("ctrl+home", "beginning of the conversation")(lambda: app.to_start())
 key("ctrl+end", "end of the conversation")(lambda: app.to_end())
 key("g", "first block")(lambda: app.go_first())
 key("G", "last block")(lambda: app.go_last())
@@ -448,8 +460,13 @@ key("question_mark", "all keys and commands", short="keys")(lambda: app.run_comm
 # -- commands ------------------------------------------------------------------------------------------------------
 async def model_rows():
     """[(name, label)] of all models, those with a key first."""
-    models = (await app.ask("models"))["models"]
-    return [(f"{m['provider']}/{m['id']}", f"{m['provider']}/{m['id']}" + ("" if m.get("available") else "   (no key)")) for m in sorted(models, key=lambda m: not m.get("available"))]
+    models, now = (await app.ask("models"))["models"], (app.session or {}).get("model")
+    return [(name := f"{m['provider']}/{m['id']}", name + "   now" * (name == now) + "   (no key)" * (not m.get("available"))) for m in sorted(models, key=lambda m: not m.get("available"))]
+
+
+def covered(r, key, save):
+    """What to add when you made something the default, but this project has its own; r: the answer of `set`."""
+    return "; new conversations here begin with the default of this project" * (save and r["settings"][key]["from"] == "this project")
 
 
 def nothing(before):
@@ -461,12 +478,12 @@ def nothing(before):
 async def model(args):
     want, save = args.rstrip("!").strip(), args.endswith("!")
     if not want:
-        want = await app.pick("Model", await model_rows())
+        want = await app.pick("Model", await model_rows(), (app.session or {}).get("model"))
         if not want:
             return
     r = await app.ask("set", session=app.current, model=want, save=save, **({"settings": {}} if save else {}))
-    covered = save and r["settings"]["defaultModel"]["from"] == "this project"
-    app.notify(f"model {r['model']}" + "; new conversations here begin with the default of this project" * covered)
+    missing = f"; there is no key for {r['no_key']}: /login {r['no_key']}" if r.get("no_key") else ""
+    app.notify(f"model {r['model']}{missing}{covered(r, 'defaultModel', save)}", severity="warning" if missing else "information")
 
 
 def level_rows():
@@ -483,11 +500,13 @@ async def offered():
 
 
 async def level_step():
-    fit = await offered()
-    if len(fit) < 2:
-        app.notify("this model has no thinking levels")
-    else:
-        await thinking(fit[(fit.index((app.session or {}).get("thinking") or "medium") + 1) % len(fit)])
+    async with app.stepping:
+        r = await app.ask("set", session=app.current)  # what is on the screen may be a key behind
+        fit = r["levels"] or LEVELS
+        if len(fit) < 2:
+            app.notify("this model has no thinking levels")
+        else:
+            await thinking(fit[(fit.index(r["thinking"] or "medium") + 1) % len(fit)])
 
 
 async def model_step(n):
@@ -500,9 +519,10 @@ async def model_step(n):
         names = [x for x in names if any(fnmatch(x.lower(), p) or fnmatch(x.lower().split("/", 1)[1], p) for p in wanted)]
         if not names:
             raise RuntimeError(f"no model with a key fits {', '.join(wanted)}, your models for ctrl+p in /settings")
-    now = (app.session or {}).get("model")
-    if names:
-        await model(names[(names.index(now) + n) % len(names) if now in names else 0])
+    async with app.stepping:
+        now = (await app.ask("set", session=app.current))["model"]
+        if names:
+            await model(names[(names.index(now) + n) % len(names) if now in names else 0])
 
 
 @command("thinking", "how much the model thinks: /thinking [level], add ! to keep it as the default", words=lambda _: dict.fromkeys((app.session or {}).get("levels") or LEVELS, ""))
@@ -513,14 +533,14 @@ async def thinking(args):
     if not level:
         if len(await offered()) < 2:
             return app.notify("this model has no thinking levels")
-        level = await app.pick("Thinking", level_rows())
+        level = await app.pick("Thinking", level_rows(), (app.session or {}).get("thinking"))
     if level:
-        r = await app.ask("set", session=app.current, thinking=level, save=save)
+        r = await app.ask("set", session=app.current, thinking=level, save=save, **({"settings": {}} if save else {}))
         now, s = r.get("thinking", level), app.session or {}
         late = s.get("status") == "working" and now != (s.get("change") or {}).get("from")
         app.notify(
-            f"thinking: {now}" + (f" ({level} is not offered)" if now != level else "") + (", from the next turn. Esc stops the agent if you want it now." if late else ""),
-            timeout=5 if late else 2,
+            f"thinking: {now}" + (f" ({level} is not offered)" if now != level else "") + (", from the next turn. Esc stops the agent if you want it now." if late else "") + (more := covered(r, "defaultThinkingLevel", save)),
+            timeout=5 if late or more else 2,
         )
 
 
@@ -552,7 +572,7 @@ async def cap(args):
     if not s.fits(want):
         raise RuntimeError(f"not an amount: {args}")
     r = await app.ask("set", session=app.current, **({"cap": want} if args else {}))
-    app.notify(f"${r['spent']:.2f} spent, cap {'off' if r['cap'] is None else '$%.2f' % r['cap']}")
+    app.notify(f"${r['spent']:.2f} spent since lane was started here, also by scripts; cap {'off' if r['cap'] is None else '$%.2f' % r['cap']}")
 
 
 @command("new", "another conversation of your own beside this one: /new [name]; /close ends one")
@@ -569,11 +589,6 @@ async def btw(args):
     await app.ask("fork", session=app.current, aside=args)
 
 
-@command("restart", "restart this agent's interpreter; conversation and jobs stay")
-def restart(args):
-    app.send("restart")
-
-
 @command("reload", "restart the interface; plugins do not need it")
 def reload(args):
     app.keep()
@@ -587,11 +602,14 @@ async def trust(args):
     app.notify((await app.ask("trust", yes=args != "off"))["result"])
 
 
-@command("theme", "colours of the interface", words=lambda _: dict.fromkeys(sorted(app.available_themes), ""))
+@command("theme", "colours of the interface: /theme [name], add ! to keep them", words=lambda _: dict.fromkeys(sorted(app.available_themes), ""))
 async def theme(args):
-    name = args or await app.pick("Theme", [(t, f"{t}   now" if t == app.theme else t) for t in sorted(app.available_themes, key=lambda t: (t != app.theme, t))])
+    name, save = args.rstrip("!").strip(), args.endswith("!")
+    name = name or await app.pick("Theme", [(t, f"{t}   now" if t == app.theme else t) for t in sorted(app.available_themes)], app.theme)
     if name and name not in app.available_themes:
         raise RuntimeError(f"no theme {name!r}")
+    if name and save and (await app.ask("set", session=app.current, settings={"theme": name}))["settings"]["theme"]["from"] == "this project":
+        app.notify("this project has a theme of its own, which counts here when lane starts")
     if name:
         app.theme = name
 
@@ -621,11 +639,11 @@ def show(args):
     app.send("show", path=args)
 
 
-@command("detach", "leave; the agents keep running and `lane attach` returns to them")
+@command("detach", "leave; everything here goes on, and `lane` returns to it")
 def detach(args):
-    app.leave()
+    app.leave("lane goes on here; `lane` returns to it, `lane stop` ends it")
 
 
-@command("quit", "end all agents and leave")
+@command("quit", "leave, and end what no other window has open; `lane -c` goes on with it")
 async def quit_(args):
-    app.end_all()
+    await app.quit()

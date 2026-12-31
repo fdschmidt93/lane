@@ -90,7 +90,7 @@ def test_timers_monitors_wake_and_repair(lane):
     s = lane(["one", "two", "three"])
     s.py("""loop.timer(0.2, lambda: wake("check the deploy"))""")
     s.wait_for(lambda: s.messages and s.messages[-1]["content"] == "one")
-    assert s.messages[-2]["content"] == "check the deploy"
+    assert s.messages[-2]["content"] == "[wake()] check the deploy"
     s.py("""bg(bash, "echo a; echo ERROR x; echo b").on_line("ERROR", wake)""")
     s.wait_for(lambda: any("ERROR x" in m["content"] for m in s.messages if m["role"] == "user"))
     s.py("""got = []\ndef tick(): got.append(len(got))\nloop.timer(0.1, tick, repeat=True)""")
@@ -120,7 +120,7 @@ def test_patch_hook_override(lane):
     s.py("""write(me.folder / "plugins/guard.py", '''from lane.api import Block, hook\n
 @hook("tool.call")\ndef guard(call):\n    if "rm -rf" in call["args"].get("script", ""): raise Block("no deleting")\n''')""")
     s.turn("go")
-    assert [m["content"] for m in s.messages if m["role"] == "tool"][-1] == "[blocked: no deleting]"
+    assert [m["content"] for m in s.messages if m["role"] == "tool"][-1] == "[blocked: no deleting (guard at .lane/s/main/plugins/guard.py:5)]"
     s.py("""with open(me.copy_of("attention"), "a") as f: n = f.write("\\nold = fetch\\ndef fetch(later=False): return [{**x, 'text': 'MINE'} for x in old(later)]\\n")""")
     s.turn("go")
     assert s.messages[-2]["content"] == "MINE"

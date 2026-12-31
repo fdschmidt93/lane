@@ -37,7 +37,7 @@ def test_a_figure_goes_to_you_and_to_the_model(lane, tmp_path, code):
     first, second = results(s)
     assert (b["width"], b["height"]) == (30, 20) and open(b["path"], "rb").read() == png()
     assert len(first["images"]) == 1 and (tmp_path / ".lane" / first["images"][0]).read_bytes() == png() and "images" not in second
-    assert "30 × 20" in first["content"] and "on the user's screen" in first["content"] and "does not read" not in first["content"]
+    assert "30 × 20" in first["content"] and "shown to the user" in first["content"] and "does not read" not in first["content"]
 
 
 def test_only_what_the_agent_shows_goes_to_the_model(lane, tmp_path):
@@ -114,12 +114,15 @@ def test_photos(tmp_path, monkeypatch):
 
 def test_a_picture_you_name_comes_with_your_message(lane, tmp_path):
     (tmp_path / "shot.png").write_bytes(png())
-    s = lane(["ok"] * 4, **SEES)
+    s = lane(["ok"] * 5, **SEES)
     s.turn("look at @shot.png."), s.turn("look (@shot.png)")
     assert [len(m["images"]) for m in s.messages if m["role"] == "user"] == [1, 1]
     s.turn("what is wrong in @shot.png? not in @other.png, @shot.png.bak or a@shot.png")
     m = [m for m in s.messages if m["role"] == "user"][-1]
     assert len(m["images"]) == 1 and m["content"].startswith("what is wrong in @shot.png?")
+    (tmp_path / "my shot.png").write_bytes(png(20))
+    s.turn('see @"my shot.png", @"shot.png"')
+    assert len([m for m in s.messages if m["role"] == "user"][-1]["images"]) == 2
     assert s.py("from lane.live import compact, turn; compact.tokens(turn.messages[-2:])") >= "1500"
 
 
@@ -189,3 +192,14 @@ def test_what_is_no_picture_is_said(lane, tmp_path, data):
     (tmp_path / "a.png").write_bytes(data)
     out = lane().py("show('a.png')")
     assert "ValueError: this is not a" in out
+
+
+@pytest.mark.parametrize("env, can", [({"KITTY_WINDOW_ID": "1"}, True), ({"TERM": "xterm-ghostty"}, True), ({"KITTY_WINDOW_ID": "1", "TMUX": "x"}, False), ({"KITTY_WINDOW_ID": "1", "STY": "x"}, False), ({}, False)])
+def test_which_terminals_get_pictures(monkeypatch, env, can):
+    for k in ("KITTY_WINDOW_ID", "TMUX", "STY", "TERM"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    from lane.ui.images import drawable
+
+    assert drawable() is can

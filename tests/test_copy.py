@@ -239,6 +239,22 @@ async def test_an_emoji_is_one_letter_for_the_keys(ui):  # noqa: F811
         assert box.text == text
 
 
+async def test_a_click_beside_an_emoji_lands_where_it_was(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    box, family = app.query_one(Prompt), "\U0001f469\u200d\U0001f469\u200d\U0001f467"
+    for text in (f"{family} abcdef", "❤️ abcdef", "漢 abcdef"):
+        box.put(text)
+        await pilot.pause()
+        await pilot.click("#prompt", offset=(box.gutter.left + 6, box.gutter.top))
+        assert box.text[box.cursor_location[1] :] == "def", text
+    box.put(f"0123456789abcdef\n{family * 2} xyz")
+    end = box.cursor_location
+    box.move_cursor((1, len(family * 2)))
+    at = box.cursor_location
+    await pilot.press("up", "down")
+    assert box.cursor_location == at != end
+
+
 async def test_a_clipboard_that_cannot_be_read(ui):  # noqa: F811
     """As over ssh: what you copied in lane is there, else you are told that the terminal has to paste."""
     fake, app, pilot = await ui()

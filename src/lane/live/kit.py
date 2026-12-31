@@ -123,7 +123,7 @@ r"""Your own state. print(me) sums it up, with the size of your context and when
 Attributes:
     .folder: Path
     .jobs["name"]: Job  # all of them: for job in me.jobs
-    .agents["name"]: Agent  # those you started: for a in me.agents
+    .agents["name"]: Agent  # any agent, also one that others started; for a in me.agents: yours
     .messages: list[dict]  # this conversation; .history also has what was compacted away
     .cells: list[str]  # the code of your earlier cells; each has .run()
     .model: str  # can be set

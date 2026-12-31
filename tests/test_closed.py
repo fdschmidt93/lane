@@ -253,6 +253,7 @@ async def test_git_out_here_runs_nothing_of_the_agent(start, tmp_path, monkeypat
         assert await run("echo new > deep/sub/a && cat deep/sub/a", "bash") == "new"  # its files are still the agent's
 
 
+@pytest.mark.faults("main crashed")
 async def test_links_that_a_project_brings_along(start, tmp_path):
     """A pull request can contain .lane/s/lane.log as a link to a file of the user."""
     folder, victim = tmp_path / "project/.lane/s", tmp_path / "victim"

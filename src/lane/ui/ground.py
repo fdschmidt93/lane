@@ -44,11 +44,25 @@ def ask(fd=0, out=1, wait=1):
 
 
 def driver(typed):
-    """Textual's own, which gets first what was typed before it was there."""
+    """Textual's own, which gets first what was typed before it was there, and has each key noted, see Kept in app.py."""
 
     class Driver(LinuxDriver):
+        begun = False  # after ctrl+z it begins again
+
+        def process_message(self, message):
+            self._app.kept.came(message)
+            super().process_message(message)
+
+        def start_application_mode(self):
+            super().start_application_mode()
+            if self.attrs_before:  # what your editor and the shell get: Enter is a new line again there, see ahead() in cli.py
+                self.attrs_before[0] |= termios.ICRNL
+
         def run_input_thread(self):
             nonlocal typed
+            for event in [*self._app.kept.keys] if not self.begun else ():  # those that the interface before this one did not get to
+                super().process_message(event)
+            self.begun = True
             text, typed = typed.decode(errors="ignore"), b""
             for event in XTermParser().feed(text) if text else ():
                 self.process_message(event)

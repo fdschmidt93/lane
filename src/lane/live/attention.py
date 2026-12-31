@@ -1,13 +1,20 @@
 """What reaches you, and when. Change `policy` to change your own scheduling."""
+import inspect
+import itertools
+import sys
 import threading
+import traceback
+
+from lane.core.loop import name_of
 
 from . import agents, state
 
 inbox = []  # texts waiting to be seen: {"text", "wake", "about", "seen", "later", "team"}; those of the user have "seen" and "block",
-# those about an agent "earlier" once it has new work
+# those about an agent "earlier" once it has new work, those that nobody else keeps an "id", see _keep()
 lock = threading.RLock()
 cv = threading.Condition(lock)
 held = []  # ends of jobs whose cell may be about to wait for them, see _early()
+_ids = itertools.count(1)
 
 
 def put(text, wake=False, about=None, seen=None, later=False, team=None, said=None, block=None):
@@ -22,15 +29,56 @@ def put(text, wake=False, about=None, seen=None, later=False, team=None, said=No
         wake = wake and not (about and (engine["halted"] or ends))
         same = next((x for x in inbox if about and (x["text"], x["about"]) == (text, about)), None)  # not for messages: two may be equal
         if same:  # a timer that came round again before you looked
-            same["wake"] = same["wake"] or wake
+            if wake and not same["wake"]:
+                same["wake"] = True
+                _keep(same)
         else:
-            inbox.append({"text": text, "wake": wake, "about": about, "seen": seen, "later": later, "team": team, "said": said or text, "block": block})
+            id = not block and not _again(about) and f"{state.id}-{state.run}-n{next(_ids)}"
+            inbox.append({"text": text, "wake": wake, "about": about, "seen": seen, "later": later, "team": team, "said": said or text, "block": block, "id": id})
+            _keep(inbox[-1])
         cv.notify_all()
+
+
+def _again(about):
+    """Does a new process hear this anyway? Messages and news of agents come from lane, and what a process says of itself the next one says, too."""
+    return about is None or isinstance(about, str) and (agents.agents.mine(about) is not None or about.startswith(("process(", "plugin(", "load(")))
+
+
+def _keep(x):
+    """lane keeps what waits here until it is in your conversation, see turn.add(), or forget() is called: a new process gets it again."""
+    if x.get("id"):
+        state.send("news", id=x["id"], text=x["text"], wake=x["wake"], later=x["later"], about=x["about"] if isinstance(x["about"], str) else "job")
+
+
+def forget(test):
+    """Take out what passes the test: nobody has to read it any more."""
+    with lock:
+        gone, inbox[:] = [x for x in inbox if test(x)], [x for x in inbox if not test(x)]
+        if ids := [x["id"] for x in gone if x.get("id")]:
+            state.send("forget", ids=ids)
+    return gone
+
+
+def calm(test):
+    """What passes the test starts no turn, but waits for your next one."""
+    with lock:
+        for x in inbox:
+            if x["wake"] and test(x):
+                x["wake"] = False
+                _keep(x)
 
 
 def waking():
     """Does something wait that gives you a turn?"""
     return any(x["wake"] for x in list(inbox))
+
+
+def rouse():
+    """The messages of the user that are here give you a turn now."""
+    with lock:
+        for x in inbox:
+            x["wake"] = x["wake"] or bool(x["block"])
+        cv.notify_all()
 
 
 def asked():
@@ -48,7 +96,7 @@ def wake(text):
     from . import turn
 
     plan = turn.engine["chosen"] is speaker()  # not what a timer says in the meantime
-    put(text, wake=True, about="think()" if plan else "wake()", later=plan)
+    put(f"[wake()] {text}", wake=True, about="think()" if plan else "wake()", later=plan)  # else it would look like words of the user
 
 
 def hold(text):
@@ -66,11 +114,43 @@ def once(entry, text):
 state.hold = hold
 
 
+def place(do, error=None, thread=None):
+    """" at file:line": where in a function, or in a file, the error came from or the thread is, else where the function begins.
+    None: in whatever file of a plugin, a library or the project."""
+    code = None if isinstance(do, str) else getattr(inspect.unwrap(do), "__code__", None)
+    file, line = (code.co_filename, code.co_firstlineno) if code else (do if isinstance(do, str) else None, None)
+    calls = [(f.f_code.co_filename, n) for f, n in traceback.walk_tb(error and error.__traceback__)][::-1]
+    if frame := thread and sys._current_frames().get(thread.ident):
+        calls = [(f.f_code.co_filename, n) for f, n in traceback.walk_stack(frame)]
+    if do is None:  # in what lane follows, but not lane's own
+        file = next((f for f, _ in calls for name, unit in list(state.live.units.items()) if f == unit.path and not name.startswith("lane.")), None)
+    line = next((n for f, n in calls if f == file), line)
+    return "" if file is None else f" at {'cell' if file.startswith('<ipython') else min(state.rel(file), file, key=len)}" + (f":{line}" if line else "")
+
+
+def late(entry, what, do, thread, waits):
+    """Something does not end, and others wait for it: the user hears it now, and you with the next step."""
+    from .display import notice
+
+    text = f"{what} is still at work after {state.loop.patience:g}s{place(do, thread=thread)}; {waits}"
+    notice(text)
+    once(entry, f"[{text}]")
+
+
+def slow(rule, thread):
+    """The same for a handler or timer, once, if something came meanwhile that it is to run for."""
+    if not (rule.get("todo") or rule.get("missed")):
+        return False
+    if not rule.get("slow"):
+        rule["slow"] = True
+        late(rule, f"the handler {name_of(rule['do'])} for {rule.get('on') or 'a timer'!r}", rule["do"], thread, "what has come since waits for it")
+    return True
+
+
 def drop(about):
     """Forget what is waiting about a job or agent, because you have just looked at it yourself."""
-    with lock:
-        # the types, as a job equals its name, which an agent may have, too
-        inbox[:] = [x for x in inbox if type(x["about"]) is not type(about) or x["about"] != about or x.get("earlier")]
+    # the types, as a job equals its name, which an agent may have, too
+    forget(lambda x: type(x["about"]) is type(about) and x["about"] == about and not x.get("earlier"))
 
 
 def earlier(name):
@@ -119,8 +199,7 @@ def withdraw():
 
     with lock:
         engine["now"].clear()
-        items = [x for x in inbox if x["seen"]]
-        inbox[:] = [x for x in inbox if not x["seen"]]
+        items = forget(lambda x: x["seen"])
     for x in items:
         x["seen"]("withdrawn")
 
@@ -144,7 +223,7 @@ def policy(e):
         known = job is None or job.running or job.quiet or not job.backgrounded
         return None if known else "wake"
     if kind == "agent.done":
-        a = agents.agents.get(e["agent"])
+        a = agents.agents.mine(e["agent"])
         if a and a.quiet and not a.running:  # else it has new work, and this is what it said before
             return None
         if e.get("by_user"):
@@ -178,7 +257,7 @@ def _ended(job):
 
 def _report(e):
     """The report of an agent. Those of a team arrive together, so they share the room."""
-    report, a = (e.get("report") or "").strip(), agents.agents.get(e["agent"])
+    report, a = (e.get("report") or "").strip(), agents.agents.mine(e["agent"])
     most = 100_000 // sum(x.turn == a.turn for x in agents.agents.values()) if a else 100_000
     if len(report) <= most:
         return report
@@ -208,7 +287,9 @@ def after(e):
 
 def _deliver(e):
     """Do what policy(e) says. If it or describe(e) fails, you still hear of the event; returns the error."""
-    failed, team, job, a = None, None, e._job, agents.agents.get(e.get("agent"))
+    failed, team, job, a = None, None, e._job, agents.agents.mine(e.get("agent"))
+    if job:
+        state.send("pong")  # what runs now, so that a new process does not say that this one has ended with the old one
     try:
         todo = policy(e)
         text = describe(e) if todo else ""
@@ -225,8 +306,11 @@ def _deliver(e):
             earlier(a.name)
     if who := job or a:
         who.told = True
+    if job and job.kind == "shell":  # see jobs.adopt()
+        job.path.with_suffix(".vars").unlink(missing_ok=True)
     return failed
 
 
 state.loop.after = lambda e: after(e)
+state.loop.slow = lambda rule, thread: slow(rule, thread)
 state.loop.report = lambda text, wake=False: put(f"[{text}]", wake=wake, about="loop")

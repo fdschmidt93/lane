@@ -39,6 +39,13 @@ def block(kind, id=None, **fields):
     return b["id"]
 
 
+def notice(text, id=None, **fields):
+    """The same for a line of lane itself that no renderer may hold up. Returns the id."""
+    id = id or f"{state.id}-{state.run}-{next(_ids)}"
+    state.send("block", block={"id": id, "kind": "notice", "text": text, **fields})
+    return id
+
+
 def render(kind):
     """@render("tool") def f(block): change and return the block dict (set block["md"] for your own Markdown).
 
@@ -63,6 +70,18 @@ PATH = re.compile(r"(?!\w+://)\S*/\S*\.[A-Za-z]\w*(:\S*\w)?")  # src/a.py:9, but
 
 def show(value, name=None, *, y=None, x=None, by=None):
     """Show the user a table, curves, a picture, a place in a file, what a command printed, or Markdown, and print it for the agent. With a name it goes to the pane."""
+    _show(_from_here(value), name, y, x, by)
+
+
+def _from_here(value):
+    """Below here, and for the user, names count from the project's folder. For the agent they do from where Python is, so if that is elsewhere, the whole path stands for it."""
+    if not isinstance(value, (str, Path)) or hasattr(value, "shown") or "\n" in str(value) or str(value).startswith("gs://") or (at := state.here()) == state.root:
+        return value
+    there = at / os.path.expanduser(str(value))
+    return str(there) if _file(there) or _place(str(there)) else there if _file(value) or _expected(value) else value
+
+
+def _show(value, name, y=None, x=None, by=None):
     from .cells import sink
     from .jobs import Output
 
@@ -105,7 +124,7 @@ def show(value, name=None, *, y=None, x=None, by=None):
     if not again:  # in a cell or a job it belongs to its output; a timer, a hook or a thread has none that you would read
         if picture:
             pictures.give(picture)
-        (print if out else attention.hold)(f"{text}\n[this is on the user's screen now{'' if name is None else ', in the pane'}]")
+        (print if out else attention.hold)(f"[shown to the user{'' if name is None else ', in the pane'}]\n{text}")  # first, as the last line of a job stands in the list of jobs
 
 
 def shown(value, text):
@@ -119,11 +138,16 @@ def shown(value, text):
 def beside(path, name=None):
     """/show of the user, who always means a file: one that is there, or a table or log still to come."""
     name = name or path
+    p = state.dir / "pane" / _rows_of(id := f"{state.id}-pane-{name}").name
+    of = {}
+    with suppress(OSError, ValueError, AttributeError):  # there is no tile of this name
+        old = json.loads(p.read_text())
+        of = (old.get("of") or {}) if old.get("follows") == path else {}  # the same curves of it
     if path.startswith("gs://") or _file(path) or _expected(path) or _place(path):
-        _printed[id := f"{state.id}-pane-{name}"] = YOU
-        show(path, name)
+        _printed[id] = YOU
+        _show(path, name, **of)
         _printed.pop(id, None)
-    elif (p := state.dir / "pane" / _rows_of(f"{state.id}-pane-{name}").name).exists():  # a tile that you want back, not a file
+    elif p.exists():  # a tile that you want back, not a file
         _resume(p)
     else:
         block("notice", text=f"there is no file {path}", level="error")
@@ -226,7 +250,7 @@ def _of_file(r, out):
             text = x.read().decode(errors="replace")
         lines = text.rstrip("\n").split("\n")
         text = turn.view("\n".join(lines[-LAST:]), None, len(text) + 1)  # no colours, and of a progress bar only how it stands
-        return "say", {"md": _fenced(text[-MOST + 100 :]), "end": True, **({"last": LAST} if len(lines) > LAST else {})}
+        return "say", {"md": _fenced(text[-MOST + 100 :]) if text.strip() else "no output", "end": True, **({"last": LAST} if len(lines) > LAST else {})}
     return _drawn(r["value"], r["where"]["id"])
 
 
@@ -248,7 +272,7 @@ def _table_in(f, out, of=None):
     if not t:
         return None
     what = t.pop("what")
-    return {**t, "title": f"{state.rel(f)}{what}"}
+    return {**t, "title": f"{state.rel(f)}{what}" + (f", {lost}" if (lost := tables.damaged(t)) else "")}
 
 
 def _rows_of(id):
@@ -306,7 +330,7 @@ def _drawn(value, id):
 def _fetched(address):
     """A copy of a file in Google Cloud Storage, as it is now."""
     file = state.dir / "fetched" / address.removeprefix("gs://")
-    file.parent.mkdir(parents=True, exist_ok=True)
+    state.make(file.parent)
     p = subprocess.run(["gcloud", "storage", "cp", address, str(file)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if p.returncode:
         raise OSError(f"gcloud storage cp {address}: {p.stderr.strip()[-500:]}")
@@ -362,7 +386,7 @@ def display(*values, display_id=None, update=False, **_):
 def _place(path):
     """The place in the project or in .lane/notes, None if there is no such file."""
     notes, end = state.home / "notes", re.search(r":|$", path).start()
-    for p in (path, notes / path, notes / f"{path[:end]}.md{path[end:]}"):
+    for p in (state.root / os.path.expanduser(path), notes / path, notes / f"{path[:end]}.md{path[end:]}"):
         try:
             return files.Place(p)
         except PermissionError:
@@ -392,7 +416,12 @@ def _cut(text, place):
 def ask(question, options=None):
     """Ask the user and wait for the answer in this cell. options: list of short choices."""
     options = [options] if isinstance(options, str) else [str(o) for o in options or []]
-    return state.call("ask", question=str(question), options=options, _timeout=None).get("answer")
+    r = state.call("ask", question=str(question), options=options, _timeout=None)
+    if r.get("declined"):
+        from .hooks import Block
+
+        raise Block("the user declined to answer")  # in a hook, what it was asked about does not run
+    return r.get("answer")
 
 
 def notify(text, title=None, urgent=False):

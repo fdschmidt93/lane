@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -22,6 +23,7 @@ from conftest import linux
 from rich.cells import cell_len
 
 from lane import cli
+from lane.client import Client
 from lane.core import procs
 
 
@@ -47,6 +49,7 @@ class Term:
             f.write_text(json.dumps({"projects": [str(Path(cwd).resolve())]}))
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)  # what runs in the background of a shell ignores it, and hands that on
             os.chdir(cwd)
             os.execvpe(sys.executable, [sys.executable, "-P", *start, *args], env)
         import fcntl
@@ -94,6 +97,22 @@ def kept(place, name, text):
 
 def lane(place, *args, **kw):
     return subprocess.run([sys.executable, "-P", "-m", "lane.cli", *args], cwd=place[0], env=place[1], capture_output=True, text=True, timeout=30, **kw)
+
+
+def test_the_editor_gets_the_terminal_as_it_was(place, tmp_path):
+    (ed := tmp_path / "ed.sh").write_text('#!/bin/bash\nread -p "editor> " x\necho "GOT $x"; echo "$x" > "$1"\n')
+    ed.chmod(0o755)
+    t = Term([], place[0], {**place[1], "EDITOR": str(ed)})
+    t.until("no model")
+    t.type("draft\x07")
+    t.until("editor> ")
+    t.type("written there\r")
+    t.until("GOT written there")
+    t.until("written there")  # in the message
+    t.type("\x03")  # not into the message
+    t.until("message, /command")
+    t.type("/detach\r")
+    assert t.end() == 0
 
 
 def test_work_by_hand_detach_attach_continue(place):
@@ -395,6 +414,60 @@ def test_run_when_the_answer_cannot_be_written(model, tmp_path):
     assert r.returncode == 0 and r.stderr == ""
 
 
+@pytest.mark.parametrize("where", ["2>/dev/full", "2>&-", "2> >(head -1)"])
+def test_steps_that_cannot_be_shown_cost_nothing(model, tmp_path, where):
+    if where == "2>/dev/full" and sys.platform != "linux":
+        pytest.skip("only Linux has it")
+    model.script["run"] = [{"bash": "echo x > a1"}, {"bash": "echo x > a2"}, "the answer"]
+    r = subprocess.run(["bash", "-c", f'"$0" -P -m lane.cli run -v x {where}', sys.executable], cwd=tmp_path / "project", stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and "the answer\n" in r.stdout and (tmp_path / "project/a2").exists(), r
+
+
+def test_the_time_limit_holds_while_stdin_is_open(model, tmp_path):
+    p = subprocess.Popen([sys.executable, "-P", "-m", "lane.cli", "run", "--json", "--timeout", "0.5", "x"], cwd=tmp_path / "project", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdin.write(b"a part"), p.stdin.flush()
+    assert p.wait(10) == 4 and b"stdin had not ended after 0.5 s" in p.stderr.read() and not json.loads(p.stdout.read())["ok"] and not model.requests
+    p.stdin.close(), p.stdout.close(), p.stderr.close()
+
+
+def test_two_runs_in_one_terminal(model, tmp_path):
+    """Both answers stay on the screen, although one of them shows what goes on now and takes that away again."""
+    go = tmp_path / "project/go"
+    slow = [{"bash": f"touch begun; until test -e '{go}'; do sleep 0.05; done", "wait": 60}, "answer one"]
+    model.script["*"] = [lambda body: slow.pop(0) if "slow" in str(body) else "answer two"] * 3
+    two = f"import os, subprocess, sys, time\nrun = lambda x: subprocess.Popen([sys.executable, '-P', '-m', 'lane.cli', 'run', x])\na = run('slow')\nwhile not os.path.exists('begun'): time.sleep(0.02)\nrun('fast').wait(), open({str(go)!r}, 'w'), a.wait()"
+    t, out = Term([], tmp_path / "project", os.environ, ("-c", two)), ""
+    while out.count("$0.0") < 2:
+        out += os.read(t.fd, 9999).decode()
+        if "answer two" in out:
+            go.touch()
+    assert t.end() == 0
+    for answer in ("answer one", "answer two"):
+        assert out.count(answer) == 1 and "\x1b[K" not in out.partition(answer)[2].partition("\n")[0], out
+
+
+def test_a_run_while_another_lane_is_ending(model, run, tmp_path):
+    socket = cli.start(tmp_path / "project", {}, None)
+    model.script["main"] = [{"bash": "trap '' TERM INT HUP; touch begun; sleep 30", "wait": 60}]
+
+    async def end():
+        c = await Client.open(socket)
+        await c.ask("new", name="main"), await c.ask("user", session="main", text="go")
+        while not (tmp_path / "project/begun").exists():
+            await asyncio.sleep(0.02)
+        c.send("quit")
+        async for m in c:
+            if m["op"] == "ending":
+                return c.writer.close()
+
+    asyncio.run(end())
+    model.script["*"] = ["here"]
+    r = run("x")
+    assert (r.returncode, r.stdout) == (0, "here\n"), r
+    assert cli.start(tmp_path / "project", {}, None) != socket  # and a window waits until the old one is gone
+    lane((tmp_path / "project", os.environ), "stop")
+
+
 def test_run_beside_a_running_lane(model, run, tmp_path):
     """It is used, unless a sandbox was asked for; going on at once works too."""
     socket = cli.start(tmp_path / "project", {}, None)
@@ -412,6 +485,26 @@ def test_run_beside_a_running_lane(model, run, tmp_path):
         assert cli.find(tmp_path / "project") == socket
     finally:
         subprocess.run([sys.executable, "-P", "-m", "lane.cli", "stop"], cwd=tmp_path / "project", timeout=20)
+
+
+@pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
+def test_going_on_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
+    root = tmp_path / "project"
+
+    async def one(given, resume):
+        """The sandbox of a lane that was started so, and in which you then do something."""
+        c = await Client.open(cli.start(root, given, resume))
+        if not resume:
+            await c.ask("new", name="main")
+        await c.ask("user", session="main", text="hello")
+        kind = await cli.sandbox_of(cli.find(root))
+        c.send("quit")
+        async for _ in c:
+            pass
+        return kind
+
+    kinds = [asyncio.run(one(*x)) for x in (({"sandbox": "on"}, None), ({}, True), ({}, True), ({"sandbox": "off"}, True), ({}, True), ({"sandbox": "on"}, True), ({}, None))]
+    assert kinds == ["on", "on", "on", "off", "off", "on", "off"]
 
 
 def test_it_says_in_one_line_why_it_does_not_start(model, tmp_path):
@@ -519,6 +612,25 @@ def test_stopped_and_brought_back(model, tmp_path, how):
     assert t.end(6) == 0
 
 
+def test_a_model_for_a_lane_that_runs(model, tmp_path):
+    """It is that of the conversation that you come to, before your message is answered; one that there is not, reaches nobody."""
+    file = tmp_path / "home/models.json"
+    models = json.loads(file.read_text())
+    its = models["providers"]["fake"]["models"]
+    its[:] = [{**its[0], "id": id} for id in ("m", "small")]
+    file.write_text(json.dumps(models))
+    cli.start(tmp_path / "project", {})
+    model.script["main"] = ["the answer"]
+    t = Term(["-m", "nonsense-9", "hello"], tmp_path / "project", os.environ)
+    t.until("no model 'nonsense-9'")
+    assert t.end() and not model.requests
+    t = Term(["-m", "fake/small", "hello"], tmp_path / "project", os.environ)
+    t.until("the answer")
+    assert model.requests[0]["model"] == "small"
+    t.type("/quit\r")
+    assert t.end() == 0
+
+
 @pytest.mark.parametrize("words", [["fix it"], []])
 def test_beside_the_lane_of_an_editor(model, tmp_path, words):
     """It has no agent `main` yet."""
@@ -559,6 +671,26 @@ def test_after_a_command_that_hung_the_box_is_as_you_left_it(model, tmp_path):
     t.type("/quit\r"), t.end()
 
 
+def test_the_line_of_what_hangs_is_known_on_a_busy_computer():
+    """The calls come in pieces, and the plugin is not in the first one."""
+    r, w = os.pipe()
+    signs = cli.Signs(r)
+    os.write(w, b"+/p/ui/slow.py\n")
+    signs.hear(0)
+
+    def tell():
+        for x in ("Stack (most recent call first):\n", '  File "/usr/lib/x.py", line 1 in x\n', '  File "/p/ui/sl', 'ow.py", line 4 in p\n'):
+            while select.select([r], [], [], 0)[0]:
+                time.sleep(0.01)
+            time.sleep(0.05)
+            os.write(w, x.encode())
+
+    threading.Thread(target=tell, daemon=True).start()
+    signs.hear_all()
+    assert signs.fault(True)["text"] == "stopped answering at slow.py:4" and signs.fault(True)["file"] == "/p/ui/slow.py"
+    os.close(r), os.close(w)
+
+
 def test_a_plugin_that_hangs_while_the_interface_starts(model, tmp_path):
     (tmp_path / "home/ui").mkdir()
     (tmp_path / "home/ui/loop.py").write_text("import time\nwhile True:\n    time.sleep(0.1)\n")
@@ -579,12 +711,24 @@ def test_ended_while_the_interface_starts_again(model, tmp_path):
     os.kill(cli.running()[0]["pid"], signal.SIGTERM)
 
 
+def test_what_died_says_how_to_go_on(model, tmp_path):
+    for what, says in ("interface", "`lane attach` returns"), ("lane", "`lane -c` goes on"):
+        t = Term([], tmp_path / "project", os.environ)
+        t.until("main idle"), t.type(">1000 + 1\r"), t.until("1001")
+        ui = min(p for p in procs.of_session({t.pid: 0}) if p != t.pid)
+        os.kill(ui if what == "interface" else cli.running()[0]["pid"], signal.SIGKILL)
+        t.until(says)
+        t.end()
+
+
 def test_two_windows_at_once(model, tmp_path):
     ts = [Term([], tmp_path / "project", os.environ) for _ in range(2)]
     for t in ts:
         t.until("main idle")
     ts[0].type("/quit\r")
-    assert [t.end() for t in ts] == [0, 0]
+    assert ts[0].end() == 0 and cli.running()
+    ts[1].type("still here?\r"), ts[1].until("done"), ts[1].type("\x03\x03")
+    assert ts[1].end() == 0 and not cli.running()
 
 
 def test_a_message_for_a_lane_that_is_ending(model, tmp_path, monkeypatch, capsys):
@@ -746,5 +890,5 @@ def test_a_new_folder_runs_nothing_before_you_trust_it(place, answer):
     t.end()
     t = Term([], p, env, trust=False)
     t.until("Do you trust this folder?" if answer == "n" else "idle", 60)
-    t.type("\x04")
+    t.type("\x04\x04")
     t.end()

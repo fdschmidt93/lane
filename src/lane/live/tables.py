@@ -158,7 +158,7 @@ LARGEST = 300_000_000  # bytes of a JSON file: it can only be read as a whole, w
 
 
 def read(path):
-    """The same of a file, and what in it that is: "" or "#results". None: it holds no table.
+    """The same of a file, with how many lines are "damaged", if any, and what in it that is: "" or "#results". None: it holds no table.
     Of lines only those are read that are shown; the others are counted."""
     kind = path.suffix.lower()
     if kind in (".json", ".parquet"):
@@ -168,17 +168,18 @@ def read(path):
         some = _lines(f, bad := []) if kind not in (".csv", ".tsv") else _records_of(f, kind)
         rows = list(itertools.islice(some, MOST + (kind in (".csv", ".tsv"))))
         if kind not in (".csv", ".tsv"):
-            t, more, what = table(rows), sum(1 for x in f if x.strip()) if len(rows) == MOST else 0, _damaged(bad)
+            t, more = table(rows), sum(1 for x in f if x.strip()) if len(rows) == MOST else 0
+            t = t and t | ({"damaged": len(bad)} if bad else {})
         elif rows:
             width = max(map(len, rows))
             rows = [r + [""] * (width - len(r)) for r in rows]
             columns, rows = _narrow(rows[0], rows[1:])
-            t, more, what = {"columns": columns, "rows": [[_cell(x) for x in r] for r in zip(*map(_numbers, zip(*rows, strict=True)), strict=True)]}, sum(1 for _ in some), ""
+            t, more = {"columns": columns, "rows": [[_cell(x) for x in r] for r in zip(*map(_numbers, zip(*rows, strict=True)), strict=True)]}, sum(1 for _ in some)
         else:
             t = None
         if not t:
             raise Half("there is no table in it yet")
-        return {**t, "total": len(t["rows"]) + more}, what
+        return {**t, "total": len(t["rows"]) + more}, ""
 
 
 def read_curves(path, **of):
@@ -193,15 +194,17 @@ def read_curves(path, **of):
             head = next(some, [])
             return curves(({k: _number(x) for k, x in zip(head, r, strict=False)} for r in some), **of), ""
         bad = []
-        return curves((_flat(x) for x in _lines(f, bad) if isinstance(x, dict)), **of), _damaged(bad)
+        return curves((_flat(x) for x in _lines(f, bad) if isinstance(x, dict)), **of) | ({"damaged": len(bad)} if bad else {}), ""
 
 
 def _text(path):
     return open(path, errors="replace", newline="", encoding="utf-8-sig")  # Excel puts a mark before the first heading
 
 
-def _damaged(bad):
-    return f", without {len(bad)} damaged line{'s' * (len(bad) > 1)}" if bad else ""
+def damaged(t):
+    """What is said of a table or curves if not all lines of the file could be read, else ""."""
+    n = t.get("damaged")
+    return f"without {n} damaged line{'s' * (n > 1)}" if n else ""
 
 
 def _lines(f, bad):
@@ -245,7 +248,7 @@ def save(t, out):
     """Write the rows for the interface, which reads them itself. Returns what a block says of the table: few rows, and where all are."""
     few = {**t, "rows": t["rows"][:FEW], "md": markdown(t)}
     if len(t["rows"]) > FEW:
-        out.parent.mkdir(parents=True, exist_ok=True)
+        out.parent.mkdir(exist_ok=True)
         part = out.with_suffix(f".{threading.get_ident()}.part")  # several jobs may show it at once
         part.write_text(text := json.dumps(t["rows"]))
         part.replace(out)  # nobody sees half of it
@@ -285,7 +288,7 @@ def plain(t):
     rows = t["rows"][:FEW]
     csv.writer(out, lineterminator="\n").writerows([t["columns"], *(["" if x is None else x for x in r] for r in rows)])
     more = t["total"] - len(rows)
-    return out.getvalue().rstrip("\n") + (f"\n… {more:,} more rows" if more else "")
+    return out.getvalue().rstrip("\n") + (f"\n… {more:,} more rows" if more else "") + (f"\n[{damaged(t)}]" if damaged(t) else "")
 
 
 def _frame(v, most=MOST, wide=WIDE):

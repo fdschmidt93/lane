@@ -139,4 +139,4 @@ async def test_the_skill_says_where_the_panel_is_in_a_narrow_window(ui):  # noqa
     f.parent.mkdir(parents=True)
     f.write_text("from lane.ui.api import panel\n@panel('p', 'right')\ndef p(): return 'BESIDE'\n")
     await until(lambda: "BESIDE" in seen(app), 9)
-    assert app.query("#bottom Cell") and "above the message box while the window has fewer than 100" in (SKILL / "SKILL.md").read_text()
+    assert app.query_one("#right Cell").region.width > 70 and "above the message box while the window has fewer than 100" in (SKILL / "SKILL.md").read_text()

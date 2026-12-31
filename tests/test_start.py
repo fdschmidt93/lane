@@ -90,8 +90,8 @@ async def test_how_much_came_from_the_cache(ui):  # noqa: F811
     fake.sessions["main"].update(usage=usage, earlier={**usage, "input": 10_000, "cached": 0, "output": 0, "cost": 0.5}, hit=0.97, context=16_000)
     fake.add("kid", parent="main", status="working", usage={**usage, "cached": 0})
     for s in fake.sessions.values():
-        fake.send("session", session=s)
-    await until(lambda: "cache 97%" in seen(app) and "$0.52" in seen(app))
+        fake.send("session", session=s, spent=0.53)  # also in a conversation that you have closed
+    await until(lambda: "cache 97%" in seen(app) and "$0.53" in seen(app))
     await pilot.press("down")
     await until(lambda: "input 12k   cached 210k   output 8k   $0.51" in seen(app))  # of main, also from before lane was started again
     assert "agents   input 14k   cached 210k   output 16k   $0.52" in seen(app) and "written" not in seen(app)
@@ -102,8 +102,8 @@ async def test_keys_as_older_terminals_send_them(ui):  # noqa: F811
     from textual._xterm_parser import XTermParser
 
     fake, app, pilot = await ui()
-    keys = {sent: [e.key for e in XTermParser().feed(sent)] for sent in ("\x1b\r", "\x1f", "\x1b[45;5u")}
-    assert [*keys.values()] == [["alt+enter"], ["ctrl+minus"], ["ctrl+minus"]]
+    keys = {sent: [e.key for e in XTermParser().feed(sent)] for sent in ("\x1b\r", "\x1f", "\x1b[45;5u", "\x1bt\x1bt\x1bT\x1b[A")}
+    assert [*keys.values()] == [["alt+enter"], ["ctrl+minus"], ["ctrl+minus"], ["alt+t", "alt+t", "alt+shift+t", "up"]]
     await pilot.press(*"some words", "ctrl+w", "ctrl+minus")
     assert app.query_one("#prompt").text == "some words"
     await pilot.press("ctrl+u", "question_mark")

@@ -129,7 +129,7 @@ GROUPS = {
     "safety": [
         Setting("sandbox", "choice", False, "Sandbox", "What agents can reach. Needs bwrap.", user_only=True, counts=LANE, choices={
             "off": "all that you can", "on": "write only in the project", "closed": "also see nothing else, no network", "readonly": "closed, and write nothing"}),
-        Setting("spendingCap", "dollars", None, "Spending cap", "For each run of lane; calls that could pass it wait for those that run, or are refused. /cap changes only this run.", "none", user_only=True),
+        Setting("spendingCap", "dollars", None, "Spending cap", "For each run of lane; calls that could pass it wait until there is room or you raise it, those of scripts and editors are refused. /cap changes only this run.", "none", user_only=True),
         Setting("passEnv", "list", [], "Keys that agents may see", "Names of variables with model keys, such as OPENAI_API_KEY.", "none", user_only=True, counts=RESTART),
     ],
     "display": [
@@ -336,7 +336,7 @@ def _names(file):
 def rewrite(file, change, mode=0o666):
     """Replace the text of a JSON file with change(text), while no other lane can. mode: of a new file.
     The old file stays if this fails, as on a full disk. A link to a file elsewhere stays a link."""
-    file.parent.mkdir(parents=True, exist_ok=True)
+    file.parent.mkdir(parents=file.parent.name != ".lane", exist_ok=True)  # not a project that is gone
     lock = os.open(file.parent, os.O_RDONLY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -396,9 +396,10 @@ def sessions(root, own=False):
             notes.append(f"the conversations in {s} came with the project, or from an older lane, and are not used; they are now in {s}.{n}. Copy a folder back if it is yours")
         s.mkdir(exist_ok=True)
         if own or not (s / ".mark").exists():
-            (s / ".mark").unlink(missing_ok=True)  # if it is a link, what it leads to stays as it is
-            with _names(s / ".mark"), open_own(s / ".mark", "x") as f:
+            (new := s.parent / ".mark").unlink(missing_ok=True)
+            with _names(new), open_own(new, "x") as f:
                 f.write(_mark())
+            os.replace(new, s / ".mark")  # at once, as another window may ask foreign() now; if it is a link, what it leads to stays as it is
     finally:
         os.close(lock)
     return notes

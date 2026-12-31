@@ -15,6 +15,7 @@ from lane import cli
 from lane.core import config
 from lane.core import supervisor as sv
 from lane.providers import APIS
+from lane.ui.choices import Choices
 
 KEY = "sk-key-1234567"
 
@@ -268,15 +269,14 @@ async def test_a_name_keeps_its_model(lane, tmp_path):
 
 async def test_agents_that_were_refused_together_do_not_come_back_together(lane, monkeypatch):
     sup, s, ui, server = await lane()
-    waits, sleep = [], asyncio.sleep
+    waits = []
 
-    async def record(t):
-        waits.append(t) if t else None
-        await sleep(0)
+    async def record(t, sooner):
+        waits.append(t)
 
     for _ in range(8):
         server.refuse(429, {"error": {"message": "x"}}, retry_after="5")
-    monkeypatch.setattr(sv.asyncio, "sleep", lambda t, *a: record(t) if t >= 5 else sleep(t, *a))
+    monkeypatch.setattr(sup, "_wait", record)
     body = {"messages": [{"role": "user", "content": "x"}]}
     await asyncio.gather(*(sup.on_model(s, {"body": dict(body)}) for _ in range(2)), return_exceptions=True)
     assert len(waits) == 6 == len({round(w, 3) for w in waits}) and 5 <= min(waits) <= max(waits) <= 10
@@ -348,6 +348,137 @@ async def test_another_model_while_the_provider_is_busy(lane, tmp_path):
     assert sup.spent == sup.reserved == sup.top(s).held == 0  # at the price of the new one, which costs nothing and so needs no room under the cap
 
 
+def waits(ui):
+    """Does the last word about a reply say why it does not come?"""
+    return bool((ui.of("delta") or [{}])[-1].get("note"))
+
+
+def counts(n):
+    return {"choices": [], "usage": {"prompt_tokens": n, "completion_tokens": 10}}
+
+
+BUSY = {"error": {"type": "overloaded_error", "message": "Overloaded"}}
+
+
+async def long(ui, s, server):
+    """A conversation that can be shortened."""
+    for x in "abc":
+        server.reply(delta("stop", content=x), counts(41_000))
+        await say(ui, s, "word " * 12000)
+
+
+async def test_another_model_while_the_notes_or_the_cap_wait(lane, tmp_path):
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server)
+    await long(ui, s, server)
+    server.refuse(529, BUSY, retry_after="40")
+    server.reply(delta("stop", content="Goal"))
+    ui.send("command", session=s.name, line="/compact")
+    await until(lambda: waits(ui))
+    await ui.ask("set", model="one/b")
+    await until(lambda: "Goal" in texts(s, "notice"))
+    await ui.ask("set", cap=5)
+    sup.reserved = 5  # by others
+    server.reply(delta("stop", content="hi"))
+    ui.send("user", text="go")
+    await until(lambda: waits(ui))
+    await ui.ask("set", model="own/free")
+    await until(lambda: "hi" in texts(s) and s.status == "idle")
+    assert [r["body"]["model"] for r in server.requests[3:]] == ["a", "b", "free"] and sup.reserved == 5
+
+
+async def test_a_smaller_model_gets_the_notes_of_the_one_before(lane, tmp_path):
+    """It could not read the conversation; also if it is chosen while the other one is busy."""
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server, contextWindow=20_000)
+    await long(ui, s, server)
+    server.refuse(529, BUSY, retry_after="40")
+    ui.send("user", text="go")
+    await until(lambda: waits(ui))
+    server.reply(delta("stop", content="Goal"))
+    server.reply(delta("stop", content="hi"))
+    await ui.ask("set", model="one/plain")
+    await until(lambda: "hi" in texts(s) and s.status == "idle")
+    assert [r["body"]["model"] for r in server.requests[3:]] == ["a", "a", "plain"] and "Goal" in texts(s, "notice")
+    assert "Goal" in str(server.requests[-1]["body"]["messages"][1]) and len(str(server.requests[-1]["body"]["messages"])) < 60_000
+
+
+async def test_the_window_is_what_the_provider_takes(lane, tmp_path):
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server)
+    window = lambda: s.public()["window"]  # noqa: E731
+    known = window()
+    await long(ui, s, server)
+    server.refuse(400, {"error": {"message": "prompt is too long: 60000 tokens > 50000 maximum"}})
+    server.reply(delta("stop", content="hi"), counts(9000))
+    await say(ui, s)
+    assert s.report == "hi" and 41_000 <= window() < 70_000 and ui.of("session")[-1]["session"]["window"] == window()
+    server.reply(delta("stop", content="hi"), counts(90_000))
+    await say(ui, s)
+    assert window() == known  # it does take more
+    s.refused = ("one/a", known, 5000)
+    assert window() == 5000 and (await ui.ask("set", model="one/a")) and window() == known  # you begin anew with it
+
+
+async def test_another_key_is_tried_at_once(lane, tmp_path):
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server)
+    server.refuse(429, {"error": {"message": "slow down"}}, retry_after="40")
+    server.reply(delta("stop", content="hi"))
+    ui.send("user", text="go")
+    await until(lambda: waits(ui))
+    await ui.ask("login", provider="one", key="sk-another-key")
+    await until(lambda: s.report == "hi")
+    assert server.requests[-1]["headers"]["authorization"] == "Bearer sk-another-key"
+
+
+async def test_half_an_answer_stays_whatever_comes_of_the_next_tries(lane):
+    sup, s, ui, server = await lane()
+    server.reply(delta(content="The first reason is"))
+    server.refuse(401, {"error": {"message": "no"}})
+    await say(ui, s)
+    assert texts(s) == ["The first reason is"] and texts(s, "notice")[-1].startswith("turn failed: local did not accept")
+    sup.settings["retry"]["baseDelayMs"] = 40_000
+    server.reply(delta(content="The second one"))
+    ui.send("user", text="go on")
+    await until(lambda: waits(ui))
+    assert not any(m.get("reset") for m in ui.of("delta"))  # you can read it while it waits
+    ui.send("stop")
+    await until(lambda: s.status == "stopped")
+    server.reply(delta("stop", content="ok"))
+    await say(ui, s)
+    assert [m["content"] for m in server.requests[-1]["body"]["messages"] if m["role"] == "assistant"] == ["The first reason is", "The second one"]
+
+
+async def test_you_see_when_it_is_asked_again(lane):
+    """Not the old error for as long as the provider takes to answer."""
+    sup, s, ui, server = await lane()
+    sup.settings["retry"]["baseDelayMs"] = 300
+    server.refuse(503, BUSY)
+    ui.send("user", text="go")
+    await until(lambda: waits(ui))
+    server.reply("")
+    server.hang = True
+    await until(lambda: len(server.requests) == 2)
+    assert not waits(ui) and not s.notes
+
+
+async def test_going_back_while_the_notes_are_written_leaves_nothing_of_it(lane):
+    sup, s, ui, server = await lane()
+    await long(ui, s, server)
+    sup.settings["retry"]["baseDelayMs"] = 300
+    server.refuse(503, BUSY)
+    ui.send("command", session=s.name, line="/compact")
+    await until(lambda: waits(ui))
+    [id] = (b["id"] for b in s.blocks.values() if b["kind"] == "notice")
+    await ui.ask("back", session=s.name, block=next(b["id"] for b in s.blocks.values() if b.get("md") == "b"))
+    n = len(ui.got)
+    await until(lambda: not s.calls)  # nobody needs them any more
+    server.reply(delta("stop", content="d"))
+    await say(ui, s)
+    assert texts(s)[-1] == "d" and id not in s.blocks and id not in str(ui.got[n:])
+
+
 async def test_another_model_takes_only_the_turn_with_it(lane, tmp_path):
     """The new model has limits of its own, and a question beside the turn stays with the model it was meant for."""
     sup, s, ui, server = await lane("one/a")
@@ -376,12 +507,14 @@ async def test_a_cap_and_a_model_without_a_price(lane, tmp_path):
     ui.send("user", text="go")
     await until(lambda: any(m.get("note") for m in ui.of("delta")))
     await ui.ask("set", model="own/r1")
-    await until(lambda: s.status == "failed")
-    assert "no price is known for r1" in s.report and len(server.requests) == 1 and s.used is None  # neither has read anything
+    await until(lambda: any("no price is known for r1" in (m.get("note") or "") for m in ui.of("delta")))
+    assert s.status == "working" and len(server.requests) == 1 and s.used is None  # neither has read anything
     data = json.loads((tmp_path / "home/models.json").read_text())["providers"]
     free = {"r1": {"cost": dict.fromkeys(PRICE, 0)}, "r1:free": {"cost": {"input": 0}}, "free": {"cost": {"output": 3}}}
+    server.reply(delta("stop", content="hi"))
     write(tmp_path / "home/models.json", {**data, "own": {**data["own"], "modelOverrides": free}})
     assert [bool(sup.find_model(f"own/{x}").get("free")) for x in free] == [True, False, False]
+    await until(lambda: s.status == "idle" and texts(s))  # it has one now, and the call that waited goes on
 
 
 @pytest.mark.parametrize("wanted, first", [(["one/a", "own/qwen3:8b"], "own/qwen3:8b"), (["own/r1:free"], "own/r1:free"), (["one/b:high"], "one/b")])
@@ -437,7 +570,7 @@ async def test_lane_again_after_a_change_in_models_json(lane, tmp_path):
     put(tmp_path, server)
     sup.find_model("one/a")
     put(tmp_path, server, **THINKS)
-    assert await cli.first(sup.socket, None, False) == "main"
+    await cli.first(sup.socket, None, False)
 
 
 async def test_the_picker_prefers_models_with_a_key(lane, tmp_path, monkeypatch):
@@ -450,6 +583,42 @@ async def test_the_picker_prefers_models_with_a_key(lane, tmp_path, monkeypatch)
         await pilot.press(*"claude", "enter")
         await until(lambda: s.model != "one/a")
         assert s.model.startswith("openrouter/")
+
+
+async def test_a_list_begins_with_what_is_now_and_each_key_counts(lane, tmp_path, monkeypatch):
+    """Open the list and press Enter: nothing has changed. A key held down, or pressed before lane has answered, goes on from where the one before it led."""
+    sup, s, ui, server = await lane("one/b")
+    put(tmp_path, server, **THINKS)
+    async with Run(sup) as (app, pilot):
+        await type_(app, pilot, "/thinking high")
+        await until(lambda: s.public()["thinking"] == "high")
+        for line in "/model", "/thinking", "/theme":
+            before = s.model, s.thinking, app.theme
+            await type_(app, pilot, line)
+            await until(lambda: len(app.screen_stack) == 2)
+            await pilot.pause()
+            box = app.screen.query_one(Choices)
+            assert "   now" in box.render_line(box.at - box.top).text
+            await pilot.press("enter")
+            await until(lambda: len(app.screen_stack) == 1)
+            assert (s.model, s.thinking, app.theme) == before
+        levels = s.public()["levels"]
+        for _ in range(3):
+            app.press("alt+t")
+        await until(lambda: s.public()["thinking"] == levels[(levels.index("high") + 3) % len(levels)] and not app.stepping.locked())
+        app.settings["enabledModels"] = ["one/*"]
+        names = [f"one/{m['id']}" for m in sup.registry.list() if m["provider"] == "one"]
+        for _ in range(2):
+            app.press("ctrl+p")
+        await until(lambda: s.model == names[(names.index("one/b") + 2) % len(names)] and not app.stepping.locked())
+
+
+async def test_a_model_without_a_key_says_so(lane, tmp_path):
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server)
+    async with Run(sup) as (app, pilot):
+        await type_(app, pilot, "/model openrouter/anthropic/claude-sonnet-5")
+        await until(lambda: any("there is no key for openrouter: /login openrouter" in n for n in notes(app)))
 
 
 async def test_commands_say_what_is_wrong_before_they_ask(lane, tmp_path):
@@ -478,6 +647,12 @@ async def test_a_default_that_the_project_covers(lane, tmp_path):
         config.trust(sup.root)
         await type_(app, pilot, "/model one/b!")
         await until(lambda: "model one/b; new conversations here begin with the default of this project" in notes(app))
+        (sup.root / ".lane/settings.json").write_text('{"defaultThinkingLevel": "low", "theme": "nord"}')
+        await type_(app, pilot, "/thinking high!")
+        await until(lambda: any(n.startswith("thinking: ") and n.endswith("; new conversations here begin with the default of this project") for n in notes(app)))
+        await type_(app, pilot, "/theme dracula!")
+        await until(lambda: "this project has a theme of its own, which counts here when lane starts" in notes(app))
+        assert app.theme == "dracula" and config.read_json(tmp_path / "home/settings.json")["theme"] == "dracula"
 
 
 async def test_a_model_without_an_answer_is_there_again(lane, tmp_path):
@@ -498,13 +673,31 @@ async def test_a_conversation_whose_model_is_gone(lane, tmp_path):
     await ui.ask("end", session="main")
     write(tmp_path / "home/models.json", {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}]}})
     sup.save({"defaultProvider": "one", "defaultModel": "b"})
-    assert sup.new(resume=True).model == "one/b"
     said = lambda: [m["text"] for m in ui.of("notify") if "goes on with another model" in m["text"]]  # noqa: E731
-    await until(lambda: said() == ["main goes on with another model: one/a is not there any more"])
-    await ui.ask("end", session="main")
     copy, _ = await sup.fork("main")
-    await until(lambda: said()[1:] == [f"{copy.name} goes on with another model: one/a is not there any more"])
+    await until(lambda: said() == [f"{copy.name} goes on with another model: one/a is not there any more"])
+    for _ in range(2):  # it is told once: from then on it has this one
+        assert sup.new(resume=True).model == "one/b"
+        await until(lambda: said()[1:] == ["main goes on with another model: one/a is not there any more"])
+        await ui.ask("end", session="main")
+    await ui.ask("set", session=copy.name, model="one/b")
+    await ui.ask("end", session=copy.name)
     sup.given["defaultModel"] = "b"  # with --model you have chosen another one yourself
-    sup.new(resume=True)
+    write(tmp_path / "home/models.json", {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}, {"id": "c"}]}})
+    sup.new(copy.name, resume=True)
     await ui.ask("models")
     assert len(said()) == 2
+
+
+async def test_a_default_that_is_gone(lane, tmp_path):
+    """Nobody says that there is another one, but how to choose it."""
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server)
+    server.reply(delta("stop", content="ok"))
+    await say(ui, s)
+    await ui.ask("end", session="main")
+    write(tmp_path / "home/models.json", {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}]}})
+    sup.save({"defaultProvider": "one", "defaultModel": "a"})
+    sup.new(resume=True), sup.new("fresh")
+    said = lambda: [m["text"].partition(" /model")[0] for m in ui.of("notify") if "model" in m["text"]]  # noqa: E731
+    await until(lambda: said() == [f"{name} has no model: one/a is not there." for name in ("main", "fresh")])

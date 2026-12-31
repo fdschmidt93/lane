@@ -148,6 +148,7 @@ def test_the_rest_of_an_answer_that_was_cut_off_belongs_to_it(lane):
     assert last(s)["report"] == "ok"
     s.turn("and now")  # only a thought was cut off
     assert last(s)["report"] == "It is 2."
+    assert [b["md"] for b in s.blocks.values() if b.get("took")] == [" 3]", "ok", "It is 2."]  # the line that closes a turn comes once
 
 
 def test_replacing_the_conversation_inside_a_call_keeps_it_valid(lane):
@@ -332,7 +333,8 @@ def test_exit_in_a_hook_or_tool_does_not_end_the_conversation(lane, code):
     s = lane([[{"python": "1"}, {"python": "2"}], "fine", "next"])
     s.py(f"from lane.api import hook\n@hook('tool.call')\ndef bad(call):\n    if call['args'].get('code') == '1':\n        {code}")
     s.turn("go")
-    assert valid(s.messages) and results(s)[1] == "2" and "SystemExit" in results(s)[0]
+    assert valid(s.messages) and results(s) == ["1", "2"]  # as with any other error in a guard of its own
+    assert "[hook bad for 'tool.call' failed and was skipped: SystemExit" in str(s.messages)
     s.turn("more")
     assert s.messages[-1]["content"] == "next"
 
@@ -710,7 +712,7 @@ def test_what_you_said_midway_survives_a_restart_and_shortening(lane, tmp_path):
     s.close()
     t = lane(tmp=tmp_path)
     digest = t.py("from lane.live import turn, compact\nprint(compact.digest(turn.messages[1:]))")
-    assert "\nUSER: no\n" in digest and "\nNEWS: [a note]\nmy wish" in digest and "\nUSER: my wish: blue w" in digest and "w" * 9000 + " and green" in digest
+    assert "\nUSER: no\n" in digest and "\nNEWS: [a note]\nUSER: my wish" in digest and "\nUSER: my wish: blue w" in digest and "w" * 9000 + " and green" in digest
 
 
 def test_a_timer_is_not_taken_for_the_user(lane):
@@ -720,7 +722,7 @@ def test_a_timer_is_not_taken_for_the_user(lane):
         s.py(f"wake('still running? {i}')")
         s.wait_for(lambda: f"running? {i}" in s.messages[-2]["content"] and s.messages[-1]["role"] == "assistant")  # noqa: B023
     digest = s.py("from lane.live import turn, compact\nprint(compact.digest(turn.messages[1:]))")
-    assert digest.count("USER: ") == 2 and digest.count("NEWS: still running?") == 3 and "USER: [1] is my wish" in digest
+    assert digest.count("USER: ") == 2 and digest.count("NEWS: [wake()] still running?") == 3 and "USER: [1] is my wish" in digest
 
 
 def test_the_user_sees_what_woke_the_agent_but_not_his_own_words_again(lane):
@@ -731,7 +733,7 @@ def test_the_user_sees_what_woke_the_agent_but_not_his_own_words_again(lane):
     rest(s)
     s.py("wake('the deploy is through')")
     s.wait_for(lambda: s.messages[-1]["content"] == "two")
-    assert [b["text"] for b in s.blocks.values() if b["kind"] == "event"] == ["a note", "the deploy is through"]
+    assert [b["text"] for b in s.blocks.values() if b["kind"] == "event"] == ["[wake()] a note", "[wake()] the deploy is through"]
 
 
 def test_short_words_are_not_looked_for_in_news(lane):
@@ -742,10 +744,10 @@ def test_short_words_are_not_looked_for_in_news(lane):
     s.wire.send("user", text="not this")
     time.sleep(0.1)
     s.wire.send("unqueue")
-    s.py("wake('[shell c1 finished] not through')"), s.wire.send("user", text="1"), s.wire.send("user", text="no", later=True)
+    s.py("from lane.api import attention; attention.put('[shell c1 finished] not through', wake=True, about='c1')"), s.wire.send("user", text="1"), s.wire.send("user", text="no")
     rest(s)
     assert [b["text"] for b in s.blocks.values() if b["kind"] == "event"] == ["[shell c1 finished] not through"]
-    assert [(m["content"], m["said"]) for m in s.messages if m["role"] == "user"] == [("go", True), ("[shell c1 finished] not through\n1", "1"), ("no", True)]
+    assert [(m["content"], m["said"]) for m in s.messages if m["role"] == "user"] == [("go", True), ("[shell c1 finished] not through\n1\nno", "1\nno")]
 
 
 def test_what_you_said_between_long_reports_survives_shortening(lane):
@@ -863,7 +865,7 @@ def test_show_takes_a_place_or_anything_else(lane, tmp_path):
     (tmp_path / "bin.png").write_bytes(bytes(range(256)))
     s = lane()
     for x in ("a.py", "bad.py:1", "a.py: is done", "", "x" * 5000, "https://x.y/z", {"a": 1}, None):
-        assert s.py(f"show({x!r})").endswith("[this is on the user's screen now]"), x
+        assert s.py(f"show({x!r})").startswith("[shown to the user]"), x
     kinds = [(b["kind"], b.get("code") or b.get("md")) for b in s.blocks.values() if b["kind"] in ("file", "say", "table")]
     assert kinds[:4] == [("file", "def f(): pass"), ("file", "def f(:"), ("say", "a.py: is done"), ("say", "")] and kinds[6] == ("table", "|  | value |\n|---|---|\n| a | 1 |") and "None" in kinds[7][1]
     assert "has 1 lines" in s.py("show('a.py:9')")
@@ -881,8 +883,6 @@ def test_read_now_leaves_what_runs_running(lane):
     s.wire.send("user", text="build")
     s.wait_for(lambda: any(b["kind"] == "tool" for b in s.blocks.values()))
     s.wire.send("now")  # nothing waits: this does nothing
-    s.wire.send("user", text="in the end", later=True)
-    s.wire.send("now")  # nor for what is meant for later
     time.sleep(0.3)
     assert len(s.requests) == 1
     s.wire.send("user", text="another way")

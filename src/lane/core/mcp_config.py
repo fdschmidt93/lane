@@ -84,9 +84,9 @@ def load(root, user, last=None):
     a file that cannot be read counts as it was, and so does a wrong entry."""
     servers, errors, last = {}, [], {} if last is None else last
     for file, scope in ((user_file(user), "global"), (Path(root) / ".mcp.json", "project"), (project_file(root), "project")):
-        if file == project_file(root) and not config.trusted(root):
-            continue
         try:
+            if file == project_file(root) and not config.trusted(root):
+                continue
             data = config.read_json(file) if file.is_file() else {}  # an agent could have put a pipe there
             found = data.get("mcpServers", {}) if isinstance(data, dict) else None
             if not isinstance(found, dict):

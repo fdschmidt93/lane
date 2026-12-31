@@ -11,14 +11,15 @@ from .lines import Selecting
 
 
 class Pick(ModalScreen):
-    """Choose from a list; typing narrows it."""
+    """Choose from a list; typing narrows it, if there is something to search."""
 
     BINDINGS = [("escape,ctrl+c", "dismiss(None)", "cancel")]
     AUTO_FOCUS = "Input"
 
-    def __init__(self, title, rows):
+    def __init__(self, title, rows, now=None, search=True):
         super().__init__()
-        self.label, self.rows = safe(title), [(value, safe(label)) for value, label in rows]
+        self.search, self.label, self.rows = search, safe(title), [(value, safe(label)) for value, label in rows]
+        self.now = next((i for i, (value, _) in enumerate(self.rows) if value == now), 0)
         self.names = Names(label for _, label in self.rows)
 
     def compose(self):
@@ -26,15 +27,18 @@ class Pick(ModalScreen):
             with Vertical(classes="above"):
                 with VerticalScroll(classes="label"):
                     yield Static(self.label, markup=False)
-                yield Input(placeholder="type to narrow")
-            yield Choices(self.line, range(len(self.rows)))
+                if self.search:
+                    yield Input(placeholder="type to narrow")
+            yield (box := Choices(self.line, range(len(self.rows))))
+            box.at = self.now
 
     def line(self, i, chosen, width):
         return Text(cut(self.rows[i][1], width), "reverse" if chosen else "")
 
     def on_input_changed(self, event):
         found = self.names.best(event.value, len(self.rows))
-        self.query_one(Choices).show(sorted(found, key=lambda i: self.rows[i][1].endswith("(no key)")))  # you can hardly mean one of these
+        found = sorted(found, key=lambda i: self.rows[i][1].endswith("(no key)"))  # you can hardly mean one of these
+        self.query_one(Choices).show(found, 0 if event.value or self.now not in found else found.index(self.now))
 
     def on_input_submitted(self, event=None):
         if (i := self.query_one(Choices).row) is not None:

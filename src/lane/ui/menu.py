@@ -1,4 +1,4 @@
-"""The list above the message box: commands after /, files after @, and with Tab whatever fits the word.
+"""The list above the message box: commands after /, files after @, at the beginning also agents, and with Tab whatever fits the word.
 
 Nothing waits for what comes after it. What you type is drawn at once, and soon() notes that there is something to look for. look()
 then searches for what is in the box by now, a short time at once, and hands over the rows that it has. Choices draws those you see.
@@ -156,7 +156,7 @@ class Menu(Choices):
         else:
             line = before[before.rfind("\n") + 1 :]
             at = AT.search(line)
-            lead, word = [x for x in at.groups() if x is not None] if at else ("", re.sub("""^["'`]""", "", re.split(r"\s", line)[-1]))
+            lead, word = [x for x in at.groups() if x is not None] if at else ("", re.split(r"""\s|(?<![\w"'`])[bfrBFR]{0,2}["'`]""", line)[-1])
         start = len(before) - len(word) - len(lead)
         if start != self.quiet or not lead + word:
             self.quiet = None
@@ -185,14 +185,18 @@ class Menu(Choices):
         if words := app.words().get(first[1:]) if re.fullmatch(r"/\S+ \S*", before) else None:
             return "words", [(k, k, " · ".join(filter(None, words[k].values()))) for k in best(word, sorted(words))]
         if before.startswith("/show "):
-            return "show", [(p, p, "") for p in self.paths(word, data=True)]
+            tiles = {b["pane"]: "closed" if b.get("closed") else "in the pane" for b in app.pinned.get(app.current, {}).values()}
+            return "show", [*((n, n, tiles[n]) for n in best(word, [*tiles])), *((p, p, "") for p in self.paths(word, data=True) if p not in tiles)]
         code = before[:1] == ">" and before[1:2] != " "
         if self.asked is None and (not lead or code):
             return "", []
         if not lead and (words := next((c["words"] for c in reversed(commands) if "/" + c["name"] == first), None)) and " " in before:
             words = words(before[: self.start].split()[1:])
             return first[1:], [(x, x, words[x]) for x in best(word, [*words])]
-        return "files", [(quoted(p, self.shell), p, "") for p in self.paths("~/" if word == "~" else word)]
+        agents = {}
+        if lead == "@" and not self.shell and app.to_agents(before[: self.start]):  # whom you write to stands at the beginning
+            agents = {n: how for n, how in app.known().items() if n != app.current and f"@{n}" not in before[: self.start].split()}
+        return "files", [*((f"@{n}", n, agents[n]) for n in best(word, [*agents])), *((quoted(p, self.shell), p, "") for p in self.paths("~/" if word == "~" else word))]
 
     def paths(self, want, data=False):
         """Files that fit, written as you began: from the project, ~/ or /. With data one that has just this name is the first."""
@@ -286,7 +290,7 @@ class Menu(Choices):
 
     @property
     def path(self):
-        """Whether a file is chosen, and not an agent."""
+        """Whether a file is chosen, and not an agent or a tile."""
         return self.kind in ("files", "show") and not self.row[2]
 
     @property

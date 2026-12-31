@@ -41,7 +41,7 @@ import time
 import typing
 from pathlib import Path
 
-from .client import Client, find
+from .client import ENDED, Client, find
 from .core import box, config
 
 LARGEST = 2**25  # bytes of one answer of a host function
@@ -421,7 +421,11 @@ class AsyncAgent:
         try:
             self.session = (await self._client.ask("new", **self._new))["name"]
         except BaseException as e:
+            late = self._client.ending  # somebody has ended lane just when we came
             await self._end()
+            if late and isinstance(e, RuntimeError):
+                self._client = None
+                return await self.__aenter__()
             if isinstance(e, RuntimeError):
                 raise Failed(str(e), kind="model" if getattr(e, "kind", None) else "start") from None
             raise
@@ -533,6 +537,8 @@ class AsyncAgent:
     @property
     def waits_for(self):
         """What it has started and will still wake it, though it does nothing itself now: names of jobs and agents, or "a timer". Until then ask() waits."""
+        if self._me and self._me["status"] == "paused":
+            return "a message, as somebody has paused it"
         if not self._me or self._me["status"] != "idle" or not self._me["waiting"]:
             return ""
         return ", ".join([*(j["name"] for j in self._me["jobs"]), *(n for n, s in self.agents.items() if s["status"] in ("waiting", "starting", "working"))]) or "a timer" * bool(self._me["timers"])
@@ -581,10 +587,12 @@ class AsyncAgent:
                 if self.answers:
                     why = f"it still waited for {self.waits_for} after {limit:g} s" if self.waits_for else f"it was still at work after {limit:g} s"
                 last = f". Before that: {self._note}" if self._note else ""
-                await self._halt()
+                await self._halt(why=f"as its time of {limit:g} s was over")
                 raise TimedOut(f"{why}; the agent was stopped{last}", self._reply(), "timeout") from None
             if m is None:
                 raise Failed("lane has ended", self._reply())
+            if m["op"] == "ending":
+                raise Failed(ENDED, self._reply(), "stopped")
             if m["op"] == "raised":  # by a function that you gave
                 await self._halt()
                 raise m["error"]
@@ -610,7 +618,7 @@ class AsyncAgent:
                 if now["status"] == "failed":
                     why = now.get("error") or "it does not say why"
                     raise Failed(why, self._reply(), now.get("trouble") or "failed")
-                if now["rests"]:
+                if now["rests"] and now["status"] != "paused":  # a message of somebody else makes it go on
                     break
         await self._told(left)
         while not heard.empty():
@@ -624,12 +632,12 @@ class AsyncAgent:
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(self._calls.join(), limit)
 
-    async def _halt(self):
+    async def _halt(self, **why):
         """Stop the agent and wait until it has; not for ever, as what it runs may not let itself be stopped."""
         with contextlib.suppress(TimeoutError, RuntimeError, OSError):
             async with asyncio.timeout(5):
                 self._send("unqueue")
-                n = (await self._client.ask("stop", session=self.session, all=True))["n"]
+                n = (await self._client.ask("stop", session=self.session, all=True, **why))["n"]
                 while not (self._me["rests"] and self._me["heard"] >= n) and await self._heard.get() is not None:
                     pass
 
@@ -655,7 +663,7 @@ class AsyncAgent:
                     if name == self.session:
                         self._note = m.get("note")
                         self._hear(m)
-                elif op == "dropped" and name == self.session:
+                elif op == "ending" or op == "dropped" and name == self.session:
                     self._hear(m)
                 elif op == "ask" and (name == self.session or name in self.agents):
                     self._do(m["id"], self._question(m))

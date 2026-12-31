@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import unicodedata
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -31,6 +32,7 @@ NO_KEYS = "import ctypes, os, sys; ctypes.CDLL(None).syscall(int(sys.argv[1]), 1
 NO_TRUST = "lane's own environment, as the project is not trusted (/trust, then /restart)"
 SAFE = ("LANG", "LC_ALL", "LC_CTYPE", "TZ")
 NO_UV = "lane's own environment, not the project's .venv: that needs uv, which is not in PATH"
+LETTERS = str.maketrans({"ß": "ss", "æ": "ae", "Æ": "Ae", "œ": "oe", "Œ": "Oe", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D", "ł": "l", "Ł": "L"})  # those that are no letter with a mark
 SETTINGS = ("bashTool", "compaction", "contextFiles", "sandbox", "shellCommandPrefix", "trusted")  # what a session in the closed box is told
 
 
@@ -40,6 +42,11 @@ def known(kind):
 
 def within(path, folder):
     return path == folder or folder in path.parents
+
+
+def name(kind):
+    """What a setting is called on the command line."""
+    return {True: "on", False: "off"}.get(kind, kind)
 
 
 def inside(path, folder, what="path"):
@@ -53,6 +60,23 @@ def inside(path, folder, what="path"):
 def worktree(sup, s):
     """Does it work in a folder of git's of its own, and not in the project itself?"""
     return any((p / ".git").is_file() for p in (s.root, *s.root.parents) if not within(sup.base(s), p))
+
+
+def plain(name):
+    """The name of an agent, which is also that of a folder and a branch, and typed after @: letters without their marks (ü → u, ß → ss)."""
+    name = unicodedata.normalize("NFKD", name.translate(LETTERS)).encode("ascii", "ignore").decode()
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", name).strip("-") or "agent"
+
+
+def gone(folder, home):
+    """What to say if a project, a worktree or the folder of an agent is not there any more, else None. Nothing is made, run or written in its place:
+    git in a folder that only looks like the worktree finds the project around it. home: the .lane of its project."""
+    if home / "trees" in folder.parents:
+        tree = home / "trees" / folder.relative_to(home / "trees").parts[0]
+        if home.parent.is_dir() and not (tree / ".git").exists():
+            return (f"the worktree {tree} is gone. What was committed there is on its branch: "
+                    f"`git worktree prune; git worktree add {tree} lane/{tree.name}` in {home.parent} brings that back")
+    return None if folder.is_dir() else f"the folder {folder} is not there (any more)"
 
 
 def argv(command):

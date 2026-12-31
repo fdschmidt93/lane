@@ -34,13 +34,13 @@ class Fake:
         self.root, self.socket, self.got, self.w = tmp / "project", tmp / "s.sock", [], None
         (self.root / ".lane").mkdir(parents=True)
         self.sessions, self.blocks, self.asks, self.settings, self.n = {}, {}, [], {"projectPlugins": True, "userDir": str(tmp / "user")}, 0
-        self.answers = {}
+        self.answers, self.spent = {"leave": {"here": True, "agents": 0, "jobs": 0}}, 0.0
         self.add("main")
 
     def add(self, name, blocks=(), **kw):
         self.sessions[name] = {"name": name, "status": "idle", "parent": None, "task": "", "model": "demo/m", "alone": True, "thinking": None, "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0},
                                "context": 0, "window": 1000, "root": str(self.root), "python": "", "jobs": [], "ended": [], "timers": 0, "waiting": 0, "heard": 0, "rests": True, "unread": [], "levels": [], "change": None, "earlier": dict.fromkeys(("input", "cached", "written", "output", "cost"), 0), "hit": None, "input": ["text"],
-                               "since": time.time(), "tags": [], "report": "", "began": None, "done_at": None, **kw}
+                               "since": time.time(), "alive": True, "tags": [], "report": "", "began": None, "done_at": None, "seen": 0, **kw}
         self.blocks[name] = [{"id": f"{name}{i}", **b} for i, b in enumerate(blocks)]
 
     async def open(self):
@@ -53,9 +53,11 @@ class Fake:
             m = json.loads(line)
             self.got.append(m)
             if m["op"] == "hello":
-                self.send("state", root=str(self.root), sessions=list(self.sessions.values()), blocks=self.blocks, ui={}, notes=[], asks=self.asks, settings=self.settings)
+                self.send("state", root=str(self.root), spent=self.spent, sessions=list(self.sessions.values()), blocks=self.blocks, ui={}, notes=[], asks=self.asks, settings=self.settings)
             elif m.get("rid"):
                 self.send("answer", rid=m["rid"], **self.answers.get(m["op"], {}))
+                if m["op"] == "leave" and not m.get("dry"):
+                    break
         w.close()
 
     def send(self, op, **kw):
@@ -68,13 +70,14 @@ class Fake:
         return b["id"]
 
     def status(self, name, status):
-        self.sessions[name].update(status=status, rests=status != "working")
+        self.sessions[name].pop("error", None)
+        self.sessions[name].update(status=status, rests=status != "working", since=time.time(), **({"error": ""} if status == "failed" else {}))
         self.send("session", session=self.sessions[name])
 
     def unread(self, *texts, name="main", state="queued"):
         """What this agent was sent and has not read; "@kid text" is from kid."""
         self.sessions[name]["unread"] = [{"id": f"u{t}", "kind": "user", "text": t, "state": state} for t in texts]
-        self.answers["unqueue"] = {"text": "\n".join(texts)}
+        self.answers["unqueue"] = {"text": "\n".join(texts), "time": 0}
         self.send("session", session=self.sessions[name])
 
     def ask(self, id, question, options=()):
@@ -353,7 +356,7 @@ async def test_a_draft_survives_the_history(ui):
 
 
 @pytest.mark.parametrize(("keys", "told"), [
-    (["up", "ctrl+u", "ctrl+d"], "my draft"),  # an earlier message, of which you deleted all
+    (["up", "ctrl+u", "ctrl+d", "ctrl+d"], "my draft"),  # an earlier message, of which you deleted all
     (["up", "!", "/detach"], "my draft\none!"),  # you made something else of it
     (["up", "!", "up", "/detach"], "one!\nmy draft"),
     (["up", "!", "show kid", "/detach"], "one!\nmy draft"),
@@ -363,7 +366,7 @@ async def test_a_draft_survives_the_history(ui):
 async def test_leaving_tells_all_that_you_wrote(ui, tmp_path, keys, told):
     ui.fake.add("main", [{"kind": "text", "md": "hello"}])
     ui.fake.add("kid", parent="main")
-    with open(tmp_path / "kept", "w+") as f:
+    with open(tmp_path / "kept", "w+b") as f:
         fake, app, pilot = await ui(kept=f)
         said = []
         await pilot.press(*"one", "enter", *"my draft")
@@ -382,7 +385,7 @@ async def test_leaving_tells_all_that_you_wrote(ui, tmp_path, keys, told):
             if k == "shift+up":
                 await until(lambda: not app.typing)
         await until(lambda: said)
-        assert said == [told and f"you were writing:\n{told}"]
+        assert ("" if said[0] is None else said[0]).partition("you were writing:\n")[2] == (told or "") and len(said) == 1
 
 
 async def test_a_command_that_begins_a_message_keeps_yours(ui):
@@ -414,7 +417,7 @@ async def test_a_letter_with_alt_is_no_letter(ui):
 
 async def test_an_earlier_message_that_you_change_is_yours(ui, tmp_path):
     ui.fake.add("kid", parent="main")
-    with open(tmp_path / "kept", "w+") as f:
+    with open(tmp_path / "kept", "w+b") as f:
         fake, app, pilot = await ui(kept=f)
         box = app.query_one(Prompt)
         await pilot.press(*"one", "enter", *"two", "enter", *"draft", "up", *" changed", "up")
@@ -444,8 +447,11 @@ async def test_what_you_wrote_to_an_agent_that_is_gone(ui):
         await pilot.press(*f"for {name}")
         del fake.sessions[name], fake.blocks[name]
         fake.send("gone", name=name) if name == "two" else fake.w.transport.abort()
-        await until(lambda: app.current == "main" and not app.building.locked())
+        await until(lambda: name not in app.sessions and not app.building.locked())
         await settle(pilot, 1)
+        assert box.text == f"for {name}" and app.current == name and re.search(r"agents +main", seen(app))  # where you can go
+        await pilot.press("ctrl+pagedown")
+        await until(lambda: app.current == "main" and not app.building.locked())
         assert box.text == ""
         await pilot.press("up")
         assert box.text == f"for {name}"
@@ -505,9 +511,10 @@ async def test_own_words_answer_an_agent_but_not_lane(ui):
     fake.send("ask", id="q2", session="main", question="Name?", options=[], free=True)
     await until(lambda: "Allow it?" in seen(app))
     await pilot.pause(0.6)
-    await pilot.press(*"yes please", "enter")  # neither a number nor a choice: a message
-    await until(lambda: fake.of("user"))
-    await pilot.press(*"YES", "enter")
+    await pilot.press(*"yes please", "enter")  # neither a number nor a choice: you still have it
+    await until(lambda: any("Answer with a number from 1 to 2" in n.message for n in app._notifications))
+    assert app.query_one(Prompt).text == "yes please"
+    await pilot.press("ctrl+u", *"YES", "enter")
     await until(lambda: "Name?" in seen(app))
     assert "Allow it?" not in seen(app)
     await pilot.press(*"Eve", "enter")  # at once: the question has only just come up
@@ -515,7 +522,7 @@ async def test_own_words_answer_an_agent_but_not_lane(ui):
     await pilot.press(*"Ada", "enter")
     await until(lambda: len(fake.of("answer")) == 2)
     assert [(m["id"], m["answer"]) for m in fake.of("answer")] == [("q1", "yes"), ("q2", "Ada")]
-    assert [m["text"] for m in fake.of("user")] == ["yes please", "Eve"]
+    assert [m["text"] for m in fake.of("user")] == ["Eve"]
 
 
 async def test_a_question_of_a_server_is_answered_only_where_it_stands(ui):
@@ -541,7 +548,7 @@ async def test_a_question_of_a_server_is_answered_only_where_it_stands(ui):
     assert [(m["id"], m["answer"]) for m in fake.of("answer")] == [("q1", "because"), ("q2", "Ada")]
 
 
-async def test_escape_declines_a_question_of_lane_and_pauses_an_agent(ui):
+async def test_escape_declines_a_question_of_lane_and_of_an_agent(ui):
     fake, app, pilot = await ui()
     fake.send("ask", id="q1", session=None, question="Allow it?", options=["yes", "no"], free=False)
     await until(lambda: "Allow it?" in seen(app))
@@ -553,8 +560,8 @@ async def test_escape_declines_a_question_of_lane_and_pauses_an_agent(ui):
     await until(lambda: "Name?" in seen(app))
     await pilot.pause(0.6)
     await pilot.press("escape")
-    await until(lambda: fake.of("stop"))
-    assert len(fake.of("answer")) == 1
+    await until(lambda: len(fake.of("answer")) == 2)
+    assert fake.of("answer")[1]["answer"] is None and not fake.of("stop")
 
 
 async def test_a_question_does_not_cover_an_open_dialog(ui):
@@ -651,7 +658,7 @@ async def test_small_terminal(ui):
     f.parent.mkdir()
     f.write_text("from lane.ui.api import panel\n@panel('p')\ndef p(): return 'side\\n' * 40\n@panel('t', 'top')\ndef t(): return 'top\\n' * 40\n@panel('b', 'bottom')\ndef b(): return 'bottom\\n' * 40\n")
     fake.block(kind="say", md="| a | b |\n|---|---|\n| " + "x" * 80 + " | y |\n\nthe last line")
-    await until(lambda: "side" in seen(app), 4)
+    await until(lambda: "bottom" in seen(app), 4)  # that at the side has no room here
     await settle(pilot)
     app.query_one(Prompt).text = "\n".join("abc")
     await settle(pilot)
@@ -1275,6 +1282,7 @@ async def test_a_lost_connection_comes_back_and_the_end_keeps_your_text(ui):
     await until(lambda: "AND LATER" in seen(app))
     told = []
     app.exit = lambda **kw: told.append(kw["message"])
+    fake.send("ending")
     fake.server.close()
     fake.socket.unlink(missing_ok=True)
     fake.w.close()
@@ -1283,13 +1291,13 @@ async def test_a_lost_connection_comes_back_and_the_end_keeps_your_text(ui):
 
 
 async def test_lane_has_ended_before_the_interface_is_there(tmp_path):
-    kept = open(tmp_path / "kept", "w+")
-    json.dump(["main", {"main": "half a thought"}], kept)
+    kept = open(tmp_path / "kept", "w+b")
+    kept.write(json.dumps({"current": "main", "drafts": {"main": ["half a thought", None]}, "unsent": [], "shown": {}}).encode())
     app, told = LaneApp(str(tmp_path / "gone.sock"), kept=kept), []
     app.exit = lambda **kw: told.append(kw["message"])
     async with app.run_test():
         await until(lambda: told, 5)
-    assert told == ["lane has ended; you were writing:\nhalf a thought"]
+    assert told == ["lane has ended unexpectedly; `lane -c` goes on with its conversations; you were writing:\nhalf a thought"]
 
 
 # -- the window of loaded blocks, and moments between two things ---------------------------------------------------------------
@@ -1431,6 +1439,13 @@ async def test_a_command_leaves_you_where_you_read(ui):
 async def test_ctrl_home_goes_to_the_beginning(ui):
     ui.fake.add("main", talk(1000))
     fake, app, pilot = await ui()
+    await pilot.press("ctrl+home")
+    await until(lambda: "answer 0 " in seen(app))
+    await settle(pilot)
+    await pilot.press(*"only")
+    assert app.query_one(Prompt).text == "only" and "answer 0 " in seen(app)  # you go on writing, as after page up
+    await pilot.press("ctrl+u", "ctrl+end")
+    await until(lambda: "answer 999" in seen(app))
     for key in ("ctrl+home", "g"):
         app.type()
         await settle(pilot)
@@ -1499,7 +1514,7 @@ async def test_many_keys_at_once_are_no_silence(ui):
 async def test_the_next_interface_goes_on_with_what_you_were_writing(ui, tmp_path):
     """After /reload, or a plugin that failed or hung."""
     ui.fake.add("kid", parent="main")
-    with open(tmp_path / "kept", "w+") as f:
+    with open(tmp_path / "kept", "w+b") as f:
         fake, app, pilot = await ui(kept=f)
         app.query_one(Prompt).text = "for main"
         await app.show_session("kid")
@@ -1509,6 +1524,46 @@ async def test_the_next_interface_goes_on_with_what_you_were_writing(ui, tmp_pat
         assert (app.current, app.query_one(Prompt).text) == ("kid", "for the kid")
         await app.show_session("main")
         assert app.query_one(Prompt).text == "for main"
+
+
+async def test_a_key_that_was_looked_at_does_not_come_again(ui, tmp_path):
+    """The interface that hung with it would hang again."""
+    from textual.events import Key
+
+    with open(tmp_path / "kept", "w+b") as f:
+        fake, app, pilot = await ui(kept=f)
+        app.keep()
+        keys = [Key("f7", None), Key("f8", None)]
+        [app.kept.came(k) for k in keys]
+        await app.on_event(keys[0])
+        _, app, pilot = await ui(kept=f)
+        assert [k.key for k in app.kept.keys] == ["f8"]
+
+
+async def test_an_answer_stays_one_in_the_next_interface(ui, tmp_path, monkeypatch):
+    monkeypatch.setattr("lane.ui.app.SEEN", 0)
+    asks = [{"id": x, "session": s, "question": "Which name?", "options": [], "free": True} for x, s in (("q1", "main"), ("q2", "kid"))]
+    ui.fake.add("kid", parent="main")
+    with open(tmp_path / "kept", "w+b") as f:
+        fake, app, pilot = await ui(kept=f)
+        await pilot.press(*"a message")
+        fake.send("ask", **asks[0])
+        await until(lambda: "stays a message" in seen(app))
+        await app.show_session("kid")
+        fake.send("ask", **asks[1])
+        await until(lambda: "Which name?" in seen(app))
+        await pilot.press(*"my own")
+        app.keep()
+        fake.asks = asks
+        _, app, pilot = await ui(kept=f)
+        await until(lambda: "Which name?" in seen(app))
+        assert "stays a message" not in seen(app)
+        await pilot.press("enter")
+        await until(lambda: fake.of("answer"))
+        assert fake.of("answer")[0]["id"] == "q2" and fake.of("answer")[0]["answer"] == "my own"
+        await app.show_session("main")
+        assert app.query_one(Prompt).text == "a message"
+        await until(lambda: "stays a message" in seen(app))
 
 
 # -- what is open, and the place where you read --------------------------------------------------------------------
@@ -1588,7 +1643,7 @@ async def test_what_you_read_stays_when_a_text_grows(ui, above):
 async def test_nobody_tries_again_after_the_end(ui):
     fake, app, pilot = await ui()
     fake.block(id="t", kind="text", state="running")
-    fake.send("delta", session="main", block="t", reset=True, note="It is busy. Trying again", again=time.time() + 40)
+    fake.send("delta", session="main", block="t", note="It is busy. Trying again", again=time.time() + 40)
     left = lambda: [int(n) for n in re.findall(r"busy. Trying again in (\d+) s", seen(app))]  # noqa: E731
     await until(left)
     first = left()
@@ -1601,8 +1656,8 @@ async def test_nobody_tries_again_after_the_end(ui):
 async def test_while_its_conversation_is_shortened_an_agent_works(ui):
     fake, app, pilot = await ui()
     fake.block(id="n", kind="notice", text="shortening the conversation …", state="running", time=time.time() - 60)
-    fake.send("delta", session="main", block="n", reset=True, note="(HTTP 500) down Trying again in 4 s.")
-    await until(lambda: "main working 6" in seen(app) and "esc stops" in seen(app) and "Trying again in 4 s." in seen(app))
+    fake.send("delta", session="main", block="n", note="(HTTP 500) down. Trying again", again=time.time() + 40)
+    await until(lambda: "main working 6" in seen(app) and "esc stops" in seen(app) and re.search(r"down. Trying again in \d+ s", seen(app)))
     fake.block(id="n", kind="notice", text="not shortened: down", state="done")
     await until(lambda: "main idle" in seen(app) and "esc stops" not in seen(app) and "Trying again" not in seen(app))
 
@@ -1653,7 +1708,7 @@ async def test_a_turn_that_ends_without_an_answer_says_so(ui):
     fake, app, pilot = await ui()
     fake.block(id="a", kind="text", state="done", reasoning="Now I write it.")  # with calls
     fake.block(id="b", kind="text", state="done", reasoning="Now I write it.", final=True)
-    await until(lambda: seen(app).count("thought: Now") == 2)
+    await until(lambda: seen(app).count("thought: Now") == 2 and "no answer" in seen(app))
     assert seen(app).count("no answer") == 1
 
 
@@ -1845,6 +1900,7 @@ async def test_a_table_without_a_title_folds(ui, block, line):
     fake, app, pilot = await ui()
     fake.block(id="t", **block)
     await until(lambda: "loss" in seen(app))
+    await settle(pilot)
     before = log(app)
     await pilot.press("tab", "space")
     await settle(pilot)
@@ -2070,9 +2126,16 @@ async def test_a_block_that_changes_above_does_not_undo_a_key(ui, order):
 async def test_a_dialog_has_the_background_of_the_terminal_and_no_empty_half(ui):
     fake, app, pilot = await ui((80, 24))
     app.theme = "textual-light"
+    for i in range(20):
+        fake.block(kind="text", md=f"line {i} of it", state="done")
+    await until(lambda: "line 19 of it" in seen(app))
+    await settle(pilot)
+    first = lambda: [(s.text, *(None if c is None or c.is_default else c for c in (s.style.color, s.style.bgcolor))) for s in next(x for x in app.screen._compositor.render_strips() if re.match(r" +line \d+ of it", x.text))]  # noqa: E731
+    before = first()
     app.run_command("/theme")
     await until(lambda: isinstance(app.screen, Pick))
     await settle(pilot)
+    assert len(before) > 1 and first() == before  # what is behind it is as light as it was
     box, rows = app.screen.query_one(".dialog"), app.screen.query_one(Choices)
     colours = [s.style.bgcolor for s in rows.render_line(1) if s.text.strip()]
     assert colours and all(c is None or c.is_default for c in colours)  # the letters have the terminal's own colour, too
@@ -2114,10 +2177,14 @@ async def test_a_pasted_picture_is_named_as_its_agent_finds_it(ui, monkeypatch):
     monkeypatch.setattr(LaneApp, "is_headless", False), monkeypatch.delenv("SSH_CONNECTION", raising=False)
     monkeypatch.setattr(app, "clipboard_tool", lambda: (["wl-copy"], ["wl-paste"]))
     monkeypatch.setattr("lane.ui.app.subprocess.run", lambda *a, **k: SimpleNamespace(stdout=b"image/png"))
+    for name in ("main", "kid"):
+        (fake.root / ".lane/s" / name).mkdir(parents=True)  # as the supervisor does, before anybody sees them
     names = [app.picture_from_clipboard().strip(" @")]
     await app.show_session("kid")
     names.append(app.picture_from_clipboard().strip(" @"))
     assert (fake.root / names[0]).is_file() and (fake.root / "sub").mkdir() is None and (fake.root / "sub" / names[1]).is_file()
+    fake.root.rename(fake.root.parent / "moved")
+    assert not app.picture_from_clipboard() and not fake.root.exists()  # no second project where it was
 
 
 @pytest.mark.parametrize("how", ["ctrl+d", "/detach"])
@@ -2132,4 +2199,7 @@ async def test_what_you_have_not_sent_stays_in_the_terminal(ui, how):
     await app.show_session("tests")
     await settle(pilot)
     await pilot.press(how) if how[0] == "c" else app.run_command(how)
-    await until(lambda: told[1:] == ["you were writing:\nhalf a thought"])
+    if how[0] == "c":
+        await until(lambda: any("ctrl+d again" in n.message for n in app._notifications))
+        await pilot.press(how)
+    await until(lambda: told[1:] and told[1].endswith("you were writing:\nhalf a thought"))

@@ -158,7 +158,8 @@ class Servers:
             raise AttributeError(k)
         names = servers()
         if k not in names:
-            raise AttributeError(f"no MCP server {k!r}; there are:\n{self}")
+            off = k in _idents(state.call("mcp.list").get("disabled", ()))
+            raise AttributeError(f"the user has disabled the MCP server {k!r}" if off else f"no MCP server {k!r}; there are:\n{self}", name=k, obj=None)  # so that Python does not guess another name
         return Server(names[k]["name"])
 
     def __dir__(self):

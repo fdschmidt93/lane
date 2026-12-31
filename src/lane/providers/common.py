@@ -290,7 +290,7 @@ async def post(model, path, head, payload, handle, timeout):
         raise ProviderError(f"The base URL of provider {who} is not a valid address. Correct baseUrl in {file()}.") from None
     except httpx2.HTTPError as e:
         host = httpx2.URL(url).host
-        raise ProviderError(f"The connection to {who} ({host}) failed: {str(e) or type(e).__name__}.", True, None, "network", "Check the network and baseUrl, then try again.") from None
+        raise ProviderError(f"The connection to {who} ({host}) failed: {str(e).rstrip('.') or type(e).__name__}.", True, None, "network", "Check the network and baseUrl, then try again.") from None
 
 
 def step(model, handle, event, text):

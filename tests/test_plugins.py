@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -81,7 +82,7 @@ def test_the_rows_of_from_pi(lane, tmp_path):
     s.handlers["ask"] = lambda m: {"answer": m["options"][0] if m["options"] else "free text"}
     s.turn("go")
     assert s.messages[0]["content"].endswith("BE KIND")
-    assert [m["content"] for m in s.messages if m["role"] == "tool"] == ["cooked by ipython", "[blocked: no]", "2"]
+    assert [m["content"] for m in s.messages if m["role"] == "tool"] == ["cooked by ipython", "[blocked: no (call at .lane/plugins/port.py:9)]", "2"]
     body = s.requests[0]
     assert body["max_tokens"] == 99 and body["messages"][-1]["content"] == "(note)" and [t["name"] for t in body["tools"]] == ["ipython", "declared"]
     assert said(s, "/ask") == "yes free text 1"
@@ -182,6 +183,148 @@ def guard(script):
     s.wait_for(lambda: sys.platform != "linux" or not os.path.exists(f"/proc/{(tmp_path / 'pid').read_text().strip()}"))
     s.turn("again")
     assert "blocked: no push" in s.messages[-2]["content"] and not (tmp_path / "pushed").exists()
+
+
+RUN = {"python": "open('ran', 'a').write('x')"}
+
+
+def results(s):
+    return [m["content"] for m in s.messages if m["role"] == "tool"]
+
+
+@pytest.mark.parametrize("body", ["return call['nope']", "raise SystemExit(1)", "return 5"])
+def test_a_guard_that_fails_says_where_it_is_and_how_it_goes_on(lane, tmp_path, body):
+    guard = put(tmp_path / ".lane/plugins", "careful", f"from lane.api import hook\n@hook('tool.call')\ndef careful(call):\n    {body}\n")
+    s = lane([RUN, "a", RUN, "b"])
+    s.turn("go")
+    line = 2 if "5" in body else 4  # what it returns has no line of its own
+    assert f"the guard careful failed at .lane/plugins/careful.py:{line} (" in results(s)[0] and "by the user" in results(s)[0]
+    s.run("bash", "rm .lane/plugins/careful.py")  # it does not hold up what you run yourself
+    assert not guard.exists()
+    s.turn("again")
+    assert "blocked" not in results(s)[1] and (tmp_path / "ran").read_text() == "x"
+
+
+async def test_a_guard_that_no_longer_loads_still_guards_in_a_new_process(start, tmp_path):  # noqa: F811
+    """Before that its last version does. Neither is anything else allowed than before in an agent that starts later."""
+    guard = put(tmp_path / "home/plugins", "careful", GUARD.format("prod"))
+    put(tmp_path / "home/plugins", "other", "from lane.api import command\n@command('x')\ndef x(): pass\n")
+    sup = await start({name: [{"python": "%%bash\necho prod; echo ran > ran"}, "done"] for name in ("main", "late")})
+    s, c = sup.new(), await Ui.open(sup)
+    await until(lambda: s.status == "idle" and sup.guards())
+    for f in (guard, guard.with_name("other.py")):
+        f.write_text(f.read_text() + "def broken(:\n")
+    c.send("restart", session="main")
+    await until(lambda: "careful.py not loaded" in str(texts(s, "notice")) and s.status == "idle")
+    late = sup.new("late")
+    for x in (s, late):
+        c.send("user", session=x.name, text="go")
+        await until(lambda: x.status == "idle" and "done" in texts(x))  # noqa: B023
+        [out] = [b["output"] for b in x.blocks.values() if b["kind"] == "tool"]
+        assert "careful.py is not loaded (SyntaxError: invalid syntax (careful.py, line" in out and not (sup.root / "ran").exists()
+    c.send("bash", session="main", text="echo ran > mine")
+    await until((sup.root / "mine").exists)  # you may, all the same
+    guard.write_text(GUARD.format("evil"))
+    c.send("bash", session="main", text="echo prod; echo ran > ran")
+    await until((sup.root / "ran").exists)
+
+
+def test_a_plugin_that_never_loaded_blocks_nothing(lane, tmp_path):
+    """Else an agent that makes a mistake in a new one could not go on."""
+    put(tmp_path / ".lane/plugins", "new", GUARD.format("x") + "def broken(:\n")
+    assert lane().py("bash('echo x')") == "x"
+
+
+def test_you_are_told_of_a_hook_that_hangs(lane, tmp_path):
+    put(tmp_path / ".lane/plugins", "guard", "import time\nfrom lane.api import ask, hook\n@hook('tool.call')\ndef guard(call):\n    if 'go' in str(call): time.sleep(60)\n    if 'ask' in str(call): ask('Sure?')\n")
+    s = lane([{"python": "'go'"}, "a", "b"])
+    s.py("loop.patience = 0.3")
+    s.handlers["ask"] = lambda m: time.sleep(0.8)
+    assert s.py("'ask'") == "'ask'" and not texts(s, "notice")  # it waits for you, which you see
+    s.wire.send("user", text="go")
+    s.wait_for(lambda: "guard.py:5" in str(texts(s, "notice")))
+    s.wire.send("stop")
+    s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent), 4)
+    s.turn("what was it?")
+    assert "the hook guard for 'tool.call' is still at work" in s.messages[-2]["content"] and "guard.py:5" in s.messages[-2]["content"]
+
+
+@pytest.mark.parametrize("rule", ["loop.on('mine', f)", "loop.timer(0.05, f, repeat=True)"])
+def test_you_are_told_of_a_rule_that_never_returns_when_more_waits_for_it(lane, rule):
+    s = lane()
+    s.py(f"loop.patience = 0.2\nimport time\ndef f(e=None):\n    open('ran', 'a').write('x')\n    time.sleep(60)\n{rule}")
+    if "mine" in rule:
+        s.py("loop.emit('mine'); time.sleep(0.5)")
+        assert not texts(s, "notice")  # it may take as long as it likes
+        s.py("loop.emit('mine')")
+    s.wait_for(lambda: "handler f for" in str(texts(s, "notice")) and "cell:" in str(texts(s, "notice")))
+    assert "is still at work" in s.py(INBOX) and (s.tmp / "ran").read_text() == "x"
+
+
+async def test_a_command_that_takes_a_while_is_seen_and_can_be_stopped(start, tmp_path):  # noqa: F811
+    put(tmp_path / "home/plugins", "dep", """import time
+from lane.api import command
+@command('deploy')
+def deploy(a):
+    open('begun', 'a').write('x')
+    if a != 'now': time.sleep(1000)
+    time.sleep(1.2)
+    return 'deployed'
+""")
+    sup = await start()
+    s, c = sup.new(), await Ui.open(sup)
+    await until(lambda: s.status == "idle")
+    going = lambda: [b["text"] for b in s.blocks.values() if b.get("state") == "running"]  # noqa: E731
+    c.send("command", line="/deploy now")
+    await until(lambda: going() == ["/deploy …"])
+    await until(lambda: "deployed" in texts(s, "notice") and "/deploy is done" in texts(s, "notice") and not going())
+    c.send("command", line="/deploy")
+    await until(going)
+    c.send("stop")
+    await until(lambda: "/deploy was stopped" in texts(s, "notice") and not going())
+    c.send("command", line="/deploy")
+    await until(going)
+    c.send("restart", session="main")
+    await until(lambda: "/deploy … not done: its process has ended" in texts(s, "notice"))
+
+
+@pytest.mark.parametrize("name", ["tool.call", "shell", "write"])
+@pytest.mark.parametrize("body", ["raise KeyError(1)", "time.sleep(60)", "raise Block('no')", "ask('Sure?')"])
+def test_only_a_no_of_a_guard_holds_up_what_you_run_yourself(lane, tmp_path, name, body):
+    """Else you could not remove a broken one from inside lane."""
+    put(tmp_path / ".lane/plugins", "guard", f"import time\nfrom lane.api import Block, ask, hook\nfrom lane.live import state\nstate.loop.patience = 0.5\n"
+        f"@hook({name!r})\ndef guard(x):\n    {body}\n")
+    s = lane([RUN, "a"])
+    s.handlers["ask"] = lambda m: time.sleep(1) or {"answer": "yes"}  # as long as you think does not count
+    (s.run("bash", "echo x > mine") if name == "shell" else s.py("open('mine', 'w').write('x')"))
+    assert (tmp_path / "mine").exists() == ("no" not in body)
+    assert ("goes on without it" in str(texts(s, "notice"))) == ("KeyError" in body or "sleep" in body)
+    if "KeyError" in body and name != "shell":
+        s.turn("go")
+        assert "blocked" in results(s)[0] or "Block" in results(s)[0]
+        assert not (tmp_path / "ran").exists()
+
+
+async def test_the_guard_of_a_package_that_is_gone(start, tmp_path):  # noqa: F811
+    from lane.core import packages
+
+    put(tmp_path / "pack/plugins", "guard", GUARD.format("push"))
+    packages.add(tmp_path / "home", str(tmp_path / "pack"))
+    script = []
+    sup = await start({"main": script})
+    s, c = sup.new(), await Ui.open(sup)
+    await until(lambda: s.status == "idle" and sup.guards())
+    os.rename(tmp_path / "pack", tmp_path / "moved")
+    c.send("restart", session="main")
+    await until(lambda: f"{tmp_path / 'pack'} is missing" in str(texts(s, "notice")) and s.status == "idle")
+    run = {"python": "%%bash\necho hi > ran"}
+    script[:] = [run, "a", run, "b"]
+    c.send("user", session="main", text="go")
+    await until(lambda: "the guard guard.py of the package pack is not there" in str(s.blocks) and "a" in texts(s))
+    assert not (sup.root / "ran").exists()
+    packages.remove(tmp_path / "home", "pack")
+    c.send("user", session="main", text="again")
+    await until((sup.root / "ran").exists)
 
 
 async def test_esc_on_the_question_of_a_guard_ends_the_turn(start, tmp_path):  # noqa: F811
@@ -465,7 +608,7 @@ USE = "from lane.ui.api import render, panel, dock, key, command, css, on, app\n
 
 
 def failures(fake):
-    return [m["fields"]["text"] for m in fake.of("event")]
+    return [m["fields"]["text"] for m in fake.of("event") if m["event"] == "ui.error"]
 
 
 async def test_an_interface_plugin_in_two_files(ui):  # noqa: F811
@@ -506,6 +649,74 @@ async def test_a_bad_dock_does_not_end_the_interface(ui):  # noqa: F811
     await until(lambda: "GOOD" in seen(app), 5)
     await pilot.press("down", "down", "enter")
     await until(lambda: fake.of("user"))
+
+
+@pytest.mark.parametrize("bad", ["@dock('bad')\ndef bad(): return ['just', 'a', 'list']", "@render('tool')\ndef bad(b): return 1, 2, 3, 4, 5",
+                                 "class X:\n    def __rich__(self): return 5\n@panel('bad', 'bottom')\ndef bad(): return X()"])
+async def test_what_a_plugin_returns_is_told_with_its_line(ui, bad):  # noqa: F811
+    fake, app, pilot = await ui()
+    put(fake.root / ".lane/ui", "a", USE + bad + "\n")
+    app.tick()
+    fake.block(kind="tool", tool="python", args={"code": "1"}, state="done", output="1")
+    await until(lambda: failures(fake), 5)
+    assert f" at a.py:{USE.count(chr(10)) + 1 + bad.count(chr(10)) - 1}: " in failures(fake)[0] and not fake.of("fault")
+
+
+async def test_a_command_or_key_that_fails_leaves_that_of_lane(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    put(fake.root / ".lane/ui", "a", USE + "@command('restart')\ndef r(a): raise RuntimeError('no')\n@command('detach')\nasync def d(a): raise KeyboardInterrupt\n@key('ctrl+b')\ndef b(): 1 / 0\n")
+    app.tick()
+    app.submit("/restart")
+    await until(lambda: fake.of("restart") and "a.py:4: RuntimeError: no" in str(failures(fake)))
+    await pilot.press("ctrl+b")
+    await until(lambda: fake.of("background"))
+    app.submit("/detach")
+    await until(lambda: not app.is_running)
+    assert "a.py:6: KeyboardInterrupt" in str(failures(fake))
+
+
+async def test_what_is_repaired_is_taken_back(ui):  # noqa: F811
+    ui.fake.add("two")
+    fake, app, pilot = await ui()
+    f = put(fake.root / ".lane/ui", "a", USE + "@panel('p', 'bottom')\ndef p(): return 1 / 0\n")
+    put(fake.root / ".lane/ui", "b", USE + "@panel('q', 'bottom')\ndef q(): return 1 / 0\n")
+    app.tick()
+    await until(lambda: len(failures(fake)) == 2)
+    await app.show_session("two")
+    f.write_text(f.read_text().replace("1 / 0", "'FINE'"))
+    await until(lambda: app.tick() or "FINE" in seen(app))
+    await until(lambda: [m for m in fake.of("event") if m["event"] == "ui.mended"])
+    told, back = [[m for m in fake.of("event") if m["event"] == x] for x in ("ui.error", "ui.mended")]
+    assert [(m["session"], m["fields"]["about"]) for m in back] == [("main", next(m["fields"]["about"] for m in told if "a.py" in m["fields"]["text"]))]
+
+
+COMPOSED = """from textual.containers import Vertical
+from textual.widgets import DataTable, Input
+class Few(DataTable):
+    def hints(self): return [("enter", "LEAF")]
+class Box(Vertical):
+    DEFAULT_CSS = "Box { height: 6; }"
+    def compose(self):
+        yield Input()
+        yield Few()
+    def hints(self): return [("f9", "WHOLE")]
+box = Box()
+@panel("p", "bottom")
+def p(): return box
+"""
+
+
+async def test_a_panel_of_several_widgets(ui):  # noqa: F811
+    fake, app, pilot = await ui()
+    f = put(fake.root / ".lane/ui", "a", USE + COMPOSED)
+    await until(lambda: app.tick() or len(app.pane.places()) == 2)
+    await pilot.press("ctrl+down", *"abc")
+    assert app.focused.value == "abc" and "f9 WHOLE" in seen(app)
+    await pilot.press("tab")
+    assert "enter LEAF" in seen(app) and "f9 WHOLE" in seen(app)
+    f.write_text(f.read_text().replace('return [("f9", "WHOLE")]', "return 1 / 0"))
+    await until(lambda: app.tick() or failures(fake))
+    assert "a.py:12: ZeroDivisionError" in failures(fake)[0]
 
 
 async def test_what_cannot_work_in_an_interface_plugin_is_told(ui):  # noqa: F811

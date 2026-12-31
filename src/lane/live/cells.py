@@ -86,8 +86,7 @@ def _newest():
 def _stray():
     global _stray_file
     if _stray_file is None:
-        (state.dir / "out").mkdir(parents=True, exist_ok=True)
-        _stray_file = open(state.dir / "out" / "stray.txt", "a")
+        _stray_file = open(state.make(state.dir / "out") / "stray.txt", "a")
     return _stray_file
 
 
@@ -299,7 +298,9 @@ class Cell(Code):
             self.finish(code, how=self.cause or "stopped" if code == 130 else None)
 
     def _what(self):
-        return f" `{_first(self.source)}`"
+        lines = self.source.strip().splitlines()
+        begin = next((i for i, x in enumerate(lines) if x.strip() and not re.match(r"(from\s+\S+\s+)?import\s", x)), 0)  # what it does, not what it needs
+        return f" `{_first(chr(10).join(lines[begin:]))}`"
 
     def _at(self):
         lines, at, f = len(self.source.rstrip().splitlines()), 0, sys._current_frames().get(self.thread.ident)
@@ -417,7 +418,7 @@ class Past(str):
 
     def run(self):
         """Run it as the cell it was, also from within a function or another thread. Raises what it raises.
-        One of %%bash starts in the project's folder."""
+        One of %%bash starts in the folder that Python is in."""
         from .turn import SHELL
 
         if script := SHELL.match(self):

@@ -253,7 +253,7 @@ async def test_a_cap_does_not_cut_replies(start):
     assert 24_000 < body["max_tokens"] < 25_001 and sup.reserved < 0.26
 
 
-@pytest.mark.parametrize("whose", ["lane", "conversation"])
+@pytest.mark.parametrize("whose", ["lane", "conversation", "yours"])
 async def test_replies_that_break_off_are_paid_for(start, monkeypatch, whose):
     import lane.providers as providers
 
@@ -266,14 +266,19 @@ async def test_replies_that_break_off_are_paid_for(start, monkeypatch, whose):
         raise providers.ProviderError("broke off", True, 0, "network")
 
     monkeypatch.setattr(providers, "stream", stream)
-    sup = await start(**({"spendingCap": 0.035} if whose == "lane" else {}))
-    s = sup.new(cap=None if whose == "lane" else 0.035)
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
+    sup = await start(**({"spendingCap": 0.035} if whose != "conversation" else {}))
+    s = sup.new(host=None if whose == "yours" else "a program", cap=0.035 if whose == "conversation" else None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", variables=set, alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
+    call = asyncio.create_task(sup.on_model(s, {"body": {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}}))
+    if whose == "yours":  # it tries again when you have raised it
+        await until(lambda: sup.capped)
+        assert len(calls) == 3 and not call.done()
+        sup.settings["spendingCap"] = 5
     with pytest.raises(Exception, match="broke off"):
-        await sup.on_model(s, {"body": {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1000}})
+        await call
     assert sup.spent == pytest.approx(0.01 * len(calls), rel=0.1)  # 1000 tokens at $10 each time
-    assert len(calls) == 3 and sup.reserved == pytest.approx(0) and s.held == pytest.approx(0) and s.trouble == "cap"  # the fourth could have gone over the cap
+    assert (len(calls) == 3) != (whose == "yours") and sup.reserved == pytest.approx(0) and s.held == pytest.approx(0) and s.trouble == ("network" if whose == "yours" else "cap")  # the fourth could have gone over the cap
 
 
 async def test_stopped_calls_count_tool_arguments(start, monkeypatch):
@@ -286,7 +291,7 @@ async def test_stopped_calls_count_tool_arguments(start, monkeypatch):
     monkeypatch.setattr(providers, "stream", stream)
     sup = await start(spendingCap=5)
     s = sup.new()
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", variables=set, alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     t = asyncio.create_task(sup.on_model(s, {"body": {"messages": [], "tools": [{"description": "x" * 40_000}]}}))
     await asyncio.sleep(0.2)
@@ -305,7 +310,7 @@ async def test_calls_wait_for_what_is_set_aside(start, monkeypatch):
     monkeypatch.setattr(providers, "stream", stream)
     sup = await start(spendingCap=0.025)  # room for two at once
     s = sup.new()
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", variables=set, alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     got = await asyncio.gather(*(sup.on_model(s, {"body": {"messages": [], "max_tokens": 1000}}) for _ in range(6)))
     assert [x["finish"] for x in got] == ["stop"] * 6 and sup.spent == pytest.approx(0.0006) and sup.reserved == pytest.approx(0)
@@ -324,13 +329,42 @@ async def test_a_call_that_waits_for_room_under_the_cap_says_so(start, monkeypat
     sup = await start(spendingCap=0.015)  # room for one
     s, told = sup.new(), []
     monkeypatch.setattr(sup, "tell_clients", lambda op, only=None, **kw: told.append((kw["block"], kw["note"])) if kw.get("note") else None)
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", variables=set, alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     calls = [asyncio.create_task(sup.on_model(s, {"block": b, "body": {"messages": [], "max_tokens": 1000}})) for b in ("one", "two")]
     await asyncio.sleep(0.7)
     assert [b for b, _ in told] == ["two"] and "spending cap" in told[0][1]  # once, and only where it waits
     go.set()
     assert [x["finish"] for x in await asyncio.gather(*calls)] == ["stop"] * 2
+
+
+async def test_who_waits_at_the_cap_goes_on_when_you_raise_it(start, monkeypatch):
+    """Nobody has failed, so nobody is woken for that, and you hear of it once. A script gets an error, as nobody sits there."""
+    import lane.providers as providers
+
+    async def stream(model, body, key, emit, *, timeout):
+        return {"message": {"role": "assistant", "content": "fine"}, "finish": "stop", "usage": {"input": 1, "output": 1, "cost": 0.0001}}
+
+    monkeypatch.setattr(providers, "stream", stream)
+    sup = await start(spendingCap=0.005)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", variables=set, alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
+    s, ui = sup.new(), await Ui.open(sup)
+    s.model = "p/m"
+    script = sup.new("run", host="a program")
+    script.model = "p/m"
+    ui.send("user", session="run", text="go")
+    await until(lambda: script.status == "failed")
+    assert script.trouble == "cap" and "of the lane that runs in this project" in script.report
+    for n in "ab":
+        sup.new(n, "look", "main")
+    ui.send("user", text="go")
+    await until(lambda: sup.capped == 3)
+    family = sup.family(s)
+    assert [x.status for x in family] == ["working"] * 3
+    assert [m["urgent"] for m in ui.of("notify") if "Raise it with /cap" in m["text"]] == [True]
+    await ui.ask("set", cap=5)
+    await until(lambda: all(texts(x)[-1:] == ["fine"] and x.rests for x in family))
+    assert sup.capped == 0 and "[agent a failed]" not in log(s) and "[agent a done]" in log(s)
 
 
 async def test_stopping_the_wait_for_the_next_try_costs_nothing(start, monkeypatch):
@@ -342,7 +376,7 @@ async def test_stopping_the_wait_for_the_next_try_costs_nothing(start, monkeypat
     monkeypatch.setattr(providers, "stream", stream)
     sup = await start(spendingCap=5)
     s = sup.new()
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", variables=set, alone=lambda m: True, find=lambda n: PRICED, providers={}, seen=None)
     s.model = "p/m"
     t = asyncio.create_task(sup.on_model(s, {"body": {"messages": [{"role": "user", "content": "x" * 40_000}]}}))
     await asyncio.sleep(0.2)
@@ -565,7 +599,7 @@ async def test_an_agent_does_not_sleep_while_you_work_in_it(start):
 
 @pytest.mark.parametrize("quit", [False, True])
 async def test_what_you_send_while_nothing_can_start(start, monkeypatch, quit):
-    """It waits, for all to see, and runs in its order once it can. After lane was ended only your messages do."""
+    """It waits, for all to see, and runs in its order once it can. After lane was ended only your messages wait, until you write."""
     command = sv.Supervisor._command
     monkeypatch.setattr(sv.Supervisor, "_command", lambda *a: (_ for _ in ()).throw(OSError("no such Python")))
     sup = await start({"main": ["hello"]})
@@ -583,12 +617,15 @@ async def test_what_you_send_while_nothing_can_start(start, monkeypatch, quit):
         sup = await start({"main": ["hello"]})
         assert sup.reopen() == "main"
         s = sup.sessions["main"]
+        await until(lambda: s.status == "paused")
         assert [b["text"] for b in s.unread] == ["hi"]
+        ui = await Ui.open(sup)
+        ui.send("user", text="go on")
     else:
         sup.restart(s)
     await until(lambda: texts(s) == ["hello"] and s.status == "idle" and not s.unread)
     assert (sup.root / "byhand").exists() != quit
-    assert [(b["text"], b.get("state")) for b in s.blocks.values() if b["kind"] == "user"] == [("!echo one >> byhand", "withdrawn")] * quit + [("hi", None)]
+    assert [(b["text"], b.get("state")) for b in s.blocks.values() if b["kind"] == "user"] == [("!echo one >> byhand", "withdrawn")] * quit + [("hi", None)] + [("go on", None)] * quit
     await sup.close()
     sup = await start()
     sup.new(resume=True)
@@ -811,6 +848,17 @@ async def test_stopping_an_agent_frees_the_places_of_its_children(start):
     assert sup.sessions["g3"].proc is None
 
 
+async def test_an_agent_does_not_sleep_while_its_tile_changes(start):
+    sup = await start(idleAgentSeconds=1)
+    kid = sup.new("kid", "watch the run", sup.new().name)
+    await until(lambda: kid.status == "done")
+    for i in range(11):  # its file grows, and the tile with it
+        sup.block(kid, {"id": "kid-pane-log", "kind": "say", "pane": "log", "md": f"step {i}"})
+        await asyncio.sleep(0.2)
+    assert kid.running and not kid.closing
+    await until(lambda: kid.closing == "asleep" and not kid.public()["alive"])
+
+
 async def test_a_parent_does_not_sleep_while_its_children_work(start):
     sup = await start({"kid": [{"python": "a = agent('y', name='g')"}, "kid done"], "g": ["one", lambda b: asyncio.sleep(2, "two")]}, idleAgentSeconds=0.6)
     sup.new()
@@ -875,12 +923,27 @@ async def test_an_agent_may_be_called_lock(start):
     await until(lambda: kid.report == "ok")
 
 
+async def test_what_an_agent_tells_while_no_window_is_open(start):
+    """The first window that comes shows it. An editor is none: it shows only what is of its own conversations."""
+    sup = await start({"main": [{"python": "from lane.api import notify; notify('the backup is broken', urgent=True)"}]})
+    sup.steer(sup.new(), "go")
+    await until(lambda: "done" in texts(sup.sessions["main"]))
+    editor = await embed.Client.open(sup.socket, "acp", answers=True)
+    await anext(editor)
+    first, second = await Ui.open(sup), await Ui.open(sup)
+    told = lambda ui: [n for n in ui.of("state")[0]["notes"] if "the backup is broken" in n]  # noqa: E731
+    assert len(told(first)) == 1 and not told(second)
+    await editor.close()
+
+
 async def test_an_open_conversation_is_not_opened_again(start):
     sup = await start()
     s = sup.new()
     ui = await Ui.open(sup)
-    assert "already open" in (await ui.ask("new", name="main", resume=True))["error"]
-    assert list(sup.sessions) == [s.name]
+    assert "in `lane`" in (await ui.ask("new", name="main", resume=True, own=True))["error"]  # and where it is
+    run = (await ui.ask("new", name="run", own=True))["name"]
+    assert "in another program" in (await ui.ask("new", name=run, resume=True, own=True))["error"]
+    assert list(sup.sessions) == [s.name, run]
 
 
 async def test_a_damaged_log_can_be_continued(start):
@@ -1141,9 +1204,10 @@ async def test_taking_back_one_of_two_equal_messages(start):
     sup = await start()
     s = sup.new()
     s.keep("user", "continue"), s.keep("user", "continue")
-    s.pending[0] |= {"shown": "a", "back": True}
-    sup.on_block(s, {"block": {"id": "a", "kind": "user", "state": "withdrawn"}})
-    assert [p.get("shown") for p in s.pending] == [None]
+    one, other = s.pending
+    one |= {"shown": "a", "out": True}
+    assert sup.take_back(s, [one])["text"] == "continue" and s.pending == [other]
+    assert sup.on_read(s, {"ids": ["a"]}) == {"back": ["a"]}
 
 
 # -- what a process leaves behind ------------------------------------------------------------------------------------------
@@ -1234,6 +1298,7 @@ async def test_a_start_may_take_long(start, tmp_path):
     assert s.status == "idle" and len(s.starts) == 1
 
 
+@pytest.mark.faults("look_at_mcp")
 async def test_a_damaged_file_does_not_stop_the_watcher(start):
     sup = await start()
     s = sup.new()
@@ -1386,7 +1451,7 @@ async def test_a_stopped_call_costs_what_a_cached_conversation_costs(start, monk
     sup = await start()
     s = sup.new()
     model = {**PRICED, "contextWindow": 1_000_000, "cost": {"input": 10, "cacheRead": 1, "output": 10}}
-    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", alone=lambda m: True, find=lambda n: model, providers={}, seen=None)
+    sup.fake_model, sup.registry = None, types.SimpleNamespace(key=lambda m: "k", variables=set, alone=lambda m: True, find=lambda n: model, providers={}, seen=None)
     s.model, s.context = "p/m", 90_000
     for word, dollars in ("word", 1.0), ("слов", 0.09 + 1.1):  # it is new; it was read before, and has two bytes for each letter
         t = asyncio.create_task(sup.on_model(s, {"block": "b", "body": {"messages": [{"role": "user", "content": word * 100_000}]}}))
@@ -1396,3 +1461,37 @@ async def test_a_stopped_call_costs_what_a_cached_conversation_costs(start, monk
         t.cancel()
         await t
         assert sup.spent - before == pytest.approx(dollars, rel=0.01)
+
+
+async def test_going_back_in_an_agent_waits_for_no_other(start):  # noqa: F811
+    sup = await start({"main": [{"python": "a = agent('look', name='kid')"}, "ok", "ok", {"python": "b = agent('ask', name='busy')"}, "ok"], "kid": ["found"],
+                       "busy": [{"python": "from lane.api import ask\nask('why?')"}, "ok"]}, maxAgents=1, idleAgentSeconds=0.3)
+    main, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", session="main", text="go")
+    await until(lambda: "kid" in sup.sessions and sup.sessions["kid"].closing == "asleep" and not sup.sessions["kid"].running and main.rests)
+    ui.send("user", session="main", text="again")
+    await until(lambda: sup.asks)
+    kid = sup.sessions["kid"]
+    assert (await ui.ask("back", session="kid", block=next(b["id"] for b in kid.blocks.values() if b["kind"] == "user")))["text"] == "look"
+
+
+@pytest.mark.parametrize("what", ["back", "bash"])
+async def test_an_agent_that_you_stopped_before_it_had_a_place(start, what):  # noqa: F811
+    """What you want of it then gets a process for it, and it stays paused."""
+    sup = await start({"main": [{"python": "a = agent('ask', name='busy'); b = agent('look', name='kid')"}, "ok"], "busy": [{"python": "from lane.api import ask\nask('why?')"}, "ok"], "kid": ["found"]}, maxAgents=1)
+    _, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", session="main", text="go")
+    await until(lambda: sup.asks and "kid" in sup.sessions)
+    kid = sup.sessions["kid"]
+    ui.send("stop", session="kid")
+    await until(lambda: kid.status == "paused")
+    if what == "bash":
+        ui.send("bash", session="kid", text="echo here")
+        await until(lambda: any(b.get("output") == "here" for b in kid.blocks.values()))
+    else:
+        assert (await ui.ask("back", session="kid", block="there is none"))["error"]
+    await until(lambda: kid.status == "paused")
+    assert not texts(kid)
+    ui.send("user", session="kid", text="go on")
+    await until(lambda: "found" in texts(kid))
+    assert texts(kid, "user") == ["look", "go on"]

@@ -84,8 +84,9 @@ A command that has the name already comes first; then give the server another na
 
 ## When a server asks for something
 
-A question of a server stands above the message box in the conversation of the agent that called it, and only what you write there answers it. One form comes
-after the other. If several agents use the server at that moment and it does not say for which of them it asks, the question stands in the conversation that you see then.
+A question of a server stands above the message box in the conversation of the agent that called it, and only what you write there answers it. A form asks for
+one field after the other, says what each takes, and refuses what the server would. If several agents use the server when it asks, and it does not say for which of them, the
+question names them and stands in the conversation of each.
 If it wants you to open a page, as to link an account, there is a quiet line under the message box:
 
     ? MCP linear  asks you to open github.com: Link your GitHub account

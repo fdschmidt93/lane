@@ -275,6 +275,8 @@ def test_few_processes(serve, model):
     assert not web.chats[a].open and web.chats[b].open and web.chats[c].open  # the unused one has made room
     assert "still at work" in v.post("/chats", 429, text="d")["error"]
     v.post(f"/chats/{a}", 429, text="again")
+    while model.script["*"]:  # until both are at work, else c takes the answer that is for a
+        time.sleep(0.02)
     v.post(f"/chats/{b}/stop")
     v.done(b, "stopped")
     model.script["*"] = ["fine"]

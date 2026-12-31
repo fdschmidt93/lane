@@ -7,7 +7,7 @@ import re
 import struct
 from pathlib import Path
 
-from . import state
+from . import libs, state
 
 KINDS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 START = re.compile(rb"(?s)(?P<png>\x89PNG\r\n\x1a\n)|(?P<jpeg>\xff\xd8\xff)|(?P<gif>GIF8)|(?P<webp>RIFF....WEBP)")  # what is in a file; its name may be wrong
@@ -38,7 +38,7 @@ def of(value):
     f = state.dir / "images" / f"{hashlib.sha256(data).hexdigest()[:16]}.{kind}"
     f.parent.mkdir(exist_ok=True)
     if not f.exists():
-        f.write_bytes(data)
+        libs.whole(f, data)
     width, height = struct.unpack(">II", data[16:24]) if kind == "png" else (0, 0)
     return {"path": str(f), "title": title, "width": width, "height": height, "md": f"picture: {title or f.name}"}
 
@@ -78,7 +78,9 @@ def named(said):
     from .display import block
 
     out = []
-    for name in dict.fromkeys(re.findall(rf"(?<![^\s(\[\x22'])@(\S+(?:{'|'.join(map(re.escape, KINDS))}))(?!\w|\.\w)", said or "", re.I)):
+    kind = f"(?:{'|'.join(map(re.escape, KINDS))})"
+    for quoted, name in dict.fromkeys(re.findall(rf"(?<![^\s(\[\x22'])@(?:\x22([^\x22\n]+{kind})\x22|(\S+{kind})(?!\w|\.\w))", said or "", re.I)):
+        name = quoted or name
         try:
             if p := of(name):
                 block("picture", **p)

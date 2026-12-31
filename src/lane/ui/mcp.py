@@ -8,6 +8,7 @@ from textual.screen import ModalScreen
 from lane.ui.api import app, command, dock, link, on
 from lane.ui.agents import plain
 from lane.ui.app import Prompt
+from lane.ui.defaults import first
 from lane.ui.settings import Rows
 
 EXPOSURES = [("codemode", "codemode   agents call the tools in Python"), ("hidden", "hidden     agents do not get the tools")]
@@ -214,7 +215,7 @@ def page(a):
     text = Text().append("? ", "yellow").append("MCP ", "dim").append(x["server"]).append("  asks you to open ", "dim").append(x["page"])
     if not x["page"].isascii() or "xn--" in x["page"]:
         text.append(" (unusual letters: is it the right place?)", "yellow")
-    text.append(f": {' '.join(plain(x['why']).split())}", "dim")
+    text.append(f": {' '.join(plain(x['why']).split())}" + (f" (for {first(' or '.join(who), 40)})" if (who := app.whose(a)) else ""), "dim")
     return [{"id": f"page {a['id']} {i}", "text": t, "do": lambda: open_page(a), "keys": keys, "first": not i} for i, t in enumerate([text, *address(x["url"])])]
 
 

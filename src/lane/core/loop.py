@@ -3,9 +3,12 @@ import asyncio
 import collections
 import contextlib
 import ctypes
+import dis
 import fnmatch
+import functools
 import inspect
 import itertools
+import math
 import os
 import signal
 import sys
@@ -59,7 +62,8 @@ class Entry(dict):
     def __repr__(self):
         off = " OFF" if self.get("off") else ""
         if "at" in self:
-            return f"{self.get('what') or 'timer'} in {max(0, self['at'] - time.time()):.0f}s → {name_of(self.get('do'))}{off}"
+            when = f"every {self['every']:g}s" if self.get("every") else f"in {max(0, self['at'] - time.time()):.0f}s"
+            return f"{self.get('what') or 'timer'} {when} → {name_of(self.get('do'))}{off}"
         return f"on {self.get('on')!r} → {name_of(self.get('do'))}{off} ({self.get('hits', 0)} hits)"
 
 
@@ -68,14 +72,20 @@ def interrupt(ident, exc=Stop):
     ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), ctypes.py_object(exc) if exc else None)
 
 
+@functools.lru_cache(1000)
+def _withs(code):
+    """The lines where a `with` stands. Python comes there again at its end, where nothing would give the lock back after an exception."""
+    at = {i.offset for i in dis.get_instructions(code) if i.opname in ("SETUP_WITH", "SETUP_ASYNC_WITH", "BEFORE_WITH", "BEFORE_ASYNC_WITH") or i.opname == "LOAD_SPECIAL" and "exit" in i.argrepr}
+    return {line for begin, end, line in code.co_lines() if any(begin <= x < end for x in at)}
+
+
 class Forcer:
-    """Raises Stop in other threads: at the start of a line of their code, never in lane's own code that holds locks.
-    An exception between taking a lock and the code that gives it back would leave it taken for ever.
+    """Raises Stop in other threads: at the start of a line of their code, never in core/ and what else keeps lane going, nor where a `with`
+    begins or ends. An exception between taking a lock and the code that gives it back would leave it taken for ever.
     Before Python 3.12 there is only interrupt(); there `with lock` is safe from it, but not `with condition`."""
 
     TOOL = 4
-    SPARED = (*(HERE + x for x in ("core/loop.py", "core/live.py", "core/code.py", "core/adopt.py", "core/project.py", "core/wire.py", "live/attention.py", "live/cells.py")),
-              threading.__file__, traceback.__file__)
+    SPARED = (HERE + "live/attention.py", HERE + "live/cells.py", threading.__file__, traceback.__file__)
     ENDS = ("/live/attention.py", "/live/cells.py", "/_weakrefset.py", "/weakref.py")
 
     def __init__(self):
@@ -134,7 +144,7 @@ class Forcer:
         f = code.co_filename
         if code.co_name in ("policy", "describe"):  # of attention.py; the loop waits for them
             return False
-        return f in self.SPARED or "/IPython/core/" in f or f.endswith(self.ENDS)
+        return f in self.SPARED or f.startswith(HERE + "core/") or "/IPython/core/" in f or f.endswith(self.ENDS)
 
     def _free(self, ident):
         """Is the thread outside the code that must not be hit? Waiting may be interrupted anywhere."""
@@ -146,7 +156,7 @@ class Forcer:
     def _line(self, code, line):
         me = threading.get_ident()
         active, again = self.targets.get(me) or (None, False)
-        if active and not self._spared(code) and active():
+        if active and not self._spared(code) and line not in _withs(code) and active():
             if not again:
                 self.targets.pop(me, None)
             raise Stop
@@ -169,7 +179,7 @@ class _Pressing(Stop):
 
     def __init__(self):
         def trace(frame, event, arg):
-            if event == "line" and not force._spared(frame.f_code):
+            if event == "line" and not force._spared(frame.f_code) and frame.f_lineno not in _withs(frame.f_code):
                 raise Stop  # this ends the tracing
             return trace
 
@@ -212,8 +222,9 @@ class Guard:
             how(self.ident, lambda: self.active)
 
 
-def aside(fn):
-    """fn() on a thread of its own, so that a Stop ends the waiting for it also while it sits in one long call. Then it and its processes are ended, too."""
+def aside(fn, late=None):
+    """fn() on a thread of its own, so that a Stop ends the waiting for it also while it sits in one long call. Then it and its processes are ended, too.
+    So they are when the event `late` comes, with a TimeoutError."""
     guard, done, out = Guard(), threading.Event(), []
 
     def work():
@@ -233,7 +244,8 @@ def aside(fn):
     try:
         thread.start()
         while not done.wait(0.05):
-            pass
+            if late and late.is_set():
+                raise TimeoutError("it does not end")
     except BaseException:
         threading.Thread(target=end, daemon=True).start()
         raise
@@ -241,6 +253,33 @@ def aside(fn):
     if error is not None:
         raise error
     return value
+
+
+class Patient:
+    """`with loop.patient(tell):` calls tell(thread) once if what this thread does in there takes longer than somebody should wait without a word.
+    The time in which it waits for an answer of the user does not count. If tell() returns False it is asked again. It never runs after the end."""
+
+    def __init__(self, loop, tell, seconds):
+        self.loop, self.tell, self.seconds, self.thread = loop, tell, seconds, threading.current_thread()
+
+    def __enter__(self):
+        self.since = time.monotonic()
+        with self.loop.telling:
+            self.loop.waits.append(self)
+
+    def __exit__(self, *error):
+        with self.loop.telling:
+            self.loop.waits.remove(self)
+
+    def look(self):
+        now = time.monotonic()
+        if getattr(self.thread, "lane_asks", False):
+            self.since = now
+        elif now - self.since > self.seconds:
+            with self.loop.telling:
+                if self in self.loop.waits:
+                    self.seconds = 1 if self.tell(self.thread) is False else math.inf
+                    self.since = now
 
 
 class Log(list):
@@ -273,14 +312,21 @@ class Loop:
         self.pending = collections.deque()
         self._rules, self._timers = Registry(live), Registry(live)
         self.log, self.failed = Log(), []
+        self.rang = collections.deque(maxlen=100)  # (when, whose, what) of timers that are through
         self.limit = 2.0  # seconds that what runs on the loop itself may take: `where` and `after`. Handlers have threads
+        self.patience = 10.0  # seconds after which you and the user hear of code that others wait for
+        self.waits, self.telling = [], threading.RLock()  # see Patient
         self.report = lambda text, wake=False: None  # how failures reach the agent
+        self.slow = lambda rule, thread: None  # tells that a handler does not end
         self.after = lambda event: None  # runs once all rules were given an event (attention)
         self.ran = lambda rule: None  # runs on the thread of a handler when it has ended (failed commands)
         self.local = threading.local()  # .rule: the rule whose handler runs on this thread, .event: what it got
         self.last = {"on": "attention", "do": None, "off": False}
         self.ids, self.lock, self.now, self.thread = itertools.count(1), threading.RLock(), None, None
         self.cv = threading.Condition(self.lock)
+
+    def patient(self, tell, seconds=None):
+        return Patient(self, tell, seconds or self.patience)
 
     # -- events ------------------------------------------------------------------------------------
     def emit(self, _event, _rule=None, _job=None, **kw):
@@ -347,7 +393,9 @@ class Loop:
             try:
                 event, timer = self._next()
                 if timer:
-                    if not timer.get("busy"):  # else the last run still works
+                    if timer.get("busy"):  # the last run still works
+                        timer["missed"] = True
+                    else:
                         self.queue(timer, Event(id=next(self.ids), on="timer", at=time.time(), what=timer.get("what", "")))
                 else:
                     self.handle(event)
@@ -396,14 +444,17 @@ class Loop:
                     rule["busy"] = rule["now"] = None
                     break
                 event = self.local.event = rule["now"] = rule["todo"].popleft()
+                rule["missed"] = False
             try:
-                self._call(rule, event)
+                with self.patient(lambda thread: self.slow(rule, thread)):
+                    self._call(rule, event)
                 self.ran(rule)
             except BaseException as e:  # a thread that ended here would leave the rule busy for ever
                 with contextlib.suppress(Exception):
                     self.report(f"event loop: {type(e).__name__}: {e}")
         if rule.get("fired"):
             self.timers.take(lambda t: t is rule)
+            self.rang.append((time.time(), rule["src"][0], f"{rule.get('what') or 'timer'} → {name_of(rule['do'])}"))
 
     def halt(self, rule):
         """The rule is gone: stop its handler, unless that is what removes it. What waits for it goes to its new version, if there is one."""
@@ -475,6 +526,9 @@ class Loop:
             now = self.now
             if now and time.monotonic() - now[0] > self.limit:
                 now[1].press()
+            for x in list(self.waits):
+                with contextlib.suppress(Exception):
+                    x.look()
 
     # -- repair ----------------------------------------------------------------------------------------
     def retry(self):

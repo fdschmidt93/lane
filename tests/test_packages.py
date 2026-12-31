@@ -70,8 +70,11 @@ def test_from_git(repo, tmp_path):
 
 def test_a_folder_is_used_where_it_is(repo, tmp_path):
     assert cli(tmp_path, "add", "./src/lane-kube")[0] == 0
-    assert (tmp_path / "user/packages/lane-kube").resolve() == repo
+    assert (tmp_path / "user/packages/lane-kube").resolve() == repo and cli(tmp_path, "add", "./src/lane-kube")[0] == 0  # once more
     assert cli(tmp_path, "add", "./user")[0] and cli(tmp_path, "remove", "../x")[0]
+    repo.rename(repo.with_name("moved"))
+    assert f"lane-kube: {repo} is missing" in cli(tmp_path, "add")[1]
+    repo.with_name("moved").rename(repo)
     assert cli(tmp_path, "remove", "lane-kube")[0] == 0 and (repo / "lib/kube.py").exists()
 
 

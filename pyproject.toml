@@ -40,6 +40,7 @@ include = ["src", "docs", "examples", "LICENSE", "NOTICE"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+markers = ["faults(*text): what this test makes go wrong inside lane, as it stands in lane.log"]
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]

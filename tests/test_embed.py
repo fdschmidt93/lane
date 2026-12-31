@@ -286,21 +286,24 @@ def test_the_value_is_in_one_of_its_answers(model, project):
 
 
 def test_half_a_text_is_no_answer(model, project):
-    model.script["run"] = [{"say": "a long answer " * 20, "pace": 50}]
+    model.script["run"] = ["here", {"say": "a long answer " * 20, "pace": 50}]
     with lane.open(project) as a:
+        a.ask("are you there?")  # to start takes time, too
         with pytest.raises(lane.TimedOut, match="no answer within 1 s") as e:
             a.ask("go", timeout=1)
         assert e.value.reply.startswith("a long") and not a._a.answers
 
 
 def test_timeout_stops_the_agent_first(model, project):
-    model.script["run"] = [{"bash": "sleep 987654", "wait": 100}, "later"]
+    model.script["run"] = ["ready", {"bash": "sleep 987654", "wait": 100}, "later"]
     sleeping = lambda: subprocess.run(["pgrep", "-f", "sleep 987654"], capture_output=True).stdout
     with lane.open(project) as a:
+        assert a.ask("are you there?") == "ready"  # what it needs to start does not count
         with pytest.raises(TimeoutError, match="within 1 s") as e:
             a.ask("go", timeout=1)
         assert isinstance(e.value, lane.Failed) and e.value.kind == "timeout" and e.value.reply.cost > 0 and not sleeping()
         assert a.ask("go on", timeout=20) == "later"
+        assert "[stopped as its time of 1 s was over]" in model.text() and "by the user" not in model.text()  # nor does the agent think that it was you
         with pytest.raises(TimeoutError):  # before it has even begun
             a.ask("go", timeout=0)
 
@@ -361,6 +364,7 @@ def test_after_the_lane_has_ended(model, project):
         a.ask("x")
 
 
+@pytest.mark.faults("a function that you gave failed")
 def test_callbacks_may_use_the_agent_and_fail(model, project):
     model.script["*"] = [{"bash": "echo 1"}]
     with lane.open(project, on_block=lambda b: b["kind"] == "tool" and a.stop()) as a:
@@ -671,6 +675,34 @@ def test_a_program_that_does_not_close_its_agent(model, project):
     env = {**os.environ, "PYTHONPATH": str(Path(lane.__file__).parent.parent)}
     r = subprocess.run([sys.executable, "-c", code, str(project)], capture_output=True, text=True, env=env, timeout=30)
     assert (r.returncode, r.stderr) == (3, "") and not ours(project)
+
+
+@pytest.mark.parametrize("how", ["/pause", "/restart", "/quit"])
+async def test_somebody_at_a_terminal_meddles(model, project, how):
+    """What only holds the agent up leaves the program waiting for it; when lane is ended it says that."""
+    model.script["run"] = [{"python": "open('begun', 'w').close(); import time; time.sleep(30)", "wait": 60}, "the answer"]
+    person, close = await embed.connect(project, maxAgents=3)
+    socket = person.writer.get_extra_info("peername")
+    async with asyncio.timeout(40), lane.aopen(project, maxAgents=3) as a:
+        work = asyncio.create_task(a.ask("go", timeout=20))
+        while not (project / "begun").exists():
+            await asyncio.sleep(0.02)
+        assert socket == a._client.writer.get_extra_info("peername")
+        if how == "/pause":
+            await person.ask("stop", session=a.session, hold=True, all=True)
+            while a._me["status"] != "paused":
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.1)
+            assert not work.done() and "paused" in a.waits_for
+            person.send("user", session=a.session, text="go on")
+        elif how == "/restart":
+            person.send("restart", session=a.session)
+        else:
+            person.send("quit")
+            with pytest.raises(lane.Failed, match="lane was ended"):
+                await work
+        assert how == "/quit" or await work == "the answer"
+    await close()
 
 
 async def test_a_shared_lane_ends_the_agents_of_a_client_that_is_gone(model, project):

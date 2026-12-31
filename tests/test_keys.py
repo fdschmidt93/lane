@@ -124,7 +124,7 @@ async def test_leaving_clearing_copying_and_words(start):  # noqa: F811
         app.asked = time.monotonic()  # you press it at once, however slow this computer is
         await pilot.press("ctrl+c")
         await until(lambda: not app.is_running)
-    assert s.proc.returncode is None  # the agent stays
+    await until(sup.over.is_set)  # it was the only window
 
 
 async def test_calls_to_come_follow_the_choice(start):  # noqa: F811

@@ -46,6 +46,8 @@ class Server:
         try:
             line, *rows = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
             head = {k.lower(): v for k, v in (r.split(": ", 1) for r in rows if r)}
+            if "content-length" not in head:  # what models it has, which it does not say
+                return writer.write(b"HTTP/1.1 404 X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
             body = json.loads(await reader.readexactly(int(head["content-length"])))
             self.requests.append({"path": line.split()[1], "headers": head, "body": body})
             status, extra, data = self.replies.pop(0)
@@ -986,6 +988,13 @@ async def test_what_a_wrong_entry_leaves_alone(server, tmp_path):
     server.refuse(404, {"error": {"message": "no route POST /v1/chat/completions?key=sk-in-the-address"}})
     e = await failing(models.find("b/m"))  # the header of the provider that it replaces needs no variable
     assert server.requests[-1]["headers"]["x-team"] == "own" and "no route" in str(e) and "sk-in" not in str(e)
+
+
+def test_an_update_of_lane_that_takes_its_files_away(tmp_path, monkeypatch):
+    models, real = Registry(tmp_path), Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda f: (tmp_path / "gone").open() if f.name == "catalog.json.gz" else real(f))
+    (tmp_path / "models.json").write_text(json.dumps({"providers": {"mine": {"baseUrl": "http://x/v1", "api": "openai-completions", "models": [{"id": "m"}]}}}))
+    assert models.find("mine/m")["id"] == "m" and len(models.models) > 100
 
 
 def test_changed_files_count_at_once(tmp_path):

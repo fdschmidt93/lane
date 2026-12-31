@@ -210,11 +210,11 @@ def test_the_level_stays_when_the_agent_changes_its_settings(lane):
 
 @pytest.mark.parametrize("how", ["stop", "another choice"])
 def test_what_a_timer_says_after_a_choice_is_not_part_of_it(lane, how):
-    sleep = {"python": "import time; me.thinking = 'high'; chosen = False\nwhile not chosen: time.sleep(0.02)"}
+    sleep = {"python": "import time; from lane.api import ui; me.thinking = 'high'; chosen = False; ui.status('chosen')\nwhile not chosen: time.sleep(0.02)"}
     d = lane([sleep, "one", "two", "three"], **TURN)
     d.handlers["think"] = lambda m: {"text": "x"}
     d.wire.send("user", text="go")
-    d.wait_for(lambda: any(m["op"] == "think" for m in d.sent))
+    d.wait_for(lambda: any(m.get("name") == "status" and m.get("value") == "chosen" for m in d.sent))
     d.py("wake('the plan')\nloop.timer(0.05, lambda: wake('the deploy FAILED'))")  # another cell of the same turn, and a timer
     time.sleep(0.2)
     if how == "stop":
@@ -232,7 +232,7 @@ def test_a_timer_may_choose_a_level_and_say_what_for(lane):
     d.py("def later():\n    me.thinking = 'high'\n    wake('prove it')\nloop.timer(0.3, later)")
     d.wire.send("user", text="go")
     d.wait_for(lambda: d.messages and d.messages[-1]["content"] == "two")
-    assert users(d) == [("go", "low"), (f"prove it\n\n{LINE}high]", "high")]
+    assert users(d) == [("go", "low"), (f"[wake()] prove it\n\n{LINE}high]", "high")]
 
 
 # -- with the supervisor ------------------------------------------------------------------------------------------
@@ -408,7 +408,7 @@ async def test_what_the_agent_planned_ends_with_a_new_choice_or_esc(thinker):
     ui = await Ui.open(sup)
     ui.send("user", text="a")
     await until(lambda: "second" in texts(s) and s.status == "idle")
-    assert seen == [("low", "new plan")]
+    assert seen == [("low", "[wake()] new plan")]
     ui.send("user", text="b")
     await until(lambda: s.thinking == "high")
     ui.send("stop", session="main")
@@ -434,7 +434,7 @@ async def test_the_agent_chooses_its_level(thinker):
     await until(lambda: "hello" in texts(s) and s.status == "idle")
     ui.send("user", text="go")
     await until(lambda: "proved" in texts(s) and s.status == "idle")
-    assert seen[0][0] == "low" and seen[1] == ("high", f"now prove it\n\n{LINE}high]")
+    assert seen[0][0] == "low" and seen[1] == ("high", f"[wake()] now prove it\n\n{LINE}high]")
     out = next(b["output"] for b in s.blocks.values() if b["kind"] == "tool")
     assert "thinking: low; there are low, high, max. Changing to high, max makes" in out and "about 84,100 tokens, $0.08" in out
     assert "thinking: high from your next turn, low until then" in out and "me.thinking = 'low' takes it back" in out

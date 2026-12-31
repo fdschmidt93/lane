@@ -325,9 +325,8 @@ def test_shell_state_with_own_traps_and_a_vanished_folder(lane, tmp_path):
     s = lane()
     assert s.run("bash", "trap 'echo bye' EXIT\nexport A='x\ny'; mkdir sub; cd sub; true").strip() == "bye"
     assert s.run("bash", "echo \"$A\"; basename \"$PWD\"") == "x\ny\nsub"
-    out = s.run("bash", "rmdir ../sub")
-    out = s.run("bash", "pwd")
-    assert "is gone" in out and out.endswith(str(tmp_path))
+    s.run("bash", "rmdir ../sub")
+    assert "is gone" in s.run("bash", "pwd") and s.run("bash", "echo \"$A\"; pwd") == f"x\ny\n{tmp_path}"
     assert s.run("bash", "set -eu; export B=2; false") == "[exit 1]" and s.run("bash", "echo $B") == "2"
     assert s.run("bash", "export PATH=/nowhere C=3") == "[ok, no output]" and "C=3" in s.run("bash", "echo C=$C")
     assert os.stat(s.dir / "env.sh").st_mode & 0o077 == 0

@@ -17,7 +17,7 @@ import acp
 from acp import schema as sc
 from pydantic import ValidationError
 
-from lane.client import source
+from lane.client import ENDED, source
 from lane.core import past
 from lane.core.config import LEVELS
 
@@ -33,7 +33,7 @@ def problem(text):
     return acp.RequestError(-32603, text)
 
 
-async def serve(root, connect):
+async def serve(root, connect, chosen=None):
     """Speak ACP on stdin/stdout until the editor closes them.
 
     `await connect()` gives a client connection to the supervisor: `send(op, **fields)`, and `async for message in it`.
@@ -43,12 +43,12 @@ async def serve(root, connect):
     os.dup2(2, 1)  # so a stray print, here or in a child process, cannot get between the protocol messages
     with open(os.devnull) as null:
         os.dup2(null.fileno(), 0)
-    agent = LaneAgent(root, connect)
+    agent = LaneAgent(root, connect, chosen)
     conn = acp.AgentSideConnection(agent, writer, reader, listening=False, observers=[agent.sent])
     try:
         await conn.listen()
     finally:
-        await agent.close()  # lane itself goes on working; only the editor left
+        await agent.close()
         await conn.close()
         writer.close()
 
@@ -82,11 +82,13 @@ class LaneAgent:
     Everything that goes to the editor passes one queue (`inbox`), so updates always come before the answer that ends a turn.
     """
 
-    def __init__(self, root, connect):
+    def __init__(self, root, connect, chosen=None):
+        self.chosen = chosen or {}  # model and level of the command line, for each conversation that this editor opens
         self.root, self.connect, self.editor, self.gone = Path(root).resolve(), connect, None, False
         self.lane, self.lock, self.inbox, self.tasks = None, asyncio.Lock(), asyncio.Queue(), set()
         self.sessions, self.blocks, self.ui, self.asks = {}, {}, {}, {}
         self.models, self.open, self.asking, self.waiting = [], {}, {}, {}
+        self.threads = {}  # {conversation: its MCP servers} that the editor has open, also after lane or somebody in a terminal has ended them
         self.begun = set()  # conversations that run because this editor opened them
         self.n = itertools.count(1)
 
@@ -120,7 +122,7 @@ class LaneAgent:
             self.spawn(self.read(lane))
             if not any(t.get_name() == "pump" for t in self.tasks):
                 self.spawn(self.pump()).set_name("pump")
-            await self.send("hello", kind="acp")
+            await self.send("hello", kind="acp", window=f"editor-{os.getpid()}")
             try:
                 await asyncio.wait_for(first, 30)
             except TimeoutError:
@@ -138,13 +140,13 @@ class LaneAgent:
 
     async def send(self, op, **fields):
         if self.lane is None:
-            raise problem("lane is not connected; open the session again")
+            raise problem("lane is not connected; send it again")
         try:
             out = self.lane.send(op, **fields)
             if isawaitable(out):
                 await out
         except OSError as e:
-            raise problem(f"lane's supervisor went away ({e}); open the session again") from e
+            raise problem(f"lane's supervisor went away ({e}); send it again") from e
 
     async def request(self, op, wait=30, **fields):
         rid = f"acp{next(self.n)}"
@@ -195,7 +197,7 @@ class LaneAgent:
         """A new conversation, with a name of its own, so that session/load finds it again."""
         self.check(cwd)
         await self.attach()
-        name = (await self.request("new", name=time.strftime("chat-%Y%m%d-%H%M%S")))["name"]
+        name = (await self.request("new", name=time.strftime("chat-%Y%m%d-%H%M%S"), **self.chosen))["name"]
         self.begun.add(name)
         o = await self.enter(name, mcp_servers)
         return acp.NewSessionResponse(session_id=name, config_options=o.config)
@@ -215,12 +217,14 @@ class LaneAgent:
             if session_id in self.begun:
                 await self.request("end", session=session_id)
             self.leave(o)
+        self.threads.pop(session_id, None)
         return sc.CloseSessionResponse()
 
     async def delete_session(self, session_id, **_):
         await self.attach()
         if o := self.open.get(session_id):
             self.leave(o)
+        self.threads.pop(session_id, None)
         await self.request("delete", name=session_id)
         return sc.DeleteSessionResponse()
 
@@ -237,7 +241,7 @@ class LaneAgent:
         await self.attach()
         kept = self.root / ".lane" / "s" / session_id / "messages.jsonl"
         if session_id not in self.sessions and re.fullmatch(r"[\w-]+", session_id) and kept.exists():
-            await self.request("new", name=session_id, resume=True)
+            await self.request("new", name=session_id, resume=True, **self.chosen)
             self.begun.add(session_id)
         if session_id not in self.sessions:
             raise problem(f"lane has no session {session_id!r}; there are: {', '.join(self.sessions) or 'none'}")
@@ -283,7 +287,7 @@ class LaneAgent:
             o.notes.append(f"The list of models is not available: {e}")
         o.prompts = old.prompts if old else []
         o.config = self.options(name)
-        self.open[name] = o
+        self.open[name], self.threads[name] = o, mcp_servers
         return o
 
     def sent(self, event):
@@ -293,7 +297,7 @@ class LaneAgent:
             self.inbox.put_nowait({"op": "opened", "session": result["sessionId"], "done": None})
 
     async def set_config_option(self, config_id, session_id, value, **_):
-        o = self.at(session_id)
+        o = await self.at(session_id)
         option = next((c for c in self.options(session_id) if c.id == config_id), None)
         if option is None:
             raise problem(f"lane has no option {config_id!r}; there are: {', '.join(c.id for c in self.options(session_id))}")
@@ -317,15 +321,18 @@ class LaneAgent:
         """The slash commands of a session: {name: help}."""
         return {"mcp": MCP, **{k: x for k, x in (self.ui.get(f"{name}:commands:{name}") or {}).items() if k != "mcp"}}
 
-    def at(self, name):
-        if name not in self.open:
+    async def at(self, name):
+        """What the editor has open. If it has ended meanwhile, it goes on, as after `lane -c` in a terminal."""
+        if name not in self.threads:
             raise problem(f"session {name!r} is not open; load it first")
+        if name not in self.open:
+            await self.back(self.root, name, self.threads[name], silent=True)
         return self.open[name]
 
     async def prompt(self, session_id, prompt, **_):
         """Hand the text to lane and wait until the agent's turn is over. What it does later, when a job or an agent of its own
         has ended, the editor sees as updates: it could not send a message while a prompt goes on."""
-        o, text = self.at(session_id), _words(prompt, lambda b: self.picture(session_id, b))
+        o, text = await self.at(session_id), _words(prompt, lambda b: self.picture(session_id, b))
         if not text.strip():  # lane ignores it, so no turn would ever end
             raise problem("the message is empty; write something")
         name = text.strip().split()[0][1:] if text.strip().startswith("/") else None
@@ -366,7 +373,7 @@ class LaneAgent:
         except ValueError:
             raise problem("the picture is damaged: its data is not base64") from None
         f = self.root / ".lane/s" / name / "images" / f"{hashlib.sha256(data).hexdigest()[:16]}.{PICTURES[b.mime_type]}"
-        f.parent.mkdir(parents=True, exist_ok=True)
+        f.parent.mkdir(exist_ok=True)
         f.write_bytes(data)
         return f" @{os.path.relpath(f, self.folder(name))} "
 
@@ -383,13 +390,14 @@ class LaneAgent:
         await self.tell(o, text or "")
 
     async def cancel(self, session_id, **_):
-        o = self.at(session_id)
+        if not (o := self.open.get(session_id)):  # nothing of it runs
+            return
         for p in o.prompts:
             p.cancelled = True
             self.later(STOP_WAIT, o, p)
         await self.halt(session_id)
         o.question = None
-        for ask in [a["id"] for a in self.asks.values() if self.owner(a.get("session")) is o]:
+        for ask in [a["id"] for a in self.asks.values() if self.asks_in(a) is o]:
             self.asks.pop(ask, None)
             if ask in self.asking:
                 self.asking[ask].cancel()
@@ -436,7 +444,7 @@ class LaneAgent:
             p.started = p.started or s["status"] == "working"
             if p.n is None or s["heard"] < p.n or s["status"] in ("waiting", "starting", "working", "frozen"):
                 continue
-            if s["status"] == "failed" and not (p.loose and not p.started):
+            if (s["status"] == "failed" or "error" in s) and not (p.loose and not p.started):
                 self.settle(o, p, o.error or f"the session {o.name} failed; send a message to go on")
             else:
                 p.cancelled = p.cancelled or p.started and s["status"] in ("stopped", "paused")
@@ -454,7 +462,7 @@ class LaneAgent:
     async def on_lost(self, m):
         if m["lane"] is not self.lane:
             return
-        self.lane, text = None, f"lane's supervisor went away ({m['why']}); open the session again"
+        self.lane, text = None, f"lane's supervisor went away ({m['why']}); your next message starts it again"
         for f in self.waiting.values():
             if not f.done():
                 f.set_exception(problem(text))
@@ -467,7 +475,7 @@ class LaneAgent:
 
     async def on_ending(self, m):
         for o in self.open.values():
-            self.fail(o, "lane was ended, as with `lane stop` or /quit in a terminal; open the session again to go on")
+            self.fail(o, f"{ENDED}; your next message starts it again")
 
     async def on_answer(self, m):
         f = self.waiting.get(m.get("rid"))
@@ -525,9 +533,10 @@ class LaneAgent:
     async def on_delta(self, m):
         o = self.open.get(m["session"])
         if o and o.ready:
-            if m.get("reset"):  # the model starts over
+            if m.get("reset"):  # the model starts over, as the note before has said
                 o.sent.pop((m["block"], "text"), None), o.sent.pop((m["block"], "reasoning"), None)
-                await self.tell(o, (m.get("note") or "The model starts over.") + (f" in {m['again'] - time.time():.0f} s." if m.get("again") else ""))
+            if m.get("note"):  # why nothing comes
+                await self.tell(o, m["note"] + (f" in {m['again'] - time.time():.0f} s." if m.get("again") else ""))
             for field, kind in (("reasoning", sc.AgentThoughtChunk), ("text", sc.AgentMessageChunk)):
                 if m.get(field):
                     key = (m["block"], field)
@@ -568,7 +577,13 @@ class LaneAgent:
             name = self.sessions.get(name, {}).get("parent")
         return self.open.get(name)
 
+    def asks_in(self, ask):
+        """The open session in which a question is asked: that of an agent that it is from, or may be from."""
+        return next((o for name in ask.get("maybe") or [ask.get("session")] if (o := self.owner(name))), None)
+
     async def on_ask(self, m):
+        if (old := self.asks.get(m["id"])) and old["question"] != m["question"]:  # another client has answered this field of a form
+            await self.on_asked(m)
         self.asks[m["id"]] = m
         await self.put(m)
 
@@ -584,10 +599,11 @@ class LaneAgent:
 
     async def put(self, ask):
         """Show a question. Choices become a permission request; ACP has nothing stable for free text, so that ends the turn."""
-        o = self.owner(ask.get("session"))
+        o = self.asks_in(ask)
         if o is None or ask["id"] in self.asking or o.question == ask["id"]:
             return
-        text = ask["question"] if ask.get("session") in (o.name, None) else f"{ask['session']}: {ask['question']}"
+        whose = " or ".join(ask.get("maybe") or [ask.get("session") or o.name])
+        text = ask["question"] if whose == o.name else f"{whose}: {ask['question']}"
         if ask.get("options"):
             self.asking[ask["id"]] = self.spawn(self.permit(o, ask, text))
             return

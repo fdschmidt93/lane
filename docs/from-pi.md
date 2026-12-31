@@ -55,7 +55,8 @@ In pi one `pi.on` both observes and changes. Here `@on` observes and `@hook` cha
     pi.on("session_start")            top level of the module
 
 As in pi, a guard (`tool.call`, `shell`, `write`) of a plugin that crashes blocks the call. So does one that you stop with `Esc`,
-also while it asks you something; the next call is guarded as before.
+also while it asks you something; the next call is guarded as before. If its file can no longer be loaded, all that it guards is blocked until it is repaired. What you run
+yourself with `!` or `>` is only blocked if the guard says no.
 
 ## What pi and ctx offer
 

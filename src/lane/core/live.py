@@ -30,6 +30,7 @@ from . import adopt, code, project, version
 
 STDLIB = os.path.dirname(os.path.realpath(os.__file__))
 LANE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FAULTS = Exception, SystemExit, KeyboardInterrupt  # what goes wrong in code that is not lane's; anything else, such as a Stop, comes from outside
 
 
 class Registry(list):
@@ -117,6 +118,7 @@ class Live:
         self.errors, self.failed = {}, {}  # module -> why it did not load; plugin -> the files on which that depends
         self.taken = {}  # name in the main namespace -> (module, name) it was imported from
         self.starred = set()  # modules of which a cell has imported *: what they get later comes, too
+        self.late = {}  # what sync() had loaded when it was stopped, for the next one
         self.news, self.fresh = {}, set()  # module -> {other: what changed there for it}, see code.changes(); those that have to load it
         self.effects = {}  # module -> {statement: what it put into tables, see adopt.track()}
         self.dropped = lambda what: None  # called when a hook or the like that a cell made was taken back
@@ -184,6 +186,11 @@ class Live:
             self._note(name, path, e)
             raise
         return module
+
+    @staticmethod
+    def stopped(e, *paths):
+        """Was `e` a stop that hit lane at its work with these files, and not one of them, which may hang?"""
+        return not isinstance(e, FAULTS) and not any(f.f_code.co_filename in paths for f, _ in traceback.walk_tb(e.__traceback__))
 
     def _note(self, name, path, e):
         """The file failed with `e`: keep how the files stood that had to do with it. If a module is missing, any new one may help."""
@@ -544,20 +551,24 @@ class Live:
 
     def sync(self, texts=None):
         """Load every followed file that changed, or go back to these `texts` of modules. Returns ({module: names}, {module: error}).
-        If another thread runs a slow file just now, or waits for this one, that is left to the next call."""
-        done, failed, count = {}, {}, collections.Counter()
+        If another thread runs a slow file just now, or waits for this one, that is left to the next call, and so is what a stop breaks off."""
+        done, failed, count, todo = {}, {}, collections.Counter(), []
         if not self.lock.acquire(timeout=1):
             return done, failed
         try:
+            done, self.late = self.late, {}
             for name in [n for n in list(self.units) if n not in sys.modules]:
                 self.forget(name)
             back = texts or {}
-            todo = [n for n in list(self.units) if (back.get(n, self.units[n].source) != self.units[n].source if back else self._look(n))]
+            for n in list(self.units):
+                if back.get(n, self.units[n].source) != self.units[n].source if back else self._look(n):
+                    todo.append(n)
             again = [n for n in self.errors if n in self.units and n not in todo and not back and not self.hopeless(n, self._path(n))]  # as sums.py is repaired
             new, loaded = {*todo, *[n for n in again if self.failed[n]]}, True  # these are told if they fail
             todo, self.fresh = todo + again, set()
             if (mine := {n for n in todo if self.whole(n)}) and not back:
-                done, failed = project.sync(self, mine & new)
+                news, failed = project.sync(self, mine & new)
+                done |= news
                 new |= self.fresh
                 todo = [*[n for n in todo if n not in mine], *self.fresh]
             while todo and loaded:
@@ -567,6 +578,8 @@ class Live:
                     try:
                         names = self.load(name, back.get(name))
                     except BaseException as e:
+                        if self.stopped(e, self._path(name)):
+                            raise
                         self._note(name, self._path(name), e)
                         self.errors[name] = e.with_traceback(None) if name in self.missing else e
                         if name in new:
@@ -580,6 +593,10 @@ class Live:
                 new |= self.fresh
                 todo = [n for n in list(self.units) if n in self.fresh or isinstance(self.errors.get(n), (ImportError, AttributeError)) and not self.whole(n)]
                 todo = [n for n in todo if count[n] < 3]  # two files that use each other would go round for ever
+        except BaseException:
+            self.stamps.update(dict.fromkeys(self.units.keys() & {*todo}))  # they count as not seen yet
+            self.late = done
+            raise
         finally:
             self.lock.release()
         return done, failed

@@ -15,7 +15,13 @@ class Client:
         self.sup, self.reader, self.writer, self.answers, self.editor, self.out = sup, reader, writer, False, False, []
         self.calls = {}  # calls of its functions that it has not answered yet
         self.since, self.shows = next(ORDER), None  # when it came, and the conversation on its screen
+        self.id = f"client-{self.since}"  # of the window or editor, which may connect again, see Session.windows
         self.most = 2**26  # bytes that may wait for it to read them
+
+    @property
+    def window(self):
+        """Is it a terminal, where a person sees what lane says?"""
+        return self.answers and not self.editor
 
     def write(self, data):
         """Everything from one pass of the loop goes out in one piece; many small writes are slow in asyncio."""
@@ -37,6 +43,8 @@ class Client:
 
     def close(self):
         self.sup.clients.discard(self)
+        for s in self.sup.sessions.values():
+            self.sup.ran(s, lambda p: p["out"] is self)  # it may have been that which ended the window
         if self.out and not self.writer.is_closing():
             self.writer.write(b"".join(self.out))
             self.out = []
@@ -87,14 +95,18 @@ class Client:
     def do_hello(self, m):
         sup = self.sup
         sup.look_at_settings()
-        self.answers, self.editor = m.get("answers", True), m.get("kind") == "acp"
+        self.answers, self.editor, self.id = m.get("answers", True), m.get("kind") == "acp", m.get("window") or self.id
+        there = self.others()
+        for s in sup.sessions.values() if self.window else ():
+            if not (s.parent or s.host or s.windows and there):  # it goes on with what was left running, and with what has had no window yet
+                s.windows = {self.id}
         self.send(
-            "state", root=str(sup.root), began=int(sup.run_id) / 1000, sessions=[s.public() for s in sup.sessions.values()],
-            blocks={s.name: [{**b, **s.notes.get(b["id"], {})} for b in s.blocks.values()] for s in sup.sessions.values()}, ui=sup.ui, notes=sup.notes + sup.wrong + (sup.once if self.answers else []),
-            asks=[{k: v for k, v in a.items() if k not in ("answer", "host")} for a in sup.asks.values() if not a["host"]], settings=sup.shown_settings(), unsigned=sup.unsigned, updated=sup.updated,
+            "state", root=str(sup.root), spent=sup.cost, last=sup.on_screen(), sessions=[s.public() for s in sup.sessions.values()],
+            blocks={s.name: [{**b, **s.notes.get(b["id"], {})} for b in s.blocks.values()] for s in sup.sessions.values()}, ui=sup.ui, notes=sup.notes + sup.wrong + (sup.once if self.window else []),
+            asks=[sup.shown_ask(a) for a in sup.asks.values() if not a["host"]], settings=sup.shown_settings(), unsigned=sup.unsigned, updated=sup.updated,
         )
         sup.clients.add(self)  # now, so that this is the first thing it hears
-        sup.once = [] if self.answers else sup.once
+        sup.once = [] if self.window else sup.once
 
     def do_user(self, m):
         s = self.session(m)
@@ -102,29 +114,38 @@ class Client:
         return {"n": s.told}
 
     def do_unqueue(self, m):
-        """Take back what the agent has not read yet."""
-        return {"text": self.sup.take_back(self.session(m))}
+        """Take back what the agent has not read yet; last: only what was sent last, one command or the messages after it."""
+        s = self.session(m)
+        its = self.sup.open(s)
+        if m.get("last") and its:
+            n = next((n for n, p in enumerate(reversed(its)) if not self.sup.plain(p)), len(its))
+            its = its[-max(n, 1):]
+        return self.sup.take_back(s, its)
+
+    def do_ran(self, m):
+        """The window has run a command that had waited; again: it did not, as it shows another conversation."""
+        self.sup.ran(self.session(m), lambda p: p["kw"]["id"] == m["id"], m.get("again", False))
 
     async def do_agent_stop(self, m):
         """End an agent that another one started, and those it started itself."""
         s = self.session(m)
         if not s.parent:
             raise ValueError(f"{s.name} is your own conversation: /stop all ends its agents, /close ends it")
-        await self.sup.stop_agent(s, "the user")
+        await self.sup.stop_agent(s, "by the user")
 
     async def do_stop(self, m):
         s = self.session(m)
-        await self.sup.stop_turn(s, below=m.get("all"), hold=m.get("hold", False))
+        await self.sup.stop_turn(s, below=m.get("all"), hold=m.get("hold", False), why=m.get("why") or "by the user")
         return {"n": s.told}
 
     async def do_back(self, m):
-        """Go on from an earlier block: before a message of the user, after an answer. What the agent does now is stopped first. What it
-        has not read goes back to the user with the text."""
+        """Go on from an earlier block: before a message of the user, after an answer. What the agent does now is stopped first. The messages
+        that it has not read go back to the user with the text; a command waits on, until he writes. What runs beside the turn goes on, and so do
+        its questions; nothing begins a turn by itself while he thinks of what to write."""
         s = self.session(m)
-        back = self.sup.take_back(s)
+        back = self.sup.take_back(s, [p for p in self.sup.open(s) if self.sup.plain(p)])["text"]
         done = self.sup.request(s, "back", block=m["block"])
-        if s.busy or s.waiting_for:  # nothing goes on by itself while you think of what to write
-            await self.sup.stop_turn(s, below=m.get("all"), hold=True)
+        await self.sup.stop_turn(s, hold=True, own=False)
         try:
             return {"text": "\n".join(x for x in ((await done)["text"], back) if x)}
         except RuntimeError as e:
@@ -167,7 +188,9 @@ class Client:
         s, line = self.session(m), m["line"]
         name, word, said = (*line.lstrip("/").split(maxsplit=2), "", "", "")[:3]
         mcp_config.caller.set(s.name)
-        if name not in (s.commands or {}) and (its := await self.sup.prompts_of(s, name)):
+        if m.get("window"):  # it is one of the interface, for when the agent has finished
+            self.sup.post(s, "command", line, later=True, window=True, client=self)
+        elif name not in (s.commands or {}) and (its := await self.sup.prompts_of(s, name)):
             if word not in its:
                 raise LookupError(f"/{name} needs one of its prompts: {', '.join(its)}")
             text = await self.sup.mcp.prompt(name, its[word], said.strip())
@@ -178,10 +201,21 @@ class Client:
 
     def do_shows(self, m):
         sup, self.shows = self.sup, m["session"]
-        if (s := sup.sessions.get(self.shows)) and sup._counts(s) and sup.top(s).name != sup.seen:
+        if (s := sup.sessions.get(self.shows)) and sup.top(s) in sup._yours() and sup.top(s).name != sup.seen:
             sup.seen = sup.top(s).name
-            if not sup.wanted:  # else the user may still want that one
+            if sup._touched(sup.top(s)) and not sup.wanted:  # else the user may still want that one
                 sup._note_open()
+        if s and s.ended and s.seen < s.ended:
+            sup.tell_clients("session", session=s.public())
+        if s and self.window:
+            sup.top(s).windows.add(self.id)
+        s and sup.flow(s)  # a command may wait for a window that shows it
+
+    def do_seen(self, m):
+        """The user has seen in a list how an agent stands that has ended at this time."""
+        s = self.session(m)
+        s.seen = max(s.seen, float(m["done_at"]))
+        self.sup.tell_clients("session", session=s.public())
 
     def do_event(self, m):
         s, kw = self.session(m), {"event": m["event"], "fields": m.get("fields") or {}}
@@ -194,10 +228,7 @@ class Client:
 
     def do_answer(self, m):
         a = self.sup.asks.get(m["id"])
-        if a and a["host"] in (None, self) and not a["answer"].done():
-            no = None if a["options"] or a["free"] else ""  # so that who asked knows that somebody was there
-            a["answer"].set_result(no if m["answer"] is None else m["answer"])
-        elif m["answer"] is not None:
+        if not (a and a["host"] in (None, self) and self.sup.answer(a, m["answer"])) and m["answer"] is not None:
             raise LookupError("the question was no longer open; your answer has not arrived")
 
     def do_new(self, m):
@@ -205,10 +236,12 @@ class Client:
         sup, name, own = self.sup, m.get("name") or "main", bool(m.get("own"))
         if own and m.get("resume") and name not in sup.sessions and not (sup.home / "s" / name / "messages.jsonl").exists():
             raise LookupError(f"there is no conversation {name!r}")
-        if m.get("model") and own and not sup.fake_model:
+        if m.get("model") and not sup.fake_model:
             sup.registry.find(m["model"])  # says what is wrong now, not at the first call
         conf = {k: m[k] for k in ("model", "thinking", *(("root", "tools", "instructions", "cap", "answers", "mcp") if own else ())) if m.get(k) is not None}
         s = sup.new(name, m.get("task"), resume=m.get("resume", False), host=self if own else None, editor=self.editor, **conf)
+        if self.editor:
+            s.windows.add(self.id)
         if not own:
             for x in sup.family(s):
                 self._show_again(x)
@@ -244,7 +277,11 @@ class Client:
             fut.set_result({"raised": m["raised"]} if m.get("raised") else {"value": m.get("value")})
 
     async def do_end(self, m):
-        await self.sup.drop(self.session(m))
+        """others: only if there are others, as two windows may each close one."""
+        s, yours = self.session(m), self.sup._yours()
+        if m.get("others") and s in yours and not any(x is not s and not x.closing for x in yours):
+            raise RuntimeError("this is your only conversation: /new opens another one, /quit ends lane")
+        await self.sup.drop(s)
 
     async def do_delete(self, m):
         """End a conversation, if it is open, and set its folder aside, where no list shows it. `new` with `resume` would bring it back."""
@@ -259,32 +296,36 @@ class Client:
     def do_set(self, m):
         """Model, thinking level or spending cap; save=True makes it the default, for this project with project=True.
         settings={key: value} stores any others; the answer then has all that a person may want to change, see config.GROUPS."""
-        s, sup = self.session(m), self.sup
-        if m.get("model"):
-            model = sup.registry.find(m["model"])
-            if m.get("save"):
-                sup.save({"defaultProvider": model["provider"], "defaultModel": model["id"]}, m.get("project"))
-            s.model = f"{model['provider']}/{model['id']}"
-        if m.get("settings"):
-            sup.save(m["settings"], m.get("project"))
-            if m["settings"].get("defaultThinkingLevel", "") is None:  # back to the default, as one that you choose reaches the conversation, too
-                sup.think(s, sup.settings["defaultThinkingLevel"])
+        from lane.providers import level
+
+        s, sup, save = self.session(m), self.sup, dict(m.get("settings") or {})
+        model, thinking = m.get("model") and sup.registry.find(m["model"]), m.get("thinking")
+        if thinking:
+            level({}, thinking)  # says so if there is no such level; what is wrong comes before anything has changed
+        if "cap" in m and not config.SETTINGS["spendingCap"].fits(m["cap"]):
+            raise ValueError(f"cap must be {config.SETTINGS['spendingCap'].allowed}")
+        if model and m.get("save"):
+            save |= {"defaultProvider": model["provider"], "defaultModel": model["id"]}
+        if thinking and m.get("save"):  # what you chose, also if this model does not offer it
+            save["defaultThinkingLevel"] = thinking
+        if save:
+            sup.save(save, m.get("project"))
         elif m.get("settings") is not None:
             sup.read_settings()
-        if m.get("thinking"):
-            if m.get("save"):  # what you chose, also if this model does not offer it
-                sup.save({"defaultThinkingLevel": m["thinking"]}, m.get("project"))
-            sup.think(s, m["thinking"])
-        if m.get("model") or m.get("thinking"):
-            sup.chosen(s)
+        if model:
+            s.model, s.refused = f"{model['provider']}/{model['id']}", None
+        if save.get("defaultThinkingLevel", "") is None:  # back to the default, as one that you choose reaches the conversation, too
+            sup.think(s, sup.settings["defaultThinkingLevel"])
+        if thinking:
+            sup.think(s, thinking)
         if "cap" in m:
-            if not config.SETTINGS["spendingCap"].fits(m["cap"]):
-                raise ValueError(f"cap must be {config.SETTINGS['spendingCap'].allowed}")
             sup.settings["spendingCap"] = sup.given["spendingCap"] = m["cap"]
         now = s.choice()
         s.send("config", **now)
         sup.tell_clients("session", session=s.public())
-        out = {**now["turn"], "cap": sup.settings.get("spendingCap"), "spent": sup.spent}
+        out = {**now["turn"], "levels": now["config"]["limits"]["levels"], "cap": sup.settings.get("spendingCap"), "spent": sup.spent}
+        if model and not sup.registry.has_key(model["provider"]):
+            out["no_key"] = model["provider"]
         return out if m.get("settings") is None else {**out, "settings": self.all_settings(s)}
 
     def all_settings(self, s):
@@ -306,6 +347,7 @@ class Client:
         if m["provider"] not in self.sup.registry.providers:
             raise LookupError(no_provider(m["provider"], self.sup.registry.providers))
         store_key(self.sup.user, m["provider"], m["key"])
+        self.sup.signed[m["provider"]] += 1
         conns = self.sup.mcp.conns if self.sup.mcp else {}
         for name in [n for n, c in conns.items() if c.state == "needs-auth" and c.server.provider == m["provider"]]:
             del conns[name]  # the next use connects it with the new key
@@ -362,8 +404,28 @@ class Client:
             return {"result": f"{name}: {x['status']} ({x['exposure']})"}
         raise LookupError("Usage: /mcp, /mcp login, logout or reconnect [server], /mcp enable or disable server. To add one, in a shell: lane mcp add NAME -- COMMAND, or --url URL")
 
-    async def do_quit(self, m):
-        """last=True: only if nobody else is connected."""
-        if m.get("last") and len(self.sup.clients) > 1:
-            return self.close()
+    def do_quit(self, m):
+        """Everything ends, whoever has it open."""
         self.sup.spawn_task(self.sup.close())
+
+    def others(self):
+        """The other windows and editors that are connected."""
+        return {c.id for c in self.sup.clients if c.window or c.editor} - {self.id}
+
+    async def do_leave(self, m):
+        """The user quits this window or editor. What no other one has open ends, and lane if nothing is left. What was left running, by /detach or as its
+        window was lost, goes on. dry: only say what would end."""
+        sup, there, every = self.sup, self.others(), [s for s in self.sup.sessions.values() if not s.parent]
+        its = [s for s in every if self.id in s.windows and not s.windows & there]
+        if m.get("dry"):
+            all = [x for s in its for x in sup.family(s)]
+            return {"here": self.shows in sup.sessions and sup.top(sup.sessions[self.shows]) in its, "agents": sum(x.status in ("working", "frozen") or bool(x.timers or x.calls_for) for x in all), "jobs": sum(len(x.jobs) for x in all)}
+        for s in every:
+            s.windows.discard(self.id)
+        if its == every and not sup.clients - {self}:
+            sup.spawn_task(sup.close())
+            return {"lane": True}
+        sup.clients.discard(self)  # it need not hear how they go
+        await sup.quit(its)
+        asyncio.get_running_loop().call_soon(self.close)  # after the answer
+        return {}
