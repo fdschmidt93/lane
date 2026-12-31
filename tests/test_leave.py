@@ -250,10 +250,10 @@ async def test_two_windows_share_all_but_what_you_type(start):  # noqa: F811
     s = sup.new()
     async with Run(sup) as (app, pilot):
         box = app.query_one("#prompt")
-        assert "only in this window" not in box.placeholder
+        assert "only in this window" not in str(box.placeholder)
         other = await Ui.open(sup)
         other.send("shows", session="main")
-        await until(lambda: "only in this window" in box.placeholder)
+        await until(lambda: "only in this window" in str(box.placeholder))
         await send(app, pilot, "go", "enter")
         await working(s)
         await send(app, pilot, "mine"), other.send("user", text="theirs", later=True)
@@ -264,7 +264,7 @@ async def test_two_windows_share_all_but_what_you_type(start):  # noqa: F811
         await pilot.pause(0.3)
         assert [b["text"] for b in s.unread] == ["theirs"] and "theirs" not in box.text
         other.w.close()
-        await until(lambda: "only in this window" not in box.placeholder or box.text)
+        await until(lambda: "only in this window" not in str(box.placeholder) or box.text)
 
 
 async def test_an_answer_that_comes_too_late_is_no_message(start):  # noqa: F811

@@ -27,6 +27,13 @@ them, and says what was cut off. `/detach` leaves everything running, and so doe
 Two windows can show the same agent: they share all but what you are typing, and `↑` takes back only what this window has sent.
 A project has one lane, which each terminal in it joins: a project is a git repository, else the folder where lane was started, with all folders below it.
 
+## All projects in one window
+
+`lanes` lists the lanes that run on this computer, with what they do and who asks you something; it shows nothing else until you type. Type to search
+all folders below your home, too, by parts of the path: `do pap` finds `~/docs/papers`, and what fits the last part in the folder's own name comes first; `Enter` opens `lane` there. `!` is your own shell in the same window: go where you like, and `lane` opens there. `←` in the empty message box of a conversation of yours comes back to the list, and the lane
+goes on meanwhile; you are there again at once. Lanes that you start elsewhere are in the list, too, and none depends on it. `Delete` twice stops the chosen one, as `lane stop` does; the
+first says what runs there. `Ctrl+C` closes the list and nothing else: all lanes go on. One that nobody has open and that has nothing to do ends after ten minutes; `lane -c` brings it back.
+
 ## Without the interface
 
     lane run "which tests are slow, and why?"          # prints the answer and ends

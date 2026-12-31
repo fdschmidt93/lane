@@ -109,7 +109,7 @@ def test_the_editor_gets_the_terminal_as_it_was(place, tmp_path):
     t.until("GOT written there")
     t.until("written there")  # in the message
     t.type("\x03")  # not into the message
-    t.until("message, /command")
+    t.until("? keys")
     t.type("/detach\r")
     assert t.end() == 0
 
@@ -638,7 +638,7 @@ def test_stopped_and_brought_back(model, tmp_path, how):
         attrs[3] |= termios.ICANON | termios.ECHO
         termios.tcsetattr(t.fd, termios.TCSANOW, attrs)
     os.killpg(t.pid, signal.SIGCONT)
-    t.until("message, /command", 5)  # all is drawn again, also what had not changed
+    t.until("? keys", 5)  # all is drawn again, also what had not changed
     t.type("/quit\r")
     assert t.end(6) == 0
 
@@ -693,7 +693,7 @@ def test_after_a_command_that_hung_the_box_is_as_you_left_it(model, tmp_path):
     t = Term([], tmp_path / "project", os.environ, ("-c", "from lane import cli; cli.HUNG = 2; cli.main()"))
     t.until("main idle"), t.type("not for Bob")
     time.sleep(1.2)  # by now it is noted
-    t.type("\x15"), t.until("message, /command")
+    t.type("\x15"), t.until("? keys")
     t.type("/hang\r"), t.until("stopped answering at hang.py:4")
     t.until("main idle"), t.type("hello\r")
     while not model.requests:

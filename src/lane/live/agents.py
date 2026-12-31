@@ -379,8 +379,8 @@ def renamed(old, new):
 
 
 def update(msg):
-    """The supervisor reports on one of our agents."""
-    a = agents.mine(msg["name"])
+    """The supervisor reports on one of our agents. Returns the event that comes of it."""
+    a, its = agents.mine(msg["name"]), None
     if a is None:  # perhaps start() is just about to enter it
         with _starting:
             a = agents.mine(msg["name"])
@@ -391,7 +391,8 @@ def update(msg):
 
     if msg["status"] in ("done", "failed", "stopped") and msg.get("read", a.sent) < a.sent and not msg.get("known"):
         # it had finished before it read your last message, so this is not the answer to that
-        return state.hold(attention.describe({**msg, "on": "agent.done", "agent": a.name}))
+        state.hold(attention.describe({**msg, "on": "agent.done", "agent": a.name}))
+        return None
     a.status = msg["status"]
     if msg.get("report") is not None:
         a.said, a.value = msg["report"], msg.get("data")
@@ -401,7 +402,8 @@ def update(msg):
         a.done.set()
         if new:
             a.ended = time.time()
-            state.loop.emit("agent.done", agent=a.name, status=a.status, report=a.said, by_user=msg.get("by_user", False))
+            its = state.loop.emit("agent.done", agent=a.name, status=a.status, report=a.said, by_user=msg.get("by_user", False))
     elif a.status == "working" and a.done.is_set():  # someone gave it new work
         a.again()
     attention.release()
+    return its

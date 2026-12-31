@@ -2064,8 +2064,8 @@ class Supervisor:
         self._desktop(m["title"], m["text"], m.get("urgent"))
 
     def _desktop(self, title, text, urgent=False):
-        """A notification of the system, unless a terminal shows lane: that one tells you itself."""
-        if not any(c.shows for c in self.clients) and (cmd := desktop.command(title, text, urgent)):
+        """A notification of the system, unless a terminal shows lane, or `lanes` lists it: they tell you themselves."""
+        if not any(c.shows or c.tells for c in self.clients) and (cmd := desktop.command(f"{title} · {self.root.name}", text, urgent)):
             self.spawn_task(self._quiet_run(*cmd))
 
     async def _quiet_run(self, *cmd):

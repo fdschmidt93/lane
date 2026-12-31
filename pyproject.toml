@@ -23,6 +23,7 @@ Source = "https://github.com/fdschmidt93/lane"
 
 [project.scripts]
 lane = "lane.cli:main"
+lanes = "lane.lanes:main"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=1", "pytest-xdist>=3", "ruff"]

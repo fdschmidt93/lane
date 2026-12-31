@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 import os
 import subprocess
+from pathlib import Path
 
 PROC = os.path.exists("/proc/self/stat")
 
@@ -55,15 +56,31 @@ def of_session(leaders):
     return out
 
 
+def beside(pid):
+    """Is it in our session?"""
+    with contextlib.suppress(OSError):
+        return os.getsid(pid) == os.getsid(0)
+    return False
+
+
+def children(pid):
+    """The processes that it has started itself."""
+    if not PROC:
+        return [int(p) for p, parent in _ps(("pid", "ppid"), "-ax") if int(parent) == pid]
+    with contextlib.suppress(OSError):
+        return [int(p) for t in os.listdir(f"/proc/{pid}/task") for p in Path(f"/proc/{pid}/task/{t}/children").read_text().split()]
+    return []
+
+
 def below(thread, alone):
     """The processes that this thread of ours has started, and theirs; not those with a session of their own, such as our jobs. ps does not
     tell which thread it was: then those of all threads, if no other is at work (alone)."""
-    mine, found = os.getsid(0), []
+    found = []
 
     def add(pid, more):
-        with contextlib.suppress(OSError):
-            if os.getsid(pid) == mine:
-                found.append(pid)
+        if beside(pid):
+            found.append(pid)
+            with contextlib.suppress(OSError):
                 more(pid)
 
     if PROC:

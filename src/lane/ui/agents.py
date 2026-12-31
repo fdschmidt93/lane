@@ -803,11 +803,13 @@ async def step(n):
 async def up():
     if to := app.before(app.current) if app.session is None else app.session.get("parent") in app.sessions and app.session["parent"]:
         await app.show_session(to)
+    elif app.lanes:
+        await app.sleep()
 
 
 key("ctrl+pagedown", "next agent beside this one")(lambda: step(1))
 key("ctrl+pageup", "previous agent beside this one")(lambda: step(-1))
-key("left", "back to the agent that started this one", typing=True)(lambda: up())
+key("left", "back to the agent that started this one" + ", and from a conversation of yours to `lanes`" * bool(getattr(app, "lanes", False)), typing=True)(lambda: up())
 
 
 @key("enter", "fold or unfold the block; on an agent or a table, open it", short=lambda: "open" if app.here() and (app.here().folded or app.here().data["kind"] in ("agent", "table")) else "fold")

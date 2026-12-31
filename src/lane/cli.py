@@ -54,7 +54,7 @@ serve:  --port 8010  --host 127.0.0.1  --hosts NAMES (by which it is reached)
 others: --plain (no interface plugins)  --version  -- (the rest is the message)
 Exit codes of run: 1 failed, 2 wrong use, 3 no model or key, 4 cap or timeout"""
 OPTIONS = {  # what goes with which command, besides -C
-    None: "resume choose model thinking cap sandbox plain", "attach": "plain", "ls": "", "stop": "", "models": "", "add": "", "remove": "",
+    None: "resume choose model thinking cap sandbox plain lanes", "attach": "plain", "ls": "", "stop": "", "models": "", "add": "", "remove": "",
     "run": "resume model thinking cap sandbox timeout schema json verbose", "acp": "model thinking cap sandbox",
     "serve": "model thinking cap sandbox timeout port host hosts token",
 }
@@ -138,7 +138,7 @@ async def serve(root, opts):
                 with contextlib.suppress(OSError, RuntimeError):
                     await sup.listen()
                     entry.write_text(about)
-            busy = sup.clients or any(s.status in ("working", "starting") or s.jobs or s.timers for s in sup.sessions.values())
+            busy = sup.clients or sup.holders or any(s.status in ("working", "starting") or s.jobs or s.timers for s in sup.sessions.values())
             alone = time.time() if busy else alone
             if time.time() - alone > 600:  # nobody here and nothing to do
                 await sup.close()
@@ -190,7 +190,7 @@ class Signs:
         return {"text": text, "file": file, "files": sorted(files), "at": time.time() - (time.monotonic() - self.seen if hung else 0)}
 
 
-def interface(socket, plain=False, choose=None):
+def interface(socket, plain=False, choose=None, lanes=None):
     """Run the interface in its own process. If it hangs or fails, start it again without the plugin that did it,
     or without all plugins if nobody knows which one it was."""
     tty = termios.tcgetattr(0)
@@ -200,7 +200,7 @@ def interface(socket, plain=False, choose=None):
     asked, again, faults = plain, plain, []
     while True:
         r, w = os.pipe()
-        ui = subprocess.Popen([sys.executable, "-P", "-c", code, socket, "--beat", str(w), "--kept", str(kept.fileno()), *([f"--choose={choose}"] if choose is not None else []), *(["--plain"] if plain else []), *([f"--faults={json.dumps(faults)}"] if faults else [])], pass_fds=[w, kept.fileno()])
+        ui = subprocess.Popen([sys.executable, "-P", "-c", code, socket, "--beat", str(w), "--kept", str(kept.fileno()), *([f"--choose={choose}"] if choose is not None else []), *(["--plain"] if plain else []), *(["--lanes"] if lanes else []), *([f"--faults={json.dumps(faults)}"] if faults else [])], pass_fds=[w, kept.fileno()])
         os.close(w)
         choose = None  # only the first time
         for sig in (signal.SIGTERM, signal.SIGHUP):  # as with ctrl+c: it ends, and we tidy up
@@ -211,6 +211,8 @@ def interface(socket, plain=False, choose=None):
                 break
             if not select.select([], [0], [], 0)[1]:  # the terminal takes nothing, so the interface waits for it
                 signs.seen = time.monotonic()
+            if lanes and os.getppid() != lanes:  # it was killed, and the terminal is no longer ours
+                ui.terminate()
             if procs.look(ui.pid)[0] == "T":  # stopped by you, with ctrl+z: so do we, else the shell waits for us, or for `uv run`, and nobody has the keyboard
                 os.killpg(0, signal.SIGSTOP)
                 signs.seen = time.monotonic()
@@ -584,6 +586,7 @@ def parse(argv):
     p.add_argument("--json", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
     p.add_argument("--plain", action="store_true")
+    p.add_argument("--lanes", action="store_true")  # `lanes` starts it so: ← in your own conversation stops it, as ctrl+z does, and there you are again
     p.add_argument("--port", type=int)
     p.add_argument("--host")
     p.add_argument("--hosts")
@@ -612,7 +615,7 @@ def main(argv=None):
     try:
         there, rest = (argv[1], argv[2:]) if argv[:1] == ["-C"] and argv[2:] else (None, argv)
         other = {"mcp": mcp, "bench": bench}.get(rest[0] if rest else None)
-        code = other(rest[1:], there) if other else command(*parse(argv))
+        code = other(rest[1:], there) if other else in_lanes(argv) or command(*parse(argv))
         sys.stdout.flush()
         return code
     except (KeyboardInterrupt, EOFError):  # Ctrl-C, or Ctrl-D at a question
@@ -623,6 +626,18 @@ def main(argv=None):
         if isinstance(e, BrokenPipeError):  # as in `lane models | head`
             return 1
         fail(re.sub(r"^\[Errno \d+\] ", "", str(e)))
+
+
+def in_lanes(argv):
+    """Typed in the shell that `lanes` has opened: `lanes` opens this lane, and the shell sleeps until you come back to it. One that something else
+    has started there, such as a script, another shell or tmux, is a window as everywhere."""
+    shell, _, note = os.environ.get("LANES", "").partition(" ")
+    a, what, words = parse(argv)
+    if not shell or what or a.help or a.version or addressed(words)[0] or not sys.stdin.isatty() or os.getppid() != int(shell):
+        return None
+    Path(note).write_text(json.dumps([str(project_root(a.dir)), os.getcwd(), argv]))
+    os.kill(int(shell), signal.SIGSTOP)
+    sys.exit()
 
 
 def mcp(args, there):
@@ -650,7 +665,8 @@ def ahead():
     try:
         yield
     finally:
-        termios.tcsetattr(0, termios.TCSADRAIN, was)
+        with contextlib.suppress(termios.error):  # it has gone, or, after the end of `lanes`, is another one's
+            termios.tcsetattr(0, termios.TCSADRAIN, was)
 
 
 def command(a, what, words):
@@ -773,13 +789,13 @@ def command(a, what, words):
         else:
             fail("lane is just ending here; start it again")
         if a.choose:
-            return interface(socket, a.plain, choose=" ".join(words))
+            return interface(socket, a.plain, choose=" ".join(words), lanes=a.lanes and os.getppid())
         try:
             if joined or words or a.resume or chosen:
                 asyncio.run(first(socket, " ".join(words), a.resume, chosen, bool(joined)))
         except (RuntimeError, StopAsyncIteration) as e:  # it is just ending
             fail(str(e) or "lane has just ended here; start it again")
-        return interface(socket, a.plain)
+        return interface(socket, a.plain, lanes=a.lanes and os.getppid())
 
 
 def say(text):
@@ -788,8 +804,8 @@ def say(text):
 
 
 def yes(question):
-    while (said := input(f"{question} [y/N] ").strip().lower()) not in ("y", "yes", "n", "no", ""):
-        print("That is no answer to this question; it was not sent to the agent.")  # you typed ahead
+    while (said := input(f"{question} [y/n] ").strip().lower()) not in ("y", "yes", "n", "no"):
+        said and print("That is no answer to this question; it was not sent to the agent.")  # you typed ahead, or pressed Enter twice
     return said in ("y", "yes")
 
 

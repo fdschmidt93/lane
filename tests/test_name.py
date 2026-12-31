@@ -278,7 +278,8 @@ async def test_lane_c(start, tmp_path):  # noqa: F811
     sup.reopen()
     s, ui = sup.sessions["docs"], await Ui.open(sup)
     await talk(ui, s, "four")
-    assert str(log[-1]).count("You are now docs") == 1 == str(log[-1]).count("me.folder is now")
+    told = str([x for x in log[-1] if not x.startswith("re: ")])  # not what the model repeats
+    assert told.count("You are now docs") == 1 == told.count("me.folder is now")
     assert (await ui.ask("new"))["name"] == "main"  # that is free now
 
 

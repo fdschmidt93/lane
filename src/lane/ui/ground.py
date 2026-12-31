@@ -1,5 +1,6 @@
 """On a light terminal: grey text that can be read, and bars that fit. lane draws on the terminal's own background, so it asks what that is."""
 
+import codecs
 import os
 import re
 import select
@@ -43,11 +44,40 @@ def ask(fd=0, out=1, wait=1):
     return told.get(b"10"), told.get(b"11"), typed
 
 
-def driver(typed):
-    """Textual's own, which gets first what was typed before it was there, and has each key noted, see Kept in app.py."""
+class Terminal(LinuxDriver):
+    """Textual's own, but it gives the terminal back at once: that one looks ten times a second whether it is to stop reading, and then waits once more.
+    `typed` is what was typed before it was there."""
 
-    class Driver(LinuxDriver):
-        begun = False  # after ctrl+z it begins again
+    typed = b""
+
+    def start_application_mode(self):
+        self.bell = os.pipe()
+        super().start_application_mode()
+
+    def disable_input(self):
+        if self._key_thread and self._key_thread.is_alive():
+            os.write(self.bell[1], b"\n")
+        super().disable_input()
+
+    def run_input_thread(self):
+        parser, decode = XTermParser(), codecs.getincrementaldecoder("utf-8")("replace").decode
+        bell, ring = self.bell
+        text, self.typed = self.typed.decode(errors="ignore"), b""
+        for event in XTermParser().feed(text) if text else ():
+            self.process_message(event)
+        while bell not in (there := select.select([self.fileno, bell], [], [], 0.1)[0]):
+            for event in parser.feed(text) if there and (text := decode(os.read(self.fileno, 4096))) else ():
+                self.process_message(event)
+            for event in parser.tick():
+                self.process_message(event)
+        os.close(bell), os.close(ring)
+
+
+def driver(ahead):
+    """The one of lane, which has each key noted, see Kept in app.py."""
+
+    class Driver(Terminal):
+        typed, begun = ahead, False  # after ctrl+z it begins again
 
         def process_message(self, message):
             self._app.kept.came(message)
@@ -59,13 +89,9 @@ def driver(typed):
                 self.attrs_before[0] |= termios.ICRNL
 
         def run_input_thread(self):
-            nonlocal typed
             for event in [*self._app.kept.keys] if not self.begun else ():  # those that the interface before this one did not get to
                 super().process_message(event)
             self.begun = True
-            text, typed = typed.decode(errors="ignore"), b""
-            for event in XTermParser().feed(text) if text else ():
-                self.process_message(event)
             super().run_input_thread()
 
     return Driver

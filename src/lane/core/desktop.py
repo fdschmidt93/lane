@@ -1,8 +1,28 @@
 """Notifications of the desktop, for when you look at something else."""
 
+import contextlib
 import os
 import shutil
+import subprocess
 import sys
+
+
+def news(old, s, said):
+    """What you are told about an agent that was `old` and is now `s`: (title, text) or None. said: gives its last words."""
+    if "error" in s and old and "error" not in old:
+        return f"{s['name']} failed", s.get("error") or ""
+    if not s.get("parent") and s["status"] == "idle" and s.get("rests") and not old.get("rests") and (old.get("status") == "working" or old.get("waiting")):
+        return f"{s['name']} has finished", said()  # all of its work is done
+
+
+def send(title, text, urgent, terminal):
+    """By a command, or else terminal(codes) hands it to the terminal."""
+    text = " ".join(text.split())
+    if cmd := command(title, text, urgent):
+        with contextlib.suppress(OSError):
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    else:
+        terminal(signal(title, text))
 
 
 def command(title, text, urgent=False):

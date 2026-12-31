@@ -302,7 +302,8 @@ class Session:
                 elif op == "background":
                     turn.background()
                 elif op == "agent":
-                    agents.update(m)
+                    if e := agents.update(m):
+                        self.given.append(e)
                 elif op == "renamed":
                     agents.renamed(m["old"], m["new"])
                 elif op == "news":  # what the process before this one had not read
@@ -381,11 +382,14 @@ class Session:
         from lane.live import attention
 
         self.said = time.time()
-        before = self.typed
+        before, earlier = self.typed, [*self.given]
 
         def work():
             if before:
                 before.join()
+            end = time.monotonic() + 0.5
+            while not all(e._given for e in earlier) and time.monotonic() < end:  # what came before the message is told with it
+                time.sleep(0.002)
             self.guard, self.hand.sent = Guard(), sent
             _, e = self.guard.run(lambda: self.api.turn.user(text, sender, **({"full": full} if full else {}), **({"wake": False} if more else {})))
             if not more:  # also if a hook has kept this one back

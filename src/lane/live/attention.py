@@ -188,7 +188,7 @@ def settle():
 
     end = time.monotonic() + 0.5
     news = lambda j: j.backgrounded and not (j.running or j.quiet or j.told) and time.time() - j.ended < 1  # noqa: E731
-    while any(map(news, list(jobs.values()))) and time.monotonic() < end:
+    while (any(map(news, list(jobs.values()))) or not all(map(_early, list(held)))) and time.monotonic() < end:
         time.sleep(0.005)
 
 

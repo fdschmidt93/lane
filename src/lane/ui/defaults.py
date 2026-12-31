@@ -13,6 +13,7 @@ from rich.text import Text
 
 from lane.core.config import LEVELS, SETTINGS
 from lane.ui.api import app, command, key, panel, render, renderers
+from lane.ui.choices import safe, short
 from lane.ui.code import Marked, Output, coloured, highlight, settled
 from lane.ui.curves import Curves
 from lane.ui.images import Picture
@@ -358,12 +359,12 @@ def status():
         out.append(f"? {s['name']} asks you", "yellow")
     else:
         out.append(f"{MARKS['working'] if works else MARKS.get(s['status'], '●')} {s['name']} {what}{since}", "yellow" if works else "red" if "error" in s else "green")
+        if app.lanes:
+            out.append(f"  {safe(short(str(app.root)))}", "dim")
         if works and app.typing:  # elsewhere it brings you back to the message
             out.append("  esc stops", "dim")
     if s.get("model"):
         out.append(f"  {s['model'].split('/', 1)[-1] if s.get('alone', True) else s['model']}" + thinks(s), "dim")
-        if thinks(s) and not s.get("parent") and not app.blocks.get(s["name"]):  # most choose it once, before they begin
-            out.append("  alt+t changes it", "dim")
     else:
         out.append("  no model: /model, /login", "yellow")
     if s.get("context"):
@@ -454,7 +455,7 @@ key("ctrl+l", "choose a model")(lambda: app.run_command("/model"))
 key("ctrl+p", "next model")(lambda: model_step(1))
 key("ctrl+g", "write the message in your editor")(lambda: app.edit_prompt())
 key("ctrl+x", "copy what you are in: the block, the agent's last answer, the table; in the message box cut what is selected")(lambda: app.copy())
-key("ctrl+z", "suspend lane; `fg` brings it back")(lambda: app.action_suspend_process())
+key("ctrl+z", "suspend lane; `fg` brings it back")(lambda: app.press_z())
 key("ctrl+down", "into the pane beside the conversation, or without one into the list below the message box; and back", typing=True)(lambda: app.pane.enter())
 key("ctrl+minus", "undo in the message box")(lambda: app.base.query_one("#prompt").action_undo())
 key("ctrl+b", "move the running call to the background")(lambda: app.send("background"))
@@ -645,7 +646,7 @@ def show(args):
 
 @command("detach", "leave; everything here goes on, and `lane` returns to it")
 def detach(args):
-    app.leave("lane goes on here; `lane` returns to it, `lane stop` ends it")
+    app.leave(*[] if app.lanes else ["lane goes on here; `lane` returns to it, `lane stop` ends it"])  # `lanes` lists it
 
 
 @command("quit", "leave, and end what no other window has open; `lane -c` goes on with it")

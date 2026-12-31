@@ -50,13 +50,23 @@ def test_what_the_guide_names_is_there():
     assert pressed <= known, pressed - known
 
 
-async def test_a_new_conversation_names_the_key_for_thinking(ui):  # noqa: F811
-    """Most choose the level once, before they begin; then the line has better use for the room."""
+async def test_the_empty_message_box_says_what_is_worth_knowing(ui):  # noqa: F811
+    """The same before and after the first message. With little room, how to choose the model and how much it thinks stay longer than the commands."""
     ui.fake.sessions["main"].update(thinking="high", levels=["low", "high", "max"])
-    fake, app, pilot = await ui()
-    await until(lambda: "high  alt+t changes it" in seen(app))
-    fake.block(kind="user", text="hello")
-    await until(lambda: "hello" in seen(app) and "alt+t" not in seen(app) and "high" in seen(app))
+    fake, app, pilot = await ui((100, 30))
+    for _ in range(2):
+        await until(lambda: all(x in seen(app) for x in ("ctrl+l model", "alt+t thinking", "/ commands", "↓ agents", "? keys")))
+        fake.block(kind="user", text="hello")
+        await until(lambda: "hello" in seen(app))
+    await pilot.resize_terminal(66, 20)
+    await until(lambda: "/ commands" not in seen(app) and all(x in seen(app) for x in ("ctrl+l model", "alt+t thinking", "? keys")))
+
+
+async def test_no_hint_at_levels_that_the_model_does_not_have(ui):  # noqa: F811
+    ui.fake.sessions["main"].update(thinking=None, levels=[])
+    fake, app, pilot = await ui((100, 30))
+    await until(lambda: "ctrl+l model" in seen(app))
+    assert "alt+t" not in seen(app)
 
 
 async def test_moving_from_message_to_message(ui):  # noqa: F811
@@ -132,7 +142,7 @@ async def test_tab_goes_round(ui):  # noqa: F811
     fake, app, pilot = await ui((130, 30))
     for name in ("one", "two"):
         fake.block(kind="say", md=f"in {name}", id=name, pane=name)
-    await until(lambda: len(app.pane.tiles) == 2 and "tab conversation" in seen(app))
+    await until(lambda: len(app.pane.tiles) == 2)
     await pilot.press("escape")
     assert app.typing  # and does nothing else
     places = []

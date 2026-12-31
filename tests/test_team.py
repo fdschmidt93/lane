@@ -307,7 +307,7 @@ async def test_two_reports_of_one_agent_survive_the_end_of(start, how):  # noqa:
     else:
         s.proc.kill()
     ui.send("user", text="how far are you?")
-    await until(lambda: "ok" in texts(s))
+    await until(lambda: "ok" in texts(s) and all(f"[agent a done]\\n{x}" in log(s) for x in ("first", "second")))  # they may come one step later
     assert [log(s).count(f"[agent a done]\\n{x}") for x in ("first", "second")] == [1, 1]
 
 
@@ -609,7 +609,8 @@ async def test_agents_and_their_reports_come_back(start):  # noqa: F811
     await until(lambda: "ok" in texts(s) and not s.pending)  # on a busy machine the news may come just after the answer
     said = log(s).rpartition("started")[2]
     assert "variables" in said and "[agent early done]\\nreport of early" in said and "[agent late stopped]\\nlane was ended" in said and "agent read" not in said
-    assert await cell(ui, s, "[a.tell('go on') for a in me.agents.tagged('t')]; [me.agents[n].wait(9) for n in ('early', 'late')]") == "['again go on', 'finished now']"
+    said = await cell(ui, s, "[a.tell('go on') for a in me.agents.tagged('t')]; [me.agents[n].wait(9) for n in ('early', 'late')]")
+    assert said.startswith("['again go on', 'finished now")  # late may read what the user wrote in a turn of its own
 
 
 async def test_waiting_agents_come_back(start):  # noqa: F811

@@ -1,8 +1,18 @@
 """A list to choose from, as long as you like: it draws only the lines you see."""
+import os
+
 from rich.cells import cell_len
 from textual.message import Message
 from textual.strip import Strip
 from textual.widget import Widget
+
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+
+
+def short(path):
+    """A folder as you would write it."""
+    return "~" + path[len(HOME):] if f"{path}/".startswith(f"{HOME}/") else path
 
 
 class Choices(Widget, can_focus=False):

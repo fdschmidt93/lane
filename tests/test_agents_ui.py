@@ -72,7 +72,7 @@ async def test_click_into_an_agent_steer_it_and_go_back(start):  # noqa: F811
         await pilot.press("down", "enter")
         await until(lambda: app.current == "review")
         assert "main: review the login code" in screen(app)
-        assert app.query_one(Prompt).text == "" and "review" in app.query_one(Prompt).placeholder
+        assert app.query_one(Prompt).text == "" and "review" in str(app.query_one(Prompt).placeholder)
         await say(app, pilot, "look at sessions too")
         await until(lambda: "arrives with its next step" in screen(app))
         (sup.root / "go").touch()
@@ -1544,13 +1544,14 @@ async def test_a_folded_block_of_many_does_not_make_what_it_hides(ui, monkeypatc
 
 async def test_the_way_to_the_jobs(ui):  # noqa: F811
     """The empty message box says how to get to what is below it, where you always begin with the agent on screen. ctrl+down goes there, too, if there is no pane."""
+    ui.fake.blocks["main"] = [{"id": "m", "kind": "text", "md": "hello"}]
     fake, app, pilot = await ui((130, 40))
     box = app.query_one("#prompt")
-    assert box.placeholder.endswith("↓ agents")
+    await until(lambda: "↓ agents " in str(box.placeholder))
     (fake.root / "train.log").write_text("step 1\n")
     fake.sessions["main"]["jobs"] = [{"name": "train", "kind": "shell", "title": "python train.py", "since": time.time(), "path": str(fake.root / "train.log")}]
     fake.send("session", session=fake.sessions["main"])
-    await until(lambda: box.placeholder.endswith("↓ agents and jobs"))
+    await until(lambda: "↓ agents and jobs" in str(box.placeholder))
     for typed in ("", "half a message"):  # also with something in the box
         await pilot.press(*typed, "ctrl+down")
         await until(lambda: app.focused is app.query_one(Dock) and app.query_one(Dock).at == ("agents", "main"))
@@ -1652,9 +1653,9 @@ async def test_hints_are_whole_or_not_there(ui):  # noqa: F811
     add(ui.fake, "kid")
     ui.fake.blocks["main"] = [{"id": "m", "kind": "text", "md": "hello"}]
     fake, app, pilot = await ui((80, 24))
-    await until(lambda: "? keys, ↓ agents, tab conversation" in seen(app))
-    await pilot.resize_terminal(60, 20)
-    await until(lambda: re.search(r"↓ agents +\n", seen(app) + "\n"))
+    await until(lambda: re.search(r"/ commands +↓ agents +\? keys", seen(app)))
+    await pilot.resize_terminal(45, 20)
+    await until(lambda: "commands" not in seen(app) and re.search(r"↓ agents +\? keys", seen(app)))
     await pilot.press("down", "down")
     await until(lambda: "enter open" in dock(app))  # that before the one that stops it
     fake.send("ask", id="q", session="kid", question="Which one?", options=["日本語日本語日本語", "データベース", "全部のテーブルを一度に"])

@@ -16,6 +16,7 @@ class Client:
         self.calls = {}  # calls of its functions that it has not answered yet
         self.since, self.shows = next(ORDER), None  # when it came, and the conversation on its screen
         self.id = f"client-{self.since}"  # of the window or editor, which may connect again, see Session.windows
+        self.tells = False  # `lanes`: what the desktop has to say, it says, as it knows which window you see
         self.most = 2**26  # bytes that may wait for it to read them
 
     @property
@@ -97,7 +98,7 @@ class Client:
     def do_hello(self, m):
         sup = self.sup
         sup.look_at_settings()
-        self.answers, self.editor, self.id = m.get("answers", True), m.get("kind") == "acp", m.get("window") or self.id
+        self.answers, self.editor, self.tells, self.id = m.get("answers", True), m.get("kind") == "acp", m.get("kind") == "lanes", m.get("window") or self.id
         for s in self.open(with_nobody=True) if self.window else ():  # it goes on with what was left running, and with what has had no window yet
             s.windows, s.editor = {self.id}, False
         self.send(

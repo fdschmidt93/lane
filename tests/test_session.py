@@ -1,4 +1,5 @@
 """A real session process, driven as the supervisor would."""
+import shutil
 import sys
 import time
 
@@ -74,6 +75,23 @@ def test_stop_kills_children(lane, tmp_path):
     pid = (tmp_path / "pid").read_text().strip()
     time.sleep(0.1)
     assert not __import__("os").path.exists(f"/proc/{pid}")
+
+
+@pytest.mark.skipif(not shutil.which("setsid"), reason="no setsid")
+def test_what_a_stopped_function_starts_to_clean_up_is_left_alone(lane, tmp_path):
+    """A process with a session of its own begins in ours, for a moment."""
+    s = lane()
+    s.py("""
+import subprocess, time
+def work():
+    try: subprocess.run(["sleep", "60"])
+    finally:
+        for i in range(20): subprocess.Popen(["setsid", "sh", "-c", f"sleep 0.3; touch cleaned{i}"])
+job = bg(work)
+time.sleep(0.3)
+job.stop()
+""")
+    s.wait_for(lambda: len(list(tmp_path.glob("cleaned*"))) == 20, 6)
 
 
 def test_a_message_during_a_turn_is_one_of_its_own(lane):

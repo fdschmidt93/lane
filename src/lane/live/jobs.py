@@ -863,14 +863,19 @@ class Code(Job):
         if not self.running:
             return self
         self.quiet, self.cause = self.quiet or quiet, self.cause or ("" if quiet else _stopped())
-        below, hit = set(), set()
+        below, hit, fresh = set(), set(), {}
 
         def threads():
             return [t for t in threading.enumerate() if getattr(getattr(t, "lane_sink", None), "job", None) is self]
 
         def left():  # its processes that are still there; they are found only as long as a thread of it runs
             alone = not any(j is not self and j.running and isinstance(j, Code) for j in [*jobs.values()])
-            below.update(p for t in (self.thread, *threads()) for p in procs.below(t.native_id, alone))
+            for p in {p for t in (self.thread, *threads()) for p in procs.below(t.native_id, alone)} - below:
+                fresh.setdefault(p, time.monotonic())
+            for p in [p for p, since in fresh.items() if time.monotonic() - since > 0.05]:  # one with a session of its own begins in ours
+                del fresh[p]
+                if procs.beside(p):
+                    below.add(p)
             return [p for p in below if procs.born(p)]
 
         left()
@@ -883,7 +888,7 @@ class Code(Job):
             end = time.monotonic() + grace / part
             while time.monotonic() < end:  # again and again: a list of commands in a C function starts the next one
                 pids = left()
-                if not pids and not self.parts and not self.running:
+                if not pids and not fresh and not self.parts and not self.running:
                     return self
                 for pid in pids:
                     if (pid, sig) not in hit:

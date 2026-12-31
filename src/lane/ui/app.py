@@ -51,7 +51,7 @@ from lane.core.box import argv, open_own
 from lane.core.live import FAULTS, LANE
 
 from . import api, ground, images
-from .choices import CONTROL, cut, letter, safe
+from .choices import CONTROL, cut, letter, safe, short
 from .code import fresh, settled
 from .dialogs import Line, Pick, Reader
 from .lines import Growing, Lines, Page, Selecting, flat
@@ -65,7 +65,7 @@ SEEN = 0.5  # what you begin to write this many seconds after a question came up
 YOURS = {"answer", "btw", "close", "history", "name", "trust", "cap", "login", "logout", "mcp", "model", "new", "settings", "quit", "detach", "reload"}  # an agent cannot run these with ui.do
 SIGNS = {"down": "↑↓", "ctrl+minus": "ctrl+-", "left": "←", "escape": "esc", "shift+down": "shift+↑↓", "question_mark": "?"}  # how keys are written; one stands for both directions
 HERDR = 192 * 1024  # bytes; it drops a longer text for the clipboard without a word, see issue 4194 of herdrdev/herdr
-EMPTY = "message, /command, @file, ? keys"
+EMPTY = "message"
 
 ESCAPE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[ -/]*[0-~])")  # colours and other orders to a terminal
 
@@ -145,6 +145,12 @@ def fitted(hints, room):
     while len(hints) > 2 and wide(gap):
         del hints[-3]
     return " " * gap
+
+
+def keys_line(hints, room, style="dim"):
+    """[(key, what it does)] in one line, as far as there is room."""
+    gap = fitted(hints, room)
+    return Content(gap).join(Content.assemble((k, "bold"), " ", (str(what), style)) for k, what in hints)
 
 
 class Block(Page, can_focus=True):
@@ -853,7 +859,7 @@ class LaneApp(App):
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [Binding("ctrl+c", "copy_or_hint", priority=True)]  # Textual's own copies without a word, again and again
 
-    def __init__(self, socket, plugins=True, beat=None, kept=None, faults=(), choose=None, terminal=None, driver=None, window=None):
+    def __init__(self, socket, plugins=True, beat=None, kept=None, faults=(), choose=None, terminal=None, driver=None, window=None, lanes=False):
         super().__init__(ansi_color=True, driver_class=driver)
         terminal = terminal or ground.Ground()
         self.register_theme(terminal.theme)
@@ -870,6 +876,8 @@ class LaneApp(App):
         self.pinned, self.pane = {}, Pane(self)  # blocks beside the conversation: {agent: {id: block}}
         self.console.push_theme(Theme({"markdown.code": "cyan"}))  # code within a sentence; Rich also makes it bold, on black
         self.root, self.home, self.busy_since, self.client = Path.cwd(), None, None, None
+        self.lanes = lanes  # whether `lanes` has started this window
+        self.lost = None  # what stays in the terminal if we are ended while another program has it
         self.window, self.quitting = window or f"window-{uuid.uuid4()}", False  # the same for the interface that comes after this one here
         self.stays = ()  # the conversations that go on although this was the last window
         self.dirty, self.asking, self.drafts, self.picked = {}, {}, {}, ""
@@ -927,10 +935,11 @@ class LaneApp(App):
         self.query_one(Prompt).focus()
         self.take_up()  # before the first key
         self.watch(self.base, "focused", self.show_keys, init=False)
-        self.app_resume_signal.subscribe(self, lambda _: self.refresh(layout=True))  # after ctrl+z and fg the terminal is empty
+        self.app_resume_signal.subscribe(self, lambda _: self.refresh())  # after ctrl+z and fg the terminal is empty
         if isinstance(self._driver, LinuxDriver):
             self.raw = termios.tcgetattr(self._driver.fileno)
             signal.signal(signal.SIGCONT, self.go_on)
+            self.lanes and signal.signal(signal.SIGTERM, self.end)  # somebody ends `lanes`
         try:
             self.client = await Client.open(self.socket, "ui", answers=True, window=self.window)
         except OSError:
@@ -956,6 +965,46 @@ class LaneApp(App):
             d._sigcont_application()
         else:
             self._loop.call_soon_threadsafe(again)
+
+    def press_z(self):
+        return self.call(self.sleep) if self.lanes else self.action_suspend_process()
+
+    async def sleep(self):
+        """Back to `lanes`, until it wakes this window. lane is told by the process that watches this one that the window is still here (hold() in cli.py),
+        but this is no screen that shows somebody something, nor one for which it has to keep what we do not read."""
+        if not self.client:  # it has only just begun
+            return
+        await self.client.close()  # listen() connects again
+        with contextlib.suppress(OSError):
+            await self.client.writer.wait_closed()
+        self.alive(b"p\n")
+        self._driver.write("\x1b[?2026h")  # it draws nothing until `lanes` has drawn, or you would see the shell for a moment
+        with self.elsewhere():
+            os.killpg(0, signal.SIGSTOP)
+        self.alive()
+
+    @contextlib.contextmanager
+    def elsewhere(self):
+        """Another program has the terminal. If this one is ended meanwhile, what you have not sent stays in the terminal all the same."""
+        self.lost = "".join(f"{x}\n" for x in self.unsaid()).encode("utf-8", "replace")
+        for sig in (signal.SIGTERM, signal.SIGHUP):  # and it stays so: one that arrives while it is taken back would be ignored
+            signal.signal(sig, self.end)
+        try:
+            with self.suspend():
+                yield
+        finally:
+            self.lost = None
+
+    def end(self, sig, _):
+        if self.lost is None:
+            if sig == signal.SIGTERM:
+                return self.call_later(self.leave)
+            signal.signal(sig, signal.SIG_DFL)  # as if nobody had asked for it
+            return os.kill(os.getpid(), sig)
+        lost, self.lost = self.lost, b""  # the process that watches this one hands the signal on, too
+        with contextlib.suppress(OSError):
+            os.write(1, lost)
+        os._exit(0)
 
     def lines_left(self, *boxes):
         """The lines that these leave, and before them the message box and what is always there. In a low window each gets what those before it leave:
@@ -999,7 +1048,7 @@ class LaneApp(App):
         text = "\n".join([*(t for t, *_ in self.early), *(x["text"] for op, x in self.unsent if op == "user"), *self.writing()])
         lost = [f"\nThe end of the conversation {name} could not be saved: {b['unsaved']}" for name, bs in self.blocks.items() for b in bs.values() if b.get("unsaved")]
         what = "lane has ended" if self.client and self.client.ending else "lane has ended unexpectedly; `lane -c` goes on with its conversations"
-        self.exit(message=what + "".join(lost) + (f"; you were writing:\n{safe(text)}" if text else ""))
+        self.exit(message=what + "".join(lost) + (f"; {self.wrote}:\n{safe(text)}" if text else ""))
 
     async def take(self, m):
         op = m["op"]
@@ -1009,6 +1058,7 @@ class LaneApp(App):
         if op == "state":
             self.sessions = {s["name"]: s for s in m["sessions"]}
             here = [self.current] if self.home else []  # it stays on the screen also if it has gone
+            old = self.blocks.get(self.current, {})
             self.blocks, self.pinned = ({n: x.get(n, {}) for n in here} for x in (self.blocks, self.pinned))
             for name, bs in m["blocks"].items():
                 self.blocks[name] = {b["id"]: {"kind": "", **b} for b in bs if "pane" not in b}
@@ -1025,7 +1075,18 @@ class LaneApp(App):
             if all(isinstance(t, Unsent) for t in box.past):
                 sent = [t for b in self.blocks.get(name, {}).values() if (t := typed(b))]
                 box.past[:0], box.at = sent, box.at + len(sent)
-            await self.show_session(name)
+            if here and [*self.blocks[name]][:len(old)] == [*old]:  # it has only gone on, so what is on the screen stays there
+                for id, b in old.items():
+                    if b != (now := self.blocks[name][id]):
+                        b.clear(), b.update(now)
+                        self.dirty[id] = b
+                self.blocks[name].update(old)
+                self.send("shows")
+                self.busy_since = self.session["since"] if self.session and self.session["status"] == "working" else None
+                self.stale = True
+                self.asked_now()
+            else:
+                await self.show_session(name)
             if not (here or self.sessions or self.choose is not None):  # the last ones have just ended with another window
                 self.send("new", name="main")
             self.left_over()
@@ -1053,11 +1114,8 @@ class LaneApp(App):
                 self.over()
             if s["name"] == self.current and s["status"] != was:
                 self.busy_since = s.get("since") if s["status"] == "working" else None
-            if "error" in s and old and "error" not in old:
-                self.ring(f"{s['name']} failed", s.get("error") or "")
-            if not s.get("parent") and s["status"] == "idle" and s.get("rests") and not old.get("rests") and (was == "working" or old.get("waiting")):
-                last = next((b["md"] for b in reversed(self.blocks[s["name"]].values()) if b["kind"] == "text" and b.get("md")), "")
-                self.ring(f"{s['name']} has finished", last)  # all of its work is done
+            if told := desktop.news(old, s, lambda: next((b["md"] for b in reversed(self.blocks[s["name"]].values()) if b["kind"] == "text" and b.get("md")), "")):
+                self.ring(*told)
             self.stale = True
         elif op == "settings":
             self.take_settings(m["settings"])
@@ -1574,10 +1632,12 @@ class LaneApp(App):
         below, prompt = " and ".join(name for name, _, rows, _ in box.parts if rows), self.base.query_one(Prompt)
         self.show_keys()
         alone = (self.session or {}).get("screens", 1) < 2  # else what you write is the one thing that the other window does not have
-        hints = [*(prompt.what if alone else prompt.what.replace("message", "message (only in this window)", 1)).split(", "), *[f"↓ {below}"] * bool(below), *["tab conversation"] * bool(self.blocks.get(self.current)), *["ctrl+end latest"] * self.reading]
-        while len(hints) > 1 and cell_len(", ".join(hints)) > self.size.width - 3:
-            del hints[-1]
-        prompt.placeholder = ", ".join(hints)
+        says = prompt.what if alone else prompt.what.replace("message", "message (only in this window)", 1)
+        s = self.session or {}
+        hints = [*[("ctrl+l", "model")] * bool(s), *[("alt+t", "thinking")] * (len(s.get("levels") or []) > 1), *[("←", "lanes")] * bool(self.lanes and prompt.what == EMPTY),
+                 *[("ctrl+end", "latest")] * self.reading, ("/", "commands"), *[("↓", below)] * bool(below), ("?", "keys")]  # with little room the first stay, and the last two
+        line = keys_line(hints, self.size.width - 6 - cell_len(says), "")
+        prompt.placeholder = Content.assemble(says, "   ", line)
         self.call_after_refresh(self.pane.share)
 
     async def place(self, box, parts):
@@ -1802,16 +1862,15 @@ class LaneApp(App):
         else:
             its = lambda x: [(str(k), str(what)) for k, what in x.hints()]
             hints = [*(h for x in w.ancestors_with_self if hasattr(x, "hints") for h in self.safely(its, x, what="hints()", failed=())), *([("tab", "next")] if len(self.pane.places()) > 1 else []), ("esc", "back")]
-        gap = fitted(hints, self.size.width - 4)
+        line = keys_line(hints, self.size.width - 4)
         if box.above != (above := hints or box.path):  # only then, as it draws the box again
             box.above = above
-            line = Content(gap).join(Content.assemble((k, "bold"), " ", (str(what), "dim")) for k, what in hints)
             box.border_title = Content.assemble(" ", line, " ") if hints else box.path
 
     def on_key(self, event):
         if isinstance(self.screen, ModalScreen):
             if event.key == "ctrl+z":  # as everywhere
-                self.action_suspend_process()
+                self.press_z()
             return
         if self.focused is None or isinstance(self.focused, (Block, Dock)):
             done = self.press(event.key)
@@ -2239,8 +2298,15 @@ class LaneApp(App):
 
     def leave(self, *said):
         """Leave the interface; what runs goes on. What you have not sent stays in the terminal."""
+        self.exit(message="\n".join([*said, *self.unsaid()]) or None)
+
+    def unsaid(self):
         text = "\n".join(self.writing())
-        self.exit(message="\n".join([*said, *([f"you were writing:\n{safe(text)}"] if text else [])]) or None)
+        return [f"{self.wrote}:\n{safe(text)}"] if text else []
+
+    @property
+    def wrote(self):
+        return "you were writing" + (f" in {safe(short(str(self.root)))}" if self.lanes else "")
 
     async def quit(self):
         """Leave, and end what no other window has open."""
@@ -2430,7 +2496,7 @@ class LaneApp(App):
         self.alive(b"p\n")  # we are silent while the editor runs
         wrong = None
         try:
-            with self.suspend():
+            with self.elsewhere():
                 try:
                     return subprocess.run([*cmd, *args], check=False).returncode == 0
                 except OSError as e:  # must not leave this block: we would stay suspended
@@ -2581,14 +2647,8 @@ class LaneApp(App):
 
     def ring(self, title, text, urgent=False):
         """Something for you: if the terminal is not in front, the desktop says so."""
-        if self.app_focus:
-            return
-        title, text = f"{title} · {self.root.name}", " ".join(text.split())
-        if cmd := desktop.command(title, text, urgent):
-            with contextlib.suppress(OSError):
-                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        else:
-            self.to_terminal(desktop.signal(title, text))
+        if not self.app_focus:
+            desktop.send(f"{title} · {self.root.name}", text, urgent, self.to_terminal)
 
     def action_command(self, line):
         """What a link() runs."""
@@ -2596,12 +2656,13 @@ class LaneApp(App):
 
 
 def main():
-    """python -m lane.ui.app SOCKET [--plain] [--beat FD] [--kept FD] [--faults JSON]"""
+    """python -m lane.ui.app SOCKET [--plain] [--lanes] [--beat FD] [--kept FD] [--faults JSON]"""
     import argparse
 
     p = argparse.ArgumentParser()
     p.add_argument("socket")
     p.add_argument("--plain", action="store_true")
+    p.add_argument("--lanes", action="store_true")
     p.add_argument("--choose")
     p.add_argument("--beat", type=int)
     p.add_argument("--kept", type=int)
@@ -2610,7 +2671,7 @@ def main():
     for name in ("COLUMNS", "LINES"):  # exported by a shell they would stand for the size of the window, also after it has changed
         os.environ.pop(name, None)
     text, back, typed = ground.ask()
-    app = LaneApp(a.socket, not a.plain, a.beat, a.kept and open(a.kept, "r+b", buffering=0), a.faults, a.choose, ground.Ground(text, back), ground.driver(typed), f"window-{os.getppid()}")
+    app = LaneApp(a.socket, not a.plain, a.beat, a.kept and open(a.kept, "r+b", buffering=0), a.faults, a.choose, ground.Ground(text, back), ground.driver(typed), f"window-{os.getppid()}", a.lanes)
     if a.beat is not None:
         faulthandler.register(signal.SIGUSR1, a.beat, all_threads=False)
     app.run()

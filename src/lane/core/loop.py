@@ -31,7 +31,7 @@ class Event(dict):
 
     _rule = None  # the rule whose handler caused it; that one does not hear of it, or it would start itself for ever
     _rules = None  # those that it is for, if a file that is being loaded sends it: also the new ones of that file
-    _given = False  # have all rules got it?
+    _given = False  # have all rules got it, and the agent what it says?
     _job = None  # the job that ended; a new one may have its name by now
 
     def __getattr__(self, k):
@@ -414,9 +414,11 @@ class Loop:
                     self.queue(rule, event)
             except Exception as e:  # it was put there by hand
                 self.report(f"event loop: {type(e).__name__}: {e}, with the rule {_short(rule)}")
-        event._given = True
         self.last["do"] = self.after
-        self._call(self.last, event)
+        try:
+            self._call(self.last, event)
+        finally:
+            event._given = True
 
     def _fits(self, rule, event):
         return all(event.get(k) == v for k, v in rule.get("match", {}).items()) and (not rule.get("where") or self._call(rule, event, rule["where"]))

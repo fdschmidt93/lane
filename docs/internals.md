@@ -107,6 +107,11 @@ One that goes without that, with `/detach`, a hangup or a crash, leaves everythi
 quits as the last one, it says what goes on. A hangup is the same
 signal for a closed terminal and for a lost connection, so lane does not tell them apart. What has ended with its window is open again with the next `lane -c`, also in a lane that still runs.
 
+`lanes` (`lane/lanes.py`) is a client of all lanes (`running()` in `client.py`), and a shell for their windows: it starts `lane --lanes` as a process group, gives it the terminal and waits until it stops.
+With `←` or `ctrl+z` the interface ends its connection, leaves the terminal and stops its group (`sleep` in `ui/app.py`), so that lane takes it for no screen that shows something, and does not keep messages for it. The window
+is still there, by the `hold` of its process, and has open what it had. Awake again, the interface draws what it had, connects, and takes what is new. When `lanes` quits, it ends these
+windows with SIGTERM, which is for a lane as if their terminal had been closed: it goes on. If it dies, the kernel wakes them with a hangup, and they end. As `lanes` is connected, no lane ends for want of company while it runs; one that has no conversation any more it sends `leave`.
+
 ## Room in the window
 
 `Session.window()` in `core/supervisor.py` alone knows how much fits: the window of the model, or fewer tokens if the provider has refused that many in this
