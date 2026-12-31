@@ -105,43 +105,41 @@ def maybe():
 def compact(keep=None, about=None):
     """Shorten the conversation now; me.history keeps all of it. With `about`, also "", the model first writes a status, with an eye on that;
     if it cannot, nothing is changed. Returns how it went."""
-    if about is None:
-        return _compact(keep)
-    if not asking.acquire(blocking=False):
+    from .display import block
+
+    if about is not None and not asking.acquire(blocking=False):
         return ALREADY
+    shown, text, fields = {}, "not shortened", None
     try:
-        minds[:] = [about] if about else []
-        return _compact(keep, about)
+        if about is not None:
+            minds[:] = [about] if about else []
+        text, fields = _compact(keep, about, shown)
     finally:
-        asking.release()
+        if about is not None:
+            asking.release()
+        if fields is not None or shown:  # now, so that who reads it can ask again
+            block("notice", text=text, state="done", **shown, **(fields or {}))
+    return text
 
 
-def _compact(keep, about=None):
+def _compact(keep, about, shown):
+    """(how it went, more for the line that says so, or None if there is none). `shown` gets the id of the line that says how it goes."""
     from . import turn
     from .display import block
 
-    msgs, status, more, shown = list(turn.messages), "", "", {}  # a turn may go on meanwhile
-
-    def end(text, **fields):
-        block("notice", text=text, state="done", **shown, **fields)
-        return text
-
+    msgs, status, more = list(turn.messages), "", ""  # a turn may go on meanwhile
     custom = hooks.run("compact", msgs)
     keep = limits()["keep"] if keep is None else keep
     new = _valid(custom, msgs) if custom != msgs else _shorter(msgs, keep)
     before = tokens(msgs)
     if tokens(new) > before * 0.9:
-        return "nothing to shorten" + (": the newest part stays as it is" if custom == msgs else "")
+        return "nothing to shorten" + (": the newest part stays as it is" if custom == msgs else ""), None
     if custom == msgs:
         if about is not None:
             shown["id"] = block("notice", text="shortening the conversation …", state="running")
-            try:
-                status, why = _status(msgs, shown["id"])
-            except BaseException:
-                end("not shortened")
-                raise
+            status, why = _status(msgs, shown["id"])
             if why:
-                return end(f"not shortened: {why}")
+                return f"not shortened: {why}", {}
         more = ", without new notes" if not status else ", but its notes were cut off" if status.endswith(CUT_OFF) else ""
         if status := hooks.run("compact.notes", _cut(status, window())):
             i = next(i for i, m in enumerate(new) if m["role"] == "user")
@@ -150,8 +148,8 @@ def _compact(keep, about=None):
         if same := turn.messages[: len(msgs)] == msgs:
             turn.reset([*new, *turn.messages[len(msgs) :]])
     if not same:
-        return end("not shortened: the conversation was replaced meanwhile")
-    return end(f"conversation shortened: {before:,} → {tokens(new):,} tokens{more}", md=status, context=used())
+        return "not shortened: the conversation was replaced meanwhile", {}
+    return f"conversation shortened: {before:,} → {tokens(new):,} tokens{more}", {"md": status, "context": used()}
 
 
 def _status(msgs, shown):

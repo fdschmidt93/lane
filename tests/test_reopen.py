@@ -474,7 +474,7 @@ async def test_what_was_not_answered_is_no_news(start):  # noqa: F811
     ui.send("user", text="which bird?")
     await until(lambda: "red heron" in texts(s) and s.status == "idle")
     await ui.ask("fork", session="main", aside="and why?")
-    await until(lambda: "btw" in sup.sessions and sup.sessions["btw"].status == "working")
+    await until(lambda: "btw" in sup.sessions and sup.sessions["btw"].status == "working" and not sup.sessions["btw"].unread)
     ui.send("shows", session="main")
     await sup.close()
     sup = await start()
