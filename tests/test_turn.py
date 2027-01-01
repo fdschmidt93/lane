@@ -312,6 +312,28 @@ def test_a_broken_turn_function_is_reported_and_the_agent_lives(lane):
     assert s.messages[-1]["content"] == "fine"
 
 
+def test_a_stop_just_as_your_message_is_fetched(lane):
+    """It ended the turn, and the message began the next one at once. Now it comes with what you say next."""
+    s, here, go = lane(["both"]), threading.Event(), threading.Event()
+
+    def read(m):
+        here.set(), go.wait(20)
+        return {"back": []}
+
+    s.handlers["read"] = read
+    s.wire.send("user", text="my wish")
+    assert here.wait(10)
+    s.wire.send("stop")
+    s.wait_for(lambda: any(m["op"] == "cancel" for m in s.sent))
+    go.set(), s.handlers.pop("read")
+    rest(s, "stopped")
+    time.sleep(0.5)
+    assert last(s)["status"] == "stopped" and not any(m["op"] == "model" for m in s.sent)
+    s.turn("go on")
+    said = str([m["content"] for m in s.messages if m["role"] == "user"])
+    assert [said.count(x) for x in ("my wish", "go on")] == [1, 1] and s.messages[-1]["content"] == "both"
+
+
 def test_a_question_is_withdrawn_when_the_cell_stops(lane):
     s = lane([{"python": "from lane.api import ask; ask('Sure?')"}, "never"])
     s.handlers["ask"] = lambda m: time.sleep(30)

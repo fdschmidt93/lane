@@ -259,6 +259,7 @@ def fetch(later: bool = False) -> list[Waiting]:
     except BaseException:  # you are being stopped
         with lock:
             inbox[:0] = items
+        calm(lambda x: any(x is y for y in items))  # the turn that is stopped is the one for these
         raise
     return [x for x in items if not x.get("block") or x["block"] not in back]
 

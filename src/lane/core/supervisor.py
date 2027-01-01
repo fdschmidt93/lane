@@ -2240,7 +2240,7 @@ class Supervisor:
                     s.reported
                     and s.done_at
                     and now - s.done_at > self.settings["idleAgentSeconds"]
-                    and not (s.jobs or s.timers or s.calls_for or s.name in parents)
+                    and not (s.jobs or s.timers or s.calls_for or s.asked or s.name in parents)
                 ):
                     # what its commands have left would end with it, so it stays; look again when it has rested as long once more
                     s.done_at = now if self.beside(s) else None

@@ -376,6 +376,24 @@ def test_jobs_that_the_cell_waits_for_are_not_told(lane):
     assert str(s.messages).count(" finished]") == 1
 
 
+def test_a_stop_just_as_your_command_begins(lane):
+    """You see it already, but it is not a job yet."""
+    s = lane()
+    s.py("""import time
+from lane.api import hook
+@hook("tool.call")
+def late(call):
+    if "sleep 60" in str(call):
+        me.folder.joinpath("began").touch()
+        while not me.folder.joinpath("go").exists(): time.sleep(0.01)""")
+    s.wire.send("bash", text="sleep 60", quiet=True)
+    s.wait_for((s.dir / "began").exists)
+    s.wire.send("stop")
+    s.py("1")  # it has read the stop
+    (s.dir / "go").touch()
+    s.wait_for(lambda: any("stopped by the user" in b.get("output", "") for b in s.blocks.values()), 5)
+
+
 def test_a_cell_in_the_background_hides_only_the_jobs_it_waits_for(lane):
     s = lane(
         [

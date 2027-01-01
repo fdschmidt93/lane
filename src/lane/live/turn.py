@@ -49,6 +49,7 @@ engine: dict[str, Any] = {  # how it stands
     "resets": 0,  # how often the conversation was replaced
     "unnoted": 0,  # the turn in which you could not be asked for notes, see compact.maybe()
     "ended": None,  # the last turn.end
+    "yours": [],  # the commands of the user that run now
     "own": [],  # jobs that the user waits for, not you; .block is their command on the screen
     "back": None,  # the user goes on from an earlier place: (block, id of the request)
     "cut": (),  # the blocks that are no longer in the conversation since
@@ -188,7 +189,7 @@ class Yours:
     """A command of the user. What it starts is theirs, too, as long as the command or a job of it runs."""
 
     def __init__(self) -> None:
-        self.over = False
+        self.over = self.stopped = False
         self.jobs: list[Job] = []
         self.told: set[str] = set()  # which guards they have been told of
 
@@ -213,6 +214,8 @@ def follow(job: Job, wait: float) -> Told:
     before, engine["job"], job.quiet = engine["job"], job, True
     if own := not mine():
         engine["own"].append(job)
+        if (y := by_user()) and y.stopped:  # before there was a job
+            job.stop(quiet=False)
     try:
         # backgrounded: by go_back()
         while not job.done.wait(min(0.2, max(0.001, end - time.monotonic()))) and not job.backgrounded:
@@ -340,7 +343,9 @@ def run_tool(call: dict[str, Any], job: Job | None = None, user: bool = False) -
     name = OLD.get(call["name"], call["name"])
     shown = "python" if name == "ipython" else name  # interfaces draw it by its language
     by = {"by": "user", **({"quiet": True} if call.get("quiet") else {})} if user else {}
-    theirs = user and Yours()
+    all_yours: list[Yours] = engine["yours"]  # an edit of this file may put another list there
+    if theirs := user and Yours():
+        all_yours.append(theirs)
     begun: dict[str, Any] = {"tool": shown, "args": call["args"], "state": "running", "output": "", **by}
     bid = call["block"] = call["block"] if job else block("tool", **begun)
     start, hand.block = job.started if job else time.time(), by and {"id": bid, **begun}
@@ -371,6 +376,7 @@ def run_tool(call: dict[str, Any], job: Job | None = None, user: bool = False) -
         yours.reset(before)
         if theirs:
             theirs.over = True
+            all_yours.remove(theirs)
         else:
             attention.settle()
     ok = ok and e is None
@@ -876,6 +882,8 @@ def user(text: str, sender: str | None = None, full: str | None = None, wake: bo
 
 def stop(hold: bool = False, own: bool = True) -> None:
     """The user stops your turn, and `own`: what they wait for. What ends or comes due later wakes you again, unless you are to hold until you get a message."""
+    for y in list(engine["yours"]) if own else ():
+        y.stopped = y is not by_user()
     # a command of theirs may call this
     for job in [j for j in list(engine["own"]) if j.thread is not threading.current_thread()] if own else ():
         threading.Thread(target=job.stop, kwargs={"quiet": False}, daemon=True).start()
