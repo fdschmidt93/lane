@@ -92,7 +92,7 @@ def my_orders() -> list[dict]:
     """The orders of the customer you talk to."""
     return db.orders(customer=lane.web.visitor.get())      # the id of the visitor, as text
 
-app.mount("/lane", lane.web("assistant", allow=visitor, tools=[my_orders], hosts=["app.example.com"], cap=0.50, instructions="Help with orders."))
+app.mount("/lane", lane.web("assistant", allow=visitor, tools=[my_orders], names=["app.example.com"], cap=0.50, instructions="Help with orders."))
 app.add_middleware(SessionMiddleware, secret_key=…)
 ```
 
@@ -101,9 +101,10 @@ your app: every visitor can have everything in there read out, also `.env` and d
 they must not do has to be impossible: give them only functions that this visitor may use. They write nothing, unless you say
 `sandbox="closed"`; then what one visitor's agent leaves there reaches the agents of others.
 
-- `hosts` are the names of your site; localhost always works.
+- `names` are those of your site; localhost always works.
 - `cap` is in dollars for each chat, `spendingCap` for all together until the app starts again.
-- `steps=False` shows visitors only what the agent says and the tables and curves it shows, not its reasoning, code and output.
+- `steps=False` shows visitors only what the agent says and asks, the tables and curves it shows, and that something has failed; not its reasoning, code,
+  output and what lane says about its work.
 - `help(lane.web)` lists all options. Mistakes in them show when the app starts.
 - Run the app with one worker, since the chats live in its process.
 - In tests use `with TestClient(app, base_url="http://localhost") as client:`: all requests must come from one event loop, and from a known host.
@@ -155,8 +156,7 @@ A whole page, without anything else:
     if (block.kind === "text") nodes.get(block.id).replaceChildren(markdown(block.md));
     else nodes.get(block.id).textContent = block.text ?? `${block.kind}: ${block.state ?? ""}`;
   }
-  chat.blocks.forEach(draw);                                    // what was said before; a Map
-  chat.on("block", draw);
+  chat.on("block", draw);                                       // on() begins with what is there already, also questions and the status
   chat.on("reset", () => { log.replaceChildren(); nodes.clear(); });
   chat.on("status", () => { sessionStorage.chat = chat.id ?? ""; stop.hidden = !chat.busy; });
   chat.on("question", (q) => { if (!q.over) chat.answer(q.id, prompt(q.text)); });
@@ -174,10 +174,10 @@ A whole page, without anything else:
 | `lane.chats()` | the visitor's chats: `[{id, title, status, updated}]` |
 | `chat.send(text)` | also while it works, then it reads it with its next step. `await` gives the last text; `for await (const block of chat.send(text))` gives each block when it is new or has changed |
 | `chat.steer(text)`, `chat.stop()`, `chat.close()` | say something without waiting; stop its work; listen no longer |
-| `chat.id`, `.title`, `.status`, `.busy`, `.connected` | `id` is there after the first message. `status`: `idle`, `working`, `waiting`, `stopped`, `failed` |
+| `chat.id`, `.title`, `.status`, `.busy`, `.connected` | `id` is there after the first message. `status`: `idle`, `working`, `waiting`, `paused` (by you, in a terminal), `stopped`, `failed` |
 | `chat.blocks`, `.agents`, `.questions` | Maps that are kept up to date |
-| `chat.on(event, f)` | `block`, `agent`, `question`, `status`, `connected`, `reset` (forget all, it comes again), `error` (it has given up). Returns a function that ends this |
-| `LaneError` | what these throw: `.message` for people, `.kind` for programs, such as `cap`, `busy`, `interrupted` (the server was started again) |
+| `chat.on(event, f)` | `block`, `agent`, `question`, `status`, `connected`, `reset` (forget all, it comes again), `error` (it has given up). `f` first gets what is there already: the blocks, agents, open questions, the status. Returns a function that ends this |
+| `LaneError` | what these throw: `.message` for people, `.kind` for programs, such as `busy`, `interrupted` (the server was started again), and if the agent has failed the same as of `lane.Failed`: `cap`, `auth`, `rate`, …, or `failed` if there is no other |
 
 The kinds of blocks and their fields are in [internals.md](internals.md#blocks). A block of a subagent has its name in `agent`. For
 React and others: keep `chat` outside of the component and draw from `chat.blocks` when `block` or `reset` comes.

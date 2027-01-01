@@ -3,20 +3,39 @@
 Thinking blocks carry signatures and must go back unchanged and in place, so replies with thinking keep their blocks
 in message["native"]["blocks"]; tool calls in there are only references to message["tool_calls"].
 """
+
+from __future__ import annotations
+
 import json
+from typing import Any
+
+from lane.core.wire import ChatMessage, ModelInfo
 
 from . import common
+from .common import Body, Emit, Usage, compat
 
 POINT = {"cache_control": {"type": "ephemeral"}}  # everything up to here is cached for five minutes
-FINISH = {"end_turn": "stop", "stop_sequence": "stop", "pause_turn": "stop", "max_tokens": "length", "tool_use": "tool_calls"}
+FINISH = {
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "pause_turn": "stop",
+    "max_tokens": "length",
+    "tool_use": "tool_calls",
+    "model_context_window_exceeded": "context",
+}
 
 
-def blocks(m, c):
+def blocks(m: ChatMessage, c: dict[str, Any]) -> list[dict]:
     """The content blocks of an assistant message."""
-    calls = {t["id"]: {"type": "tool_use", "id": t["id"], "name": t["name"], "input": json.loads(t["arguments"])} for t in m["tool_calls"]}
+    calls = {
+        t["id"]: {"type": "tool_use", "id": t["id"], "name": t["name"], "input": json.loads(t["arguments"])}
+        for t in m["tool_calls"]
+    }
     if not m.get("native"):
-        return ([{"type": "text", "text": m["content"]}] if (m.get("content") or "").strip() else []) + list(calls.values())
-    out = []
+        return ([{"type": "text", "text": m["content"]}] if (m.get("content") or "").strip() else []) + list(
+            calls.values()
+        )
+    out: list[dict] = []
     for b in m["native"]["blocks"]:
         if b["type"] == "tool_use":
             out += [calls[b["id"]]] if b["id"] in calls else []
@@ -29,20 +48,31 @@ def blocks(m, c):
     return out
 
 
-def word(model, lvl):
+def word(model: ModelInfo, lvl: str) -> str:
     return (model.get("thinkingLevelMap") or {}).get(lvl) or {"minimal": "low"}.get(lvl, lvl)
 
 
-def messages(model, body, c, changes):
-    out = []
+def messages(
+    model: ModelInfo, body: dict[str, Any], c: dict[str, Any], changes: dict[int, str]
+) -> list[dict]:
+    out: list[dict] = []
     for i, m in enumerate(common.history(model, body)):
         if m["role"] == "system":
             continue
-        seen = [{"type": "image", "source": {"type": "base64", "media_type": x["mime"], "data": x["data"]}} for x in m.get("images") or []]
+        seen = [
+            {"type": "image", "source": {"type": "base64", "media_type": x["mime"], "data": x["data"]}}
+            for x in m.get("images") or []
+        ]
         if m["role"] == "assistant":
             content = blocks(m, c)
         elif m["role"] == "tool":
-            content = [{"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": [{"type": "text", "text": m["content"] or "(no tool output)"}, *seen] if seen else m["content"] or "(no tool output)"}]
+            content = [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": m["tool_call_id"],
+                    "content": [{"type": "text", "text": m["content"]}, *seen] if seen else m["content"],
+                }
+            ]
             if out and out[-1]["content"][0]["type"] == "tool_result":  # all results of a turn in one message
                 out[-1]["content"] += content
                 continue
@@ -50,29 +80,44 @@ def messages(model, body, c, changes):
             content = [*([{"type": "text", "text": m["content"]}] if m["content"].strip() else []), *seen]
         if content:
             if i in changes:
-                out.append({"role": "system", "content": [], "output_config": {"effort": word(model, changes[i])}})
+                out.append(
+                    {"role": "system", "content": [], "output_config": {"effort": word(model, changes[i])}}
+                )
             out.append({"role": "assistant" if m["role"] == "assistant" else "user", "content": content})
     if out and out[-1]["role"] == "user":
         out[-1]["content"][-1] = {**out[-1]["content"][-1], **POINT}
     return out
 
 
-def tools(body, c):
-    out = []
+def tools(body: dict[str, Any], c: dict[str, Any]) -> list[dict]:
+    out: list[dict] = []
     for t in body.get("tools") or []:
-        schema = {k: v for k, v in t["parameters"].items() if k not in ("anyOf", "oneOf", "allOf")}  # refused at the root
+        # refused at the root
+        schema = {k: v for k, v in t["parameters"].items() if k not in ("anyOf", "oneOf", "allOf")}
         eager = {"eager_input_streaming": True} if c.get("supportsEagerToolInputStreaming", True) else {}
-        out.append({"name": t["name"], "description": t["description"], **eager, "input_schema": {"type": "object", "properties": {}, **schema}})
+        out.append(
+            {
+                "name": t["name"],
+                "description": t["description"],
+                **eager,
+                "input_schema": {"type": "object", "properties": {}, **schema},
+            }
+        )
     if out and c.get("supportsCacheControlOnTools", True):
         out[-1] |= POINT
     return out
 
 
-def payload(model, body, c):
+def payload(model: ModelInfo, body: dict[str, Any], c: dict[str, Any]) -> tuple[dict, list[str]]:
     """The body, and the beta features it needs."""
     (lvl, changes), betas = common.changes(model, body), []
     limit = common.max_tokens(model, body)
-    out = {"model": model["id"], "messages": messages(model, body, c, changes), "max_tokens": limit, "stream": True}
+    out: dict[str, Any] = {
+        "model": model["id"],
+        "messages": messages(model, body, c, changes),
+        "max_tokens": limit,
+        "stream": True,
+    }
     system = "\n\n".join(m["content"] for m in body["messages"] if m["role"] == "system")
     if system.strip():
         out["system"] = [{"type": "text", "text": system, **POINT}]
@@ -92,7 +137,7 @@ def payload(model, body, c):
         if c.get("supportsMidConvoEffort"):
             # These models tie thinking to everything before it. After a change there (a new tool, say) the API would
             # refuse every further request; this makes it drop the old thinking instead.
-            out["thinking"]["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+            out["thinking"]["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}  # ty: ignore[invalid-assignment]
             betas.append("thinking-binding-controls-2026-08-01")
         if changes:
             betas.append("mid-conversation-output-config-2026-07-01")
@@ -105,13 +150,17 @@ def payload(model, body, c):
     return out, betas
 
 
-async def stream(model, body, key, emit, *, timeout):
+async def stream(model: ModelInfo, body: Body, key: str | None, emit: Emit, *, timeout: float) -> dict:
     if key and "sk-ant-oat" in key:
-        raise common.ProviderError("This is a login token of a Claude subscription. lane needs an API key from platform.claude.com.", kind="auth")
-    c = model.get("compat") or {}
-    parts, seen, used = {}, {"stop": None, "why": None, "end": False, "model": None, "billed": {}}, {}
+        raise common.ProviderError(
+            "This is a login token of a Claude subscription. lane needs an API key from platform.claude.com.",
+            kind="auth",
+        )
+    c = compat(model)
+    parts, used = {}, {}
+    seen: dict[str, Any] = {"stop": None, "why": "", "end": False, "model": None}
 
-    def handle(event, e):
+    def handle(event: str, e: dict[str, Any]) -> bool | None:
         kind = e.get("type") or event
         if kind == "message_start":
             used.update(e["message"].get("usage") or {})
@@ -121,7 +170,9 @@ async def stream(model, body, key, emit, *, timeout):
             if b["type"] == "tool_use":
                 b["json"] = ""
                 emit("tool", b["name"])
-            elif b["type"] in ("text", "thinking") and b.setdefault(b["type"], ""):  # gateways may leave out what is empty
+            elif b["type"] in ("text", "thinking") and b.setdefault(
+                b["type"], ""
+            ):  # gateways may leave out what is empty
                 emit("reasoning" if b["type"] == "thinking" else "text", b[b["type"]])
         elif kind == "content_block_delta":
             b, d = parts[e["index"]], e["delta"]
@@ -137,52 +188,78 @@ async def stream(model, body, key, emit, *, timeout):
                 b["json"] += d["partial_json"]
                 emit("tool", d["partial_json"])
         elif kind == "message_delta":
-            used.update({k: v for k, v in (e.get("usage") or {}).items() if v})
-            seen["billed"] = common.billed(model, e.get("usage") or {})
+            used.update(common.told(e.get("usage") or {}))
             seen["stop"] = e["delta"].get("stop_reason") or seen["stop"]
-            seen["why"] = (e["delta"].get("stop_details") or {}).get("explanation")
+            seen["why"] = (e["delta"].get("stop_details") or {}).get("explanation") or ""
         elif kind == "message_stop":
             seen["end"] = True
             return True
 
     data, betas = payload(model, body, c)
-    own = {"anthropic-version": "2023-06-01"} | ({"x-api-key": key} if key else {}) | ({"anthropic-beta": ",".join(betas)} if betas else {})
-    openrouter = common.is_openrouter(model)
-    if c.get("sendSessionAffinityHeaders", openrouter):
-        own["x-session-id" if c.get("sessionAffinityFormat") == "openrouter" or openrouter else "x-session-affinity"] = common.conversation(body)
+    own = (
+        {"anthropic-version": "2023-06-01"}
+        | ({"x-api-key": key} if key else {})
+        | ({"anthropic-beta": ",".join(betas)} if betas else {})
+    )
+    if c.get("sendSessionAffinityHeaders"):
+        own |= common.affinity(body, c, ["x-session-affinity"], ["x-session-affinity"])
     await common.post(model, "/v1/messages", common.headers(model, own), data, handle, timeout)
 
-    stop = seen["stop"]
-    if not seen["end"] or stop is None:
-        raise common.broken_off(model)
-    if stop not in FINISH:
-        if stop == "model_context_window_exceeded":
-            raise common.error(model, "context", f"the reply ended with {stop!r}")
-        raise common.refused(model, (seen["why"] or f"it ended with {stop!r}").rstrip("."))
+    stop = seen["stop"] if seen["end"] else None
+    finish = common.ending(model, stop, FINISH, why=seen["why"].rstrip("."))
     with common.reading(model):
-        out = reply(model, [parts[i] for i in sorted(parts)], FINISH[stop], used)
-        other = next((x for x in c.get("allowedFallbackModels") or [] if (x["provider"], x["model"]) == (model["provider"], seen["model"])), None)
+        out = reply(model, [parts[i] for i in sorted(parts)], finish, used)
+        other = next(
+            (
+                x
+                for x in c.get("allowedFallbackModels") or []
+                if (x["provider"], x["model"]) == (model["provider"], seen["model"])
+            ),
+            None,
+        )
         if other and out["usage"]:
-            out["usage"]["cost"] = common.cost(other, out["usage"])
-        if out["usage"]:
-            out["usage"] |= seen["billed"]
+            out["usage"].setdefault("cost", common.cost(other, out["usage"]))
         return out
 
 
-def reply(model, parts, finish, used):
+def reply(model: ModelInfo, parts: list[dict], finish: str, used: dict[str, int]) -> dict:
     text = "".join(b["text"] for b in parts if b["type"] == "text")
     thought = "\n\n".join(b["thinking"] for b in parts if b["type"] == "thinking" and b["thinking"])
-    used_tools = common.own_ids([b for b in parts if b["type"] == "tool_use"])  # before `native`, which refers to them
-    calls = [{"id": b["id"], "name": b["name"], "arguments": b["json"] or json.dumps(b.get("input") or {})} for b in used_tools]
-    native = None
+    # before `native`, which refers to them
+    used_tools = common.own_ids([b for b in parts if b["type"] == "tool_use"])
+    calls = [
+        {"id": b["id"], "name": b["name"], "arguments": b["json"] or json.dumps(b.get("input") or {})}
+        for b in used_tools
+    ]
+    native: dict | None = None
     if any("thinking" in b["type"] for b in parts):
-        keep = {"thinking": ("thinking", "signature"), "redacted_thinking": ("data",), "text": ("text",), "tool_use": ("id",)}
-        rows = [{"type": b["type"], **{k: b.get(k) or "" for k in keep[b["type"]]}} for b in parts if b["type"] in keep]
-        native = {"api": model["api"], "blocks": [b for b in rows if b["type"] != "text" or b["text"].strip()]}
-    usage = {
-        "input": used.get("input_tokens") or 0,
-        "cached": used.get("cache_read_input_tokens") or 0,
-        "written": used.get("cache_creation_input_tokens") or 0,
-        "output": used.get("output_tokens") or 0,
+        keep = {
+            "thinking": ("thinking", "signature"),
+            "redacted_thinking": ("data",),
+            "text": ("text",),
+            "tool_use": ("id",),
+        }
+        rows = [
+            {"type": b["type"], **{k: b.get(k) or "" for k in keep[b["type"]]}}
+            for b in parts
+            if b["type"] in keep
+        ]
+        native = {
+            "api": model["api"],
+            "blocks": [b for b in rows if b["type"] != "text" or b["text"].strip()],
+        }
+    return {
+        "message": common.answer(text, thought, calls, native),
+        "finish": finish,
+        "usage": usage(model, used) if used else None,
     }
-    return {"message": common.answer(text, thought, calls, native), "finish": finish, "usage": usage if used else None}
+
+
+def usage(model: ModelInfo, u: dict[str, Any]) -> Usage:
+    return {
+        "input": u.get("input_tokens") or 0,
+        "cached": u.get("cache_read_input_tokens") or 0,
+        "written": u.get("cache_creation_input_tokens") or 0,
+        "output": u.get("output_tokens") or 0,
+        **common.billed(model, u),
+    }

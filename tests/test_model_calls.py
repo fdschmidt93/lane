@@ -1,12 +1,14 @@
 """Real sessions that ask a model over HTTP: the supervisor, the providers and the conversation together."""
+
 import asyncio
 import json
 import re
 import time
+import types
 
 import pytest
-from test_providers import Server, anthropic, clean, delta, fragment, gemini, responses, write  # noqa: F401
 from test_level import status
+from test_providers import Server, anthropic, clean, delta, fragment, gemini, responses, write  # noqa: F401
 from test_supervisor import LOAD, Ui, start, texts, until  # noqa: F401
 from test_ui import Run
 from test_ui import say as type_
@@ -29,12 +31,25 @@ async def lane(start, tmp_path, monkeypatch):  # noqa: F811
     """lane(model) → (supervisor, its session, a client, the server that all providers live on)"""
     server, home = await Server().start(), tmp_path / "home"
     server.size = 10**6
-    entries = {n: {"baseUrl": server.url, "apiKey": KEY} for n in ("deepseek", "openai", "anthropic", "google")}
-    write(home / "models.json", {**entries, "local": {"baseUrl": server.url, "api": "openai-completions", "apiKey": "none", "models": [{"id": "m"}]}})
+    entries = {
+        n: {"baseUrl": server.url, "apiKey": KEY} for n in ("deepseek", "openai", "anthropic", "google")
+    }
+    write(
+        home / "models.json",
+        {
+            **entries,
+            "local": {
+                "baseUrl": server.url,
+                "api": "openai-completions",
+                "apiKey": "none",
+                "models": [{"id": "m"}],
+            },
+        },
+    )
     monkeypatch.setattr(sv.Supervisor, "load_models", LOAD)
 
     async def go(model="local/m"):
-        sup = await start(retry={"enabled": True, "maxRetries": 3, "baseDelayMs": 10, "maxAgentDelayMs": 60000})
+        sup = await start(retry={"enabled": True, "maxRetries": 3, "baseDelayMs": 10})
         sup.fake_model = None
         s, ui = sup.new(), await Ui.open(sup)
         s.model = model
@@ -62,9 +77,17 @@ async def test_a_reply_that_needs_several_tries(lane):
     await say(ui, s)
     assert texts(s) == ["one", "two", "end"] and s.report == "end" and len(server.requests) == 6
     sent = server.requests[-1]["body"]["messages"][2:]
-    assert [m["content"] for m in sent if m["role"] == "tool"] == ["[ok, no output]", "1"] and "half" not in str(sent)
+    assert [m["content"] for m in sent if m["role"] == "tool"] == [
+        "[ok, no output]",
+        "1",
+    ] and "half" not in str(sent)
     told = [m for m in ui.of("delta") if m.get("note")]
-    assert len(told) == 3 and all(m["note"].endswith("Trying again") and "send the message" not in m["note"] and abs(m["again"] - time.time()) < 60 for m in told)
+    assert len(told) == 3 and all(
+        m["note"].endswith("Trying again")
+        and "send the message" not in m["note"]
+        and abs(m["again"] - time.time()) < 60
+        for m in told
+    )
 
 
 async def test_you_see_that_the_notes_need_several_tries(lane):
@@ -76,8 +99,14 @@ async def test_you_see_that_the_notes_need_several_tries(lane):
     server.reply(delta("stop", content="Goal"))
     ui.send("command", session=s.name, line="/compact")
     await until(lambda: "Goal" in texts(s, "notice"))
-    notes = [m for m in ui.of("delta") if m["block"] == next(b["id"] for b in s.blocks.values() if b["kind"] == "notice")]
-    assert "server is down" in notes[0]["note"] and [*notes[1]] == ["op", "session", "block"] and len(notes) == 2  # it answers, so the note goes
+    notes = [
+        m
+        for m in ui.of("delta")
+        if m["block"] == next(b["id"] for b in s.blocks.values() if b["kind"] == "notice")
+    ]
+    assert (
+        "server is down" in notes[0]["note"] and [*notes[1]] == ["op", "session", "block"] and len(notes) == 2
+    )  # it answers, so the note goes
 
 
 async def test_what_came_of_an_answer_that_broke_off_stays(lane):
@@ -89,7 +118,10 @@ async def test_what_came_of_an_answer_that_broke_off_stays(lane):
     assert [b["md"] for b in s.blocks.values() if b["kind"] == "text"] == ["The answer is forty-"]
     server.reply(delta("stop", content="two"))
     await say(ui, s, "go on")
-    assert [m["content"] for m in server.requests[-1]["body"]["messages"][-2:]] == ["The answer is forty-", "go on"] and s.status == "idle"
+    assert [m["content"] for m in server.requests[-1]["body"]["messages"][-2:]] == [
+        "The answer is forty-",
+        "go on",
+    ] and s.status == "idle"
 
 
 async def test_every_step_with_another_model(lane):
@@ -110,7 +142,12 @@ async def test_every_step_with_another_model(lane):
         await say(ui, s)
         sent = json.dumps(server.requests[-1]["body"])
         ids = re.findall(r'"(?:call_id|tool_use_id|tool_call_id|id)": "((?!fc_|rs_|msg_)[^"]*)"', sent)
-        assert "enough" in s.report and not server.replies and len(ids) >= 6 and all(ids.count(i) == 2 for i in ids), (model, s.report, ids)
+        assert (
+            "enough" in s.report
+            and not server.replies
+            and len(ids) >= 6
+            and all(ids.count(i) == 2 for i in ids)
+        ), (model, s.report, ids)
 
 
 async def test_an_empty_reply_does_not_report_an_older_one(lane):
@@ -122,7 +159,13 @@ async def test_an_empty_reply_does_not_report_an_older_one(lane):
     assert s.report == ""
     server.reply(delta("stop", content="new"))
     await say(ui, s)
-    assert s.report == "new" and [m["role"] for m in server.requests[-1]["body"]["messages"]] == ["system", "user", "assistant", "user", "user"]
+    assert s.report == "new" and [m["role"] for m in server.requests[-1]["body"]["messages"]] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+        "user",
+    ]
 
 
 async def test_stop_in_a_stream_and_while_waiting(lane):
@@ -138,7 +181,7 @@ async def test_stop_in_a_stream_and_while_waiting(lane):
     server.refuse(429, {"error": {"message": "x"}}, retry_after="30")
     ui.send("user", session=s.name, text="go")
     await until(lambda: any(m.get("note") for m in ui.of("delta")))
-    why = lambda ui: [(b["note"], b["again"]) for b in ui.of("state")[0]["blocks"]["main"] if "note" in b]  # noqa: E731
+    why = lambda ui: [(b["note"], b["again"]) for b in ui.of("state")[0]["blocks"]["main"] if "note" in b]
     [(note, again)] = why(await Ui.open(sup))  # who comes back meanwhile sees it, too
     assert "too many requests" in note and 25 < again - time.time() <= 60
     begun = time.time()
@@ -176,7 +219,10 @@ async def test_a_corrected_models_json_counts_at_once(lane, tmp_path):
 
 async def test_a_running_conversation_follows_the_files(lane, tmp_path):
     sup, s, ui, server = await lane("deepseek/deepseek-flash")
-    path, told = tmp_path / "home/models.json", lambda: len([m for m in ui.of("notify") if "not valid JSON" in m["text"]])
+    path, told = (
+        tmp_path / "home/models.json",
+        lambda: len([m for m in ui.of("notify") if "not valid JSON" in m["text"]]),
+    )
     good, limits = path.read_text(), "from lane.live import state; print(state.config['limits']['context'])"
     for n in (1, 2):  # the same mistake is told again
         path.write_text(good[:-1])
@@ -192,19 +238,36 @@ async def test_a_running_conversation_follows_the_files(lane, tmp_path):
     path.write_text(json.dumps(d))
     server.reply(call("1"), delta("tool_calls"))
     server.reply(call(limits, "call_1"), delta("tool_calls"))
-    server.reply(delta("stop"), {"choices": [], "usage": {"prompt_tokens": 90000, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 80000}}})
+    server.reply(
+        delta("stop"),
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 90000,
+                "completion_tokens": 0,
+                "prompt_tokens_details": {"cached_tokens": 80000},
+            },
+        },
+    )
     before = dict(s.usage)
     await say(ui, s)
     assert "50000" in str([b.get("output") for b in s.blocks.values()])
-    assert s.context == 90000 and s.usage["cached"] - before["cached"] == 80000  # what the provider counted, also if the reply is empty
+    assert (
+        s.context == 90000 and s.usage["cached"] - before["cached"] == 80000
+    )  # what the provider counted, also if the reply is empty
 
 
 async def test_trust_brings_the_models_of_the_project(lane, tmp_path):
     sup, s, ui, server = await lane()
-    write(sup.home / "models.json", {"local": {"models": [{"id": "m", "contextWindow": 50000}, {"id": "bad", "input": 1}]}})
+    write(
+        sup.home / "models.json",
+        {"local": {"models": [{"id": "m", "contextWindow": 50000}, {"id": "bad", "input": 1}]}},
+    )
     await ui.ask("trust")
     await until(lambda: any('"input" has the wrong kind' in m["text"] for m in ui.of("notify")))
-    server.reply(call("from lane.live import state; print(state.config['limits']['context'])"), delta("tool_calls"))
+    server.reply(
+        call("from lane.live import state; print(state.config['limits']['context'])"), delta("tool_calls")
+    )
     server.reply(delta("stop", content="ok"))
     await say(ui, s)
     assert "50000" in str([b.get("output") for b in s.blocks.values()])
@@ -212,12 +275,24 @@ async def test_trust_brings_the_models_of_the_project(lane, tmp_path):
 
 async def test_compaction_follows_the_model(lane, tmp_path):
     home, local = tmp_path / "home", {"baseUrl": "http://x", "api": "openai-completions", "apiKey": "none"}
-    write(home / "models.json", {"local": {**local, "models": [{"id": "m"}, {"id": "a/big", "contextWindow": 200000}]}})
-    (home / "settings.json").write_text(json.dumps({"compaction": {"keepRecentTokens": 30000, "modelOverrides": {"local/a/big": {"reserveTokens": 60000}, "big": {"reserveTokens": 1}}}}))
+    write(
+        home / "models.json",
+        {"local": {**local, "models": [{"id": "m"}, {"id": "a/big", "contextWindow": 200000}]}},
+    )
+    (home / "settings.json").write_text(
+        json.dumps(
+            {
+                "compaction": {
+                    "keepRecentTokens": 30000,
+                    "modelOverrides": {"local/a/big": {"reserveTokens": 60000}, "big": {"reserveTokens": 1}},
+                }
+            }
+        )
+    )
     sup, s, ui, server = await lane()
 
     async def limits():
-        calls = lambda: [b for b in s.blocks.values() if b["kind"] == "tool" and b["state"] == "done"]  # noqa: E731
+        calls = lambda: [b for b in s.blocks.values() if b["kind"] == "tool" and b["state"] == "done"]
         n = len(calls())
         ui.send("python", session=s.name, text="from lane.live import compact\ncompact.limits()")
         await until(lambda: len(calls()) > n)
@@ -233,8 +308,20 @@ async def test_compaction_follows_the_model(lane, tmp_path):
 async def test_the_reply_gets_the_room_that_the_provider_counted(lane, tmp_path):
     """Else a server that adds max_tokens to the input refuses long before the conversation is shortened."""
     sup, s, ui, server = await lane()
-    write(tmp_path / "home/models.json", {"local": {"baseUrl": server.url, "api": "openai-completions", "apiKey": "none", "models": [{"id": "m", "maxTokens": 100000}]}})
-    server.reply(delta("stop", content="a"), {"choices": [], "usage": {"prompt_tokens": 60000, "completion_tokens": 0}})
+    write(
+        tmp_path / "home/models.json",
+        {
+            "local": {
+                "baseUrl": server.url,
+                "api": "openai-completions",
+                "apiKey": "none",
+                "models": [{"id": "m", "maxTokens": 100000}],
+            }
+        },
+    )
+    server.reply(
+        delta("stop", content="a"), {"choices": [], "usage": {"prompt_tokens": 60000, "completion_tokens": 0}}
+    )
     server.reply(delta("stop", content="b"))
     await say(ui, s)
     await say(ui, s, "next")
@@ -242,10 +329,28 @@ async def test_the_reply_gets_the_room_that_the_provider_counted(lane, tmp_path)
     assert first == 100000 and 128000 - 60000 * 1.15 - 200 < second < 128000 - 60000 * 1.15
 
 
+async def test_a_provider_that_does_not_count(lane, start, tmp_path):  # noqa: F811
+    """What lane guesses then stays, also when it is opened again."""
+    sup, s, ui, server = await lane("one/a")
+    put(tmp_path, server)
+    server.reply(delta("stop", content="hi"))
+    await say(ui, s, "word " * 9000)
+    cost, context = sup.cost, s.context
+    await sup.close()
+    sup = await start()
+    sup.reopen()
+    assert 0 < cost == sup.cost and 9000 < context == sup.sessions["main"].context
+
+
 @pytest.mark.parametrize("wrong", [["claude-small"], [{"provider": "anthropic"}], "x"])
 async def test_wrong_fallbacks_do_not_keep_the_interface_out(lane, tmp_path, wrong):
     sup, s, ui, server = await lane("ant/c")
-    good = {"baseUrl": server.url, "api": "anthropic-messages", "apiKey": KEY, "models": [{"id": "c", "reasoning": True}]}
+    good = {
+        "baseUrl": server.url,
+        "api": "anthropic-messages",
+        "apiKey": KEY,
+        "models": [{"id": "c", "reasoning": True}],
+    }
     write(tmp_path / "home/models.json", {"ant": good})
     server.reply(*anthropic())
     server.refuse(400, {"error": {"message": "enough"}})
@@ -259,7 +364,10 @@ async def test_wrong_fallbacks_do_not_keep_the_interface_out(lane, tmp_path, wro
 
 async def test_a_name_keeps_its_model(lane, tmp_path):
     sup, *_ = await lane()
-    sup.settings["defaultProvider"], sup.settings["defaultModel"] = "openrouter", "anthropic/claude-opus-5"  # an id with a "/"
+    sup.settings["defaultProvider"], sup.settings["defaultModel"] = (
+        "openrouter",
+        "anthropic/claude-opus-5",
+    )  # an id with a "/"
     assert sup.new("routed").model == "openrouter/anthropic/claude-opus-5"
     sup.settings["defaultModel"] = "local/m"
     assert sup.default_model() == "local/m"  # of another provider
@@ -290,6 +398,53 @@ async def test_a_provider_that_wants_an_hour_is_not_asked_again(lane):
     assert len(server.requests) == 1 and "Wait 60 min" in s.report
 
 
+def always(server, answer):
+    """The server gives answer(body), a function that says server.reply() or server.refuse(), to all requests."""
+    queue = server.replies
+
+    def pop(_):
+        answer(server.requests[-1]["body"])
+        return queue.pop()
+
+    server.replies = types.SimpleNamespace(append=queue.append, pop=pop)
+
+
+@pytest.mark.parametrize(
+    "status, others, ends",
+    [(503, False, "failed"), (429, False, "failed"), (503, True, "failed"), (429, True, "idle")],
+)
+async def test_time_decides_when_lane_stops_trying(lane, monkeypatch, status, others, ends):
+    """A limit that lets others through is no failure; an error that only this request has is one."""
+    monkeypatch.setattr(sv, "PATIENCE", 0.5)
+    sup, s, ui, server = await lane()
+    del sup.settings["retry"]["maxRetries"]
+    other, began = sup.new("other"), time.monotonic()
+    other.model = s.model
+    await until(lambda: other.status == "idle")
+    sup.settings["retry"]["baseDelayMs"] = 50
+
+    def answer(body):
+        if "mine" in str(body["messages"][-1]["content"]) and time.monotonic() < began + 2.5:
+            server.refuse(status, BUSY)
+        else:
+            server.reply(delta("stop", content="hi"))
+
+    always(server, answer)
+    ui.send("user", session=s.name, text="mine")
+    while others and s.status in ("idle", "working") and time.monotonic() < began + 3.5:
+        await say(ui, other)
+    await until(lambda: s.status == ends, 5)
+    assert (time.monotonic() - began > 2.5) == (ends == "idle") and len(server.requests) > 3
+
+
+async def test_a_wait_that_does_not_fit_any_more(lane, monkeypatch):
+    sup, s, ui, server = await lane()
+    monkeypatch.setattr(sv, "PATIENCE", 1.5)
+    always(server, lambda body: server.refuse(429, {"error": {"message": "x"}}, retry_after="1"))
+    await say(ui, s)
+    assert s.status == "failed" and len(server.requests) == 2 and "Wait 1 s, then" in s.report
+
+
 async def test_a_provider_plugin_in_a_session(lane, tmp_path, monkeypatch):
     monkeypatch.setitem(APIS, "mine", None)  # taken out again afterwards
     sup, s, ui, _ = await lane()
@@ -311,7 +466,9 @@ register_provider("own", {"baseUrl": "http://x", "api": "mine", "apiKey": "secre
     path.write_text(code)
     s.model = "own/m"
     await say(ui, s)
-    assert "KeyError" in str(s.trouble or s.report) + str(s.blocks) and "secret-123456" not in str(s.blocks) + str(ui.got)
+    assert "KeyError" in str(s.trouble or s.report) + str(s.blocks) and "secret-123456" not in str(
+        s.blocks
+    ) + str(ui.got)
     assert "42" in str([b.get("output") for b in s.blocks.values()])
     await say(ui, s, "again")
     assert s.status == "idle" and "again" in s.report
@@ -326,8 +483,25 @@ PRICE = {"input": 1, "output": 10, "cacheRead": 0.1, "cacheWrite": 0}
 def put(tmp_path, server, **more):
     """models.json with these models of two providers."""
     base = {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY}
-    one = [*({"id": x, **THINKS, "cost": PRICE, "maxTokens": n} for x, n in (("a", 2000), ("b", 50000))), {"id": "plain", **more}]
-    write(tmp_path / "home/models.json", {"one": {**base, "models": one}, "own": {**base, "models": [{"id": "qwen3:8b"}, {"id": "r1"}, {"id": "r1:free"}, {"id": "free", "cost": dict.fromkeys(PRICE, 0)}]}})
+    one = [
+        *({"id": x, **THINKS, "cost": PRICE, "maxTokens": n} for x, n in (("a", 2000), ("b", 50000))),
+        {"id": "plain", **more},
+    ]
+    write(
+        tmp_path / "home/models.json",
+        {
+            "one": {**base, "models": one},
+            "own": {
+                **base,
+                "models": [
+                    {"id": "qwen3:8b"},
+                    {"id": "r1"},
+                    {"id": "r1:free"},
+                    {"id": "free", "cost": dict.fromkeys(PRICE, 0)},
+                ],
+            },
+        },
+    )
 
 
 def notes(app):
@@ -339,13 +513,18 @@ async def test_another_model_while_the_provider_is_busy(lane, tmp_path):
     put(tmp_path, server)
     sup.settings["spendingCap"] = 50
     server.refuse(529, {"error": {"type": "overloaded_error", "message": "Overloaded"}}, retry_after="40")
-    server.reply(delta("stop", content="hi"), {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}})
+    server.reply(
+        delta("stop", content="hi"),
+        {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}},
+    )
     ui.send("user", text="go")
     await until(lambda: any(m.get("note") for m in ui.of("delta")))
     await ui.ask("set", model="own/free")  # now, not after the 40 s
     await until(lambda: "hi" in texts(s) and s.status == "idle")
     assert [r["body"]["model"] for r in server.requests] == ["a", "free"] and s.used[0] == "own/free"
-    assert sup.spent == sup.reserved == sup.top(s).held == 0  # at the price of the new one, which costs nothing and so needs no room under the cap
+    assert (
+        sup.spent == sup.reserved == sup.top(s).held == 0
+    )  # at the price of the new one, which costs nothing and so needs no room under the cap
 
 
 def waits(ui):
@@ -399,25 +578,36 @@ async def test_a_smaller_model_gets_the_notes_of_the_one_before(lane, tmp_path):
     server.reply(delta("stop", content="hi"))
     await ui.ask("set", model="one/plain")
     await until(lambda: "hi" in texts(s) and s.status == "idle")
-    assert [r["body"]["model"] for r in server.requests[3:]] == ["a", "a", "plain"] and "Goal" in texts(s, "notice")
-    assert "Goal" in str(server.requests[-1]["body"]["messages"][1]) and len(str(server.requests[-1]["body"]["messages"])) < 60_000
+    assert [r["body"]["model"] for r in server.requests[3:]] == ["a", "a", "plain"] and "Goal" in texts(
+        s, "notice"
+    )
+    assert (
+        "Goal" in str(server.requests[-1]["body"]["messages"][1])
+        and len(str(server.requests[-1]["body"]["messages"])) < 60_000
+    )
 
 
 async def test_the_window_is_what_the_provider_takes(lane, tmp_path):
     sup, s, ui, server = await lane("one/a")
     put(tmp_path, server)
-    window = lambda: s.public()["window"]  # noqa: E731
+    window = lambda: s.public()["window"]
     known = window()
     await long(ui, s, server)
     server.refuse(400, {"error": {"message": "prompt is too long: 60000 tokens > 50000 maximum"}})
     server.reply(delta("stop", content="hi"), counts(9000))
     await say(ui, s)
-    assert s.report == "hi" and 41_000 <= window() < 70_000 and ui.of("session")[-1]["session"]["window"] == window()
+    assert (
+        s.report == "hi"
+        and 41_000 <= window() < 70_000
+        and ui.of("session")[-1]["session"]["window"] == window()
+    )
     server.reply(delta("stop", content="hi"), counts(90_000))
     await say(ui, s)
     assert window() == known  # it does take more
     s.refused = ("one/a", known, 5000)
-    assert window() == 5000 and (await ui.ask("set", model="one/a")) and window() == known  # you begin anew with it
+    assert (
+        window() == 5000 and (await ui.ask("set", model="one/a")) and window() == known
+    )  # you begin anew with it
 
 
 async def test_another_key_is_tried_at_once(lane, tmp_path):
@@ -437,8 +627,10 @@ async def test_half_an_answer_stays_whatever_comes_of_the_next_tries(lane):
     server.reply(delta(content="The first reason is"))
     server.refuse(401, {"error": {"message": "no"}})
     await say(ui, s)
-    assert texts(s) == ["The first reason is"] and texts(s, "notice")[-1].startswith("turn failed: local did not accept")
-    sup.settings["retry"]["baseDelayMs"] = 40_000
+    assert texts(s) == ["The first reason is"] and texts(s, "notice")[-1].startswith(
+        "turn failed: local did not accept"
+    )
+    sup.settings["retry"]["baseDelayMs"] = 9_000
     server.reply(delta(content="The second one"))
     ui.send("user", text="go on")
     await until(lambda: waits(ui))
@@ -447,7 +639,10 @@ async def test_half_an_answer_stays_whatever_comes_of_the_next_tries(lane):
     await until(lambda: s.status == "stopped")
     server.reply(delta("stop", content="ok"))
     await say(ui, s)
-    assert [m["content"] for m in server.requests[-1]["body"]["messages"] if m["role"] == "assistant"] == ["The first reason is", "The second one"]
+    assert [m["content"] for m in server.requests[-1]["body"]["messages"] if m["role"] == "assistant"] == [
+        "The first reason is",
+        "The second one",
+    ]
 
 
 async def test_you_see_when_it_is_asked_again(lane):
@@ -460,7 +655,7 @@ async def test_you_see_when_it_is_asked_again(lane):
     server.reply("")
     server.hang = True
     await until(lambda: len(server.requests) == 2)
-    assert not waits(ui) and not s.notes
+    assert not waits(ui) and not any(b.get("note") for b in s.blocks.values())
 
 
 async def test_going_back_while_the_notes_are_written_leaves_nothing_of_it(lane):
@@ -487,15 +682,32 @@ async def test_another_model_takes_only_the_turn_with_it(lane, tmp_path):
     for _ in range(2):
         server.refuse(529, {"error": {"type": "overloaded_error", "message": "Overloaded"}})
     for _ in range(2):
-        server.reply(delta("stop", content="hi"), {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}})
-    side = asyncio.create_task(sup._model(s, {"body": {"messages": [{"role": "user", "content": "aside: 1+1"}], "tools": [], "model": "one/a", "thinking": None}}))
+        server.reply(
+            delta("stop", content="hi"),
+            {"choices": [], "usage": {"prompt_tokens": 1000, "completion_tokens": 100}},
+        )
+    side = asyncio.create_task(
+        sup._model(
+            s,
+            {
+                "body": {
+                    "messages": [{"role": "user", "content": "aside: 1+1"}],
+                    "tools": [],
+                    "model": "one/a",
+                    "thinking": None,
+                }
+            },
+        )
+    )
     ui.send("user", text="go")
     await until(lambda: len(server.requests) == 2)
     await ui.ask("set", model="one/b")
     await until(lambda: "hi" in texts(s) and s.status == "idle")
     assert (await side)["message"]["model"] == "one/a" and s.used[0] == "one/b"
     bodies = [r["body"] for r in server.requests]
-    assert sorted((b["model"], b["max_completion_tokens"], "aside: 1+1" in str(b["messages"])) for b in bodies) == [("a", 2000, False), ("a", 2000, True), ("a", 2000, True), ("b", 50000, False)]
+    assert sorted(
+        (b["model"], b["max_completion_tokens"], "aside: 1+1" in str(b["messages"])) for b in bodies
+    ) == [("a", 2000, False), ("a", 2000, True), ("a", 2000, True), ("b", 50000, False)]
 
 
 async def test_a_cap_and_a_model_without_a_price(lane, tmp_path):
@@ -510,14 +722,25 @@ async def test_a_cap_and_a_model_without_a_price(lane, tmp_path):
     await until(lambda: any("no price is known for r1" in (m.get("note") or "") for m in ui.of("delta")))
     assert s.status == "working" and len(server.requests) == 1 and s.used is None  # neither has read anything
     data = json.loads((tmp_path / "home/models.json").read_text())["providers"]
-    free = {"r1": {"cost": dict.fromkeys(PRICE, 0)}, "r1:free": {"cost": {"input": 0}}, "free": {"cost": {"output": 3}}}
+    free = {
+        "r1": {"cost": dict.fromkeys(PRICE, 0)},
+        "r1:free": {"cost": {"input": 0}},
+        "free": {"cost": {"output": 3}},
+    }
     server.reply(delta("stop", content="hi"))
     write(tmp_path / "home/models.json", {**data, "own": {**data["own"], "modelOverrides": free}})
     assert [bool(sup.find_model(f"own/{x}").get("free")) for x in free] == [True, False, False]
     await until(lambda: s.status == "idle" and texts(s))  # it has one now, and the call that waited goes on
 
 
-@pytest.mark.parametrize("wanted, first", [(["one/a", "own/qwen3:8b"], "own/qwen3:8b"), (["own/r1:free"], "own/r1:free"), (["one/b:high"], "one/b")])
+@pytest.mark.parametrize(
+    "wanted, first",
+    [
+        (["one/a", "own/qwen3:8b"], "own/qwen3:8b"),
+        (["own/r1:free"], "own/r1:free"),
+        (["one/b:high"], "one/b"),
+    ],
+)
 async def test_ctrl_p_and_names_with_a_colon(lane, tmp_path, wanted, first):
     """Only a level at the end is pi's name:level."""
     sup, s, ui, server = await lane("one/a")
@@ -538,7 +761,14 @@ async def test_the_same_model_of_two_providers(lane, tmp_path):
     """The status line says whose it is, but only if there is a choice."""
     sup, s, ui, server = await lane("one/a")
     base = {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY}
-    write(tmp_path / "home/models.json", {"one": {**base, "models": [{"id": "a"}, {"id": "b"}]}, "two": {**base, "models": [{"id": "a"}]}, "three": {**base, "apiKey": "$NO_SUCH_KEY", "models": [{"id": "b"}]}})
+    write(
+        tmp_path / "home/models.json",
+        {
+            "one": {**base, "models": [{"id": "a"}, {"id": "b"}]},
+            "two": {**base, "models": [{"id": "a"}]},
+            "three": {**base, "apiKey": "$NO_SUCH_KEY", "models": [{"id": "b"}]},
+        },
+    )
     async with Run(sup) as (app, pilot):
         await until(lambda: " one/a" in status(app))
         await type_(app, pilot, "/model two/a")
@@ -605,12 +835,19 @@ async def test_a_list_begins_with_what_is_now_and_each_key_counts(lane, tmp_path
         levels = s.public()["levels"]
         for _ in range(3):
             app.press("alt+t")
-        await until(lambda: s.public()["thinking"] == levels[(levels.index("high") + 3) % len(levels)] and not app.stepping.locked())
+        await until(
+            lambda: (
+                s.public()["thinking"] == levels[(levels.index("high") + 3) % len(levels)]
+                and not app.stepping.locked()
+            )
+        )
         app.settings["enabledModels"] = ["one/*"]
         names = [f"one/{m['id']}" for m in sup.registry.list() if m["provider"] == "one"]
         for _ in range(2):
             app.press("ctrl+p")
-        await until(lambda: s.model == names[(names.index("one/b") + 2) % len(names)] and not app.stepping.locked())
+        await until(
+            lambda: s.model == names[(names.index("one/b") + 2) % len(names)] and not app.stepping.locked()
+        )
 
 
 async def test_a_model_without_a_key_says_so(lane, tmp_path):
@@ -625,12 +862,23 @@ async def test_commands_say_what_is_wrong_before_they_ask(lane, tmp_path):
     sup, s, ui, server = await lane("one/a")
     put(tmp_path, server)
     async with Run(sup) as (app, pilot):
-        for line, text in ("/login OpenAI", "there is no provider 'OpenAI'; did you mean openai?"), ("/logout OpenAI", "there is no provider 'OpenAI'; did you mean openai?"), ("/logout", "Usage: /logout provider"), ("/cap inf", "not an amount: inf"), ("/cap -inf", "not an amount: -inf"), ("/cap nan", "not an amount: nan"), ("/cap -5", "not an amount: -5"):
+        for line, text in (
+            ("/login OpenAI", "there is no provider 'OpenAI'; did you mean openai?"),
+            ("/logout OpenAI", "there is no provider 'OpenAI'; did you mean openai?"),
+            ("/logout", "Usage: /logout provider"),
+            ("/cap inf", "not an amount: inf"),
+            ("/cap -inf", "not an amount: -inf"),
+            ("/cap nan", "not an amount: nan"),
+            ("/cap -5", "not an amount: -5"),
+        ):
             await type_(app, pilot, line)
-            await until(lambda: text in notes(app))  # noqa: B023
+            await until(lambda: text in notes(app))
         assert len(app.screen_stack) == 1 and sup.settings["spendingCap"] is None
         data = json.loads((tmp_path / "home/models.json").read_text())["providers"]
-        write(tmp_path / "home/models.json", {**data, "acme": {"baseUrl": server.url, "api": "openai-completions"}})  # without models, as for an MCP server that uses its key
+        write(
+            tmp_path / "home/models.json",
+            {**data, "acme": {"baseUrl": server.url, "api": "openai-completions"}},
+        )  # without models, as for an MCP server that uses its key
         await type_(app, pilot, "/login acme")
         await until(lambda: len(app.screen_stack) == 2)
         await pilot.press(*"sk-1", "enter")
@@ -646,13 +894,25 @@ async def test_a_default_that_the_project_covers(lane, tmp_path):
         (sup.root / ".lane/settings.json").write_text('{"defaultProvider": "one", "defaultModel": "a"}')
         config.trust(sup.root)
         await type_(app, pilot, "/model one/b!")
-        await until(lambda: "model one/b; new conversations here begin with the default of this project" in notes(app))
+        await until(
+            lambda: "model one/b; new conversations here begin with the default of this project" in notes(app)
+        )
         (sup.root / ".lane/settings.json").write_text('{"defaultThinkingLevel": "low", "theme": "nord"}')
         await type_(app, pilot, "/thinking high!")
-        await until(lambda: any(n.startswith("thinking: ") and n.endswith("; new conversations here begin with the default of this project") for n in notes(app)))
+        await until(
+            lambda: any(
+                n.startswith("thinking: ")
+                and n.endswith("; new conversations here begin with the default of this project")
+                for n in notes(app)
+            )
+        )
         await type_(app, pilot, "/theme dracula!")
-        await until(lambda: "this project has a theme of its own, which counts here when lane starts" in notes(app))
-        assert app.theme == "dracula" and config.read_json(tmp_path / "home/settings.json")["theme"] == "dracula"
+        await until(
+            lambda: "this project has a theme of its own, which counts here when lane starts" in notes(app)
+        )
+        assert (
+            app.theme == "dracula" and config.read_json(tmp_path / "home/settings.json")["theme"] == "dracula"
+        )
 
 
 async def test_a_model_without_an_answer_is_there_again(lane, tmp_path):
@@ -671,9 +931,12 @@ async def test_a_conversation_whose_model_is_gone(lane, tmp_path):
     server.reply(delta("stop", content="ok"))
     await say(ui, s)
     await ui.ask("end", session="main")
-    write(tmp_path / "home/models.json", {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}]}})
+    write(
+        tmp_path / "home/models.json",
+        {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}]}},
+    )
     sup.save({"defaultProvider": "one", "defaultModel": "b"})
-    said = lambda: [m["text"] for m in ui.of("notify") if "goes on with another model" in m["text"]]  # noqa: E731
+    said = lambda: [m["text"] for m in ui.of("notify") if "goes on with another model" in m["text"]]
     copy, _ = await sup.fork("main")
     await until(lambda: said() == [f"{copy.name} goes on with another model: one/a is not there any more"])
     for _ in range(2):  # it is told once: from then on it has this one
@@ -683,7 +946,17 @@ async def test_a_conversation_whose_model_is_gone(lane, tmp_path):
     await ui.ask("set", session=copy.name, model="one/b")
     await ui.ask("end", session=copy.name)
     sup.given["defaultModel"] = "b"  # with --model you have chosen another one yourself
-    write(tmp_path / "home/models.json", {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}, {"id": "c"}]}})
+    write(
+        tmp_path / "home/models.json",
+        {
+            "one": {
+                "baseUrl": server.url,
+                "api": "openai-completions",
+                "apiKey": KEY,
+                "models": [{"id": "b"}, {"id": "c"}],
+            }
+        },
+    )
     sup.new(copy.name, resume=True)
     await ui.ask("models")
     assert len(said()) == 2
@@ -696,8 +969,11 @@ async def test_a_default_that_is_gone(lane, tmp_path):
     server.reply(delta("stop", content="ok"))
     await say(ui, s)
     await ui.ask("end", session="main")
-    write(tmp_path / "home/models.json", {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}]}})
+    write(
+        tmp_path / "home/models.json",
+        {"one": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "b"}]}},
+    )
     sup.save({"defaultProvider": "one", "defaultModel": "a"})
     sup.new(resume=True), sup.new("fresh")
-    said = lambda: [m["text"].partition(" /model")[0] for m in ui.of("notify") if "model" in m["text"]]  # noqa: E731
+    said = lambda: [m["text"].partition(" /model")[0] for m in ui.of("notify") if "model" in m["text"]]
     await until(lambda: said() == [f"{name} has no model: one/a is not there." for name in ("main", "fresh")])

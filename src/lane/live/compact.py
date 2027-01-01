@@ -1,11 +1,20 @@
 """When the conversation gets long: a digest by fixed rules takes the place of its old part, and a status that you write yourself."""
+
+from __future__ import annotations
+
 import itertools
 import json
 import math
 import re
 import threading
 import time
+from collections.abc import Iterable
 from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from lane.core import past
+from lane.core.wire import ChatMessage, arguments
 
 from . import hooks, state
 from .me import at_work
@@ -23,22 +32,25 @@ Answer with text only, no tool call.]"""
 CUT_OFF = "[cut off at the output limit]"
 ALREADY = "the conversation is being shortened already"
 asking = threading.Lock()  # held while the model writes a status: one at a time
-minds = []  # what the user wants you to mind in it
+minds: list[str] = []  # what the user wants you to mind in it
 
 
-def tokens(msgs):
+def tokens(msgs: Iterable[ChatMessage]) -> int:
     """A rough count; good enough to decide when. In bytes, as other scripts take more tokens per character."""
     msgs = list(msgs)
     sent = ({k: v for k, v in m.items() if k != "said"} for m in msgs)
-    return 1500 * sum(len(m.get("images") or []) for m in msgs) + sum(len(json.dumps(m, ensure_ascii=False).encode(errors="replace")) for m in sent) // 4
+    return (
+        1500 * sum(len(m.get("images") or []) for m in msgs)
+        + sum(len(json.dumps(m, ensure_ascii=False).encode(errors="replace")) for m in sent) // 4
+    )
 
 
-def window():
+def window() -> int:
     """What fits, as the supervisor knows it: from models.json, or from a provider that has refused so much."""
     return (state.config.get("limits") or {}).get("context") or 128_000
 
 
-def refused():
+def refused() -> bool:
     """The model does not take a conversation of this length. Shorten it; without a status, unless another model has read it before, as this
     one would have to be asked in the same conversation. Returns whether that helped."""
     from . import turn
@@ -51,32 +63,39 @@ def refused():
     return turn.engine["resets"] != was
 
 
-def _reader(msgs):
+def _reader(msgs: list[ChatMessage]) -> str | None:
     """The model that has read this conversation before the one chosen now, if that is another one."""
     name = next((m["model"] for m in reversed(msgs) if m.get("model")), None)
     return name if name != (state.config.get("limits") or {}).get("model") else None
 
 
-def limits():
+def limits() -> dict[str, int]:
     """As in pi: for each number the entry of this model in modelOverrides counts first, then the ordinary one, then the default,
     which leaves most of a small window for the conversation."""
     c, model = state.config.get("compaction") or {}, (state.config.get("limits") or {}).get("model")
     try:
-        c = {"reserveTokens": min(16384, window() // 4), "keepRecentTokens": 20000, **c, **(c.get("modelOverrides") or {}).get(model, {})}
+        c = {
+            "reserveTokens": min(16384, window() // 4),
+            "keepRecentTokens": 20000,
+            **c,
+            **(c.get("modelOverrides") or {}).get(model, {}),
+        }
         reserve, keep = int(c["reserveTokens"]), int(c["keepRecentTokens"])
         if min(reserve, keep) < 0:
             raise ValueError
     except (AttributeError, TypeError, ValueError):
-        raise ValueError(f"compaction in settings.json is {c!r}; reserveTokens and keepRecentTokens must be whole numbers from 0 up") from None
+        raise ValueError(
+            f"compaction in settings.json is {c!r}; reserveTokens and keepRecentTokens must be whole numbers from 0 up"
+        ) from None
     return {"on": c.get("enabled") is not False, "at": window() - reserve, "keep": keep}
 
 
-def size():
+def size() -> int:
     """How many characters of one message of the user are kept."""
     return min(20000, window() // 6)
 
 
-def used(msgs=None):
+def used(msgs: list[ChatMessage] | None = None) -> int:
     """The tokens of the next request: what the provider has counted, and since then a guess."""
     from . import turn
 
@@ -85,12 +104,14 @@ def used(msgs=None):
     return count + tokens(msgs[n:])
 
 
-def _counted(msgs):
+def _counted(msgs: list[ChatMessage]) -> tuple[int, int]:
     """(so many of these messages, were so many tokens for the provider)"""
-    return next(((n, msgs[n - 1]["tokens"]) for n in range(len(msgs), 0, -1) if msgs[n - 1].get("tokens")), (0, 0))
+    return next(
+        ((n, msgs[n - 1]["tokens"]) for n in range(len(msgs), 0, -1) if msgs[n - 1].get("tokens")), (0, 0)
+    )
 
 
-def maybe():
+def maybe() -> None:
     """Before each step. A copy first asks with the conversation as it is, which the provider has in its cache, and where the notes have failed
     they are not asked for again at each step: then it goes on until no more fits."""
     from . import turn
@@ -98,18 +119,24 @@ def maybe():
     lim, now = limits(), used()
     if lim["on"] and now > lim["at"]:
         new = itertools.takewhile(lambda m: m["role"] == "user", reversed(turn.messages))
-        if now > window() or turn.engine.get("unnoted") != turn.turns and not any(m["content"].startswith("[You are now ") for m in new):
+        if (
+            now > window()
+            or turn.engine.get("unnoted") != turn.turns
+            and not any(m["content"].startswith("[You are now ") for m in new)
+        ):
             compact(about="")
 
 
-def compact(keep=None, about=None):
+def compact(keep: int | None = None, about: str | None = None) -> str:
     """Shorten the conversation now; me.history keeps all of it. With `about`, also "", the model first writes a status, with an eye on that;
     if it cannot, nothing is changed. Returns how it went."""
     from .display import block
 
     if about is not None and not asking.acquire(blocking=False):
         return ALREADY
-    shown, text, fields = {}, "not shortened", None
+    text = "not shortened"
+    shown: dict[str, str] = {}
+    fields: dict[str, Any] | None = None
     try:
         if about is not None:
             minds[:] = [about] if about else []
@@ -122,7 +149,7 @@ def compact(keep=None, about=None):
     return text
 
 
-def _compact(keep, about, shown):
+def _compact(keep: int | None, about: str | None, shown: dict[str, str]) -> tuple[str, dict[str, Any] | None]:
     """(how it went, more for the line that says so, or None if there is none). `shown` gets the id of the line that says how it goes."""
     from . import turn
     from .display import block
@@ -140,7 +167,13 @@ def _compact(keep, about, shown):
             status, why = _status(msgs, shown["id"])
             if why:
                 return f"not shortened: {why}", {}
-        more = ", without new notes" if not status else ", but its notes were cut off" if status.endswith(CUT_OFF) else ""
+        more = (
+            ", without new notes"
+            if not status
+            else ", but its notes were cut off"
+            if status.endswith(CUT_OFF)
+            else ""
+        )
         if status := hooks.run("compact.notes", _cut(status, window())):
             i = next(i for i, m in enumerate(new) if m["role"] == "user")
             new[i] = {**new[i], "content": f"{_apart(new[i]['content'])[0]}\n{NOTED}\n{status}"}
@@ -149,10 +182,13 @@ def _compact(keep, about, shown):
             turn.reset([*new, *turn.messages[len(msgs) :]])
     if not same:
         return "not shortened: the conversation was replaced meanwhile", {}
-    return f"conversation shortened: {before:,} → {tokens(new):,} tokens{more}", {"md": status, "context": used()}
+    return f"conversation shortened: {before:,} → {tokens(new):,} tokens{more}", {
+        "md": status,
+        "context": used(),
+    }
 
 
-def _status(msgs, shown):
+def _status(msgs: list[ChatMessage], shown: str) -> tuple[str, str]:
     """(what you write down for yourself, in the conversation as it is, which the provider has cached; why all has to stay as it is).
     Neither if the conversation is too long for that already. `shown`: the block that says how it goes."""
     from . import turn
@@ -182,24 +218,34 @@ def _status(msgs, shown):
         engine["asking"] = was
 
 
-def _urgent():
+def _urgent() -> bool:
     """The turn waits for the notes, and the user has something for you to read at once."""
     from .turn import engine, mine
 
     return mine() and engine["now"].is_set()
 
 
-def _ask(msgs, shown, model):
+def _ask(msgs: list[ChatMessage], shown: str, model: str | None) -> dict[str, Any]:
     """The reply with the notes, of the chosen model or of `model`, which the user has left: that one is asked only once."""
     from .turn import closed, engine, request
 
     while True:
         mind = "; ".join(minds)
-        ask = hooks.run("compact.ask", ASK) + (f"\nThe user wants you to mind above all: {mind}" if mind else "")
+        ask = hooks.run("compact.ask", ASK) + (
+            f"\nThe user wants you to mind above all: {mind}" if mind else ""
+        )
         body = request([*closed(msgs, "[this still runs]"), {"role": "user", "content": ask}])
         body, once = ({**body, "model": model}, {"once": True}) if model else (body, {})
-        new = lambda: mind != "; ".join(minds)  # noqa: B023 - he says more meanwhile
-        reply = state.call("model", block=None, note=shown, body=body, **once, _timeout=None, _stop=lambda: engine["stop"].is_set() or _urgent() or new())
+        new = lambda: mind != "; ".join(minds)
+        reply = state.call(
+            "model",
+            block=None,
+            note=shown,
+            body=body,
+            **once,
+            _timeout=None,
+            _stop=lambda: engine["stop"].is_set() or _urgent() or new(),
+        )
         if engine["busy"]:
             engine["cost"] += (reply.get("usage") or {}).get("cost") or 0
         if not new() or engine["stop"].is_set() or _urgent():
@@ -207,7 +253,7 @@ def _ask(msgs, shown, model):
 
 
 @hooks.command("compact", "shorten the conversation now; with words: what to mind above all")
-def by_hand(args):
+def by_hand(args: str) -> str | None:
     if args and asking.locked():
         minds.append(args)  # see _status()
         return f"the notes will mind that: {args}"
@@ -215,37 +261,34 @@ def by_hand(args):
     return None if "shortened: " in out else out  # that is on the screen
 
 
-def history(path, until=None):
-    """All messages of a log, also those shortened away. The log of a copy may begin with a digest: what that replaced, in the log it
-    names, comes first. `until`: only what this digest replaced."""
-    from .turn import good, rows
+def history(path: Path | str) -> list[ChatMessage]:
+    """All messages of a log, also those shortened away or gone back from. The log of a copy begins with those of the original."""
+    from .turn import good
 
-    out = []
-    for m in rows(path):
-        if isinstance(m.get("reset"), list):
-            if until and any(good(x) and x.get("content") == until for x in m["reset"]):
-                return [x for x in out if x not in m["reset"]]
-        elif good(m) and (at := FROM.match(m.get("content") or "")):
-            with suppress(OSError):
-                out += history(at[1], m["content"]) if m["content"] != until else []
-        elif good(m):
-            out.append(m)
-    return [] if until else out
+    return [m for m in past.read(path) if good(m)]
 
 
-def _shorter(msgs, keep):
+def _shorter(msgs: list[ChatMessage], keep: int) -> list[ChatMessage]:
     """A digest of the old messages, and the last ones, about `keep` tokens, as they are. Never more than half of what fits beside the system
     prompt, or it would soon be full again: that counts all that is sent, `keep` only words, as in pi."""
     from . import prompt
 
     head = 1 if msgs and msgs[0]["role"] == "system" else 0
-    system = [{"role": "system", "content": prompt.build()}] * head  # kit.py and the libraries as they are now
+    system = [
+        {"role": "system", "content": prompt.build()}
+    ] * head  # kit.py and the libraries as they are now
     fits = max(limits()["at"], window() // 2)
     n, count = _counted(msgs)
-    dense = min(4, max(1, count / max(1, tokens(msgs[:n]))))  # such as many numbers: the provider counts more than tokens()
+    # such as many numbers: the provider counts more than tokens()
+    dense = min(4, max(1, count / max(1, tokens(msgs[:n]))))
     most = int(max(fits / dense - tokens(system), fits / dense / 2) / 2)
     cut, words, sent = len(msgs), 0, 0
-    while cut > head and (cut == len(msgs) or words < 4 * keep and (sent < most / 2 or sent + tokens(msgs[cut - 1 : cut]) <= most)):  # a very long one is cut
+    # a very long one is cut
+    while cut > head and (
+        cut == len(msgs)
+        or words < 4 * keep
+        and (sent < most / 2 or sent + tokens(msgs[cut - 1 : cut]) <= most)
+    ):
         cut -= 1
         words += _length(msgs[cut])
         sent += tokens([msgs[cut]])
@@ -253,22 +296,27 @@ def _shorter(msgs, keep):
         cut += 1  # the only result of its call: both go
     while cut > head and (cut == len(msgs) or msgs[cut - 1].get("tool_calls") or msgs[cut]["role"] == "tool"):
         cut -= 1  # never separate a call from its results, also not from one that is still to come
-    size = most * sum(n for m in msgs[cut:] for n in _parts(m)) // max(1, tokens(msgs[cut:]))  # `most` in characters of these messages
+    # `most` in characters of these messages
+    size = most * sum(n for m in msgs[cut:] for n in _parts(m)) // max(1, tokens(msgs[cut:]))
     return [*system, {"role": "user", "content": digest(msgs[head:cut])}, *_fitting(msgs[cut:], size)]
 
 
-def _length(m):
+def _length(m: ChatMessage) -> int:
     calls = [x for c in m.get("tool_calls") or [] for x in (c["name"], c.get("arguments"))]
     return sum(len(x or "") for x in (m.get("content"), m.get("reasoning_content"), *calls))
 
 
-def _parts(m):
+def _parts(m: ChatMessage) -> list[int]:
     """How long the parts of a message are: what it says, thinks, and gives to each call, and what only the provider can read."""
-    return [len(m.get("content") or ""), len(m.get("reasoning_content") or ""), len(json.dumps(m["native"])) if m.get("native") else 0,
-            *(len(c.get("arguments") or "") for c in m.get("tool_calls") or [])]
+    return [
+        len(m.get("content") or ""),
+        len(m.get("reasoning_content") or ""),
+        len(json.dumps(m["native"])) if m.get("native") else 0,
+        *(len(c.get("arguments") or "") for c in m.get("tool_calls") or []),
+    ]
 
 
-def _fitting(msgs, limit):
+def _fitting(msgs: list[ChatMessage], limit: int) -> list[ChatMessage]:
     """The last messages stay as they are, but not if they alone are much too long: 20 large results, a pasted log, a file that a call writes.
     First long thoughts are cut, then the longest of all parts."""
     if sum(n for m in msgs for n in _parts(m)) > limit:
@@ -277,7 +325,7 @@ def _fitting(msgs, limit):
     return [_less(m, most, most) for m in msgs]
 
 
-def _less(m, most=math.inf, thought=math.inf):
+def _less(m: ChatMessage, most: float = math.inf, thought: float = math.inf) -> ChatMessage:
     """This message with no part longer than `most`. What the provider keeps of a reply goes with it if anything of that was cut."""
     from . import turn
 
@@ -286,25 +334,33 @@ def _less(m, most=math.inf, thought=math.inf):
     if m.get("reasoning_content"):
         new["reasoning_content"] = cut(m["reasoning_content"], thought)
     if m.get("tool_calls"):
-        new["tool_calls"] = [{**c, "arguments": _shorter_call(c["arguments"], most)} if len(c.get("arguments") or "") > most else c for c in m["tool_calls"]]
+        new["tool_calls"] = [
+            {**c, "arguments": _shorter_call(c["arguments"], most)}  # ty: ignore[invalid-argument-type]
+            if len(c.get("arguments") or "") > most
+            else c
+            for c in m["tool_calls"]
+        ]
     if new == {"content": None, **m} and _parts(m)[2] <= most:
         return m
     return {k: v for k, v in new.items() if k != "native"}
 
 
-def _shorter_call(arguments, most):
+def _shorter_call(text: str, most: int) -> str:
     """The arguments of a call, of which the longest are cut."""
     from . import turn
 
     try:
-        args = {k: (v, v if isinstance(v, str) else json.dumps(v)) for k, v in turn.parse({"arguments": arguments}).items()}
+        args = {k: (v, v if isinstance(v, str) else json.dumps(v)) for k, v in arguments(text).items()}
     except ValueError:
-        return turn.view(arguments, limit=most)
-    each = _most([len(text) for _, text in args.values()], most)
-    return json.dumps({k: turn.view(text, limit=each) if len(text) > each else v for k, (v, text) in args.items()}, ensure_ascii=False)
+        return turn.view(text, limit=most)
+    each = _most([len(t) for _, t in args.values()], most)
+    return json.dumps(
+        {k: turn.view(t, limit=each) if len(t) > each else v for k, (v, t) in args.items()},
+        ensure_ascii=False,
+    )
 
 
-def _most(sizes, limit):
+def _most(sizes: Iterable[int], limit: int) -> int:
     """How long each text may be, so that all together stay within the limit and only the longest are cut."""
     sizes = sorted(sizes)
     for i, n in enumerate(sizes):
@@ -314,7 +370,7 @@ def _most(sizes, limit):
     return max(sizes, default=0)
 
 
-def _valid(custom, msgs):
+def _valid(custom: list[ChatMessage], msgs: list[ChatMessage]) -> list[ChatMessage]:
     """What a hook returned, as a conversation that providers accept."""
     from . import turn
 
@@ -327,14 +383,13 @@ def _valid(custom, msgs):
 
 
 START = "[The conversation so far was shortened."
-FROM = re.compile(re.escape(START) + r" me\.history has all of it, from (.+?/messages\.jsonl): ")
 MADE = "[What you have made, to use instead of writing the same again:]"
 NOTED = "[What you wrote down for yourself:]"
 OLDER = "[What you wrote down for yourself the time before; what is above goes on from there:]"
 ROW = re.compile(r"\n(?=USER: |NEWS: |YOU: |» )")  # each row of the digest but the first begins so
 
 
-def _apart(text):
+def _apart(text: str) -> tuple[str, str]:
     """(the digest, the status after it)"""
     for mark in (NOTED, OLDER):
         head, noted, status = text.rpartition(f"\n{mark}\n")
@@ -343,7 +398,7 @@ def _apart(text):
     return text, ""
 
 
-def digest(old):
+def digest(old: list[ChatMessage]) -> str:
     """What happened, without a model: all user messages, one line per tool call, the beginning and end of each reply."""
     rows, most, status, now = [], size(), "", at_work()
     for m in old:
@@ -355,7 +410,8 @@ def digest(old):
             continue
         text = ROW.sub("\n ", text)  # a line of the text that only looks like a row
         if m["role"] == "user":
-            said = m.get("said", text[:1] != "[" or not rows) or "[message from " in text  # the task counts as said, too
+            # the task counts as said, too
+            said = m.get("said", text[:1] != "[" or not rows) or "[message from " in text
             if isinstance(said, str):  # what the user said beside news: apart, or it could be what is cut out
                 said = ROW.sub("\n ", said)
                 news = _without(text, said)
@@ -364,19 +420,23 @@ def digest(old):
                 rows.append(f"USER: {_cut(text, most)}" if said else f"NEWS: {_cut(text, 1000)}")
         elif m["role"] == "assistant":
             rows += [f"YOU: {_cut(text, 600 if m.get('tool_calls') else 3000)}"] if text else []
-            rows += [f"» {c['name']}: {_one_line(c.get('arguments') or '')}" for c in m.get("tool_calls") or []]
+            rows += [
+                f"» {c['name']}: {_one_line(c.get('arguments') or '')}" for c in m.get("tool_calls") or []
+            ]
         elif "[exit " in text[-30:] or "Error" in text[-300:]:
             rows.append(f"»   → {text.splitlines()[-1][:160]}")
-    return "\n".join([
-        f"{START} me.history has all of it, from {state.dir / 'messages.jsonl'}: [m for m in me.history if 'some words' in str(m)] finds a detail.",
-        f"Your Python session is as it was before that{'; running now: ' if now else ''}{', '.join(now)}.]",
-        *_fit(rows, most * 2),
-        *([MADE, *made] if (made := made_here()) else []),
-        *([OLDER, status] if status else []),  # compact() puts newer ones in its place
-    ])
+    return "\n".join(
+        [
+            f"{START} me.history has all of it: [m for m in me.history if 'some words' in str(m)] finds a detail.",
+            f"Your Python session is as it was before that{'; running now: ' if now else ''}{', '.join(now)}.]",
+            *_fit(rows, most * 2),
+            *([MADE, *made] if (made := made_here()) else []),
+            *([OLDER, status] if status else []),  # compact() puts newer ones in its place
+        ]
+    )
 
 
-def _without(text, said):
+def _without(text: str, said: str) -> str:
     """The lines of a message but those that the user has said, which stand in it in the same order."""
     its, rest = said.split("\n"), []
     for line in text.split("\n"):
@@ -387,7 +447,7 @@ def _without(text, said):
     return "\n".join(rest).strip()
 
 
-def _fit(rows, limit):
+def _fit(rows: list[str], limit: int) -> list[str]:
     """At most about `limit` characters: old steps go first, then news and replies; what the user said is shortened last."""
     size = sum(map(len, rows))
     for kind in ("» ", "NEWS: ", "YOU: "):
@@ -403,15 +463,12 @@ def _fit(rows, limit):
     return rows
 
 
-def _cut(text, n):
+def _cut(text: str, n: int) -> str:
     return text if len(text) <= n else f"{text[: n * 2 // 3]} … {text[-(n // 3) :]}"
 
 
-def _one_line(raw):
-    try:
-        a = json.loads(raw)
-        raw = next((v for k, v in a.items() if k in ("script", "code")), raw)
-    except (ValueError, AttributeError, StopIteration):
-        pass
+def _one_line(raw: str) -> str:
+    with suppress(ValueError):
+        raw = next((v for k, v in arguments(raw).items() if k in ("script", "code")), raw)
     s = " ⏎ ".join(x.strip() for x in str(raw).strip().splitlines() if x.strip())
     return s if len(s) <= 160 else s[:157] + "…"

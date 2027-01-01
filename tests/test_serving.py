@@ -1,4 +1,5 @@
 """examples/ml/skills/vllm/lib/serving.py against a server that is made up."""
+
 import http.server
 import json
 import sys
@@ -32,7 +33,11 @@ def server(monkeypatch):
         def do_GET(self):
             it.n += 100
             if self.path == "/v1/models":
-                code, text = (200, json.dumps({"data": [{"id": "org/m", "max_model_len": 4096}]})) if time.monotonic() > it.opens else (503, "")
+                code, text = (
+                    (200, json.dumps({"data": [{"id": "org/m", "max_model_len": 4096}]}))
+                    if time.monotonic() > it.opens
+                    else (503, "")
+                )
             else:
                 code, text = 200, METRICS.format(n=it.n, read=1e6 + it.n * 10, ttft=it.n * 0.05)
             self.send_response(code), self.end_headers(), self.wfile.write(text.encode())
@@ -45,7 +50,10 @@ def server(monkeypatch):
                 return
             self.send_response(200), self.end_headers()
             time.sleep(0.1)
-            say = lambda **x: (self.wfile.write(b"data: " + json.dumps(x).encode() + b"\n\n"), self.wfile.flush())  # noqa: E731
+            say = lambda **x: (
+                self.wfile.write(b"data: " + json.dumps(x).encode() + b"\n\n"),
+                self.wfile.flush(),
+            )
             say(choices=[{"delta": {"role": "assistant", "content": ""}}])
             for i in range(5):
                 say(choices=[{"delta": {"reasoning" if i < 2 else "content": "x"}}])
@@ -76,7 +84,14 @@ def test_load(server):
     from serving import load
 
     x = load(server.url, seconds=0.5)
-    assert (x["running"], x["waiting"], x["cache full %"], x["first token ms"], x["next token ms"], x["prefix hits %"]) == (7, 2, 25.5, 50.0, None, None)
+    assert (
+        x["running"],
+        x["waiting"],
+        x["cache full %"],
+        x["first token ms"],
+        x["next token ms"],
+        x["prefix hits %"],
+    ) == (7, 2, 25.5, 50.0, None, None)
     assert 150 < x["written tok/s"] <= 200 and 1500 < x["read tok/s"] <= 2000
 
 
@@ -87,6 +102,13 @@ def test_bench(server, tmp_path):
     rows = bench(server.url, rates=(20, 60), seconds=0.6, tokens=5, out=str(tmp_path / "b.jsonl"))
     assert [json.loads(x) for x in (tmp_path / "b.jsonl").read_text().splitlines()] == rows
     slow, fast = rows
-    assert slow["failed"] == 1 and "too long" in slow["error"] and fast["failed"] == 0 and fast["requests"] > slow["requests"] > 4
+    assert (
+        slow["failed"] == 1
+        and "too long" in slow["error"]
+        and fast["failed"] == 0
+        and fast["requests"] > slow["requests"] > 4
+    )
     assert 100 <= slow["first p50 ms"] < 160 and 15 < slow["next p50 ms"] < 40
-    assert len({b["messages"][0]["content"] for b in server.asked}) == len(server.asked)  # nothing in the cache of prefixes
+    assert len({b["messages"][0]["content"] for b in server.asked}) == len(
+        server.asked
+    )  # nothing in the cache of prefixes

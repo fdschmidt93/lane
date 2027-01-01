@@ -52,7 +52,7 @@ export class Lane {
 }
 
 /** One conversation. blocks, agents and questions are Maps that are kept up to date;
-    status is idle, working, waiting (for its agents or jobs), stopped or failed. */
+    status is idle, working, waiting (for its agents or jobs), paused, stopped or failed. */
 export class Chat {
   blocks = new Map();
   agents = new Map();
@@ -75,7 +75,7 @@ export class Chat {
   constructor(lane, id) {
     this.lane = lane;
     this.id = id;
-    this.ready = new Promise((yes, no) => { this.on("loaded", yes), this.on("error", no); });
+    this.ready = new Promise((yes, no) => { this.#hear("loaded", yes), this.#hear("error", no); });
     this.ready.catch(() => {});
     page?.addEventListener("visibilitychange", this.#seen);
     for (const e of ["online", "pagehide"]) globalThis.addEventListener?.(e, this.#seen);
@@ -86,9 +86,17 @@ export class Chat {
     return this.status === "working" || this.status === "waiting";
   }
 
-  /** f is called with each new or changed "block", "agent" or "question"; and on "status", "connected", "reset" (all is
-      sent again) and "error" (it has given up). Returns a function that ends this. */
+  /** f is called with each "block", "agent" and open "question" that is there, and the "status"; then whenever one of them is new or has
+      changed; and on "connected", "reset" (all is sent again) and "error" (it has given up). Returns a function that ends this. */
   on(event, f) {
+    const off = this.#hear(event, f), there = { block: this.blocks, agent: this.agents, question: this.questions }[event];
+    if (there) [...there.values()].forEach((x) => f(x));
+    else if (event === "status" && this.#loaded) f(this.status);
+    return off;
+  }
+
+  /** f is called with what comes from now on. */
+  #hear(event, f) {
     (this.#hearers[event] ??= new Set()).add(f);
     return () => this.#hearers[event].delete(f);
   }
@@ -100,7 +108,7 @@ export class Chat {
     const old = new Set([...this.blocks.values()].filter((b) => b.state !== "running").map(key));
     const changed = new Set();
     let last = "", wake = () => {}, over = false;
-    const offs = [this.on("block", (b) => {
+    const offs = [this.#hear("block", (b) => {
       if (old.has(key(b))) return;
       if (b.kind === "text" && b.md && !b.agent) last = b.md;
       changed.add(b), wake();
@@ -113,10 +121,10 @@ export class Chat {
             if (this.#turn < turn) no(new LaneError("This was interrupted. Send it again.", undefined, "interrupted"));  // see "reset"
             else if (!this.busy && this.#loaded) yes();
           };
-          offs.push(this.on("status", look), this.on("error", no));
+          offs.push(this.#hear("status", look), this.#hear("error", no));
           look();
         });
-        if (this.status === "failed") throw new LaneError([...this.blocks.values()].findLast((b) => b.level === "error")?.text || "The agent failed");
+        if (this.status === "failed") throw new LaneError([...this.blocks.values()].findLast((b) => b.level === "error")?.text || "The agent failed", undefined, this.#told.kind);
         return last;
       } finally {
         offs.forEach((off) => off());

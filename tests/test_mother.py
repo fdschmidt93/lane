@@ -1,4 +1,5 @@
 """Agents that share memory: forked from one process that has loaded everything, see core/mother.py."""
+
 import asyncio
 import os
 import resource
@@ -69,7 +70,9 @@ async def test_one_that_dies_or_restarts_comes_back(start):  # noqa: F811
 async def test_a_stopped_one_ends_at_once_and_with_what_it_forked(start):  # noqa: F811
     code = "import os, time\nif not (p := os.fork()): time.sleep(60)\nprint('pid', p)"
     sup, main, [a] = await several(start, 1, {"k0": [{"python": code}, "ok"]})
-    pid = int(next(b["output"] for b in a.blocks.values() if b["kind"] == "tool").split("pid ")[-1].split()[0])
+    pid = int(
+        next(b["output"] for b in a.blocks.values() if b["kind"] == "tool").split("pid ")[-1].split()[0]
+    )
     assert alive(pid)
     t = time.time()
     await sup.end(a)
@@ -84,7 +87,9 @@ async def test_they_survive_the_end_of_the_mother(start):  # noqa: F811
     await until(lambda: all(p.returncode == -9 for p in old) and not any(alive(p.pid) for p in old))
     for k in kids:
         sup.deliver(k, "main", "again")
-    await until(lambda: all(k.proc not in old and k.status == "done" and k.proc.returncode is None for k in kids))
+    await until(
+        lambda: all(k.proc not in old and k.status == "done" and k.proc.returncode is None for k in kids)
+    )
     assert m.ended and (await mother(sup)) is not m and main.proc.returncode is None
 
 
@@ -116,9 +121,13 @@ async def test_another_or_a_changed_venv_makes_another_mother(start, tmp_path): 
     (site := venv / "lib/python3.13/site-packages").mkdir(parents=True)
     for n in 2, 3, 4:
         kids = [sup.new(f"n{n}{i}", "x", "main") for i in range(3)]
-        await until(lambda: all(k.status == "done" for k in kids))  # noqa: B023
-        assert len(sup.mothers) == n and any(k.proc.pid not in m.children and isinstance(k.proc, Child) for k in kids)
-        os.utime(venv / "pyvenv.cfg", (n, n)) if n == 2 else (site / "mylib.pth").write_text("/mylib/src\n")  # as after `uv pip install -e`
+        await until(lambda: all(k.status == "done" for k in kids))
+        assert len(sup.mothers) == n and any(
+            k.proc.pid not in m.children and isinstance(k.proc, Child) for k in kids
+        )
+        os.utime(venv / "pyvenv.cfg", (n, n)) if n == 2 else (site / "mylib.pth").write_text(
+            "/mylib/src\n"
+        )  # as after `uv pip install -e`
 
 
 async def test_many_at_once(start):  # noqa: F811
@@ -153,9 +162,13 @@ async def test_the_sandbox_keeps_processes_of_its_own(start, monkeypatch):  # no
 
 
 async def test_they_do_not_see_each_others_values(start):  # noqa: F811
-    sup, main, [a, b] = await several(start, 2, {"k0": [{"python": "y = 1"}, "one"], "k1": [{"python": "'y' in globals()"}, "two"]})
+    sup, main, [a, b] = await several(
+        start, 2, {"k0": [{"python": "y = 1"}, "one"], "k1": [{"python": "'y' in globals()"}, "two"]}
+    )
     assert "one" in texts(a) and "two" in texts(b)
-    assert any("False" in (x.get("output") or "") for x in b.blocks.values())  # nothing is shared that one of them has made
+    assert any(
+        "False" in (x.get("output") or "") for x in b.blocks.values()
+    )  # nothing is shared that one of them has made
 
 
 async def test_without_room_for_a_process_the_others_go_on(start):  # noqa: F811

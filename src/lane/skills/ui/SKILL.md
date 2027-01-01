@@ -32,7 +32,7 @@ agents and jobs, `ui/agents.py`, for the history `ui/history.py`, in lane's fold
 
     @render("tool", fold=True)              # a kind of block, "*" for all others
     def tool(b):                            # b is a dict: kind, args, state, output, md, …
-        return Text(b["args"].get("script", "")), Text(b.get("output", ""))   # (title, body), or only a body
+        return Text(b["args"].get("code", "")), Text(b.get("output", ""))   # (title, body), or only a body
 
     @panel("todo", "right")                 # right, top, bottom or status
     def todo():                             # None hides it

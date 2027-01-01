@@ -9,10 +9,11 @@ conversation of its own, in its own folder, and all conversations are kept in ru
 
 Sessions of agents import this package too, on the project's own Python, so nothing is imported before it is used.
 """
+
 _EMBED = ("Agent", "AsyncAgent", "Failed", "Reply", "TimedOut", "aopen", "arun", "open", "run")
 
 
-def __getattr__(name):
+def __getattr__(name: str) -> object:
     from importlib import import_module
 
     if name in _EMBED:

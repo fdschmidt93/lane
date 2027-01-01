@@ -26,7 +26,7 @@ lane = "lane.cli:main"
 lanes = "lane.lanes:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pytest-asyncio>=1", "pytest-xdist>=3", "ruff"]
+dev = ["pytest>=8", "pytest-asyncio>=1", "pytest-xdist>=3", "ruff", "ty"]
 
 [build-system]
 requires = ["hatchling"]
@@ -46,12 +46,21 @@ asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 110
-extend-exclude = [".lane"]
+extend-exclude = [".lane", "*.md"]  # examples in Markdown are read by agents: short lines count more there
+per-file-target-version = { "src/lane/live/*" = "py310", "**/skills/**" = "py310", "examples/*" = "py310" }  # sessions run on the project's Python
 
 [tool.ruff.lint]
-select = ["E", "F", "B"]
-ignore = ["E501", "E731", "B023", "B006", "B010", "B904", "E402", "E702"]
+select = ["ANN", "E", "F", "B", "I", "UP", "SIM", "C4", "RUF100"]
+ignore = ["ANN401", "E501", "E731", "B023", "B006", "B010", "B904", "E402", "SIM102", "SIM115", "SIM905", "C415"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/lane/api.py" = ["F401"]
-"tests/*" = ["B", "E"]
+"tests/*" = ["ANN", "B", "E", "SIM", "C4", "UP031"]
+"examples/providers/*" = ["F821"]  # lane gives them register_provider
+
+[tool.ty.src]
+include = ["src"]
+
+[tool.ty.rules]  # what exists only from the start of a session or a window on is None before, without a check in each place
+missing-union-attribute = "ignore"
+not-subscriptable = "ignore"

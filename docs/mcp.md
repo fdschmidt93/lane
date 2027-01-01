@@ -36,8 +36,8 @@ as do later changes there. `/mcp login NAME`, and `logout`, `reconnect`, `enable
 | File | |
 |---|---|
 | `~/.config/lane/mcp.json` | your servers, in all projects |
-| `.mcp.json` | the project's, as Claude Code and others have it. lane asks you before it connects one for the first time, and shows all that it would run |
-| `.lane/mcp.json` | the project's own for lane, only if you trust the project; lane asks, or use `/trust` |
+| `.mcp.json` | the project's, as Claude Code and others have it. if you trust the project, else lane asks before it connects one |
+| `.lane/mcp.json` | the project's own for lane, only if you trust the project, see [Safety](../README.md#safety) |
 
 If two have a server of the same name, the lower one in this table counts. An entry in `.lane/mcp.json` without `command`,
 `url` and `type` changes only `enabled`, `exposure` and `toolExposure` of the server above it:
@@ -71,6 +71,7 @@ A whole entry:
   `$NAME` is the same as `${NAME}`, so write `$$` for a plain `$`, as in a password; not in `.mcp.json`.
 - Names have letters, digits, `_` and `-`. A wrong entry is reported and left out; the others go on. While lane runs, a mistake changes nothing:
   a file that cannot be read, or the entry that is wrong, counts as it was before, and lane tells you which file and where.
+  If a name stands there twice, the last one counts, lane tells you, and `lane mcp remove` takes out all of them.
 
 `exposure` is `codemode`, `deferred`, `direct` or `hidden`: since agents in lane call all tools in Python, the first three mean the same,
 and `hidden` keeps the tools from them. `toolExposure` sets it for single tools or patterns: `{"delete_*": "hidden"}`.
@@ -134,5 +135,5 @@ and what local ones write to stderr in `.lane/s/lane.log`.
 - A server with resources has two more functions in Python: `mcp.docs.list_resources()` and `mcp.docs.read_resource(uri="…")`.
 - `exposure` only decides between `hidden` and not hidden. The project's `.mcp.json` is read, too.
 - Servers may ask you questions and to open a page (elicitation), their prompts are commands, and the old transport works with `"type": "sse"`.
-- `clientRegistration: "cimd"`, `autoEnableCodemode` and `--no-mcp` are not there. In place of `pi.registerMcpServer` there is `mcp.add(…)` in Python; you are asked.
+- `clientRegistration: "cimd"`, `autoEnableCodemode` and `--no-mcp` are not there. In place of `pi.registerMcpServer` there is `mcp.add(…)` in Python, with which an agent connects a server for this run, or with `save=True` for all; only with a sandbox you are asked. An agent cannot take the name of a server that you or the project have.
 - With a sandbox lane asks before it connects a server that `.lane/mcp.json` defines or changes, because agents can write that file.

@@ -15,7 +15,7 @@ For apps in other languages `lane serve` is the same as a program of its own.
 What lane.js uses, below the address where it is mounted (JSON; errors are {"error": text, "kind"}):
 
     POST /chats {text}              -> {id, turn}      begin a chat
-    GET  /chats                     -> [{id, title, updated, status, turn}]   one's own; status: idle working waiting stopped failed
+    GET  /chats                     -> [{id, title, updated, status, turn}]   one's own; status: idle working waiting paused stopped failed
     GET  /chats/{id}                -> the same with blocks, agents, questions, and event, the id of the last event
     POST /chats/{id} {text}         -> {id, turn}      go on; while the agent works it reads it with its next step
     POST /chats/{id}/stop           -> {}
@@ -27,8 +27,11 @@ What lane.js uses, below the address where it is mounted (JSON; errors are {"err
                                                        {id, agent?, "state": "gone"}: it is no longer there
         {"type": "agent", "agent": {name, task, status, parent?}}
         {"type": "question", "question": {id, text, options, agent?}}, later {id, "over": true}
-        {"type": "chat", "chat": {id, title, status, turn, updated}}   a message is done when its turn is no longer working or waiting
+        {"type": "chat", "chat": {id, title, status, turn, updated, kind?}}   kind: why it has failed, as of lane.Failed; a message is done when its turn is no longer working or waiting
 """
+
+from __future__ import annotations
+
 import asyncio
 import base64
 import contextlib
@@ -48,7 +51,18 @@ import sys
 import time
 import types
 import uuid
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, NoReturn
 from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
@@ -59,22 +73,47 @@ from starlette.routing import Route
 from . import embed
 from .core import config, past
 from .core.box import open_own
-from .core.wire import valid
+from .core.wire import BlockInfo, Request, SessionInfo, valid
+
+if TYPE_CHECKING:
+    import builtins
+
+    import starlette.requests
+
+    from lane.client import Client
 
 log = logging.getLogger("lane.web")
-visitor = contextvars.ContextVar("visitor")  # in a function given as tools=: visitor.get() is the id of whoever it works for
+# in a function given as tools=: visitor.get() is the id of whoever it works for
+visitor = contextvars.ContextVar("visitor")
 SCRIPT = Path(__file__).parent / "web" / "lane.js"
-CONVERSATION = ("model", "thinking", "instructions")  # options of one conversation; the others are settings of the lane
-WORDS = ("user", "text", "say", "table", "curves", "picture", "notice")  # kinds of blocks that visitors get with steps=False
+# options of one conversation; the others are settings of the lane
+CONVERSATION = (
+    "model",
+    "thinking",
+    "instructions",
+)
+# kinds of blocks that visitors get with steps=False, beside errors and what is said here
+WORDS = (
+    "user",
+    "text",
+    "say",
+    "table",
+    "chart",
+    "curves",
+    "picture",
+)
 LARGEST = 2**20  # characters of a block that a browser gets
 DAY = 86400
 SWEEP = 1  # seconds after which it looks again for chats that nobody uses, or that take too long
 
 
+Key = str | tuple[str, str]  # of an item of a chat: a name, or (agent, block)
+
+
 class No(Exception):
     """Refused, with the HTTP status that says so."""
 
-    def __init__(self, status, text, kind=None):
+    def __init__(self, status: int, text: str, kind: str | None = None) -> None:
         super().__init__(text)
         self.status, self.kind = status, kind
 
@@ -82,65 +121,123 @@ class No(Exception):
 class Chat:
     """One conversation as its visitor sees it: items that change, each with the number of its last change."""
 
-    def __init__(self, id, about):
+    def __init__(self, id: str, about: dict[str, Any]) -> None:
         self.id, self.about = id, about  # about: what is kept in web.jsonl
-        self.items, self.n, self.epoch, self.changed = {}, 0, secrets.token_hex(3), asyncio.Event()
+        self.items: dict[tuple[str, Key], tuple[int, dict[str, Any]]] = {}
+        self.n, self.epoch, self.changed = 0, secrets.token_hex(3), asyncio.Event()
         self.lock, self.open, self.watchers, self.seen = asyncio.Lock(), False, 0, time.time()
-        self.status, self.turn, self.began = "idle", 0, 0
-        self.state, self.sent, self.halt = {}, 0, False  # as its session says; the number of what the visitor said last, None: on its way
-        self.unread = []  # ids of what it has not read yet
+        self.status, self.turn = "idle", 0
+        self.kind = "failed"  # why it has failed, if it has: as of lane.Failed
+        self.began: float = 0
+        # as its session says; the number of what the visitor said last, None: on its way
+        self.state: SessionInfo = {}
+        self.sent: int | None = 0
+        self.halt = False
+        self.unread: list[str] = []  # ids of what it has not read yet
         self.asked = False  # is it at work for its visitor, or only because of a timer?
-        self.before, self.costs = about["cost"], {}
+        self.before = about["cost"]
+        self.costs: dict[str, float] = {}
 
     busy = property(lambda self: self.status in ("working", "waiting"))
 
-    def put(self, kind, key, value):
+    def put(self, kind: str, key: Key, value: dict[str, Any]) -> None:
         self.n += 1
         self.items[kind, key] = (self.n, value)
         self.changed.set()
         self.changed = asyncio.Event()
 
-    def get(self, kind, key):
+    def get(self, kind: str, key: Key) -> dict[str, Any]:
         return self.items.get((kind, key), (0, {}))[1]
 
-    def all(self, kind):
+    def all(self, kind: str) -> list[dict[str, Any]]:
         return [v for (k, _), (_, v) in self.items.items() if k == kind]
 
 
 class Web:
-    def __init__(self, cwd, allow=None, *, token=None, hosts=(), max_text=100_000, chats_per_day=50, active_per_visitor=3, active_total=20,
-                 idle_seconds=600, steps=True, tools=(), mcp=(), cap=None, timeout=None, sandbox=None, **options):
+    def __init__(
+        self,
+        cwd: Path | str,
+        allow: Callable | None = None,
+        *,
+        token: str | None = None,
+        names: Sequence[str] = (),
+        max_text: int = 100_000,
+        chats_per_day: int = 50,
+        active_per_visitor: int = 3,
+        active_total: int = 20,
+        idle_seconds: float = 600,
+        steps: bool = True,
+        tools: Sequence[Callable] = (),
+        mcp: str | Iterable[str] = (),
+        cap: float | None = None,
+        timeout: float | None = None,
+        sandbox: str | None = None,
+        **options: Any,
+    ) -> None:
         # what is wrong shows when the app starts, not to the first visitor
         if bad := {"answer", "on_block", "session", "name"} & options.keys():
             raise TypeError(f"lane.web takes no {', '.join(sorted(bad))}")
         if allow is not None and not callable(allow):
             raise TypeError(f"allow is a function (request) -> id of the visitor or None, not {allow!r}")
-        embed.numbers(cap=cap, timeout=timeout, max_text=max_text, chats_per_day=chats_per_day, active_per_visitor=active_per_visitor,
-                      active_total=active_total, idle_seconds=idle_seconds)
+        embed.numbers(
+            cap=cap,
+            timeout=timeout,
+            max_text=max_text,
+            chats_per_day=chats_per_day,
+            active_per_visitor=active_per_visitor,
+            active_total=active_total,
+            idle_seconds=idle_seconds,
+        )
         self.allow, self.steps = allow, steps
         self.token = None if allow else token or secrets.token_urlsafe(24)
-        self.hosts = {h.split("//")[-1].rstrip("/").lower() for h in ([hosts] if isinstance(hosts, str) else hosts)}
-        self.size, self.per_day, self.each, self.most, self.idle = max_text, chats_per_day, active_per_visitor, active_total, idle_seconds
+        self.names = {
+            h.split("//")[-1].rstrip("/").lower() for h in ([names] if isinstance(names, str) else names)
+        }
+        self.size = max_text
+        self.per_day = chats_per_day
+        self.each = active_per_visitor
+        self.most = active_total
+        self.idle = idle_seconds
         self.cap, self.timeout = cap, timeout
         self.tools, specs = embed.offered(list(tools))
-        self.new = {
-            "own": True, "answers": True, "tools": specs, "mcp": [mcp] if isinstance(mcp, str) else list(mcp), **{k: options.pop(k, None) for k in CONVERSATION},
+        self.new: dict[str, Any] = {
+            "own": True,
+            "answers": True,
+            "tools": specs,
+            "mcp": [mcp] if isinstance(mcp, str) else list(mcp),
+            **{k: options.pop(k, None) for k in CONVERSATION},
         }
-        self.root, self.settings = embed.checked(cwd, {"sandbox": "readonly" if sandbox is None else sandbox, **options})  # never empty, so the lane is our own
+        # never empty, so the lane is our own
+        self.root, self.settings = embed.checked(
+            cwd, {"sandbox": "readonly" if sandbox is None else sandbox, **options}
+        )
         if self.new["model"] or self.new["thinking"]:
             from .providers import ProviderError, Registry, level
 
             try:
                 level({}, self.new["thinking"])
                 if self.new["model"]:
-                    Registry(config.user_dir(), self.root / ".lane", config.load(self.root, self.settings)[0]["projectPlugins"]).find(self.new["model"])
+                    Registry(
+                        config.user_dir(),
+                        self.root / ".lane",
+                        config.load(self.root, self.settings)[0]["projectPlugins"],
+                    ).find(self.new["model"])
             except ProviderError as e:
                 raise embed.Failed(str(e), kind="model") from None
-        self.client, self.end, self.connecting, self.tasks, self.loop, self.alone = None, None, asyncio.Lock(), {}, None, None
-        self.known, self.chats, self.family, self.asks = None, {}, {}, {}  # family: name of any agent -> its chat
+        self.client: Client | None = None
+        self.end: Callable[[], Awaitable[None]] | None = None
+        self.connecting = asyncio.Lock()
+        self.tasks: dict[str, asyncio.Task[object]] = {}
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.alone: IO[Any] | None = None  # the lock that says this process has the chats
+        self.known: dict[str, dict[str, Any]] | None = None
+        self.chats: dict[str, Chat] = {}
+        # name of any agent -> its chat
+        self.family: dict[str, Chat] = {}
+        self.asks: dict[str, Chat] = {}
 
     # -- the lane behind it -----------------------------------------------------------------------------------------------
-    async def connect(self):
+    async def connect(self) -> None:
         async with self.connecting:
             if not self.client:
                 self.client, self.end = await embed.connect(self.root, **self.settings)
@@ -150,25 +247,28 @@ class Web:
                     self._task("sweep", self._sweep())
                 self._only_one()
 
-    def _only_one(self):
+    def _only_one(self) -> None:
         if not self.alone:
             self.alone = open_own(self.root / ".lane/s/web.lock", "a")
             try:
                 fcntl.flock(self.alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                log.warning("lane: another process has chats for %s too, and neither knows those of the other; run the app with one worker", self.root)
+                log.warning(
+                    "lane: another process has chats for %s too, and neither knows those of the other; run the app with one worker",
+                    self.root,
+                )
 
-    async def close(self):
+    async def close(self) -> None:
         end, self.end, self.client, self.loop = self.end, None, None, None
         if end:
             await end()
         for t in list(self.tasks.values()):
             t.cancel()
 
-    def _task(self, key, coro):
+    def _task(self, key: str, coro: Coroutine[Any, Any, object]) -> None:
         self.tasks[key] = t = asyncio.create_task(coro)
 
-        def ended(t):
+        def ended(t: asyncio.Task) -> None:
             if self.tasks.get(key) is t:
                 del self.tasks[key]
             if not t.cancelled() and t.exception():
@@ -176,7 +276,7 @@ class Web:
 
         t.add_done_callback(ended)
 
-    async def _read(self, client):
+    async def _read(self, client: Client) -> None:
         async for m in client:
             try:
                 self._hear(m)
@@ -187,7 +287,7 @@ class Web:
         for chat in [c for c in self.chats.values() if c.open]:
             self._ended(chat, "stopped")
 
-    def _hear(self, m):
+    def _hear(self, m: Request) -> None:
         op = m["op"]
         if op == "session":
             s = m["session"]
@@ -200,7 +300,7 @@ class Web:
         elif op == "call":
             chat = self.family[m["session"]]
             visitor.set(chat.about["owner"])  # the task starts with a copy
-            self._task(m["id"], embed.serve_call(self.client, self.tools, m))
+            self._task(m["id"], embed.serve_call(self.client, self.tools, m))  # ty: ignore[invalid-argument-type]
         elif op == "call.end" and m["id"] in self.tasks:
             self.tasks[m["id"]].cancel()
         elif op == "asked" and m["id"] in self.asks:
@@ -213,25 +313,43 @@ class Web:
             elif op == "ask":
                 self.asks[m["id"]] = chat
                 chat.seen = time.time()
-                chat.put("question", m["id"], {"id": m["id"], "text": str(m["question"]), "options": [str(x) for x in m["options"]], "free": bool(m.get("free")), **self._whose(chat, m["session"])})
+                chat.put(
+                    "question",
+                    m["id"],
+                    {
+                        "id": m["id"],
+                        "text": str(m["question"]),
+                        "options": [str(x) for x in m["options"]],
+                        "free": bool(m.get("free")),
+                        **self._whose(chat, m["session"]),
+                    },
+                )
             elif op == "notify":
-                self._block(chat, m["session"], {"id": f"notify-{chat.n}", "kind": "notice", "text": m["text"]})
+                if self.steps or m["session"] == chat.id:
+                    self._tell(chat, f"notify-{chat.n}", m["text"], m["session"])
 
-    def _whose(self, chat, name):
+    def _whose(self, chat: Chat, name: str) -> dict[str, str]:
         return {} if name == chat.id else {"agent": name}
 
-    def _agent(self, chat, s):
+    def _agent(self, chat: Chat, s: SessionInfo) -> None:
         if not self.steps:
             return
-        a = {"name": s["name"], "task": s["task"], "status": s["status"], **({} if s["parent"] == chat.id else {"parent": s["parent"]})}
+        a = {
+            "name": s["name"],
+            "task": s["task"],
+            "status": "working" if s["status"] == "background" else s["status"],
+            **({} if s["parent"] == chat.id else {"parent": s["parent"]}),
+        }
         if a != chat.get("agent", a["name"]):
             chat.about["agents"][a["name"]] = {k: v for k, v in a.items() if k != "status"}
             chat.put("agent", a["name"], a)
 
-    def _main(self, chat, s):
+    def _main(self, chat: Chat, s: SessionInfo) -> None:
         chat.state = s
         was, chat.unread = chat.unread, [b["id"] for b in s["unread"]]
-        for b in [b for b in s["unread"] if b["id"] not in was and s["status"] in ("working", "frozen")]:  # else it reads it at once
+        for b in [
+            b for b in s["unread"] if b["id"] not in was and s["status"] in ("working", "frozen")
+        ]:  # else it reads it at once
             self._block(chat, chat.id, b)
         for i in [i for i in was if i not in chat.unread]:  # read or taken back
             self._block(chat, chat.id, {"id": i, "state": "gone"})
@@ -240,58 +358,72 @@ class Web:
             self.client.send("stop", session=chat.id, all=True)
         self._judge(chat)
 
-    def _judge(self, chat):
+    def _judge(self, chat: Chat) -> None:
         """Is the chat at work, or only something that it has started, or is it over?"""
         s = chat.state
         if chat.sent is None or s and (s["heard"] < chat.sent or s["status"] in ("working", "frozen")):
             self._set(chat, "working")
-        elif s and s["waiting"]:
+        elif s and s["status"] == "background":
             self._set(chat, "waiting")
         elif s and chat.busy and s["rests"]:
             self._over(chat)
 
-    def _over(self, chat):
+    def _over(self, chat: Chat) -> None:
         if chat.asked or chat.watchers:
             chat.seen = time.time()
-        chat.asked = False
-        self._set(chat, chat.state["status"] if chat.state["status"] in ("failed", "stopped") else "idle")
+        chat.asked, chat.kind = False, chat.state.get("trouble") or "failed"
+        self._set(
+            chat, chat.state["status"] if chat.state["status"] in ("failed", "stopped", "paused") else "idle"
+        )
         self._save(chat)
-        if chat.open and self._alone(chat):  # a timer can wake it so often that _sweep() always finds it at work
+        if chat.open and self._alone(
+            chat
+        ):  # a timer can wake it so often that _sweep() always finds it at work
             self._task(f"end {chat.id}", self._shut(chat))
 
-    def _set(self, chat, status):
+    def _set(self, chat: Chat, status: str) -> None:
         if status != chat.status:
             if not chat.busy:  # a timer can begin work, too
                 chat.began = time.time()
             chat.status = status
             self._show(chat)
 
-    def _show(self, chat):
+    def _show(self, chat: Chat) -> None:
         chat.put("chat", "", self._about(chat.id, chat.about, chat))
 
-    def _about(self, id, about, chat=None):
+    def _about(self, id: str, about: dict[str, Any], chat: Chat | None = None) -> dict[str, Any]:
         cost = {} if self.allow else {"cost": round(about["cost"], 6)}
-        return {"id": id, "title": about["title"], "updated": about["last"], "status": chat.status if chat else "idle", "turn": chat.turn if chat else 0, **cost}
+        return {
+            "id": id,
+            "title": about["title"],
+            "updated": about["last"],
+            "status": chat.status if chat else "idle",
+            "turn": chat.turn if chat else 0,
+            **({"kind": chat.kind} if chat and chat.status == "failed" else {}),
+            **cost,
+        }
 
     # -- blocks ----------------------------------------------------------------------------------------------------------
-    def _block(self, chat, name, new):
+    def _block(self, chat: Chat, name: str, new: BlockInfo) -> BlockInfo | None:
         """Agents make blocks as they like, so nothing about their fields is sure."""
         new, id = valid(new), str(new.get("id"))
         old = chat.get("block", (name, id))
         if new.get("state") == "gone":
-            return old and chat.put("block", (name, id), {"id": id, "kind": "", "state": "gone", **self._whose(chat, name)})
+            return old and chat.put(
+                "block", (name, id), {"id": id, "kind": "", "state": "gone", **self._whose(chat, name)}
+            )
         if new.get("kind") == "notice" and new.get("cut"):  # _chat() says that in its own words
             return
-        if "pane" in new:  # there it is replaced as a whole
-            old = {}
         if new.get("kind") == "user" and not old and "text" not in new:
             return
-        b = {**{k: v for k, v in old.items() if k not in ("writing", "note") or new.get("state") == "running"}, **new, "id": id, **self._whose(chat, name)}
+        b = {k: v for k, v in new.items() if k not in ("note", "again")}  # _delta() says that
+        b |= {"id": id, **self._whose(chat, name)}
         b.pop("usage", None)
         if self.allow and isinstance(b.get("took"), dict):
             b["took"] = {k: v for k, v in b["took"].items() if k != "cost"}
         if not self.steps:
-            if name != chat.id or b.get("kind") not in WORDS:
+            failed = b.get("kind") == "notice" and b.get("level") == "error"
+            if name != chat.id or b.get("kind") not in WORDS and not failed:
                 return
             b.pop("reasoning", None)
         for k in ("kind", "md", "reasoning", "text", "title", "output", "diff", "code"):
@@ -300,13 +432,24 @@ class Web:
         if b.get("sender") == chat.id:
             del b["sender"]
         if b["kind"] == "notice" and b.get("level") == "error" and self.allow:
-            log.warning("lane: chat %s: %s", chat.id, b["text"])  # for you; it may name folders, servers and accounts
-            b["text"] = "This conversation has reached its limit." if "spending cap" in b["text"] else "Something went wrong here."
+            # for you; it may name folders, servers and accounts
+            log.warning("lane: chat %s: %s", chat.id, b["text"])
+            b["text"] = (
+                "This conversation has reached its limit."
+                if b.get("trouble") == "cap"
+                else "Something went wrong here."
+            )
         if len(json.dumps(b)) > LARGEST:
-            b = {"id": id, "kind": "notice", "text": "This is too large to be shown.", **self._whose(chat, name)}
+            return self._tell(chat, id, "This is too large to be shown.", name)
         chat.put("block", (name, id), b)
 
-    def _delta(self, chat, name, m):
+    def _tell(self, chat: Chat, id: str, text: str, name: str | None = None) -> None:
+        """Say something to the visitor that is no block of an agent."""
+        name = name or chat.id
+        b = {"id": id, "kind": "notice", "text": str(text), **self._whose(chat, name)}
+        chat.put("block", (name, id), b)
+
+    def _delta(self, chat: Chat, name: str, m: Request) -> None:
         key = name, m["block"]
         b = dict(chat.get("block", key))
         if not b:
@@ -319,15 +462,23 @@ class Web:
         if m.get("tool") and self.steps:
             b["writing"] = b.get("writing", 0) + len(m["tool"])
         if "note" in m or b.get("note"):
-            b["note"] = "" if "note" not in m else "The model does not answer; trying again…" if self.allow else m["note"]
+            b["note"] = (
+                ""
+                if "note" not in m
+                else "The model does not answer; trying again…"
+                if self.allow
+                else m["note"]
+            )
         chat.put("block", key, b)
 
     # -- conversations ------------------------------------------------------------------------------------------------------
-    def _index(self):
+    def _index(self) -> dict[str, Any]:
         """{id: about} of all chats there were. Agents in a sandbox cannot write to this file."""
         if self.known is None:
             self.known = {}
-            if config.foreign(self.root):  # it came with the project, and is set aside when the first agent starts
+            if config.foreign(
+                self.root
+            ):  # it came with the project, and is set aside when the first agent starts
                 return self.known
             with contextlib.suppress(FileNotFoundError), open_own(self.root / ".lane/s/web.jsonl", "r") as f:
                 for line in f:
@@ -336,23 +487,30 @@ class Web:
                         self.known[about.pop("id")] = about
         return self.known
 
-    def _save(self, chat):
+    def _save(self, chat: Chat) -> None:
         chat.about["last"] = time.time()
         with open_own(self.root / ".lane/s/web.jsonl", "a") as f:
             f.write(json.dumps({"id": chat.id, **chat.about}) + "\n")
 
-    def _past(self, name):
+    def _past(self, name: str) -> builtins.list[BlockInfo]:
         """The blocks of a conversation on disk. The agent could have written there."""
         out, folder = {}, (self.root / ".lane/s").resolve() / name
         for path in (folder / "blocks.jsonl", *sorted((folder / "pane").glob("*.json"))):
             with contextlib.suppress(OSError), open_own(path, "rb", folder) as f:
                 f.seek(max(0, os.fstat(f.fileno()).st_size - 2**24))  # the newest part is what counts
                 out |= past.blocks(past.rows(f.read(2**24).splitlines()))[0]
-        with contextlib.suppress(OSError, ValueError, TypeError, LookupError, RecursionError), open_own(folder / "unread.json", "r", folder) as f:
-            out |= {x["id"]: {"id": x["id"], "kind": "user", "text": x["text"], "state": "queued"} for x in json.load(f)}
+        with (
+            contextlib.suppress(OSError, ValueError, TypeError, LookupError, RecursionError),
+            open_own(folder / "unread.json", "r", folder) as f,
+        ):
+            out |= {
+                x["id"]: {"id": x["id"], "kind": "user", "text": x["text"], "state": "queued"}
+                for x in json.load(f)
+                if x["op"] == "user"  # the rest is of other agents, or of its own process
+            }
         return [b for b in out.values() if isinstance(b.get("kind"), str)]
 
-    async def _chat(self, request, who):
+    async def _chat(self, request: starlette.requests.Request, who: str) -> Chat:
         id = request.path_params["id"]
         about = self._index().get(id)
         if not about or about["owner"] != who:
@@ -370,24 +528,44 @@ class Web:
                         self._block(chat, name, b)
                 self._cut(chat)
                 said = [b for b in past[0][1] if "pane" not in b]
-                said = said[max((i for i, b in enumerate(said) if b["kind"] == "user" and not b.get("sender")), default=len(said)):]
-                if said and not any(b["kind"] == "notice" and not b.get("cut") or b["kind"] == "text" and b.get("final") for b in said):
-                    self._block(chat, id, {"id": "interrupted", "kind": "notice", "text": "This was interrupted. Write again to go on."})
+                said = said[
+                    max(
+                        (i for i, b in enumerate(said) if b["kind"] == "user" and not b.get("sender")),
+                        default=len(said),
+                    ) :
+                ]
+                if said and not any(
+                    b["kind"] == "notice" and not b.get("cut") or b["kind"] == "text" and b.get("final")
+                    for b in said
+                ):
+                    self._tell(chat, "interrupted", "This was interrupted. Write again to go on.")
                 self.chats[id] = chat
         return self.chats[id]
 
-    async def _open(self, chat):
+    async def _open(self, chat: Chat) -> None:
         """Start its session, if it has none."""
         left = None if self.cap is None else self.cap - chat.about["cost"]
         if left is not None and left <= 0:
             raise No(403, "This conversation has reached its limit.", "cap")
         for some, limit, why in (
-            ([c for c in self.chats.values() if c.about["owner"] == chat.about["owner"]], self.each, "Your other chats are still at work. Stop one or wait until it is done."),
-            (list(self.chats.values()), self.most, "Too many people are here right now. Try again in a moment."),
+            (
+                [c for c in self.chats.values() if c.about["owner"] == chat.about["owner"]],
+                self.each,
+                "Your other chats are still at work. Stop one or wait until it is done.",
+            ),
+            (
+                list(self.chats.values()),
+                self.most,
+                "Too many people are here right now. Try again in a moment.",
+            ),
         ):
             some = [c for c in some if c.open]
             if len(some) >= limit:
-                free = min((c for c in some if (not c.busy or self._left(c)) and not c.lock.locked()), key=lambda c: (c.busy, c.seen), default=None)
+                free = min(
+                    (c for c in some if (not c.busy or self._left(c)) and not c.lock.locked()),
+                    key=lambda c: (c.busy, c.seen),
+                    default=None,
+                )
                 if not free:
                     raise No(429, why, "busy")
                 await self._shut(free)
@@ -403,25 +581,29 @@ class Web:
                 raise self._trouble(e) from e
             raise
 
-    def _trouble(self, e):
+    def _trouble(self, e: Exception) -> No:
         log.error("lane: %s", e)
-        return No(503, "The assistant is not available right now." if self.allow else str(e), getattr(e, "kind", None))
+        return No(
+            503,
+            "The assistant is not available right now." if self.allow else str(e),
+            getattr(e, "kind", None),
+        )
 
-    def _left(self, chat):
+    def _left(self, chat: Chat) -> bool:
         """Only a job of it still runs, and nobody has been there for long."""
         return chat.status == "waiting" and self._alone(chat)
 
-    def _alone(self, chat):
+    def _alone(self, chat: Chat) -> bool:
         return not chat.watchers and time.time() - chat.seen > self.idle
 
-    async def _shut(self, chat):
+    async def _shut(self, chat: Chat) -> None:
         async with chat.lock:
             if chat.open and (not chat.busy or self._left(chat)):
                 with contextlib.suppress(RuntimeError, OSError):
                     await self.client.ask("end", session=chat.id)
                 self._ended(chat)
 
-    def _ended(self, chat, status="idle"):
+    def _ended(self, chat: Chat, status: str = "idle") -> None:
         """Its session is gone; the next message starts it again."""
         chat.open = chat.halt = False
         chat.unread, chat.state, chat.sent = [], {}, 0
@@ -436,7 +618,7 @@ class Web:
             self._set(chat, status)
             self._save(chat)
 
-    def _cut(self, chat):
+    def _cut(self, chat: Chat) -> None:
         """Lane is gone, so what still ran there will not say that it has ended."""
         for (kind, key), (_, b) in list(chat.items.items()):
             if kind == "block" and b.get("state") == "running":
@@ -444,7 +626,7 @@ class Web:
             elif kind == "block" and b.get("state") == "queued":
                 chat.put("block", key, {**b, "state": "withdrawn"})
 
-    async def _say(self, chat, text):
+    async def _say(self, chat: Chat, text: str) -> dict[str, Any]:
         async with chat.lock:
             if not chat.open:
                 await self._open(chat)
@@ -462,7 +644,7 @@ class Web:
             self._judge(chat)
         return {"id": chat.id, "turn": chat.turn}
 
-    async def _sweep(self):
+    async def _sweep(self) -> NoReturn:
         """End chats that nobody uses, stop those that take too long."""
         while True:
             await asyncio.sleep(SWEEP)
@@ -470,53 +652,73 @@ class Web:
             for chat in list(self.chats.values()):
                 if chat.busy and self.timeout and now - chat.began > self.timeout:
                     chat.began = now
-                    self._block(chat, chat.id, {"id": f"timeout-{chat.n}", "kind": "notice", "text": "Stopped, because it took too long."})
+                    self._tell(chat, f"timeout-{chat.n}", "Stopped, because it took too long.")
                     await self._halt(chat, why=f"as its time of {self.timeout:g} s was over")
                 if now - chat.seen > self.idle:
-                    for i in [i for i, c in self.asks.items() if c is chat and not chat.watchers]:  # nobody is going to answer
+                    for i in [
+                        i for i, c in self.asks.items() if c is chat and not chat.watchers
+                    ]:  # nobody is going to answer
                         self.client.send("answer", id=i, answer=None)
                     if chat.open and not chat.busy:
                         await self._shut(chat)
                     if not chat.open and not chat.watchers and not chat.lock.locked():
                         self.chats.pop(chat.id, None)
 
-    async def _halt(self, chat, **why):
+    async def _halt(self, chat: Chat, **why: str) -> None:
         if chat.open and self.client:
-            chat.halt = chat.sent is None or chat.state["heard"] < chat.sent and chat.state["status"] != "working"  # then again when it has begun
+            # then again when it has begun
+            chat.halt = (
+                chat.sent is None or chat.state["heard"] < chat.sent and chat.state["status"] != "working"
+            )
             for i in [i for i, c in self.asks.items() if c is chat]:
                 self.client.send("answer", id=i, answer=None)
             with contextlib.suppress(RuntimeError):
                 await self.client.ask("stop", session=chat.id, all=True, **why)
 
     # -- requests ------------------------------------------------------------------------------------------------------------------
-    def check(self, request):
+    def check(self, request: starlette.requests.Request) -> None:
         """Only pages of this server may use it. A page elsewhere can send requests here, and with a name of its own that
         points to this machine (DNS rebinding) it even passes for one of ours; Host and Origin show it."""
         host, origin = request.headers.get("host", "").lower(), request.headers.get("origin")
-        if not (_name(host) in self.hosts or host in self.hosts or _local(_name(host))):
-            raise No(403, f"The host {host[:100]!r} is not known here. If it is yours, name it: hosts=[\"{_name(host)[:100]}\"]", "host")
+        if not (_name(host) in self.names or host in self.names or _local(_name(host))):
+            raise No(
+                403,
+                f'The host {host[:100]!r} is not known here. If it is yours, add it: names=["{_name(host)[:100]}"]',
+                "host",
+            )
         if origin is not None:
             origin = urlsplit(origin.lower()).netloc
-            if origin != host and origin not in self.hosts and _name(origin) not in self.hosts:
-                raise No(403, "Requests from other sites are refused. If it is your site, name it with hosts=[…]", "origin")
+            if origin != host and origin not in self.names and _name(origin) not in self.names:
+                raise No(
+                    403,
+                    "Requests from other sites are refused. If it is your site, add it: names=[…]",
+                    "origin",
+                )
 
-    async def who(self, request):
+    async def who(self, request: starlette.requests.Request) -> str:
         if not self.allow:
             kind, _, token = request.headers.get("authorization", "").partition(" ")
-            if kind.lower() != "bearer" or not hmac.compare_digest(token.strip().encode(), self.token.encode()):
+            if kind.lower() != "bearer" or not hmac.compare_digest(
+                token.strip().encode(), self.token.encode()
+            ):
                 raise No(401, "This needs the token that lane has printed.", "token")
-            return request.headers.get("lane-visitor") or "token"  # an app that has the token may serve many people
-        ask = inspect.iscoroutinefunction(self.allow) or inspect.iscoroutinefunction(getattr(self.allow, "__call__", None))  # noqa: B004
+            # an app that has the token may serve many people
+            return request.headers.get("lane-visitor") or "token"
+        ask = inspect.iscoroutinefunction(self.allow) or inspect.iscoroutinefunction(
+            type(self.allow).__call__
+        )
         id = await self.allow(request) if ask else await run_in_threadpool(self.allow, request)
         if id is None:
             raise No(403, "You may not use this.", "refused")
         if isinstance(id, int | uuid.UUID) and not isinstance(id, bool):  # as they come from a database
             id = str(id)
         if not isinstance(id, str) or not id:  # True for everybody would show them each other's chats
-            raise TypeError(f"allow must give an id for the visitor (text or a whole number) or None, not {id!r}")
+            raise TypeError(
+                f"allow must give an id for the visitor (text or a whole number) or None, not {id!r}"
+            )
         return id
 
-    async def body(self, request):
+    async def body(self, request: starlette.requests.Request) -> dict[str, Any]:
         if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             raise No(415, "Send application/json.")
         data = b""
@@ -532,7 +734,7 @@ class Web:
             raise No(400, "Send a JSON object.")
         return data
 
-    def text(self, data, key):
+    def text(self, data: dict[str, Any], key: str) -> str:
         text = data.get(key)
         if not isinstance(text, str) or not text.strip():
             raise No(400, f"{key!r} must be a text.")
@@ -540,14 +742,21 @@ class Web:
             raise No(413, f"Too long: at most {self.size} characters.")
         return text
 
-    async def begin(self, request, who):
+    async def begin(self, request: starlette.requests.Request, who: str) -> dict[str, Any]:
         text, now = self.text(await self.body(request), "text"), time.time()
         known = self._index()
         if sum(a["owner"] == who and now - a["made"] < DAY for a in known.values()) >= self.per_day:
             raise No(429, "You have begun too many chats today. Go on in one of them.", "chats")
         id = f"chat-{secrets.token_hex(6)}"
         title = " ".join(text.split())
-        known[id] = {"owner": who, "title": title[:79] + "…" if len(title) > 80 else title, "made": now, "last": now, "cost": 0.0, "agents": {}}
+        known[id] = {
+            "owner": who,
+            "title": title[:79] + "…" if len(title) > 80 else title,
+            "made": now,
+            "last": now,
+            "cost": 0.0,
+            "agents": {},
+        }
         chat = self.chats[id] = Chat(id, known[id])
         self._show(chat)
         try:
@@ -558,26 +767,29 @@ class Web:
         self._save(chat)
         return out
 
-    async def list(self, request, who):
+    async def list(self, request: starlette.requests.Request, who: str) -> builtins.list[dict[str, Any]]:
         mine = [self._about(i, a, self.chats.get(i)) for i, a in self._index().items() if a["owner"] == who]
         return sorted(mine, key=lambda c: -c["updated"])
 
-    async def show(self, request, who):
+    async def show(self, request: starlette.requests.Request, who: str) -> dict[str, Any]:
         chat = await self._chat(request, who)
         return {
-            **self._about(chat.id, chat.about, chat), "blocks": [b for b in chat.all("block") if b.get("state") != "gone"], "agents": chat.all("agent"),
-            "questions": [q for q in chat.all("question") if not q.get("over")], "event": f"{chat.epoch}-{chat.n}",
+            **self._about(chat.id, chat.about, chat),
+            "blocks": [b for b in chat.all("block") if b.get("state") != "gone"],
+            "agents": chat.all("agent"),
+            "questions": [q for q in chat.all("question") if not q.get("over")],
+            "event": f"{chat.epoch}-{chat.n}",
         }
 
-    async def say(self, request, who):
+    async def say(self, request: starlette.requests.Request, who: str) -> dict[str, Any]:
         chat = await self._chat(request, who)
         return await self._say(chat, self.text(await self.body(request), "text"))
 
-    async def stop(self, request, who):
+    async def stop(self, request: starlette.requests.Request, who: str) -> dict[str, Any]:
         await self._halt(await self._chat(request, who))
         return {}
 
-    async def answer(self, request, who):
+    async def answer(self, request: starlette.requests.Request, who: str) -> dict[str, Any]:
         chat, data = await self._chat(request, who), await self.body(request)
         answer = None if data.get("answer", "") is None else self.text(data, "answer")
         if self.asks.get(data.get("id") if isinstance(data.get("id"), str) else None) is not chat:
@@ -586,13 +798,16 @@ class Web:
         self.client.send("answer", id=data["id"], answer=answer)
         return {}
 
-    async def events(self, request, who):
+    async def events(self, request: starlette.requests.Request, who: str) -> StreamingResponse:
         chat = await self._chat(request, who)
         chat.seen = time.time()
-        return StreamingResponse(self._events(chat, request.headers.get("last-event-id", "")), media_type="text/event-stream",
-                                 headers={"X-Accel-Buffering": "no"})
+        return StreamingResponse(
+            self._events(chat, request.headers.get("last-event-id", "")),
+            media_type="text/event-stream",
+            headers={"X-Accel-Buffering": "no"},
+        )
 
-    async def _events(self, chat, last):
+    async def _events(self, chat: Chat, last: str) -> AsyncIterator[bytes | str]:
         """What has changed since `last`, then what changes. Items come in the order in which they were made; only the last
         one of a batch has an id, so whoever is cut off in the middle gets the batch again."""
         epoch, _, n = last.partition("-")
@@ -607,9 +822,16 @@ class Web:
                 if new:
                     seen, rows = chat.n, []
                     for key, v in new:
-                        rows.append(json.dumps({"type": key[0], key[0]: _growth(sent.get(key), v)}, ensure_ascii=False))
+                        rows.append(
+                            json.dumps(
+                                {"type": key[0], key[0]: _growth(sent.get(key), v)}, ensure_ascii=False
+                            )
+                        )
                         sent[key] = v
-                    yield ("".join(f"data: {r}\n\n" for r in rows[:-1]) + f"id: {chat.epoch}-{seen}\ndata: {rows[-1]}\n\n").encode("utf-8", "replace")
+                    yield (
+                        "".join(f"data: {r}\n\n" for r in rows[:-1])
+                        + f"id: {chat.epoch}-{seen}\ndata: {rows[-1]}\n\n"
+                    ).encode("utf-8", "replace")
                     quiet = time.monotonic()
                     await asyncio.sleep(0.05)  # many small changes go out together
                     continue
@@ -622,16 +844,31 @@ class Web:
             chat.watchers -= 1
             chat.seen = time.time()
 
-    def app(self):
-        def api(f):
-            async def run(request):
-                if self.loop not in (None, asyncio.get_running_loop()):  # its connection to the agents would hang here
-                    raise RuntimeError("lane.web was used in another event loop before; in tests use `with TestClient(app) as client:`")
+    def app(self) -> Starlette:
+        def api(
+            f: Callable[[starlette.requests.Request, str], Awaitable[object]],
+        ) -> Callable[[starlette.requests.Request], Awaitable[Response]]:
+            async def run(request: starlette.requests.Request) -> Response:
+                if self.loop not in (
+                    None,
+                    asyncio.get_running_loop(),
+                ):  # its connection to the agents would hang here
+                    raise RuntimeError(
+                        "lane.web was used in another event loop before; in tests use `with TestClient(app) as client:`"
+                    )
                 try:
                     self.check(request)
-                    if request.method == "OPTIONS":  # a browser asks before a page on another host of yours may send
-                        r = Response(status_code=204, headers={
-                            "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": "authorization, content-type, last-event-id", "Access-Control-Max-Age": "600"})
+                    if (
+                        request.method == "OPTIONS"
+                    ):  # a browser asks before a page on another host of yours may send
+                        r = Response(
+                            status_code=204,
+                            headers={
+                                "Access-Control-Allow-Methods": "GET, POST",
+                                "Access-Control-Allow-Headers": "authorization, content-type, last-event-id",
+                                "Access-Control-Max-Age": "600",
+                            },
+                        )
                     else:
                         out = await f(request, await self.who(request))
                         r = out if isinstance(out, Response) else _json(out)
@@ -642,59 +879,107 @@ class Web:
                         return r
                 r.headers["Cache-Control"] = "no-store"
                 if origin := request.headers.get("origin"):
-                    r.headers.update({"Access-Control-Allow-Origin": origin, "Access-Control-Allow-Credentials": "true", "Vary": "Origin"})
+                    r.headers.update(
+                        {
+                            "Access-Control-Allow-Origin": origin,
+                            "Access-Control-Allow-Credentials": "true",
+                            "Vary": "Origin",
+                        }
+                    )
                 return r
+
             return run
 
-        async def script(request):
-            return FileResponse(SCRIPT, media_type="text/javascript", headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*", "X-Content-Type-Options": "nosniff"})
+        async def script(request: starlette.requests.Request) -> FileResponse:
+            return FileResponse(
+                SCRIPT,
+                media_type="text/javascript",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Access-Control-Allow-Origin": "*",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
 
-        async def page(request):
-            return Response(PAGE, media_type="text/html", headers={"Content-Security-Policy": POLICY, "Cache-Control": "no-cache", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
+        async def page(request: starlette.requests.Request) -> Response:
+            return Response(
+                PAGE,
+                media_type="text/html",
+                headers={
+                    "Content-Security-Policy": POLICY,
+                    "Cache-Control": "no-cache",
+                    "Referrer-Policy": "no-referrer",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
 
         @contextlib.asynccontextmanager
-        async def life(app):  # not used when mounted in another app; then the agents end with the process
+        async def life(
+            app: Starlette,
+        ) -> AsyncGenerator[
+            None
+        ]:  # not used when mounted in another app; then the agents end with the process
             yield
             await self.close()
 
-        get, post = (lambda path, f, m=m: Route(path, api(f), methods=[m, "OPTIONS"]) for m in ("GET", "POST"))
-        return Starlette(lifespan=life, routes=[
-            Route("/", page), Route("/lane.js", script),
-            get("/chats", self.list), post("/chats", self.begin), get("/chats/{id}", self.show), post("/chats/{id}", self.say),
-            post("/chats/{id}/stop", self.stop), post("/chats/{id}/answer", self.answer), get("/chats/{id}/events", self.events),
-        ])
+        get, post = (
+            lambda path, f, m=m: Route(path, api(f), methods=[m, "OPTIONS"]) for m in ("GET", "POST")
+        )
+        return Starlette(
+            lifespan=life,
+            routes=[
+                Route("/", page),
+                Route("/lane.js", script),
+                get("/chats", self.list),
+                post("/chats", self.begin),
+                get("/chats/{id}", self.show),
+                post("/chats/{id}", self.say),
+                post("/chats/{id}/stop", self.stop),
+                post("/chats/{id}/answer", self.answer),
+                get("/chats/{id}/events", self.events),
+            ],
+        )
 
 
-def _json(data, status=200):
-    return Response(json.dumps(data), status, media_type="application/json")  # ASCII: half a character of an agent is no error
+def _json(data: object, status: int = 200) -> Response:
+    # ASCII: half a character of an agent is no error
+    return Response(json.dumps(data), status, media_type="application/json")
 
 
-def _name(host):
+def _name(host: str) -> str:
     try:
         return urlsplit(f"//{host}").hostname or ""
     except ValueError:
         return ""
 
 
-def _local(name):
+def _local(name: str) -> bool:
     """A name that no other site can have: this machine, or an address in numbers."""
     with contextlib.suppress(ValueError):
         return bool(ipaddress.ip_address(name))
     return name == "localhost" or name.endswith(".localhost")
 
 
-def _leaving():
+def _leaving() -> bool:
     """uvicorn waits for open connections before it ends, and these stay open: so look whether it wants to."""
     return getattr(getattr(signal.getsignal(signal.SIGINT), "__self__", None), "should_exit", False)
 
 
-def _growth(old, new):
+def _growth(old: Mapping[str, Any] | None, new: dict[str, Any]) -> dict[str, Any]:
     """Of a text that has only become longer, {"add": {field: what is new}} instead of all of it again."""
     if not old:
         return new
-    grown = {k: new[k][len(old.get(k) or ""):] for k in ("md", "reasoning") if new.get(k) and new[k] != old.get(k) and new[k].startswith(old.get(k) or "")}
+    grown = {
+        k: new[k][len(old.get(k) or "") :]
+        for k in ("md", "reasoning")
+        if new.get(k) and new[k] != old.get(k) and new[k].startswith(old.get(k) or "")
+    }
     rest = lambda b: {k: v for k, v in b.items() if k not in grown}
-    return {"id": new["id"], **({"agent": new["agent"]} if "agent" in new else {}), "add": grown} if grown and rest(old) == rest(new) else new
+    return (
+        {"id": new["id"], **({"agent": new["agent"]} if "agent" in new else {}), "add": grown}
+        if grown and rest(old) == rest(new)
+        else new
+    )
 
 
 START = """
@@ -714,18 +999,20 @@ PAGE = f"""<!DOCTYPE html>
 <body><lane-chat></lane-chat><script type="module">{START}</script></body></html>
 """
 _sha = lambda text: f"'sha256-{base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()}'"
-POLICY = (f"default-src 'none'; script-src 'self' {_sha(START)}; style-src {_sha(LOOK)}; connect-src 'self'; img-src data:; "
-          "base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+POLICY = (
+    f"default-src 'none'; script-src 'self' {_sha(START)}; style-src {_sha(LOOK)}; connect-src 'self'; img-src data:; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+)
 
 
-def web(cwd, allow=None, **options):
+def web(cwd: Path | str, allow: Callable | None = None, **options: Any) -> Starlette:
     """An ASGI app to mount in yours, for agents that work in the folder `cwd`. Every visitor can read all that is in it.
 
     allow      a function (request) -> id of the visitor (text or a whole number), or None to refuse; may be async. Without it
                whoever has the token can use everything: `token`, or a new one that is printed. With the token, an app may say
                for whom it asks in the header Lane-Visitor
-    hosts      names under which your site is reached, such as "app.example.com"; needed for all but localhost and addresses in
-               numbers. Pages on these hosts may use it too, also from another port ("localhost:5173")
+    names      those under which your site is reached, such as "app.example.com"; needed for all but localhost and addresses in
+               numbers. Pages there may use it too, also from another port ("localhost:5173")
     cap        dollars that one chat may cost; spendingCap: all of them together, until the app is started again
     timeout    seconds that one message may take
     steps      False: visitors see what the agent says and the tables and curves it shows, not its reasoning, code, output and subagents
@@ -740,11 +1027,15 @@ def web(cwd, allow=None, **options):
     """
     w = Web(cwd, allow, **options)
     if w.token and not options.get("token"):
-        print(f"lane: whoever uses the chat for {w.root} needs this token: {w.token}\n      (or give lane.web an allow=…)", file=sys.stderr, flush=True)
+        print(
+            f"lane: whoever uses the chat for {w.root} needs this token: {w.token}\n      (or give lane.web an allow=…)",
+            file=sys.stderr,
+            flush=True,
+        )
     return w.app()
 
 
-async def serve(cwd, host="127.0.0.1", port=8010, **options):
+async def serve(cwd: Path | str, host: str = "127.0.0.1", port: int = 8010, **options: Any) -> None:
     """`lane serve`: the same as a program of its own. Raises Failed or OSError if it cannot start."""
     import uvicorn
 
@@ -752,12 +1043,18 @@ async def serve(cwd, host="127.0.0.1", port=8010, **options):
     with socket.create_server((host, port), family=socket.AF_INET6 if ":" in host else socket.AF_INET) as s:
         await w.connect()  # so that it fails now if it is going to
         name = f"[{host}]" if ":" in host else host
-        print(f"lane: http://{name}:{s.getsockname()[1]}/" + (f"#{w.token}" if w.token and not options.get("token") else ""), flush=True)
-        await uvicorn.Server(uvicorn.Config(w.app(), log_level="warning", timeout_graceful_shutdown=2)).serve(sockets=[s])
+        print(
+            f"lane: http://{name}:{s.getsockname()[1]}/"
+            + (f"#{w.token}" if w.token and not options.get("token") else ""),
+            flush=True,
+        )
+        await uvicorn.Server(uvicorn.Config(w.app(), log_level="warning", timeout_graceful_shutdown=2)).serve(
+            sockets=[s]
+        )
 
 
 class _Callable(types.ModuleType):  # so that lane.web(cwd) works, and `from lane.web import visitor` too
-    def __call__(self, *args, **options):
+    def __call__(self, *args: Any, **options: Any) -> Starlette:
         return web(*args, **options)
 
 

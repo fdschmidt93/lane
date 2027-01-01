@@ -1,11 +1,12 @@
 """Write docs/settings.md from src/lane/core/config.py, where all settings are described: python tools/make_settings.py"""
+
 import json
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-from lane.core import config  # noqa: E402
+from lane.core import config
 
 TEXT = """# Settings
 
@@ -24,16 +25,26 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 """
 
 
-def row(s):
-    more = [s.help, *(f'`"{k}"`: {what}.' for k, what in s.choices.items() if what), f"Counts {s.counts}." * bool(s.counts)]
-    default = s.empty if s.default is None else f"`{json.dumps(s.show(s.default) if s.choices else s.default)}`"
+def row(s: config.Setting) -> str:
+    more = [
+        s.help,
+        *(f'`"{k}"`: {what}.' for k, what in s.choices.items() if what),
+        f"Counts {s.counts}." * bool(s.counts),
+    ]
+    default = (
+        s.empty if s.default is None else f"`{json.dumps(s.show(s.default) if s.choices else s.default)}`"
+    )
     return f"| `{s.key}`{'\\*' * s.user_only} | {s.allowed.replace('|', '/')} | {default} | {' '.join(filter(None, more))} |"
 
 
-def text():
+def text() -> str:
     out = [TEXT]
     for group, settings in config.GROUPS.items():
-        out.append(f"## {group.capitalize()}\n\n| Setting | Value | Default | |\n|---|---|---|---|\n" + "\n".join(map(row, settings)) + "\n")
+        out.append(
+            f"## {group.capitalize()}\n\n| Setting | Value | Default | |\n|---|---|---|---|\n"
+            + "\n".join(map(row, settings))
+            + "\n"
+        )
     return "\n".join(out)
 
 

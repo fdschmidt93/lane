@@ -7,7 +7,7 @@ puts its own in `plugins/` and `ui/` of its session's folder; those that it star
 
 A plugin is one `*.py` file, no folder. Its name must not be that of another module, or it is not loaded. You see at once
 that a plugin does not load, and the agent hears of it with its next step. What several of them share goes into a file whose name begins with `_`, which they import; no other plugin folder
-may have one of the same name. If two make the same command, the newest one runs; a plugin with
+may have one of the same name. If two make the same command, the newest one runs, but never that of a package instead of yours; a plugin with
 `/help` or another command of the interface is not loaded either, as these can only be replaced in `ui/`.
 
 Copy pi's `models.json` to `~/.config/lane/` or to `.lane/` of a project you trust: it means the same there. So do API keys in `auth.json`
@@ -31,7 +31,7 @@ MCP servers are set up as in pi: `lane mcp add`, `lane mcp list`, the screen `/m
 Skills (`SKILL.md`) are called with `/skill name words`, in pi `/skill:name words`; `Tab` completes the name. The text comes with your message, also in `@agent /skill …`,
 `agent("/skill … ")` and `lane run "/skill …"`. Unlike in pi the system prompt does not mention skills. Instead `/skill Use "unslop" and
 "ui" to …` sends the list of all with your words, as no skill has that name, and the agent reads the ones it needs; `/skill` alone shows you the list. They are found in `.agents/skills` and `.claude/skills` of the project, of the folders above
-it up to the repository and of your home folder, in `skills` of `.lane` and `~/.config/lane`, and in the folders of the setting `skills`. lane brings `compose`, `delegate`, `distill`, `report` and `ui`. A skill may have a library in its folder `lib/`: it can always be imported, but the agent hears of it, with its signatures, only when you call the skill.
+it up to the repository and of your home folder, in `skills` of `.lane` and `~/.config/lane`, and in the folders of the setting `skills`. lane brings `compose`, `delegate`, `distill`, `report`, `ui` and `visuals`. A skill may have a library in its folder `lib/`: it can always be imported, but the agent hears of it, with its signatures, only when you call the skill. One in `~/.config/lane`, in a package, or in `.lane` of a project you trust can also bring plugins of the interface, in its folder `ui/`.
 
 `/` and `@` in the message box list commands and files as in pi. The `@` of a file you choose goes away, though, and `Shift+Tab`
 puts its absolute path into the message.
@@ -64,7 +64,7 @@ yourself with `!` or `>` is only blocked if the guard says no.
                                       really must be a declared tool
     pi.registerCommand                @command("name") def f(args): "help"      returned text is shown
     pi.registerShortcut               @key("ctrl+t", "help") in a ui plugin
-    pi.registerMcpServer              mcp.add("name", url=…) or command=[…]; asks you
+    pi.registerMcpServer              mcp.add("name", url=…) or command=[…]
     pi.registerProvider               register_provider("name", {…same fields…}) in providers/
     pi.registerMessageRenderer        @render("kind") in a ui plugin; send with block("kind", …), and hold("text") if
                                       the agent should read it too
@@ -91,4 +91,4 @@ several is Python. Tags take the place of phases and groups. `↓` in the messag
 ## Examples
 
 `examples/` holds ports of pi's permission-gate, protected-paths, input-transform, notify, todo and registerProvider;
-`tests/` runs them. The todo list shows the difference best: 304 lines there, about 50 here.
+`tests/` runs them. The todo list shows the difference best: 304 lines there, about 60 here.

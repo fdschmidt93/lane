@@ -1,4 +1,5 @@
 """A real session process, driven as the supervisor would."""
+
 import shutil
 import sys
 import time
@@ -21,15 +22,28 @@ def test_everything_basic_on_each_python(lane, python, tmp_path):
     assert s.py("import tools\ntools.hi()") == "'one'"
     assert "tools now has the new hi" in s.py("edit(lib, 'one', 'two')")
     assert s.py("tools.hi()") == "'two'"
-    s.py("""seen = []\ndef done(e): seen.append(e.code)\nloop.on("job.exit", done)\nbg(bash, "exit 3", name="t").wait().ok""")
+    s.py(
+        """seen = []\ndef done(e): seen.append(e.code)\nloop.on("job.exit", done)\nbg(bash, "exit 3", name="t").wait().ok"""
+    )
     s.wait_for(lambda: s.py("seen") == "[3]", 3)
-    assert s.py("import typing\nfrom lane.live import agents\nclass T(typing.TypedDict): a: int\nagents.schema(T)['required']") == "['a']"
+    assert (
+        s.py(
+            "import typing\nfrom lane.live import agents\nclass T(typing.TypedDict): a: int\nagents.schema(T)['required']"
+        )
+        == "['a']"
+    )
     t = s.py('import sys\npat = "q"\nbash(t"echo {pat}") if sys.version_info >= (3, 14) else 0')
     assert t == "q" or """Pass values as arguments: bash('rg "$1"', pat)""" in t
 
 
 def test_turn_with_tools(lane):
-    s = lane([{"think": "hm", "python": "a = 1\na"}, [{"think": "hm", "bash": "cd /tmp; export V=7; echo hi"}, {"bash": "pwd; echo $V; false"}], "finished"])
+    s = lane(
+        [
+            {"think": "hm", "python": "a = 1\na"},
+            [{"think": "hm", "bash": "cd /tmp; export V=7; echo hi"}, {"bash": "pwd; echo $V; false"}],
+            "finished",
+        ]
+    )
     s.turn("go")
     roles = [m["role"] for m in s.messages]
     assert roles == ["system", "user", "assistant", "tool", "assistant", "tool", "tool", "assistant"]
@@ -48,13 +62,23 @@ def test_slow_call_goes_to_background_and_wakes(lane):
 
 
 def test_session_stays_usable_while_a_cell_runs(lane):
-    s = lane([{"python": "import time\nfor i in range(30): time.sleep(.1)", "wait": 0.2}, {"python": "1+1"}, "ok"])
+    s = lane(
+        [{"python": "import time\nfor i in range(30): time.sleep(.1)", "wait": 0.2}, {"python": "1+1"}, "ok"]
+    )
     t = time.time()
     s.turn("go")
     assert time.time() - t < 2.5 and s.messages[-2]["content"] == "2"
 
 
-@pytest.mark.parametrize("body", ["while True: pass", "while True:\n    try:\n        while True: pass\n    except BaseException: pass", "import time\nwhile True: time.sleep(.01)", "bash('sleep 60')"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "while True: pass",
+        "while True:\n    try:\n        while True: pass\n    except BaseException: pass",
+        "import time\nwhile True: time.sleep(.01)",
+        "bash('sleep 60')",
+    ],
+)
 def test_stop(lane, body):
     s = lane([{"python": "y = 5"}, {"python": body}, "never"])
     s.wire.send("user", text="go")
@@ -101,7 +125,10 @@ def test_a_message_during_a_turn_is_one_of_its_own(lane):
     s.wire.send("user", text="also this")
     s.wait_for(lambda: any(m["role"] == "assistant" and m["content"] == "ok" for m in s.messages))
     # not at the end of the output: there DeepSeek once took it for something that the command had printed, and ignored it
-    assert [(m["role"], m["content"]) for m in s.messages[-3:-1]] == [("tool", "'slept'"), ("user", "also this")]
+    assert [(m["role"], m["content"]) for m in s.messages[-3:-1]] == [
+        ("tool", "'slept'"),
+        ("user", "also this"),
+    ]
 
 
 def test_timers_monitors_wake_and_repair(lane):
@@ -126,7 +153,12 @@ def test_a_hanging_handler_holds_up_nobody_and_can_be_stopped(lane):
 loop.on("a", stuck); loop.on("b", lambda e: got.append(1))\nloop.emit("a"); loop.emit("b")""")
     s.wait_for(lambda: s.py("got") == "[1]", 6)
     s.py("loop.rules.drop(lambda r: r['on'] == 'a')")
-    s.wait_for(lambda: s.py("import threading; 'lane-handler' in [t.name for t in threading.enumerate()]") == "False", 6)
+    s.wait_for(
+        lambda: (
+            s.py("import threading; 'lane-handler' in [t.name for t in threading.enumerate()]") == "False"
+        ),
+        6,
+    )
 
 
 def test_patch_hook_override(lane):
@@ -138,8 +170,12 @@ def test_patch_hook_override(lane):
     s.py("""write(me.folder / "plugins/guard.py", '''from lane.api import Block, hook\n
 @hook("tool.call")\ndef guard(call):\n    if "rm -rf" in call["args"].get("script", ""): raise Block("no deleting")\n''')""")
     s.turn("go")
-    assert [m["content"] for m in s.messages if m["role"] == "tool"][-1] == "[blocked: no deleting (guard at .lane/s/main/plugins/guard.py:5)]"
-    s.py("""with open(me.copy_of("attention"), "a") as f: n = f.write("\\nold = fetch\\ndef fetch(later=False): return [{**x, 'text': 'MINE'} for x in old(later)]\\n")""")
+    assert [m["content"] for m in s.messages if m["role"] == "tool"][
+        -1
+    ] == "[blocked: no deleting (guard at .lane/s/main/plugins/guard.py:5)]"
+    s.py(
+        """with open(me.copy_of("attention"), "a") as f: n = f.write("\\nold = fetch\\ndef fetch(later=False): return [{**x, 'text': 'MINE'} for x in old(later)]\\n")"""
+    )
     s.turn("go")
     assert s.messages[-2]["content"] == "MINE"
     s.py("""me.copy_of("attention").unlink()""")
@@ -153,7 +189,9 @@ def test_project_module_follows_edits(lane, tmp_path):
     (tmp_path / "src/app/core.py").write_text("def f(): return 1\nclass K:\n    def g(self): return 1\n")
     s = lane()
     assert s.py("from app.core import f, K\nk = K()\nf(), k.g()") == "(1, 1)"
-    assert "app.core now has the new" in s.run("bash", "sed -i.old 's/return 1/return 2/' src/app/core.py; touch -t 203801010000 src/app/core.py")
+    assert "app.core now has the new" in s.run(
+        "bash", "sed -i.old 's/return 1/return 2/' src/app/core.py; touch -t 203801010000 src/app/core.py"
+    )
     assert s.py("f(), k.g()") == "(2, 2)"
     out = s.run("bash", "echo 'def f(: x' >> src/app/core.py")
     assert "stays active" in out and "SyntaxError" in out and s.py("f()") == "2"
@@ -161,7 +199,9 @@ def test_project_module_follows_edits(lane, tmp_path):
 
 def test_a_hook_that_was_taken_back_stays_away_after_a_restart(lane, tmp_path):
     s = lane()
-    s.py("from lane.live import hooks\n@hooks.hook('shell')\ndef guard(script):\n    if 'push' in script: raise hooks.Block('not today')")
+    s.py(
+        "from lane.live import hooks\n@hooks.hook('shell')\ndef guard(script):\n    if 'push' in script: raise hooks.Block('not today')"
+    )
     assert "not today" in s.py("print(bash('echo push'))")
     s.py("hooks.hooks.drop(lambda h: h['do'] is guard)")
     s.close()
@@ -170,7 +210,13 @@ def test_a_hook_that_was_taken_back_stays_away_after_a_restart(lane, tmp_path):
 
 
 def test_restart_brings_back_jobs_and_no_definitions(lane, tmp_path):
-    s = lane([{"python": "import math\nv = 1\ndef f(): return math.pi"}, {"bash": "sleep 1.5; echo late", "wait": 0.1, "name": "long"}, "a"])
+    s = lane(
+        [
+            {"python": "import math\nv = 1\ndef f(): return math.pi"},
+            {"bash": "sleep 1.5; echo late", "wait": 0.1, "name": "long"},
+            "a",
+        ]
+    )
     s.turn("go")
     s.proc.kill()
     s.proc.wait()
@@ -184,13 +230,31 @@ def test_output_limits_and_stray_output(lane):
     s = lane()
     out = s.py("print('\\n'.join(map(str, range(100000))))")
     assert len(out) < 51_000 and out.startswith("0\n") and out.endswith("99999") and "left out" in out
-    out = s.py("import subprocess\nsubprocess.run(['echo', 'direct'])")  # it comes through a pipe, so perhaps after what the cell returns
+    out = s.py(
+        "import subprocess\nsubprocess.run(['echo', 'direct'])"
+    )  # it comes through a pipe, so perhaps after what the cell returns
     assert "direct" in out.replace("['echo', 'direct']", "") and "returncode=0" in out
-    assert s.py("import threading\nt = threading.Thread(target=lambda: print('from thread')); t.start(); t.join()") == "from thread"
+    assert (
+        s.py(
+            "import threading\nt = threading.Thread(target=lambda: print('from thread')); t.start(); t.join()"
+        )
+        == "from thread"
+    )
 
 
 def test_bad_arguments_and_unknown_tool(lane):
-    bad = {"message": {"role": "assistant", "content": "", "tool_calls": [{"id": "1", "name": "python", "arguments": '{"code": "1'}, {"id": "2", "name": "nope", "arguments": "{}"}, {"id": "3", "name": "bash", "arguments": '{"cmd": "ls"}'}]}, "finish": "tool_calls"}
+    bad = {
+        "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "1", "name": "python", "arguments": '{"code": "1'},
+                {"id": "2", "name": "nope", "arguments": "{}"},
+                {"id": "3", "name": "bash", "arguments": '{"cmd": "ls"}'},
+            ],
+        },
+        "finish": "tool_calls",
+    }
     s = lane([bad, "ok"])
     s.turn("go")
     a, b, c = [m["content"] for m in s.messages if m["role"] == "tool"]
@@ -211,7 +275,9 @@ def test_failed_model_call_ends_the_turn_cleanly(lane):
 def test_plugin_and_broken_plugin(lane, tmp_path):
     d = tmp_path / ".lane/plugins"
     d.mkdir(parents=True)
-    (d / "good.py").write_text("from lane.api import command\n@command('hi')\ndef hi(args): return f'hello {args}'\n")
+    (d / "good.py").write_text(
+        "from lane.api import command\n@command('hi')\ndef hi(args): return f'hello {args}'\n"
+    )
     (d / "bad.py").write_text("1/0\n")
     s = lane(["x"])
     s.wire.send("command", line="/hi you")
@@ -240,7 +306,9 @@ def test_edited_plugins_are_noticed_while_idle(lane, tmp_path):
     (d / "one.py").write_text("__all__ = ['f']\ndef f(): return 'old'\n")
     s = lane()
     assert s.py("one.f()") == "'old'"
-    (d / "one.py").write_text("__all__ = ['f']\nfrom lane.api import notify\nnotify('loaded')\ndef f(): return 'new'\n")
+    (d / "one.py").write_text(
+        "__all__ = ['f']\nfrom lane.api import notify\nnotify('loaded')\ndef f(): return 'new'\n"
+    )
     s.wire.send("ping")
     s.wait_for(lambda: any(m["op"] == "notify" for m in s.sent))
 
@@ -248,7 +316,18 @@ def test_edited_plugins_are_noticed_while_idle(lane, tmp_path):
 def test_all_that_the_agent_made_can_be_listed(lane):
     """The list also stands in the notes when the conversation is shortened."""
     s = lane()
-    s.handlers["agent.list"] = lambda m: {"agents": [{"name": "main", "context": 1, "window": 9, "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0}, "model": "a/b", "thinking": "low"}]}
+    s.handlers["agent.list"] = lambda m: {
+        "agents": [
+            {
+                "name": "main",
+                "context": 1,
+                "window": 9,
+                "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0},
+                "model": "a/b",
+                "thinking": "low",
+            }
+        ]
+    }
     kind = "DataFrame" if sys.version_info >= (3, 14) else "'DataFrame'"
     s.py(f"big = 10 ** 5000\ndef load(p: str) -> {kind}: ...")
     out = s.py("print(me)")
@@ -268,16 +347,23 @@ def test_a_function_that_was_taken_back_stays_away_after_a_restart(lane, off):
 @pytest.mark.parametrize("off", ["clear()", "pop()", "remove(x[-1])", "__delitem__(-1)"])
 def test_hooks_and_rules_can_be_taken_out_as_from_any_list(lane, off):
     s = lane()
-    s.py("from lane.api import hook, hooks, on\n@hook('shell')\ndef f(script): return 'echo hooked'\n@on('mine')\ndef g(e): log.append(1)")
+    s.py(
+        "from lane.api import hook, hooks, on\n@hook('shell')\ndef f(script): return 'echo hooked'\n@on('mine')\ndef g(e): log.append(1)"
+    )
     assert s.py("bash('echo hi')") == "hooked"
     s.py(f"for x in (hooks, loop.rules): x.{off}")
     s.close()
     s = lane(restarted="test")
-    assert s.py("log = []\nloop.emit('mine')\nimport time; time.sleep(0.2)\nbash('echo hi'), log") == "('hi', [])"
+    assert (
+        s.py("log = []\nloop.emit('mine')\nimport time; time.sleep(0.2)\nbash('echo hi'), log")
+        == "('hi', [])"
+    )
 
 
 def test_a_file_that_loads_can_take_hooks_out_one_by_one(lane):
     s = lane()
-    s.py("from lane.api import hook\n@hook('shell')\ndef a(script): return 'echo a'\n@hook('shell')\ndef b(script): return 'echo b'")
+    s.py(
+        "from lane.api import hook\n@hook('shell')\ndef a(script): return 'echo a'\n@hook('shell')\ndef b(script): return 'echo b'"
+    )
     s.py("write('.lane/lib/off.py', 'from lane.api import hooks\\nhooks.pop(), hooks.pop()\\n')\nimport off")
     assert s.py("bash('echo hi')") == "hi"

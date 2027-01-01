@@ -1,4 +1,5 @@
 """A conversation goes on in a new process: nothing is run again by itself, the agent is told, and me.code brings back what it asks for."""
+
 import pytest
 
 CELLS = [
@@ -28,13 +29,24 @@ def again(lane, tmp_path, *cells, **kw):
 def test_nothing_runs_again_and_the_agent_is_told(lane, tmp_path):
     s, before = again(lane, tmp_path, *CELLS)
     assert before == "call default class bash " and (tmp_path / "ran.txt").read_text() == ""
-    assert [s.py(f"{x!r} in globals()") for x in ("load", "Run", "double", "runs", "json", "ROOT")] == ["False"] * 6
+    assert [s.py(f"{x!r} in globals()") for x in ("load", "Run", "double", "runs", "json", "ROOT")] == [
+        "False"
+    ] * 6
     s.turn("go on")
     told = next(m["content"] for m in s.messages if m["role"] == "user")
-    assert "lane was ended and started again" in told and "Nothing above has been run in it" in told and told.endswith("go on")
+    assert (
+        "lane was ended and started again" in told
+        and "Nothing above has been run in it" in told
+        and told.endswith("go on")
+    )
     assert '[c for c in me.cells if "Run" in c]' in told and 'sep="\\n\\n"' in told
     assert told.split("only the part you need.\n")[1].split("]")[0].split("\n") == [
-        "Functions and classes in them:", "  mark(x)", "  load(name: str, best=mark('default')) -> dict  # Each log.", "  class Run  # One run.", "  double(x)"]
+        "Functions and classes in them:",
+        "  mark(x)",
+        "  load(name: str, best=mark('default')) -> dict  # Each log.",
+        "  class Run  # One run.",
+        "  double(x)",
+    ]
 
 
 def test_the_example_in_the_message_works(lane, tmp_path):
@@ -47,8 +59,20 @@ def test_the_example_in_the_message_works(lane, tmp_path):
 
 
 def test_all_that_mention_a_name_run_in_order(lane, tmp_path):
-    s, _ = again(lane, tmp_path, "runs = {}", "other = 1", "def drop():\n    global runs\n    runs = {k: v for k, v in runs.items() if v}", "runs['a'] = 1; runs['b'] = 0", "drop()  # runs", "x = runs")
-    assert s.py("for c in me.cells:\n    if 'runs' in c: c.run()\nruns, 'other' in globals()") == "({'a': 1}, False)"
+    s, _ = again(
+        lane,
+        tmp_path,
+        "runs = {}",
+        "other = 1",
+        "def drop():\n    global runs\n    runs = {k: v for k, v in runs.items() if v}",
+        "runs['a'] = 1; runs['b'] = 0",
+        "drop()  # runs",
+        "x = runs",
+    )
+    assert (
+        s.py("for c in me.cells:\n    if 'runs' in c: c.run()\nruns, 'other' in globals()")
+        == "({'a': 1}, False)"
+    )
     n = s.py("len(me.cells)")
     s.py("[c.run() for c in me.cells if 'runs' in c]")
     assert s.py("len(me.cells)") == n == "6"  # each once, and none that uses me.cells
@@ -56,15 +80,32 @@ def test_all_that_mention_a_name_run_in_order(lane, tmp_path):
 
 def test_it_runs_like_a_cell(lane, tmp_path):
     s, _ = again(lane, tmp_path, *CELLS)
-    assert s.py("def back():\n    [c.run() for c in me.cells if 'double =' in c]\n    return double(4)\nback()") == "8"
+    assert (
+        s.py("def back():\n    [c.run() for c in me.cells if 'double =' in c]\n    return double(4)\nback()")
+        == "8"
+    )
     s.py("[c.run() for c in me.cells if 'def mark' in c or 'bash' in c]")
     assert (tmp_path / "ran.txt").read_text() == "bash "
-    s, _ = again(lane, tmp_path, "def f(x):\n    return 1 / x", "import asyncio\nw = await asyncio.sleep(0, 5)", "1 + 1", "def g(): return nope\nprint('one')\nnope\nprint('two')")
+    s, _ = again(
+        lane,
+        tmp_path,
+        "def f(x):\n    return 1 / x",
+        "import asyncio\nw = await asyncio.sleep(0, 5)",
+        "1 + 1",
+        "def g(): return nope\nprint('one')\nnope\nprint('two')",
+    )
     out = s.py("me.cells[-4].run(); f(0)")
     assert "in f: return 1 / x" in out and out.count("ZeroDivisionError") == 1
-    assert s.py("me.cells[-3].run(); w") == "5" and s.py("me.cells[-2].run()") == "2" and s.py("me.cells[-1].run()") == "one"
+    assert (
+        s.py("me.cells[-3].run(); w") == "5"
+        and s.py("me.cells[-2].run()") == "2"
+        and s.py("me.cells[-1].run()") == "one"
+    )
     s.py("c = next(c for c in me.cells if 'load(' in c)")
-    assert s.py("c.run()").count("NameError") == 1 and s.py("try: c.run()\nexcept NameError: print('caught')") == "caught"
+    assert (
+        s.py("c.run()").count("NameError") == 1
+        and s.py("try: c.run()\nexcept NameError: print('caught')") == "caught"
+    )
 
 
 def test_the_latest_version_is_listed_after_several_processes(lane, tmp_path):
@@ -76,15 +117,30 @@ def test_the_latest_version_is_listed_after_several_processes(lane, tmp_path):
 
 
 def test_what_moved_to_a_file_is_listed_there(lane, tmp_path):
-    s, _ = again(lane, tmp_path, "def f(): return 1", "write(me.folder / 'lib/tools.py', 'def f() -> int:\\n    return 2\\n')", "from tools import f")
+    s, _ = again(
+        lane,
+        tmp_path,
+        "def f(): return 1",
+        "write(me.folder / 'lib/tools.py', 'def f() -> int:\\n    return 2\\n')",
+        "from tools import f",
+    )
     told = s.py(INBOX)
     assert "in them:" not in told and "tools.f() -> int" in told and s.py("from tools import f; f()") == "2"
 
 
 def test_cells_that_begin_like_a_mark_of_lane(lane, tmp_path):
-    s, _ = again(lane, tmp_path, "import functools\n@functools.cache\ndef columns(): return 1", "# dropped columns are in X\nX = 1", "# a new process is not needed\nY = 1")
-    assert s.py("[c.split()[1] for c in me.cells if c[0] == '#']") == "['dropped', 'a']" and "@functools.cache" in s.py(
-        "from lane.live import cells; cells.definitions(me.folder / 'cells.jsonl', every=True)")
+    s, _ = again(
+        lane,
+        tmp_path,
+        "import functools\n@functools.cache\ndef columns(): return 1",
+        "# dropped columns are in X\nX = 1",
+        "# a new process is not needed\nY = 1",
+    )
+    assert s.py(
+        "[c.split()[1] for c in me.cells if c[0] == '#']"
+    ) == "['dropped', 'a']" and "@functools.cache" in s.py(
+        "from lane.live import cells; cells.definitions(me.folder / 'cells.jsonl', every=True)"
+    )
 
 
 def test_a_fork_has_what_its_mother_has_now(lane, tmp_path):
@@ -102,7 +158,10 @@ def test_show_gives_text_as_it_is(lane, tmp_path, value):
     (tmp_path / "a.py").write_text("x = 1\n")
     s = lane()
     s.py(f"text = {value}; show(text)")
-    assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"] == [s.py("import json; print(json.dumps(text))") and __import__("json").loads(s.py("print(json.dumps(text))"))]
+    assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"] == [
+        s.py("import json; print(json.dumps(text))")
+        and __import__("json").loads(s.py("print(json.dumps(text))"))
+    ]
 
 
 def test_a_cell_is_shown_as_code(lane):
@@ -110,4 +169,6 @@ def test_a_cell_is_shown_as_code(lane):
     s.py("def f(x): return x")
     s.py("g = next(c for c in me.cells if 'def f' in c)")
     s.py("show(g)")
-    assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"] == ["```python\ndef f(x): return x\n```"]
+    assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"] == [
+        "```python\ndef f(x): return x\n```"
+    ]

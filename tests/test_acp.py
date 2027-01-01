@@ -2,6 +2,7 @@
 
 This file is also the program the tests start: `test_acp.py lane <root>`, serve() on a fake supervisor.
 """
+
 import asyncio
 import base64
 import contextlib
@@ -29,7 +30,13 @@ from lane.client import Client
 __all__ = ["start"]
 DIFF = "--- a.py\n+++ a.py\n@@ -3,2 +3,3 @@\n one\n-two\n+2\n+3\n"
 MODELS = [
-    {"provider": "zai", "id": "glm", "name": "GLM", "reasoning": True, "thinkingLevelMap": {"minimal": None, "max": "max"}},
+    {
+        "provider": "zai",
+        "id": "glm",
+        "name": "GLM",
+        "reasoning": True,
+        "thinkingLevelMap": {"minimal": None, "max": "max"},
+    },
     {"provider": "x", "id": "plain", "name": "Plain", "reasoning": False},
 ]
 LEVELS = {"zai/glm": ["off", "low", "medium", "high", "max"], "x/plain": ["off"]}
@@ -40,12 +47,34 @@ class FakeLane:
 
     def __init__(self, root):
         self.q, self.n, self.log = asyncio.Queue(), 0, open(Path(root) / "ops.jsonl", "a", buffering=1)
-        self.session = {"name": "main", "status": "idle", "parent": None, "task": "", "model": "zai/glm", "thinking": "high", "levels": LEVELS["zai/glm"], "context": 0, "window": 1000, "usage": {}, "earlier": {"cost": 0}, "heard": 0}
-        self.told = 0
+        self.session = {
+            "name": "main",
+            "status": "idle",
+            "parent": None,
+            "task": "",
+            "model": "zai/glm",
+            "thinking": "high",
+            "levels": LEVELS["zai/glm"],
+            "context": 0,
+            "window": 1000,
+            "usage": {},
+            "earlier": {"cost": 0},
+            "heard": 0,
+        }
+        self.told, self.blocks = 0, {}
         self.sub = {**self.session, "name": "sub", "parent": "main", "task": "look around"}
         self.put(
-            "state", root=str(root), sessions=[self.session, self.sub], asks=[], ui={"main:commands:main": {"deploy": "ship it", "quiet": "says nothing"}},
-            blocks={"sub": [{"id": "o1", "kind": "user", "text": "earlier"}, {"id": "o2", "kind": "text", "md": "old answer", "reasoning": "", "state": "done"}]},
+            "state",
+            root=str(root),
+            sessions=[self.session, self.sub],
+            asks=[],
+            ui={"main:commands:main": {"deploy": "ship it", "quiet": "says nothing"}},
+            blocks={
+                "sub": [
+                    {"id": "o1", "kind": "user", "text": "earlier"},
+                    {"id": "o2", "kind": "text", "md": "old answer", "reasoning": "", "state": "done"},
+                ]
+            },
         )
 
     def put(self, op, **kw):
@@ -62,13 +91,15 @@ class FakeLane:
 
     def block(self, kind, id=None, **kw):
         self.n += 1
-        self.put("block", session=self.session["name"], block={"id": id or f"b{self.n}", "kind": kind, **kw})
+        b = {"id": id or f"b{self.n}", "kind": kind, **kw}
+        b = self.blocks[b["id"]] = b if "pane" in b else {**self.blocks.get(b["id"], {}), **b}
+        self.put("block", session=self.session["name"], block=b)
 
     def status(self, status, **kw):
         self.session = {**self.session, "status": status, "heard": self.told, **kw}
         self.put("session", session=self.session)
 
-    async def send(self, op, **m):
+    def send(self, op, **m):
         self.log.write(json.dumps({"op": op, **m}) + "\n")
         print("a stray print")  # must never reach the editor
         if op == "models":
@@ -81,7 +112,9 @@ class FakeLane:
                 self.put("block", session="odd", block={"id": "o3", "kind": "say", "md": 5})
             return self.put("answer", rid=m["rid"], name=m["name"])
         if m.get("line") == "/deploy slowly":  # as when the text comes from an MCP server
-            asyncio.get_running_loop().call_later(0.5, lambda: (self.status("working"), self.put("answer", rid=m["rid"], n=0)))
+            asyncio.get_running_loop().call_later(
+                0.5, lambda: (self.status("working"), self.put("answer", rid=m["rid"], n=0))
+            )
             asyncio.get_running_loop().call_later(0.8, self.user, "bird")
             return
         if m.get("rid"):
@@ -110,7 +143,16 @@ class FakeLane:
             self.user(m["text"])
 
     def field(self, name):
-        self.put("ask", id="form", session=None, maybe=["elsewhere", "sub"], question=name, options=[], field=name, wrong=False)
+        self.put(
+            "ask",
+            id="form",
+            session=None,
+            maybe=["elsewhere", "sub"],
+            question=name,
+            options=[],
+            field=name,
+            wrong=False,
+        )
 
     def user(self, text):
         if text == "blocked":
@@ -119,7 +161,9 @@ class FakeLane:
         if text == "early":  # sent while the session is still starting
             self.status("starting")
             self.block("notice", text="a plugin says hello")
-            asyncio.get_running_loop().call_later(0.3, lambda: (self.status("idle", heard=self.told - 1), self.user("bird")))
+            asyncio.get_running_loop().call_later(
+                0.3, lambda: (self.status("idle", heard=self.told - 1), self.user("bird"))
+            )
             return
         if not text:
             return  # as lane does
@@ -136,9 +180,13 @@ class FakeLane:
             self.put("ask", id="q1", session="sub", question="Delete it?", options=["yes", "no"])
         elif text == "taken":
             self.put("ask", id="q2", session=self.session["name"], question="Sure?", options=["yes", "no"])
-            asyncio.get_running_loop().call_later(0.3, lambda: (self.put("asked", id="q2"), self.status("idle")))
+            asyncio.get_running_loop().call_later(
+                0.3, lambda: (self.put("asked", id="q2"), self.status("idle"))
+            )
         elif text == "choose, then die":
-            self.put("ask", id="q1", session=self.session["name"], question="Delete it?", options=["yes", "no"])
+            self.put(
+                "ask", id="q1", session=self.session["name"], question="Delete it?", options=["yes", "no"]
+            )
             asyncio.get_running_loop().call_later(0.3, self.put, "die")
         elif text == "two questions":
             self.put("ask", id="q3", session=self.session["name"], question="Which name?", options=[])
@@ -158,12 +206,16 @@ class FakeLane:
             args = {"code": "x = 1\nprint(x)"}
             self.block("tool", id="c1", tool="python", args=args, state="running", output="")
             self.block("tool", id="c1", state="done", output="1", seconds=0.1)
-            self.block("tool", id="c2", tool="bash", args={"script": "false"}, state="failed", output="[exit 1]")
+            self.block(
+                "tool", id="c2", tool="bash", args={"script": "false"}, state="failed", output="[exit 1]"
+            )
             self.block("diff", id="d1", title="edited a.py", diff=DIFF)
             self.block("file", id="f1", path="a.py", code="one\n", line=3, title="a.py:3")
             self.block("say", id="s1", md="**look**", title=None)
             self.put("delta", session=self.session["name"], block="t2", text="See")
-            self.put("delta", session=self.session["name"], block="t2", note="overloaded; trying again in 2 s")
+            self.put(
+                "delta", session=self.session["name"], block="t2", note="overloaded; trying again in 2 s"
+            )
             self.put("delta", session=self.session["name"], block="t2", reset=True, text="See\nthe plan")
             self.block("text", id="t2", md="See\nthe plan ok", reasoning="", state="done", final=True)
             self.status("idle", context=100, usage={"cost": 0.5})
@@ -173,6 +225,7 @@ class FakeLane:
 
 
 # -- A: an editor drives lane ----------------------------------------------------------------------------------------
+
 
 class Editor:
     """An ACP client that remembers what it is told."""
@@ -213,7 +266,9 @@ async def edit(tmp_path):
     async def start(choice="yes", new=True):
         e = Editor(choice)
         with open(tmp_path / "stderr", "w") as err:
-            p = await asyncio.create_subprocess_exec(sys.executable, __file__, "lane", str(tmp_path), stdin=-1, stdout=-1, stderr=err)
+            p = await asyncio.create_subprocess_exec(
+                sys.executable, __file__, "lane", str(tmp_path), stdin=-1, stdout=-1, stderr=err
+            )
         e.proc, e.conn = p, acp.connect_to_agent(e, p.stdin, p.stdout)
         procs.append(e)
         e.hello = await e.conn.initialize(protocol_version=1)
@@ -244,12 +299,20 @@ async def test_new_session(edit, tmp_path):
     e = await edit()
     assert e.hello.agent_capabilities.load_session
     await until(lambda: e.of("available_commands_update") and "line 3 is broken" in e.text())
-    assert [c.name for c in e.of("available_commands_update")[0].available_commands] == ["mcp", "deploy", "quiet"]
+    assert [c.name for c in e.of("available_commands_update")[0].available_commands] == [
+        "mcp",
+        "deploy",
+        "quiet",
+    ]
     other = await e.conn.new_session(cwd=str(tmp_path), mcp_servers=[])
     assert other.session_id.startswith("chat-") and ops(tmp_path, "new")[0]["name"] == other.session_id
-    part = str(tmp_path / "packages/one")  # `lane acp` works in the whole repository, also when the editor has only a part of it open
+    part = str(
+        tmp_path / "packages/one"
+    )  # `lane acp` works in the whole repository, also when the editor has only a part of it open
     await e.conn.new_session(cwd=part, mcp_servers=[])
-    assert (await e.conn.list_sessions(cwd=part)).sessions[0].cwd == part and not (await e.conn.list_sessions(cwd="/")).sessions
+    assert (await e.conn.list_sessions(cwd=part)).sessions[0].cwd == part and not (
+        await e.conn.list_sessions(cwd="/")
+    ).sessions
     with pytest.raises(acp.RequestError, match="open that folder"):
         await e.conn.new_session(cwd="/", mcp_servers=[])
 
@@ -262,6 +325,7 @@ async def test_two_new_sessions_at_once(edit, tmp_path):
 
 # -- with a real lane -------------------------------------------------------------------------------------------------
 
+
 @pytest.fixture
 async def real(model, tmp_path):
     """await real() → an editor connected to the command `lane acp` in tmp_path / "project"."""
@@ -272,7 +336,19 @@ async def real(model, tmp_path):
         e = Editor()
         e.root, e.code = root, 0
         with open(tmp_path / "stderr", "a") as err:
-            e.proc = await asyncio.create_subprocess_exec(sys.executable, "-P", "-m", "lane.cli", "acp", *args, cwd=root, env=env, stdin=-1, stdout=-1, stderr=err)
+            e.proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-P",
+                "-m",
+                "lane.cli",
+                "acp",
+                *args,
+                cwd=root,
+                env=env,
+                stdin=-1,
+                stdout=-1,
+                stderr=err,
+            )
         e.conn = acp.connect_to_agent(e, e.proc.stdin, e.proc.stdout)
         made.append(e)
         await e.conn.initialize(protocol_version=1)
@@ -283,7 +359,9 @@ async def real(model, tmp_path):
             r = await e.conn.new_session(cwd=root, mcp_servers=[])
             e.config = {c.id: c.current_value for c in r.config_options}
         e.name = load or r.session_id
-        e.say = lambda text, name=None: asyncio.wait_for(e.conn.prompt(session_id=name or e.name, prompt=[sc.TextContentBlock(text=text)]), 15)
+        e.say = lambda text, name=None: asyncio.wait_for(
+            e.conn.prompt(session_id=name or e.name, prompt=[sc.TextContentBlock(text=text)]), 15
+        )
         return e
 
     async def leave(e):
@@ -293,7 +371,9 @@ async def real(model, tmp_path):
         made.remove(e)
 
     start.leave = leave
-    start.end = lambda: subprocess.run([sys.executable, "-P", "-m", "lane.cli", "stop"], cwd=root, env=env, capture_output=True, timeout=20)
+    start.end = lambda: subprocess.run(
+        [sys.executable, "-P", "-m", "lane.cli", "stop"], cwd=root, env=env, capture_output=True, timeout=20
+    )
     yield start
     for e in list(made):
         await leave(e)
@@ -306,12 +386,19 @@ async def test_real_conversation(real, model):
     assert e.name != other.name and (await e.say("Compute it")).stop_reason == "end_turn"
     assert e.text() == "it is 42" and "42" in e.of("tool_call_update")[-1].content[0].content.text
     await real.leave(e)
-    assert (await other.say("hello")).stop_reason == "end_turn" and other.text() == "gladly"  # the first editor had started this lane
+    assert (
+        await other.say("hello")
+    ).stop_reason == "end_turn" and other.text() == "gladly"  # the first editor had started this lane
     await real.leave(other)
 
     e = await real(load=e.name)  # after everything has ended
-    assert e.text("user_message_chunk") == "Compute it" and e.text().startswith("it is 42\n\nThe Python process of")  # it was ended with its editor
-    assert [(s.session_id, s.title) for s in (await e.conn.list_sessions()).sessions] == [(e.name, "Compute it"), (other.name, "hello")]
+    assert e.text("user_message_chunk") == "Compute it" and e.text().startswith(
+        "it is 42\n\nThe Python process of"
+    )  # it was ended with its editor
+    assert [(s.session_id, s.title) for s in (await e.conn.list_sessions()).sessions] == [
+        (e.name, "Compute it"),
+        (other.name, "hello"),
+    ]
     model.script["*"] = ["as I said"]
     assert (await e.say("And now?")).stop_reason == "end_turn" and "it is 42" in model.text()
 
@@ -333,8 +420,12 @@ async def test_real_model_and_level_of_the_command_line(real, model, tmp_path):
 async def test_real_mcp(real, model, tmp_path):
     e = await real()
     assert (await e.say("/mcp")).stop_reason == "end_turn" and "No MCP servers. Add them to " in e.text()
-    (tmp_path / "project/.mcp.json").write_text('{"mcpServers": {"bad": {"command": "no-such-program", "enabled": false}}}')
-    assert (await e.say("/mcp list")).stop_reason == "end_turn" and e.text().endswith("bad: disabled (codemode)")
+    (tmp_path / "project/.mcp.json").write_text(
+        '{"mcpServers": {"bad": {"command": "no-such-program", "enabled": false}}}'
+    )
+    assert (await e.say("/mcp list")).stop_reason == "end_turn" and e.text().endswith(
+        "bad: disabled (codemode)"
+    )
     await e.say("/mcp login nope")
     await until(lambda: 'No MCP server named "nope"' in e.text())
     assert not model.requests
@@ -346,7 +437,12 @@ async def test_real_servers_of_the_editor(real, model, tmp_path):
     model.script["*"] = [look, "seen"]
     a, b = await real(), await real()
     env = [sc.EnvVariable(name="API_KEY", value="!echo $HOME ${HOME}")]
-    mine = sc.McpServerStdio(name="my files", command=sys.executable, args=[str(Path(__file__).parent / "test_mcp.py"), "stdio"], env=env)
+    mine = sc.McpServerStdio(
+        name="my files",
+        command=sys.executable,
+        args=[str(Path(__file__).parent / "test_mcp.py"), "stdio"],
+        env=env,
+    )
     broken = sc.McpServerStdio(name="broken", command="no-such-program", args=[], env=[])
     new = await a.conn.new_session(cwd=a.root, mcp_servers=[mine, broken])
     await a.say("look", new.session_id)
@@ -355,7 +451,11 @@ async def test_real_servers_of_the_editor(real, model, tmp_path):
     model.script["*"] = [look, "nothing"]
     await b.say("look")
     assert "no MCP server" in model.text() and "!echo" not in model.text()
-    assert not [f for f in tmp_path.rglob("*") if f.is_file() and ".lane/s/" not in str(f) and b"!echo $HOME" in f.read_bytes()]  # there the agent has printed it
+    assert not [
+        f
+        for f in tmp_path.rglob("*")
+        if f.is_file() and ".lane/s/" not in str(f) and b"!echo $HOME" in f.read_bytes()
+    ]  # there the agent has printed it
 
 
 async def test_real_resume_close_and_delete(real, model):
@@ -374,8 +474,10 @@ async def test_real_resume_close_and_delete(real, model):
     assert e.text() == before and not e.of("user_message_chunk")
     await e.say("go on")
     assert e.text().endswith("two") and "first" in model.text()
-    await until(lambda: e.of("usage_update")[-1].cost.amount == pytest.approx(0.006))  # with what it cost before
-    listed = lambda x: [s.session_id for s in x.sessions]  # noqa: E731
+    await until(
+        lambda: e.of("usage_update")[-1].cost.amount == pytest.approx(0.006)
+    )  # with what it cost before
+    listed = lambda x: [s.session_id for s in x.sessions]
     assert e.name in listed(await e.conn.list_sessions())
     await e.conn.delete_session(session_id=e.name)
     await e.conn.delete_session(session_id=e.name)
@@ -396,7 +498,10 @@ async def test_real_picture(real, model):
     e = await real()
     model.script["*"] = ["a dot"]
     data = base64.b64encode(png()).decode()
-    await e.conn.prompt(session_id=e.name, prompt=[sc.TextContentBlock(text="what is"), sc.ImageContentBlock(data=data, mime_type="image/png")])
+    await e.conn.prompt(
+        session_id=e.name,
+        prompt=[sc.TextContentBlock(text="what is"), sc.ImageContentBlock(data=data, mime_type="image/png")],
+    )
     [f] = Path(e.root, ".lane/s", e.name, "images").iterdir()
     assert f.read_bytes() == png() and f"what is @.lane/s/{e.name}/images/{f.name}" in model.text()
     for kind, what, wrong in ("image/tiff", data, "not image/tiff"), ("image/png", "?", "damaged"):
@@ -415,8 +520,12 @@ async def test_real_lane_is_ended_by_somebody_else(real, model):
         await work
     model.script["*"] = ["here again"]
     e.updates.clear()
-    assert (await e.say("three")).stop_reason == "end_turn" and "first" in model.text()  # it goes on by itself
-    assert e.text() == "here again" and not e.of("user_message_chunk")  # what the editor has already does not come again
+    assert (
+        await e.say("three")
+    ).stop_reason == "end_turn" and "first" in model.text()  # it goes on by itself
+    assert e.text() == "here again" and not e.of(
+        "user_message_chunk"
+    )  # what the editor has already does not come again
     c = await Client.open(find(Path(e.root).resolve()))
     await c.ask("end", session=e.name), await c.close()  # as with /close
     model.script["*"] = ["and again"]
@@ -450,7 +559,10 @@ async def test_real_editor_that_ends_the_command(real, model):
     e.code = 128 + signal.SIGTERM
     e.proc.terminate()
     await asyncio.wait_for(e.proc.wait(), 15)
-    assert find(e.root) is None and not subprocess.run(["pgrep", "-f", "^sleep 45680"], capture_output=True).stdout
+    assert (
+        find(e.root) is None
+        and not subprocess.run(["pgrep", "-f", "^sleep 45680"], capture_output=True).stdout
+    )
     work.cancel()
 
 
@@ -461,7 +573,11 @@ async def test_real_lane_ends_before_the_first_session(real, model):
 
 
 async def test_real_editors_do_not_answer_for_each_other(real, model):
-    model.script["*"] = [{"python": "from lane.api import ask; ask('Which name?'), ask('Sure?', ['yes', 'no'])"}, "of the second", "thanks"]
+    model.script["*"] = [
+        {"python": "from lane.api import ask; ask('Which name?'), ask('Sure?', ['yes', 'no'])"},
+        "of the second",
+        "thanks",
+    ]
     a, b = await real(), await real()
     await a.say("go")
     assert "Which name?" in a.text()
@@ -476,7 +592,9 @@ async def test_real_messages_that_cross_each_other(real, model):
     one = asyncio.create_task(e.say("one"))
     await until(lambda: e.of("tool_call"), 10)
     await e.conn.cancel(session_id=e.name)
-    assert (await e.say("two")).stop_reason == "end_turn" and e.text().endswith("the second answer")  # not the end of the first
+    assert (await e.say("two")).stop_reason == "end_turn" and e.text().endswith(
+        "the second answer"
+    )  # not the end of the first
     assert (await one).stop_reason == "cancelled" and not e.of("user_message_chunk")
     c = await Client.open(find(Path(e.root).resolve()))
     await c.ask("user", session=e.name, text="from a terminal")
@@ -484,6 +602,36 @@ async def test_real_messages_that_cross_each_other(real, model):
     await until(lambda: e.of("user_message_chunk"))
     await c.close()
     assert e.text("user_message_chunk") == "from a terminal"
+
+
+async def test_real_goes_on_after_a_failure(real, model):
+    model.script["*"] = [{"status": 400, "text": "no"}, "back", "again"]
+    e = await real()
+    with pytest.raises(acp.RequestError, match="no"):
+        await e.say("one")
+    for text in ("two", "three"):
+        assert (await e.say(text)).stop_reason == "end_turn"
+
+
+async def test_real_says_what_it_leaves_out(real, model, tmp_path):
+    """Once; about the project's MCP servers the editor is asked when they are used."""
+    (tmp_path / "project/.lane/plugins").mkdir(parents=True)
+    (tmp_path / "project/.lane/plugins/p.py").write_text("x = 1")
+    (tmp_path / "project/.mcp.json").write_text('{"mcpServers": {"its": {"command": "no-such-program"}}}')
+    model.script["*"] = [{"python": "mcp.its.tools()"}, "ok"]
+    e = await real()
+    await until(lambda: ".lane/plugins/p.py" in e.text())
+    await e.conn.new_session(cwd=e.root, mcp_servers=[])
+    await e.say("go")
+    assert "MCP server its" in e.asked[0][0] and e.text().count("p.py") == 1
+
+
+async def test_real_answer_to_a_question_is_a_paragraph(real, model):
+    """Editors show a tool call where it began, so the texts around a change of it stand side by side."""
+    model.script["*"] = [{"python": "from lane.api import ask; ask('Which?', ['yes', 'no'])"}, "Fine."]
+    e = await real()
+    await e.say("go")
+    assert e.text().endswith("→ yes\n\nFine.")
 
 
 async def test_real_cancel_takes_back_what_was_not_read(real, model):
@@ -515,7 +663,9 @@ async def test_real_load_shows_what_there_is_now(real, model):
 
     async def load():
         e.updates.clear()
-        for _ in range(100):  # the editor may ask before it has heard that a terminal has just opened this conversation
+        for _ in range(
+            100
+        ):  # the editor may ask before it has heard that a terminal has just opened this conversation
             try:
                 await e.conn.load_session(cwd=e.root, session_id=e.name, mcp_servers=[])
                 break
@@ -538,14 +688,21 @@ async def test_real_load_shows_what_there_is_now(real, model):
 
 async def test_real_hook_that_keeps_the_message(real, model, tmp_path):
     (tmp_path / "home/plugins").mkdir()
-    (tmp_path / "home/plugins/p.py").write_text("from lane.api import hook\n@hook('input')\ndef f(text):\n    return ''")
+    (tmp_path / "home/plugins/p.py").write_text(
+        "from lane.api import hook\n@hook('input')\ndef f(text):\n    return ''"
+    )
     e = await real()
     assert (await e.say("x")).stop_reason == "end_turn" and not model.requests
 
 
 async def test_real_agent_in_a_worktree(real, model):
     e = await real()
-    subprocess.run("git init -q . && echo one > a.py && git add a.py && git -c user.name=a -c user.email=a@b commit -qm y", shell=True, cwd=e.root, check=True)
+    subprocess.run(
+        "git init -q . && echo one > a.py && git add a.py && git -c user.name=a -c user.email=a@b commit -qm y",
+        shell=True,
+        cwd=e.root,
+        check=True,
+    )
     model.script["*"] = [{"python": "agent('edit', name='kid', worktree=True).wait(20)"}, "ok"]
     model.script["kid"] = [{"python": "edit('a.py', 'one', 'two')"}, "done", "a dot"]
     await e.say("go")
@@ -553,7 +710,10 @@ async def test_real_agent_in_a_worktree(real, model):
     [u] = [u for u in e.of("tool_call") if u.kind == "edit"]
     assert Path(u.content[0].path).read_text() == "two\n" and u.locations[0].path == u.content[0].path
     c = await Client.open(find(Path(e.root).resolve()))
-    await e.conn.prompt(session_id="kid", prompt=[sc.ImageContentBlock(data=base64.b64encode(png()).decode(), mime_type="image/png")])
+    await e.conn.prompt(
+        session_id="kid",
+        prompt=[sc.ImageContentBlock(data=base64.b64encode(png()).decode(), mime_type="image/png")],
+    )
     async for m in c:
         if m["op"] == "block" and m["block"]["kind"] in ("picture", "notice"):
             break
@@ -571,7 +731,9 @@ async def test_real_stop(real, model):
     await until(lambda: any(u.title == "sleep 30" for u in e.of("tool_call")), 10)
     start = time.time()
     await e.conn.cancel(session_id="kid")
-    assert (await work).stop_reason == "cancelled" and time.time() - start < 4  # an agent of an agent is only paused
+    assert (
+        await work
+    ).stop_reason == "cancelled" and time.time() - start < 4  # an agent of an agent is only paused
 
 
 async def test_load_of_a_broken_block(edit, tmp_path):
@@ -586,7 +748,10 @@ async def test_load_and_list(edit, tmp_path):
     e = await edit(new=False)
     with pytest.raises(acp.RequestError, match="not open"):
         await e.ask("hi")
-    assert [(s.session_id, s.title) for s in (await e.conn.list_sessions()).sessions] == [("main", "main"), ("sub", "look around")]
+    assert [(s.session_id, s.title) for s in (await e.conn.list_sessions()).sessions] == [
+        ("main", "main"),
+        ("sub", "look around"),
+    ]
     server = sc.McpServerStdio(name="files", command="x", args=[], env=[])
     await e.conn.load_session(cwd=str(tmp_path), session_id="sub", mcp_servers=[server])
     assert e.text("user_message_chunk") == "earlier" and e.text().startswith("old answer")
@@ -605,15 +770,30 @@ async def test_turn(edit, tmp_path):
     assert e.text("agent_thought_chunk") == "hmm" and not e.of("user_message_chunk")
     text = e.text()
     assert text.startswith("I look at it.") and "**a.py:3**\n\n```py\none\n```" in text and "**look**" in text
-    assert text.endswith("See\n\noverloaded; trying again in 2 s\n\nSee\nthe plan ok")  # what was sent cannot be taken back
+    assert text.endswith(
+        "See\n\noverloaded; trying again in 2 s\n\nSee\nthe plan ok"
+    )  # what was sent cannot be taken back
     start, *_ = calls = e.of("tool_call")
-    assert (start.title, start.kind, start.status, start.raw_input) == ("x = 1 …", "execute", "in_progress", {"code": "x = 1\nprint(x)"})
+    assert (start.title, start.kind, start.status, start.raw_input) == (
+        "x = 1 …",
+        "execute",
+        "in_progress",
+        {"code": "x = 1\nprint(x)"},
+    )
     done = e.of("tool_call_update")[0]
-    assert done.tool_call_id == "c1" and done.status == "completed" and [c.content.text for c in done.content] == ["```python\nx = 1\nprint(x)\n```", "```\n1\n```"]
+    assert (
+        done.tool_call_id == "c1"
+        and done.status == "completed"
+        and [c.content.text for c in done.content] == ["```python\nx = 1\nprint(x)\n```", "```\n1\n```"]
+    )
     assert calls[1].status == "failed"
     d = calls[2]
     assert d.kind == "edit" and d.locations[0].line == 3
-    assert (d.content[0].path, d.content[0].old_text, d.content[0].new_text) == (str(tmp_path / "a.py"), "one\ntwo\n", "one\n2\n3\n")
+    assert (d.content[0].path, d.content[0].old_text, d.content[0].new_text) == (
+        str(tmp_path / "a.py"),
+        "one\ntwo\n",
+        "one\n2\n3\n",
+    )
     assert (e.of("usage_update")[0].used, e.of("usage_update")[0].cost.amount) == (100, 0.5)
 
 
@@ -633,7 +813,9 @@ async def test_ends_of_turns(edit, tmp_path):
         await e.ask([sc.AudioContentBlock(data="", mime_type="audio/wav")])
     with pytest.raises(acp.RequestError, match="empty"):
         await e.ask(" ")
-    assert await e.ask("early") == "end_turn" and "echo bird" in e.text()  # a notice at the start is not a refusal
+    assert (
+        await e.ask("early") == "end_turn" and "echo bird" in e.text()
+    )  # a notice at the start is not a refusal
     with pytest.raises(acp.RequestError, match="supervisor killed"):
         await e.ask("die")
     await e.conn.load_session(cwd=str(tmp_path), session_id="main", mcp_servers=[])  # connects again
@@ -706,7 +888,9 @@ async def test_a_form_of_a_server(edit, tmp_path):
 
 async def test_two_open_questions(edit, tmp_path):
     e = await edit()
-    assert await e.ask("two questions") == "end_turn" and "Which name?" in e.text() and "colour" not in e.text()
+    assert (
+        await e.ask("two questions") == "end_turn" and "Which name?" in e.text() and "colour" not in e.text()
+    )
     assert await e.ask("Ada") == "end_turn"
     await until(lambda: "sub: Which colour?" in e.text())
     assert await e.ask("red") == "end_turn"
@@ -748,7 +932,12 @@ async def test_models(edit, tmp_path):
 
 def test_stdout_is_only_protocol(tmp_path):
     p = subprocess.Popen([sys.executable, __file__, "lane", str(tmp_path)], stdin=-1, stdout=-1, stderr=-1)
-    ask = lambda id, method, **params: p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).encode() + b"\n") and p.stdin.flush()
+    ask = lambda id, method, **params: (
+        p.stdin.write(
+            json.dumps({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).encode() + b"\n"
+        )
+        and p.stdin.flush()
+    )
     ask(1, "initialize", protocolVersion=1)
     ask(2, "session/new", cwd=str(tmp_path), mcpServers=[])
     seen = []
@@ -764,20 +953,36 @@ async def test_the_pane_is_a_tool_call_whose_content_is_replaced(tmp_path):
     e, a, o = Editor(), LaneAgent(tmp_path, None), Open("main")
     a.on_connect(e)
     a.open["main"], a.sessions["main"], o.ready = o, {"name": "main", "status": "working"}, True
-    show = lambda **b: a.on_block({"session": "main", "block": {"id": "main-pane-r", "pane": "r", **b}})  # noqa: E731
+    show = lambda **b: a.on_block({"session": "main", "block": {"id": "main-pane-r", "pane": "r", **b}})
     for i in range(5):
         await show(kind="table", title="r.json", md=f"| {i} |")
     await show(kind="notice", level="error", text="r.json: broken")
-    assert not e.text() and o.error is None and len({u.tool_call_id for u in e.updates}) == 1 and len(e.updates) == 6
-    assert [u.content[0].content.text for u in e.updates[-2:]] == ["**r.json**\n\n| 4 |", "Error: r.json: broken"]
+    assert (
+        not e.text()
+        and o.error is None
+        and len({u.tool_call_id for u in e.updates}) == 1
+        and len(e.updates) == 6
+    )
+    assert [u.content[0].content.text for u in e.updates[-2:]] == [
+        "**r.json**\n\n| 4 |",
+        "Error: r.json: broken",
+    ]
     await show(kind="", state="gone")
     assert e.updates[-1].content == [] and not a.blocks["main"]
 
 
 def test_text_helpers():
     script = {"tool": "python", "args": {"code": "%%bash\nmake lint\nmake test"}, "output": "ok"}
-    assert _title(script) == "make lint …" and [x.content.text for x in _content(script)] == ["```bash\nmake lint\nmake test\n```", "```\nok\n```"]
-    assert [_kind_of_choice(x) for x in ("log in", "not now", "Don't", "always allow")] == ["allow_once", "reject_once", "reject_once", "allow_always"]
+    assert _title(script) == "make lint …" and [x.content.text for x in _content(script)] == [
+        "```bash\nmake lint\nmake test\n```",
+        "```\nok\n```",
+    ]
+    assert [_kind_of_choice(x) for x in ("log in", "not now", "Don't", "always allow")] == [
+        "allow_once",
+        "reject_once",
+        "reject_once",
+        "allow_always",
+    ]
     git = "diff --git a/n b/n\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+--- x\n--- a/o\n+++ /dev/null\n@@ -1 +0,0 @@\n-y\n\\ No newline at end of file"
     assert _hunks(git) == [("n", 1, None, "--- x\n"), ("o", 1, "y\n", "")]
 

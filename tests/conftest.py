@@ -24,16 +24,34 @@ class Driver:
 
     def __init__(self, tmp, script=(), python=None, id="main", **conf):
         self.tmp, self.script, self.blocks, self.sent, self.messages = tmp, list(script), {}, [], []
-        self.requests, self.cond, self.broken = [], threading.Condition(), None  # broken: what a step of the script raised
+        self.requests, self.cond, self.broken = (
+            [],
+            threading.Condition(),
+            None,
+        )  # broken: what a step of the script raised
         r1, w1 = os.pipe()
         r2, w2 = os.pipe()
         root = conf.pop("root", tmp)
         home = tmp / ".lane"
-        full = {"id": id, "run": "r", "root": str(root), "home": str(home), "dir": str(home / "s" / id), **conf}
+        full = {
+            "id": id,
+            "run": "r",
+            "root": str(root),
+            "home": str(home),
+            "dir": str(home / "s" / id),
+            **conf,
+        }
         self.dir = home / "s" / id
         env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "VIRTUAL_ENV")}
         cmd = python or [sys.executable]
-        self.proc = subprocess.Popen([*cmd, str(SRC / "core" / "boot.py")], env={**env, "LANE_SESSION": json.dumps([r1, w2])}, pass_fds=[r1, w2], cwd=root, stdin=subprocess.DEVNULL, start_new_session=True)
+        self.proc = subprocess.Popen(
+            [*cmd, str(SRC / "core" / "boot.py")],
+            env={**env, "LANE_SESSION": json.dumps([r1, w2])},
+            pass_fds=[r1, w2],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         os.close(r1), os.close(w2)
         sys.path.insert(0, str(SRC.parent))
         from lane.core.wire import Wire
@@ -52,7 +70,11 @@ class Driver:
             with self.cond:
                 self.sent.append(m)
                 if m["op"] == "block":
-                    self.blocks[m["block"]["id"]] = m["block"] if "pane" in m["block"] else {**self.blocks.get(m["block"]["id"], {}), **m["block"]}
+                    self.blocks[m["block"]["id"]] = (
+                        m["block"]
+                        if "pane" in m["block"]
+                        else {**self.blocks.get(m["block"]["id"], {}), **m["block"]}
+                    )
                 if m["op"] == "message":
                     msg = m["message"]
                     with open(self.dir / "messages.jsonl", "a") as f:
@@ -74,7 +96,10 @@ class Driver:
             if m["op"] == "model" and (out or {}).get("kind") == "context":
                 from lane.core.supervisor import refused_at
 
-                self.limits = {**self.limits, "context": min(self.limits.get("context") or 128_000, refused_at(m["body"]))}
+                self.limits = {
+                    **self.limits,
+                    "context": min(self.limits.get("context") or 128_000, refused_at(m["body"])),
+                }
                 self.wire.send("config", config={"limits": self.limits}, turn={})
             self.wire.send("answer", rid=m["rid"], **(out or {}))
 
@@ -102,14 +127,20 @@ class Driver:
                     raise self.broken
                 left = end - time.time()
                 if left <= 0 or (self.proc.poll() is not None and self.cond.wait(0.2) is None):
-                    raise AssertionError(f"timeout; exit={self.proc.poll()}; blocks={list(self.blocks.values())[-4:]}; sent={[str(m)[:300] for m in self.sent[-5:]]}")
+                    raise AssertionError(
+                        f"timeout; exit={self.proc.poll()}; blocks={list(self.blocks.values())[-4:]}; sent={[str(m)[:300] for m in self.sent[-5:]]}"
+                    )
                 self.cond.wait(min(left, 0.2))
 
     def run(self, op, text, timeout=10):
         """Run a cell or script by hand; returns its output."""
         before = {k for k, b in self.blocks.items() if b["kind"] == "tool"}
         self.wire.send(op, text=text, quiet=True)
-        new = lambda: [b for k, b in self.blocks.items() if b["kind"] == "tool" and k not in before and b.get("state") in ("done", "failed")]  # noqa: E731
+        new = lambda: [
+            b
+            for k, b in self.blocks.items()
+            if b["kind"] == "tool" and k not in before and b.get("state") in ("done", "failed")
+        ]
         self.wait_for(new, timeout)
         return new()[0]["output"]
 
@@ -119,7 +150,13 @@ class Driver:
     def turn(self, text, timeout=15):
         n = sum(m["op"] == "status" and m["status"] in ("idle", "stopped", "failed") for m in self.sent)
         self.wire.send("user", text=text)
-        self.wait_for(lambda: sum(m["op"] == "status" and m["status"] in ("idle", "stopped", "failed") for m in self.sent) > n, timeout)
+        self.wait_for(
+            lambda: (
+                sum(m["op"] == "status" and m["status"] in ("idle", "stopped", "failed") for m in self.sent)
+                > n
+            ),
+            timeout,
+        )
 
     def close(self):
         self.wire.send("exit")
@@ -162,11 +199,20 @@ def lane(tmp_path):
 @pytest.fixture
 def model(tmp_path, monkeypatch):
     """The made-up model, with a LANE_HOME that uses it; one call costs 0.002 dollars. The project is tmp_path / "project"."""
-    m, home = Fake({"*": []}, pace=500, usage={"prompt_tokens": 1000, "completion_tokens": 100}), tmp_path / "home"
+    m, home = (
+        Fake({"*": []}, pace=500, usage={"prompt_tokens": 1000, "completion_tokens": 100}),
+        tmp_path / "home",
+    )
     m.end = "done"
     home.mkdir(), (tmp_path / "project").mkdir()
     run = tempfile.mkdtemp(prefix="lane-", dir="/tmp")  # socket paths must be short
-    m.home(home, settings={"python": [sys.executable], "retry": {"enabled": False}}, reasoning=False, contextWindow=100_000, maxTokens=1000)
+    m.home(
+        home,
+        settings={"python": [sys.executable], "retry": {"enabled": False}},
+        reasoning=False,
+        contextWindow=100_000,
+        maxTokens=1000,
+    )
     for k in list(os.environ):  # nothing real is in reach
         if k.upper().endswith(("_KEY", "_TOKEN", "_PROXY")):
             monkeypatch.delenv(k)
@@ -185,7 +231,12 @@ def pythons():
     if shutil.which("uv"):
         for v in ("3.10", "3.13"):
             command = ["uv", "run", "--no-project", "-q", "--python", v, "--with", "ipython", "python"]
-            if subprocess.run([*command, "-V"], capture_output=True, env={**os.environ, "UV_OFFLINE": "1"}).returncode == 0:
+            if (
+                subprocess.run(
+                    [*command, "-V"], capture_output=True, env={**os.environ, "UV_OFFLINE": "1"}
+                ).returncode
+                == 0
+            ):
                 out.append(pytest.param(command, id=v))
     return out
 
@@ -199,9 +250,13 @@ def faults(request, caplog):
     for r in caplog.get_records("call"):
         if r.name == "asyncio" and r.exc_info:
             assert any(text in r.getMessage() for text in named), f"{r.getMessage()} {r.exc_info[1]!r}"
-    for log in [p for deep in ("", "*/", "*/*/") for p in folder.glob(f"{deep}.lane/s/lane.log")] if folder else []:
+    for log in (
+        [p for deep in ("", "*/", "*/*/") for p in folder.glob(f"{deep}.lane/s/lane.log")] if folder else []
+    ):
         for entry in re.split(r"(?m)^(?=\S)", log.read_text(errors="replace")):
-            assert "\n    " not in entry or any(text in entry for text in named), f"unexpected in lane.log: {entry}"
+            assert "\n    " not in entry or any(text in entry for text in named), (
+                f"unexpected in lane.log: {entry}"
+            )
 
 
 __all__ = ["linux", "queue"]

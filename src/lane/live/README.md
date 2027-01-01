@@ -1,15 +1,15 @@
 # Changing lane while it runs
 
-What you change counts for your session, and for agents that you start from then on. A changed file is loaded before your next
-cell; if that fails, the version before it stays and you are told why.
+What you change counts for your session. Agents that you start from then on begin with copies of your kit.py, lib/ and live/, not of plugins/ and ui/.
+A changed file is loaded before your next cell; if that fails, the version before it stays and you are told why.
 
 | To change | Edit |
 |---|---|
 | the functions in your prompt | `me.folder / "kit.py"` |
-| functions of your own, to import | lib/ in `me.folder`; for later sessions `.lane/lib` (this project) or `~/.config/lane/lib` (all) |
+| functions of your own, to import | lib/ in `me.folder`, which get lane's with `from lane.api import bash, me`; for later sessions `.lane/lib` (this project) or `~/.config/lane/lib` (all) |
 | a module of lane | the copy that `me.copy_of("turn")` makes; delete it to go back |
-| what happens before and after commands, calls and messages | plugins/ in `me.folder`, see hooks.py |
-| the user's screen | ui/ in `me.folder`, read ../skills/ui/SKILL.md first |
+| what happens before and after commands, calls and messages | plugins/ in `me.folder`, see hooks.py; for all agents, also those that you start: `.lane/plugins` (this project) or `~/.config/lane/plugins` (all) |
+| the user's screen | ui/ in `me.folder`, `.lane/ui` or `~/.config/lane/ui`; read ../skills/ui/SKILL.md first |
 
 The modules, in this folder:
 

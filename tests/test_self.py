@@ -1,4 +1,5 @@
 """What an agent can know and change about itself: its interpreter, its log, its event loop, its modules."""
+
 import time
 
 
@@ -6,20 +7,32 @@ def test_the_prompt_has_all_functions(lane):
     s = lane(["hello"])
     s.turn("hi")
     prompt = s.messages[0]["content"]
-    assert all(f"def {x}(" in prompt for x in ("bash", "bg", "edit", "write", "agent", "show", "wake")) and "me = Me()" in prompt and "loop = state.loop" in prompt
+    assert (
+        all(f"def {x}(" in prompt for x in ("bash", "bg", "edit", "write", "agent", "show", "wake"))
+        and "me: Agent = Me()" in prompt
+        and "loop = state.loop" in prompt
+    )
     assert "{" + "kit}" not in prompt and "{{" not in prompt
 
 
 def test_ipython_helps(lane):
     s = lane()
-    assert "place.save()" in s.py("edit??") and all("Examples:" in s.py(f"{x}?") for x in ("edit", "me", "loop", "Agent"))
+    assert "place.save()" in s.py("edit??") and all(
+        "Examples:" in s.py(f"{x}?") for x in ("edit", "me", "loop", "Agent")
+    )
     assert "class Loop" in s.py("import inspect\nprint(inspect.getsource(type(loop))[:80])")
     assert "loop" in s.py("%timeit -n1 -r1 1+1") and s.py("6 * 7") == "42" and s.py("_") == "42"
     assert s.py("import asyncio\nawait asyncio.sleep(0, 'x')") == "'x'"
 
 
 def test_it_reads_its_own_log(lane):
-    s = lane([{"python": "[m['content'] for m in me.messages if m['role'] == 'user']"}, {"python": "len([m for m in me.history if 'the blue one' in str(m)])"}, "ok"])
+    s = lane(
+        [
+            {"python": "[m['content'] for m in me.messages if m['role'] == 'user']"},
+            {"python": "len([m for m in me.history if 'the blue one' in str(m)])"},
+            "ok",
+        ]
+    )
     s.turn("Take the blue one.")
     out = [m["content"] for m in s.messages if m["role"] == "tool"]
     assert "Take the blue one." in out[0] and int(out[1]) >= 1
@@ -50,7 +63,9 @@ def test_a_failed_handler_is_told_and_can_be_repaired(lane):
 
 def test_it_changes_what_wakes_it(lane):
     s = lane(["awake"])
-    out = s.py("""edit(me.copy_of("attention"), 'if kind == "message":', 'if kind in ("message", "tick"):')""")
+    out = s.py(
+        """edit(me.copy_of("attention"), 'if kind == "message":', 'if kind in ("message", "tick"):')"""
+    )
     assert "tick" in out
     s.py("loop.emit('tick', n=1)")
     s.wait_for(lambda: s.messages and s.messages[-1]["content"] == "awake", 6)
@@ -75,9 +90,17 @@ def test_guesses_that_simply_work(lane):
     assert "stopped after" in s.py("j = bg(bash, 'sleep 30', timeout=0.3); j.done.wait(5); j.how")
 
 
+def test_later_agents_hear_of_notes(lane, tmp_path):
+    (tmp_path / ".lane/notes").mkdir(parents=True)
+    (tmp_path / ".lane/notes/data.md").write_text("the third column is wrong")
+    assert "data.md" in lane().messages[0]["content"]
+
+
 def test_plugins_in_the_prompt(lane, tmp_path):
     (tmp_path / ".lane/plugins").mkdir(parents=True)
-    (tmp_path / ".lane/plugins/things.py").write_text("__all__ = ['Box', 'go']\nclass Box:\n    'Holds a thing.'\ndef go(x): 'Go there.'\ndef hidden(): pass\n")
+    (tmp_path / ".lane/plugins/things.py").write_text(
+        "__all__ = ['Box', 'go']\nclass Box:\n    'Holds a thing.'\ndef go(x): 'Go there.'\ndef hidden(): pass\n"
+    )
     text = lane().messages[0]["content"]
     for x in ("things.Box  # Holds a thing.", "things.go(x)  # Go there."):
         assert x in text, x

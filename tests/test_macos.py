@@ -1,4 +1,5 @@
 """What lane does without /proc, as on macOS: here ps gives the answers, too."""
+
 import json
 import os
 import subprocess
@@ -19,7 +20,9 @@ def way(request, monkeypatch):
 
 
 def test_what_is_known_about_processes(way, tmp_path):
-    p = subprocess.Popen(["sh", "-c", "sleep 60 & sleep 60"], start_new_session=True, env={**os.environ, "MARK": "ours"})
+    p = subprocess.Popen(
+        ["sh", "-c", "sleep 60 & sleep 60"], start_new_session=True, env={**os.environ, "MARK": "ours"}
+    )
     try:
         began = procs.born(p.pid)
         assert began and procs.born(p.pid) == began and procs.look(p.pid)[0] in "SRD"
@@ -65,13 +68,17 @@ async def test_jobs_and_calls_end(start, monkeypatch):  # noqa: F811
     """In a whole session that knows only ps: a call is stopped with what it started, and jobs end with lane."""
     site = os.path.join(os.path.dirname(__file__), "..", "src")
     code = f"import sys; sys.path.insert(0, {site!r}); from lane.core import procs; procs.PROC = False"
-    call = {"python": f"{code}\nimport subprocess, os\nj = bg(bash, 'sleep 301 & sleep 302'); subprocess.run('sleep 303 & sleep 304', shell=True)"}
+    call = {
+        "python": f"{code}\nimport subprocess, os\nj = bg(bash, 'sleep 301 & sleep 302'); subprocess.run('sleep 303 & sleep 304', shell=True)"
+    }
     sup = await start({"main": [call, "ok"]})
     s = sup.new()
     sup.steer(s, "go")
 
     def asleep():
-        out = subprocess.run(["ps", "-ax", "-o", "stat=,args="], capture_output=True, text=True).stdout.splitlines()
+        out = subprocess.run(
+            ["ps", "-ax", "-o", "stat=,args="], capture_output=True, text=True
+        ).stdout.splitlines()
         return {x.split()[-1] for x in out if " sleep 30" in x and x[0] != "Z"}
 
     await until(lambda: asleep() == {"301", "302", "303", "304"}, 15)

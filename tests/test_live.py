@@ -1,4 +1,5 @@
 """The live loader on real modules."""
+
 import importlib
 import json
 import os
@@ -53,7 +54,9 @@ def lib(tmp_path):
     lib = Lib()
     lib.live, lib.rules = live, rules
     sys.modules["liverules"] = type(sys)("liverules")
-    sys.modules["liverules"].add = lambda what, do=None, close=None: rules.add({"what": what, "do": do, "close": close})
+    sys.modules["liverules"].add = lambda what, do=None, close=None: rules.add(
+        {"what": what, "do": do, "close": close}
+    )
     yield lib
     sys.path.remove(str(tmp_path.resolve()))
     for m in made:
@@ -65,7 +68,10 @@ def test_references_everywhere_follow(lib):
     other = lib.new(f"from {m.__name__} import f, T\ntable = {{'f': f}}\n")
     held, table, t, bound = m.f, [m.f], m.T(), m.T().m
     lib.main["g"] = m.f
-    lib.edit(m, "def f(x, k=2): return ('v2', k)\nclass T:\n    title = 'new'\n    def m(self): return 'v2'\n    def more(self): return 1\n")
+    lib.edit(
+        m,
+        "def f(x, k=2): return ('v2', k)\nclass T:\n    title = 'new'\n    def m(self): return 'v2'\n    def more(self): return 1\n",
+    )
     for f in (held, table[0], other.f, other.table["f"], lib.main["g"], m.f):
         assert f(0) == ("v2", 2)
     assert (t.m(), t.title, t.more(), bound()) == ("v2", "new", 1, "v2")
@@ -75,10 +81,18 @@ def test_references_everywhere_follow(lib):
 def test_data_is_kept_and_only_changes_run(lib):
     m = lib.new("log = []\ncount = 0\ndef f():\n    global count\n    count += 1\nlimit = 5\n")
     m.f(), m.log.append("x")
-    assert lib.edit(m, "log = []\ncount = 0\ndef f():\n    global count\n    count += 10\nlimit = 7\n") == ["f", "limit"]
+    assert lib.edit(m, "log = []\ncount = 0\ndef f():\n    global count\n    count += 10\nlimit = 7\n") == [
+        "f",
+        "limit",
+    ]
     m.f()
     assert (m.log, m.count, m.limit) == (["x"], 11, 7)
-    assert lib.edit(m, "# a comment\nlog = []\ncount = 0\ndef f():\n    global count\n    count += 10\nlimit = 7\n") == []
+    assert (
+        lib.edit(
+            m, "# a comment\nlog = []\ncount = 0\ndef f():\n    global count\n    count += 10\nlimit = 7\n"
+        )
+        == []
+    )
 
 
 def test_dependents_run_too(lib):
@@ -94,7 +108,10 @@ def test_failure_changes_nothing(lib):
     sys.modules["liverules"].closed = closed
     m = lib.new("import liverules\ndef f(): return 'v1'\nliverules.add('a', f)\nn = 1\nclass C:\n    k = 1\n")
     c = m.C()
-    for bad in ("def f(: pass", "import liverules\ndef f(): return 'v2'\nliverules.add('b', f, lambda: liverules.closed.append('b'))\nn = 2\nclass C:\n    k = 2\n1/0\n"):
+    for bad in (
+        "def f(: pass",
+        "import liverules\ndef f(): return 'v2'\nliverules.add('b', f, lambda: liverules.closed.append('b'))\nn = 2\nclass C:\n    k = 2\n1/0\n",
+    ):
         with pytest.raises((SyntaxError, ZeroDivisionError)):
             lib.edit(m, bad)
         assert (m.f(), m.n, c.k, m.C.k) == ("v1", 1, 1, 1)
@@ -173,11 +190,16 @@ def test_super_subclass_dataclass_property_static(lib):
 
 
 def test_slots_and_enum_fall_back_to_a_swap(lib):
-    m = lib.new("import enum\nclass S:\n    __slots__ = ('a',)\n    def f(self): return 1\nclass E(enum.Enum):\n    X = 1\n")
+    m = lib.new(
+        "import enum\nclass S:\n    __slots__ = ('a',)\n    def f(self): return 1\nclass E(enum.Enum):\n    X = 1\n"
+    )
     s = m.S()
     s.a = 3
     lib.main["E"] = m.E
-    lib.edit(m, "import enum\nclass S:\n    __slots__ = ('a',)\n    def f(self): return 2\nclass E(enum.Enum):\n    X = 1\n    Y = 2\n")
+    lib.edit(
+        m,
+        "import enum\nclass S:\n    __slots__ = ('a',)\n    def f(self): return 2\nclass E(enum.Enum):\n    X = 1\n    Y = 2\n",
+    )
     assert (s.f(), s.a, lib.main["E"].Y.value) == (2, 3, 2)
 
 
@@ -238,7 +260,8 @@ def test_cells_keep_identity(lib):
     before = dict(ns)
     exec("class T:\n    extra = 5\n    def f(self): return 2\ndef h(): return 2", ns)
     lib.live.cell(before)
-    assert (ns["t"].f(), ns["t"].extra, ns["held"][0]()) == (2, 5, 2)
+    assert (ns["t"].f(), ns["t"].extra) == (2, 5)
+    assert (ns["held"][0](), ns["h"]()) == (1, 2)  # a function as in any Python
 
 
 def test_future_annotations_and_docstring(lib):
@@ -266,10 +289,13 @@ def test_packages_and_relative_imports(lib, tmp_path):
 
 # -- what depends on a change ------------------------------------------------------------------------------
 
+
 def test_files_that_import_from_a_changed_one_follow(lib):
     c = lib.new("LIMIT = 5\ndef f(): return 1\ndef deco(f):\n    def w(): return ('d1', f())\n    return w\n")
     n = c.__name__
-    m = lib.new(f"import {n} as c\nfrom {n} import LIMIT, f, deco\nx, y, z, kept = LIMIT + 1, c.LIMIT, f(), []\ndef get(): return LIMIT\ntop = [get()]\n@deco\ndef g(): return 0\n")
+    m = lib.new(
+        f"import {n} as c\nfrom {n} import LIMIT, f, deco\nx, y, z, kept = LIMIT + 1, c.LIMIT, f(), []\ndef get(): return LIMIT\ntop = [get()]\n@deco\ndef g(): return 0\n"
+    )
     star = lib.new(f"from {n} import *\ndef f(): return 'own'\ndef get(): return LIMIT, f()\n")
     exec(f"from {n} import LIMIT, f as g", lib.main)
     lib.live.cell({}, f"from {n} import LIMIT, f as g")
@@ -280,10 +306,15 @@ def test_files_that_import_from_a_changed_one_follow(lib):
 
 
 def test_an_edit_of_a_helper_leaves_the_data_of_other_files(lib):
-    c = lib.new("def f(): return 1\nclass Store:\n    def __init__(self): self.d = []\n    def n(self): return f()\n")
+    c = lib.new(
+        "def f(): return 1\nclass Store:\n    def __init__(self): self.d = []\n    def n(self): return f()\n"
+    )
     m = lib.new(f"from {c.__name__} import f, Store\nstore, table, log = Store(), {{'f': f}}, []\n")
     held = (m.store, m.table)
-    lib.edit(c, "def f(): return 2\nclass Store:\n    def __init__(self): self.d = []\n    def n(self): return f() + 1\n")
+    lib.edit(
+        c,
+        "def f(): return 2\nclass Store:\n    def __init__(self): self.d = []\n    def n(self): return f() + 1\n",
+    )
     assert (m.store, m.table) == held and m.store.n() == 3 and m.table["f"]() == 2
 
 
@@ -323,7 +354,11 @@ def test_what_is_deleted_is_missed_at_once(lib):
     lib.live.cell({}, f"from {c.__name__} import f")
     lib.write("def g(): return 1\n", c.__name__)
     done, failed = lib.live.sync()
-    assert done == {c.__name__: ["f"]} and "cannot import name 'f'" in str(failed[user.__name__]) and "f" not in lib.main
+    assert (
+        done == {c.__name__: ["f"]}
+        and "cannot import name 'f'" in str(failed[user.__name__])
+        and "f" not in lib.main
+    )
     assert user.f() == 1  # the last version that loaded stays
     m = lib.new("def f(): return 1\nx = f()\n")
     with pytest.raises(NameError):
@@ -370,7 +405,11 @@ def test_a_failed_edit_takes_back_what_it_did_to_data(lib):
     text = f"from {c.__name__} import table\ntools = {{}}\ndef tool(f):\n    tools[f.__name__] = f\n    return f\n@tool\ndef a(): return 1\n"
     m = lib.new(text)
     with pytest.raises(ZeroDivisionError):
-        lib.edit(m, text.replace("return 1", "return 2") + "table['b'], table['a'] = 1, 5\n@tool\ndef b(): return 1\n1/0\n")
+        lib.edit(
+            m,
+            text.replace("return 1", "return 2")
+            + "table['b'], table['a'] = 1, 5\n@tool\ndef b(): return 1\n1/0\n",
+        )
     assert c.table == {"a": 1} and list(m.tools) == ["a"] and m.tools["a"]() == 1
 
 
@@ -393,9 +432,13 @@ def test_wrappers_and_frozen_things_held_elsewhere_follow(lib):
 
 # -- cells --------------------------------------------------------------------------------------------------
 
+
 def test_a_cell_that_picks_another_thing_leaves_the_first(lib):
     ns = lib.main
-    exec("def make(n):\n    class C: k = n\n    return C\nfs, cs = {'a': lambda: 1, 'b': lambda: 2}, [make(1), make(2)]\nf, C = fs['a'], cs[0]", ns)
+    exec(
+        "def make(n):\n    class C: k = n\n    return C\nfs, cs = {'a': lambda: 1, 'b': lambda: 2}, [make(1), make(2)]\nf, C = fs['a'], cs[0]",
+        ns,
+    )
     before = dict(ns)
     exec("f, C = fs['b'], cs[1]", ns)
     lib.live.cell(before, "f, C = fs['b'], cs[1]")
@@ -404,10 +447,13 @@ def test_a_cell_that_picks_another_thing_leaves_the_first(lib):
 
 # -- files --------------------------------------------------------------------------------------------------
 
+
 def test_two_saves_within_one_tick_of_the_clock(lib, monkeypatch):
     m = lib.new("x = 1\n")
     stamp = lib.live._stamp(m.__file__)
-    monkeypatch.setattr(lib.live, "_stamp", lambda path: stamp)  # a clock with ticks of 4 ms, as Linux had until 6.13
+    monkeypatch.setattr(
+        lib.live, "_stamp", lambda path: stamp
+    )  # a clock with ticks of 4 ms, as Linux had until 6.13
     lib.live.stamps[m.__name__] = stamp
     lib.write("x = 2\n", m.__name__)
     assert lib.live.sync()[0] and m.x == 2
@@ -470,6 +516,7 @@ def test_a_library_that_is_a_link_is_followed(lib, tmp_path_factory):
 
 # -- while a file is loaded ---------------------------------------------------------------------------------
 
+
 def during(lib, m, text, do):
     """Save the text and call do() again and again while it is loaded in another thread; returns the errors of do()."""
     lib.write(text, m.__name__)
@@ -486,12 +533,20 @@ def during(lib, m, text, do):
 
 @pytest.mark.parametrize("end", ["def f(): return 1\n", "1/0\n"])
 def test_the_last_version_works_until_the_new_one_has_loaded(lib, end):
-    m = lib.new("import time, liverules\nliverules.add('a')\ntools = {}\ndef tool(f):\n    tools['f'] = f\n    return f\ndef g(): return 1\n@tool\ndef f(): return g()\n")
+    m = lib.new(
+        "import time, liverules\nliverules.add('a')\ntools = {}\ndef tool(f):\n    tools['f'] = f\n    return f\ndef g(): return 1\n@tool\ndef f(): return g()\n"
+    )
     held = m.f
     text = "import time, liverules\nliverules.add('b')\ntools = {}\ntime.sleep(0.1)\n" + end
-    assert not during(lib, m, text, lambda: (m.f(), held(), m.tools.get("f", held)(), 1 / (len(lib.rules.now()) == 1)))
+    assert not during(
+        lib, m, text, lambda: (m.f(), held(), m.tools.get("f", held)(), 1 / (len(lib.rules.now()) == 1))
+    )
     failed = "0" in end
-    assert [r["what"] for r in lib.rules] == ["a" if failed else "b"] and hasattr(m, "g") == failed and list(m.tools) == ["f"] * failed
+    assert (
+        [r["what"] for r in lib.rules] == ["a" if failed else "b"]
+        and hasattr(m, "g") == failed
+        and list(m.tools) == ["f"] * failed
+    )
 
 
 def test_a_failed_edit_leaves_what_others_did_meanwhile(lib):
@@ -527,19 +582,27 @@ app = App()
 """
 
 
-@pytest.mark.parametrize("old, new", [
-    ("@tool\ndef a(): return 1", "@tool\ndef a(): return 2"),
-    ("@tool\ndef a(): return 1", "@tool\ndef a(k=1): return 2"),
-    ("@tool\ndef a(): return 1\n@tool\ndef b(): return 1", "@tool\ndef b(): return 1"),
-    ("put('a')", "put('b')"),
-    ("put('a')\ntable['c'] = 1", "put('a')"),
-    ("for x in 'ab': table[x] = 1", "for x in 'a': table[x] = 1"),
-    ("@when('x')\ndef a(): return 1\n@when('x')\ndef b(): return 1", "@when('y')\ndef a(): return 1\n@when('x')\ndef b(): return 2"),
-    ("@app.route('/')\ndef a(): return 1", "@app.route('/')\ndef a(): return 2"),
-])
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("@tool\ndef a(): return 1", "@tool\ndef a(): return 2"),
+        ("@tool\ndef a(): return 1", "@tool\ndef a(k=1): return 2"),
+        ("@tool\ndef a(): return 1\n@tool\ndef b(): return 1", "@tool\ndef b(): return 1"),
+        ("put('a')", "put('b')"),
+        ("put('a')\ntable['c'] = 1", "put('a')"),
+        ("for x in 'ab': table[x] = 1", "for x in 'a': table[x] = 1"),
+        (
+            "@when('x')\ndef a(): return 1\n@when('x')\ndef b(): return 1",
+            "@when('y')\ndef a(): return 1\n@when('x')\ndef b(): return 2",
+        ),
+        ("@app.route('/')\ndef a(): return 1", "@app.route('/')\ndef a(): return 2"),
+    ],
+)
 def test_tables_hold_what_a_new_process_would_put_there(lib, old, new):
     def look(m):
-        show = lambda x: (x.__name__, x()) if callable(x) else [show(y) for y in x] if isinstance(x, list) else x  # noqa: E731
+        show = lambda x: (
+            (x.__name__, x()) if callable(x) else [show(y) for y in x] if isinstance(x, list) else x
+        )
         maps = [{k: show(v) for k, v in d.items() if v != []} for d in (m.table, m.on, m.app.r)]
         return maps, show(m.tools), {show(x) for x in m.seen}, [x is getattr(m, x.__name__) for x in m.tools]
 
@@ -562,7 +625,9 @@ def test_what_was_added_while_it_ran_stays_in_the_tables(lib):
 
 
 def test_a_new_body_does_not_need_its_decorator_again(lib):
-    d = lib.new("class App:\n    used = False\n    def route(self, f):\n        assert not self.used\n        f.mark, self.f = 'x', f\n        return f\n")
+    d = lib.new(
+        "class App:\n    used = False\n    def route(self, f):\n        assert not self.used\n        f.mark, self.f = 'x', f\n        return f\n"
+    )
     text = f"from {d.__name__} import App\napp = App()\n@app.route\ndef f(): return 1\n"
     m = lib.new(text)
     m.app.used = True  # such as Flask after its first request
@@ -575,6 +640,7 @@ def test_a_new_body_does_not_need_its_decorator_again(lib):
 
 
 # -- whose thing it is --------------------------------------------------------------------------------------
+
 
 def test_objects_that_answer_every_question_with_an_error(lib):
     text = "class Cfg(dict):\n    def __getattr__(self, k): return self[k]\ncfg = Cfg(a={n})\n"
@@ -604,6 +670,7 @@ def test_a_wrapped_function_of_the_same_name_follows(lib):
 
 # -- files that use each other ------------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("bad", ["def (\n", "1/0\n"])
 def test_a_change_reaches_a_file_that_was_broken_meanwhile(lib, bad):
     a = lib.new("K = 1\n")
@@ -615,7 +682,9 @@ def test_a_change_reaches_a_file_that_was_broken_meanwhile(lib, bad):
     assert (b.x, b.f()) == (2, 2)
 
 
-@pytest.mark.parametrize("text", ["try:\n    from A import K\nexcept ImportError:\n    K = 0\n", "if True:\n    from A import K\n"])
+@pytest.mark.parametrize(
+    "text", ["try:\n    from A import K\nexcept ImportError:\n    K = 0\n", "if True:\n    from A import K\n"]
+)
 def test_an_import_in_a_block_follows(lib, text):
     a = lib.new("K = 1\n")
     b = lib.new(text.replace("A", a.__name__) + "x = K\n")
@@ -627,7 +696,10 @@ def test_a_library_becomes_a_package(lib, tmp_path):
     m = lib.new("def f(): return 1\nlog = []\n")
     n, _ = m.__name__, m.log.append(1)
     (tmp_path / f"{n}.py").unlink(), (tmp_path / n).mkdir()
-    (tmp_path / n / "__init__.py").write_text("from .sub import f\nlog = []\n"), (tmp_path / n / "sub.py").write_text("def f(): return 2\n")
+    (
+        (tmp_path / n / "__init__.py").write_text("from .sub import f\nlog = []\n"),
+        (tmp_path / n / "sub.py").write_text("def f(): return 2\n"),
+    )
     lib.live.sync()
     assert not lib.live.sync()[1] and importlib.import_module(n + ".sub").f() == m.f() == 2 and m.log == [1]
     (tmp_path / n / "__init__.py").write_text("X = 1\n")
@@ -659,7 +731,13 @@ def own_files(tmp_path, how, code):
     src = Path(live_module.__file__).parents[2]
     if not (tmp_path / "src").exists():
         shutil.copytree(src, tmp_path / "src", ignore=shutil.ignore_patterns("__pycache__"))
-    r = subprocess.run([sys.executable, "-c", OWN + code, how], env={**os.environ, "PYTHONPATH": str(tmp_path / "src")}, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(
+        [sys.executable, "-c", OWN + code, how],
+        env={**os.environ, "PYTHONPATH": str(tmp_path / "src")},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert not r.returncode, r.stderr
     return json.loads(r.stdout)
 
@@ -678,7 +756,13 @@ def test_a_module_whose_load_was_stopped_is_still_followed(lane, tmp_path, folde
     f = tmp_path / f"{folder}pxslow.py"
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text("import time\nX = 1\n")
-    s = lane([{"python": f"open({str(f)!r}, 'w').write('import time\\nopen(\"began\", \"w\").close()\\nwhile True: time.sleep(0.01)\\nX = 2\\n')\n5"}])
+    s = lane(
+        [
+            {
+                "python": f"open({str(f)!r}, 'w').write('import time\\nopen(\"began\", \"w\").close()\\nwhile True: time.sleep(0.01)\\nX = 2\\n')\n5"
+            }
+        ]
+    )
     s.py("import pxslow")
     s.wire.send("user", text="go")
     s.wait_for((tmp_path / "began").exists)
@@ -704,24 +788,34 @@ print(json.dumps([[[src(x) for x in r] for r in kinds], sorted(there), others]))
 
 
 def test_an_update_of_lanes_own_files_while_it_runs(tmp_path):
-    out = own_files(tmp_path, "plain", """
+    out = own_files(
+        tmp_path,
+        "plain",
+        """
 ui, n = Path(app.__file__).parent, len(api.commands)
 def edit(name, old, new):
     f = ui / name
     assert old in f.read_text()
     f.write_text(f.read_text().replace(old, new, 1))
-edit("choices.py", "def safe(text):", "def brand_new(text):\\n    return text\\n\\n\\ndef safe(text):")
+edit("choices.py", "def safe(text: object) -> str:", "def brand_new(text):\\n    return text\\n\\n\\ndef safe(text: object) -> str:")
 edit("curves.py", "from .choices import cut, safe", "from .choices import brand_new, cut, safe")
 edit("defaults.py", '@command("new"', '@command("newer"')
 done, failed = api.live.sync()
 from lane.ui import curves
 names = [c["name"] for c in api.commands]
 print(json.dumps([sorted(done), [str(e) for e in failed.values()], curves.brand_new(1), len(api.commands) - n, names.count("new"), names.count("newer")]))
-""")
-    assert out[1:] == [[], 1, 0, 0, 1] and {"lane.ui.choices", "lane.ui.curves", "lane.ui.defaults"} <= set(out[0])
+""",
+    )
+    assert out[1:] == [[], 1, 0, 0, 1] and {"lane.ui.choices", "lane.ui.curves", "lane.ui.defaults"} <= set(
+        out[0]
+    )
 
 
 def test_a_value_in_an_object_is_added_to(lib):
-    m = lib.new("import types\nconf = types.SimpleNamespace(n=1)\nconf.n += 1\nrows = {'a': 1}\nrows['a'] += 1\n")
-    lib.edit(m, "import types\nconf = types.SimpleNamespace(n=1)\nconf.n += 5\nrows = {'a': 1}\nrows['a'] += 5\n")
+    m = lib.new(
+        "import types\nconf = types.SimpleNamespace(n=1)\nconf.n += 1\nrows = {'a': 1}\nrows['a'] += 1\n"
+    )
+    lib.edit(
+        m, "import types\nconf = types.SimpleNamespace(n=1)\nconf.n += 5\nrows = {'a': 1}\nrows['a'] += 5\n"
+    )
     assert (m.conf.n, m.rows) == (6, {"a": 6})

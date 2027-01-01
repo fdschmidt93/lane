@@ -1,15 +1,23 @@
 """Your functions and objects: use them, change them, add your own."""
+
 import re
 from collections.abc import Callable, Iterable
 
 from lane.core.loop import Event  # noqa: F401  (for your functions)
-from lane.live import agents, attention, display, files, jobs, state
+from lane.live import attention, display, files, jobs, state
 from lane.live.agents import Agent
+from lane.live.agents import start as _start
 from lane.live.jobs import Job, Output
 from lane.live.me import Me
 
 
-def bash(script: str, *args: object, input: str | Iterable[object] | None = None, cwd: str | None = None, timeout: float | None = None) -> Output:
+def bash(
+    script: str,
+    *args: object,
+    input: str | Iterable[object] | None = None,
+    cwd: str | None = None,
+    timeout: float | None = None,
+) -> Output:
     r"""Run a bash script. Never use `subprocess`. Failure does not raise.
 
     Returns:
@@ -40,14 +48,16 @@ def bg(do: Callable, *args: object, name: str | None = None, **options: object) 
             .out: str  # so far, with .lines
             .status: str  # "running", "ok", "exit 1", "stopped"
             .wait(timeout: float | None = None) -> object  # what `do` returned
-            .on_line(pattern: str | re.Pattern, do: Callable[[str], object]) -> Job  # calls do(line) for each match
+            .on_line(pattern: str | re.Pattern, do: Callable[[str], object] | None) -> Job  # calls do(line) for each match; None ends that
             .stop() -> None
     """
     return jobs.bg(do, *args, name=name, **options)
 
 
 @files.also
-def edit(path: str, old: str | re.Pattern | list[tuple[str | re.Pattern, str]], new: str | None = None) -> str:
+def edit(
+    path: str, old: str | re.Pattern | list[tuple[str | re.Pattern, str]], new: str | None = None
+) -> str:
     r"""Replace a text that occurs once, or every match of a pattern. A list of changes is made all or none.
 
     Returns:
@@ -74,40 +84,92 @@ def write(path: str, text: str) -> str:
     return place.save()
 
 
-def agent(task: str, model: str | None = None, thinking: str | None = None, tags: Iterable[str] = (), fork: bool = False,
-          worktree: bool = False, *, name: str | None = None, cwd: str | None = None, returns: object = None) -> Agent:
+me: Agent = Me()
+r"""You: an Agent, as are those that agent() starts. print(me) sums it up, with the size of your context and when it is compacted.
+
+Attributes of each Agent:
+    .folder: Path
+    .jobs["name"]: Job  # all of yours: for job in me.jobs
+    .agents["name"]: Agent  # any agent, also one that others started; for a in me.agents: those that report to you
+    .messages: list[dict]  # its conversation; .history also has what was compacted away
+    .cells: list[str]  # the code of its earlier cells; each has .run()
+    .model: str; .thinking: str  # yours can be set
+    .status: str  # "waiting", "starting", "working", "paused", "done" (also all of its agents, jobs and timers), "failed", "stopped", "idle" (of the user, with nothing to do)
+    .report: object  # its last message, or the value for `returns`
+    .parent: Agent | None  # who gets its report; can be set for agents below you
+    .wait(timeout: float | None = None) -> object  # until it is done; its report
+    .tell(text: str) -> None  # steer it, give it more to do, also if it is done or failed, or answer it
+    .ask(text: str) -> Job  # .wait() gives the answer; without that it comes as a message, and until then you are not done
+    .stop() -> None  # an agent below you, with all agents below it
+
+Examples:
+    for a in lead.agents: a.parent = me  # these go on and report to you, and only the lead is stopped
+    lead.stop()
+    db = me.parent.ask("sqlite or postgres?").wait()
+"""
+
+
+def agent(
+    task: str,
+    model: str | None = None,
+    thinking: str | None = None,
+    tags: Iterable[str] = (),
+    fork: Agent | None = None,
+    worktree: bool = False,
+    *,
+    name: str | None = None,
+    cwd: str | None = None,
+    returns: object = None,
+    agents: Iterable[Agent] = (),
+) -> Agent:
     r"""Start an agent like you.
 
     Args:
         tags: the user sees agents with the same tag as one group
-        fork: it knows this whole conversation, not only its task
+        fork: me or another agent, whose whole conversation and variables it gets a copy of, besides its task
         worktree: it works on a git branch of its own
         returns: a type or a JSON schema for its result
-
-    Returns:
-        Agent:
-            .wait(timeout: float | None = None) -> object  # its last message, or the value for `returns`
-            .report: object  # the same, without waiting
-            .status: str  # "working", "done", "failed", "stopped"
-            .tell(text: str) -> None  # steer it, or give it more to do; it reaches you with me.parent.tell()
-            .stop() -> None
+        agents: agents you have already started, also done ones: they report to this one instead of to you
 
     Examples:
         def care(part: str) -> str:  # each part is fixed as soon as its review is done
             bugs = agent(f"Review {part}. For each bug: file, line, what", tags=["review"], returns=list[dict]).wait()
             return agent(f"Fix these, each with a test: {bugs}", tags=["fix"]).wait() if bugs else "clean"
         for p in parts: bg(care, p)
+        for area, files in plan.items():  # a whole tree, from below: you hear only from the leads
+            team = [agent(f"Review {f}", fork=scout) for f in files]
+            agent(f"Your agents are reviewing {area}, one file each. Steer who goes astray, then join what they found", name=area, agents=team)
     """
-    return agents.start(task, name, model=model, thinking=thinking, tags=tags, fork=fork, worktree=worktree, cwd=cwd, returns=returns)
+    return _start(
+        task,
+        name,
+        model=model,
+        thinking=thinking,
+        tags=tags,
+        fork=fork,
+        worktree=worktree,
+        cwd=cwd,
+        returns=returns,
+        agents=agents,
+    )
 
 
-def show(value: object, name: str | None = None, *, y: str | list[str] | None = None, x: str | None = None, by: str | None = None) -> None:
+def show(
+    value: object,
+    name: str | None = None,
+    *,
+    y: str | list[str] | None = None,
+    x: str | None = None,
+    by: str | None = None,
+) -> None:
     r"""Show something to the user, and print it for you as well. The display persists if `name` is set, and then follows changes of a file.
 
     Examples:
         show(rows); show("results.json", "results")  # tables: list[dict], DataFrame, json, jsonl, csv, parquet
         show(fig); show("plot.png"); show("src/a.py:10-40"); show("**3** of 9 done")  # pictures, code, Markdown
         show("log.jsonl", "loss", y=["loss", "eval_loss"], x="step", by="run")  # curves, one for each run
+        from visuals import beside, heatmap, line  # any chart, as a dict: an option of ECharts that you can change; help("visuals")
+        show(heatmap("sweep.csv", x="batch", y="lr", value="accuracy", label={"show": True}), "sweep")
     """
     display.show(value, name, y=y, x=x, by=by)
 
@@ -116,19 +178,6 @@ def wake(text: str) -> None:
     r"""Start a new turn with `text` as its message, or add it to the current turn. For callbacks."""
     attention.wake(text)
 
-
-me = Me()
-r"""Your own state. print(me) sums it up, with the size of your context and when it is compacted.
-
-Attributes:
-    .folder: Path
-    .jobs["name"]: Job  # all of them: for job in me.jobs
-    .agents["name"]: Agent  # any agent, also one that others started; for a in me.agents: yours
-    .messages: list[dict]  # this conversation; .history also has what was compacted away
-    .cells: list[str]  # the code of your earlier cells; each has .run()
-    .model: str  # can be set
-    .thinking: str  # can be set
-"""
 
 loop = state.loop
 r"""Calls your functions later or when something happens, even after your turn has ended. Both return an object with .stop().

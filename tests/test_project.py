@@ -1,4 +1,5 @@
 """Modules of a project follow their files as a whole: in place if only bodies changed, else loaded anew."""
+
 import importlib
 import sys
 import textwrap
@@ -23,7 +24,9 @@ def pro(tmp_path, monkeypatch):
 
         def write(self, **files):
             for name, text in files.items():
-                f = (tmp_path if name.startswith("lib__") else top) / (name.replace("__init__", "/@").replace("__", "/").replace("@", "__init__") + ".py")
+                f = (tmp_path if name.startswith("lib__") else top) / (
+                    name.replace("__init__", "/@").replace("__", "/").replace("@", "__init__") + ".py"
+                )
                 f.parent.mkdir(parents=True, exist_ok=True)
                 f.write_text(textwrap.dedent(text))
             importlib.invalidate_caches()
@@ -59,32 +62,65 @@ NET = """
 def test_a_new_body_goes_in_place(pro):
     pro.write(pxnet=NET)
     pro.cell("import pxnet\nfrom pxnet import Net\nnet = Net(); net.n = 5; run = net.forward; kind = Net")
-    done, failed = change(pro, pxnet="# one line more\n" + textwrap.dedent(NET).replace("x + self.n", "sum(x * k for k in [self.n])").replace("Add.", "Multiply."))
+    done, failed = change(
+        pro,
+        pxnet="# one line more\n"
+        + textwrap.dedent(NET)
+        .replace("x + self.n", "sum(x * k for k in [self.n])")
+        .replace("Add.", "Multiply."),
+    )
     assert (done, failed) == ({"pxnet": ["Net"]}, {})
-    pro.cell("_ = net.forward(3), run(3), Net().forward(3), kind is Net is pxnet.Net, Net.forward.__doc__, Net.forward.__code__.co_firstlineno")
+    pro.cell(
+        "_ = net.forward(3), run(3), Net().forward(3), kind is Net is pxnet.Net, Net.forward.__doc__, Net.forward.__code__.co_firstlineno"
+    )
     assert pro.main["_"] == (15, 15, 3, True, "Multiply.", 5)
 
 
 def test_more_than_a_body_loads_the_package_anew(pro):
-    pro.write(px__init__="", px__base="class Base: size = 1\nTABLE = {Base: 1}\n", px__use="from .base import Base, TABLE\nclass Sub(Base): pass\ndef look(): return TABLE[Base], Sub.size\n",
-              pxother="import px.use as u\nSIZE = u.Sub.size\n", pxalone="data = []\n")
-    pro.cell("import px.use, pxother, pxalone\nfrom px.use import Sub, look\nfrom pxother import SIZE\nold = Sub(); pxalone.data.append(1); n = 7")
+    pro.write(
+        px__init__="",
+        px__base="class Base: size = 1\nTABLE = {Base: 1}\n",
+        px__use="from .base import Base, TABLE\nclass Sub(Base): pass\ndef look(): return TABLE[Base], Sub.size\n",
+        pxother="import px.use as u\nSIZE = u.Sub.size\n",
+        pxalone="data = []\n",
+    )
+    pro.cell(
+        "import px.use, pxother, pxalone\nfrom px.use import Sub, look\nfrom pxother import SIZE\nold = Sub(); pxalone.data.append(1); n = 7"
+    )
     done, failed = change(pro, px__base="class Base: size = 2\nTABLE = {Base: 2}\n")
-    assert not failed and set(done) == {"px", "pxother"} and [*done["px"], *done["pxother"]] == ["old"] and done["px"].files == 3
-    pro.cell("_ = px.use.look(), look(), Sub().size, SIZE, pxother.SIZE, old.size, isinstance(old, Sub), pxalone.data, n")
+    assert (
+        not failed
+        and set(done) == {"px", "pxother"}
+        and [*done["px"], *done["pxother"]] == ["old"]
+        and done["px"].files == 3
+    )
+    pro.cell(
+        "_ = px.use.look(), look(), Sub().size, SIZE, pxother.SIZE, old.size, isinstance(old, Sub), pxalone.data, n"
+    )
     assert pro.main["_"] == ((2, 2), (2, 2), 2, 2, 2, 1, False, [1], 7)
 
 
-@pytest.mark.parametrize(("text", "change", "got"), [
-    ("def f(x): return x + 1\nT = [f(1)]\n", ("x + 1", "x + 2"), 3),
-    ("def g(x): return x + 1\ndef f(x): return g(x)\nT = [f(1)]\n", ("x + 1", "x + 2"), 3),
-    ("def g(x): return x + 1\nT = [*map(g, [1])]\n", ("x + 1", "x + 2"), 3),
-    ("class A:\n    def __init__(self): self.x = 2\nclass B(A): pass\nT = [B().x]\n", ("= 2", "= 3"), 3),
-    ("import functools\ndef g(): return 2\n@functools.lru_cache\ndef f(): return g()\nclass T:\n    def __class_getitem__(c, i): return f()\nf()\n", ("return 2", "return 3"), 3),
-    ("class M(type):\n    def __new__(m, n, b, d): return super().__new__(m, n, b, {**d, 'x': 2})\nclass A(metaclass=M): pass\nT = [A.x]\n", ("'x': 2", "'x': 3"), 3),
-    ("def f(x, y=1): return x + y\nT = [0]\n", ("y=1", "y=2"), 0),
-    ("def f(x): return x + 1\ng = f\nT = [g(1)]\n", ("x + 1", "x + 2"), 3),
-])
+@pytest.mark.parametrize(
+    ("text", "change", "got"),
+    [
+        ("def f(x): return x + 1\nT = [f(1)]\n", ("x + 1", "x + 2"), 3),
+        ("def g(x): return x + 1\ndef f(x): return g(x)\nT = [f(1)]\n", ("x + 1", "x + 2"), 3),
+        ("def g(x): return x + 1\nT = [*map(g, [1])]\n", ("x + 1", "x + 2"), 3),
+        ("class A:\n    def __init__(self): self.x = 2\nclass B(A): pass\nT = [B().x]\n", ("= 2", "= 3"), 3),
+        (
+            "import functools\ndef g(): return 2\n@functools.lru_cache\ndef f(): return g()\nclass T:\n    def __class_getitem__(c, i): return f()\nf()\n",
+            ("return 2", "return 3"),
+            3,
+        ),
+        (
+            "class M(type):\n    def __new__(m, n, b, d): return super().__new__(m, n, b, {**d, 'x': 2})\nclass A(metaclass=M): pass\nT = [A.x]\n",
+            ("'x': 2", "'x': 3"),
+            3,
+        ),
+        ("def f(x, y=1): return x + y\nT = [0]\n", ("y=1", "y=2"), 0),
+        ("def f(x): return x + 1\ng = f\nT = [g(1)]\n", ("x + 1", "x + 2"), 3),
+    ],
+)
 def test_what_ran_at_import_is_not_left_old(pro, text, change, got):
     pro.write(pxran=text)
     pro.cell("import pxran\npxran.T[0]")
@@ -98,7 +134,10 @@ def test_what_only_runs_as_a_script_does_not_count(pro):
     text = "def main(): return 1\nif __name__ == '__main__':\n    main()\n"
     pro.write(pxscript=text)
     pro.cell("import pxscript")
-    assert change(pro, pxscript=text.replace("return 1", "return 2")) == ({"pxscript": ["main"]}, {}) and pro.main["pxscript"].main() == 2
+    assert (
+        change(pro, pxscript=text.replace("return 1", "return 2")) == ({"pxscript": ["main"]}, {})
+        and pro.main["pxscript"].main() == 2
+    )
 
 
 def test_if_it_fails_all_stays_as_it_was(pro):
@@ -119,7 +158,10 @@ def test_if_it_fails_all_stays_as_it_was(pro):
 
 
 def test_a_library_that_uses_the_project_follows(pro):
-    pro.write(pxdata="SIZE = 1\nclass Row: pass\n", lib__pxtools="from pxdata import SIZE, Row\nimport pxdata\ncalls = []\ndef two(): return SIZE * 2, Row is pxdata.Row\n")
+    pro.write(
+        pxdata="SIZE = 1\nclass Row: pass\n",
+        lib__pxtools="from pxdata import SIZE, Row\nimport pxdata\ncalls = []\ndef two(): return SIZE * 2, Row is pxdata.Row\n",
+    )
     pro.cell("import pxtools\npxtools.calls.append(1)")
     done, failed = change(pro, pxdata="SIZE = 4\nclass Row: pass\n")
     assert not failed and pro.main["pxtools"].two() == (8, True) and pro.main["pxtools"].calls == [1]
@@ -183,5 +225,7 @@ def test_modules_that_a_job_imports_during_a_sync(pro, monkeypatch):
     pro.write(pxone="X = 1\n", **{f"pxnew{i}": "" for i in range(9)})
     pro.cell("import pxone")
     whole, new = pro.live.whole, iter(range(9))
-    monkeypatch.setattr(pro.live, "whole", lambda n: importlib.import_module(f"pxnew{next(new, 0)}") and whole(n))
+    monkeypatch.setattr(
+        pro.live, "whole", lambda n: importlib.import_module(f"pxnew{next(new, 0)}") and whole(n)
+    )
     assert not change(pro, pxone="X = 22\n")[1] and pro.main["pxone"].X == 22

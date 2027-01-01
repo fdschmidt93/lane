@@ -1,4 +1,5 @@
 """Chromium without a window, driven over a pipe (the DevTools protocol), so that no package is needed."""
+
 import base64
 import itertools
 import json
@@ -16,8 +17,21 @@ class Browser:
         def pipes():  # it reads from 3 and writes to 4
             os.dup2(there, 13), os.dup2(here, 14), os.dup2(13, 3), os.dup2(14, 4)
 
-        flags = ["--headless=new", "--remote-debugging-pipe", "--no-first-run", "--disable-gpu", "--disable-dev-shm-usage", f"--user-data-dir={profile}"]
-        self.process = subprocess.Popen(["chromium", *flags, "about:blank"], preexec_fn=pipes, close_fds=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        flags = [
+            "--headless=new",
+            "--remote-debugging-pipe",
+            "--no-first-run",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            f"--user-data-dir={profile}",
+        ]
+        self.process = subprocess.Popen(
+            ["chromium", *flags, "about:blank"],
+            preexec_fn=pipes,
+            close_fds=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         os.close(there), os.close(here)
         self.writer, self.reader = os.fdopen(out, "wb", 0), os.fdopen(back, "rb")
         self.ids, self.answers, self.events, self.news = itertools.count(1), {}, [], threading.Condition()
@@ -38,7 +52,12 @@ class Browser:
     def do(self, method, session=None, **params):
         """It has long for that, as its first start on a busy computer takes more than half a minute."""
         id = next(self.ids)
-        self.writer.write(json.dumps({"id": id, "method": method, "params": params, **({"sessionId": session} if session else {})}).encode() + b"\0")
+        self.writer.write(
+            json.dumps(
+                {"id": id, "method": method, "params": params, **({"sessionId": session} if session else {})}
+            ).encode()
+            + b"\0"
+        )
         with self.news:
             assert self.news.wait_for(lambda: id in self.answers, 120), f"no answer to {method}"
             m = self.answers.pop(id)
@@ -55,7 +74,9 @@ class Page:
 
     def __init__(self, browser, url, width=1000, height=760, there="chat && $('textarea')"):
         self.browser = browser
-        context = browser.do("Target.createBrowserContext")["browserContextId"]  # with its own cookies and storage
+        context = browser.do("Target.createBrowserContext")[
+            "browserContextId"
+        ]  # with its own cookies and storage
         target = browser.do("Target.createTarget", url="about:blank", browserContextId=context)["targetId"]
         self.session = browser.do("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
         for domain in ("Page", "Runtime", "Log"):
@@ -71,14 +92,27 @@ class Page:
         self.until(there)
 
     def size(self, width, height, phone=False):
-        self.do("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1.5, mobile=phone)
+        self.do(
+            "Emulation.setDeviceMetricsOverride",
+            width=width,
+            height=height,
+            deviceScaleFactor=1.5,
+            mobile=phone,
+        )
         self.do("Emulation.setTouchEmulationEnabled", enabled=phone)
 
     def dark(self, yes=True):
-        self.do("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark" if yes else "light"}])
+        self.do(
+            "Emulation.setEmulatedMedia",
+            features=[{"name": "prefers-color-scheme", "value": "dark" if yes else "light"}],
+        )
 
     def js(self, code):
-        code = "(async () => { const chat = document.querySelector('lane-chat'), $ = (s) => chat.shadowRoot.querySelector(s), $$ = (s) => [...chat.shadowRoot.querySelectorAll(s)]; return " + code + " })()"
+        code = (
+            "(async () => { const chat = document.querySelector('lane-chat'), $ = (s) => chat.shadowRoot.querySelector(s), $$ = (s) => [...chat.shadowRoot.querySelectorAll(s)]; return "
+            + code
+            + " })()"
+        )
         r = self.do("Runtime.evaluate", expression=code, awaitPromise=True, returnByValue=True)
         assert "exceptionDetails" not in r, json.dumps(r["exceptionDetails"])[:1000]
         return r["result"].get("value")
@@ -92,11 +126,19 @@ class Page:
             except AssertionError:  # the page is not there yet
                 pass
             time.sleep(0.05)
-        raise AssertionError(f"not within {timeout} s: {code}\n{self.js('(chat ? $(`.frame`) : document.body).innerText')}")
+        raise AssertionError(
+            f"not within {timeout} s: {code}\n{self.js('(chat ? $(`.frame`) : document.body).innerText')}"
+        )
 
     def key(self, key, code=0, text=None):
         for kind in ("keyDown", "keyUp"):
-            self.do("Input.dispatchKeyEvent", type=kind, key=key, windowsVirtualKeyCode=code, **({"text": text} if text and kind == "keyDown" else {}))
+            self.do(
+                "Input.dispatchKeyEvent",
+                type=kind,
+                key=key,
+                windowsVirtualKeyCode=code,
+                **({"text": text} if text and kind == "keyDown" else {}),
+            )
 
     def write(self, text, into="textarea"):
         self.js(f"$({into!r}).focus()")
@@ -108,5 +150,15 @@ class Page:
             f.write(base64.b64decode(self.do("Page.captureScreenshot", format="png")["data"]))
 
     def problems(self):
-        bad = lambda e: e["method"] == "Runtime.exceptionThrown" or e["method"] == "Log.entryAdded" and e["params"]["entry"]["level"] == "error" or e["method"] == "Runtime.consoleAPICalled" and e["params"]["type"] in ("error", "warning")
-        return [json.dumps(e["params"])[:500] for e in self.browser.events if e.get("sessionId") == self.session and bad(e)]
+        bad = lambda e: (
+            e["method"] == "Runtime.exceptionThrown"
+            or e["method"] == "Log.entryAdded"
+            and e["params"]["entry"]["level"] == "error"
+            or e["method"] == "Runtime.consoleAPICalled"
+            and e["params"]["type"] in ("error", "warning")
+        )
+        return [
+            json.dumps(e["params"])[:500]
+            for e in self.browser.events
+            if e.get("sessionId") == self.session and bad(e)
+        ]

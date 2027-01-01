@@ -1,4 +1,7 @@
 """Other agents: each has its own process, interpreter and conversation."""
+
+from __future__ import annotations
+
 import dataclasses
 import io
 import itertools
@@ -11,62 +14,77 @@ import time
 import types
 import typing
 import weakref
+from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from lane.core import box
+from lane.core import box, past
+from lane.core.loop import Event
+from lane.core.wire import ChatMessage, Request, SessionInfo
 
 from . import state
+
+if TYPE_CHECKING:
+    from _typeshed import ReadableBuffer
+
+    from .cells import Past
+    from .jobs import Thread
 
 
 class Agents(dict):
     """All agents that it knows by name; `for a in agents` gives them, not their names."""
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Agent]:
         return iter(list(self.values()))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return "\n".join(map(repr, self.values())) or "no agents"
 
-    def __missing__(self, name):
+    def __missing__(self, name: str) -> Agent:
         """Any other agent here, as it is now."""
+        if name == state.id:
+            from .me import Me
+
+            return Me()
         try:
             x = {x["name"]: x for x in state.call("agent.list", name=name)["agents"]}[name]
         except RuntimeError as e:
             raise KeyError(str(e)) from None
-        a = Agent(name, x["task"], x["root"], x["tags"], known=False)
-        a.status, a.said, a.value, a.started = x["status"], x["report"], x["data"], x["began"] or a.started
-        if a.status in ("done", "failed", "stopped", "idle"):
-            a.done.set()
+        a = _objects.get(name) or Agent(name, x["task"], x["root"], x["tags"], known=False)
+        a.started = x["began"] or a.started
         return a
 
-    def get(self, name, default=None):
+    def get(self, name: str, default: Agent | None = None) -> Agent | None:  # ty: ignore[incompatible-method-override]
         try:
             return self[name]
         except KeyError:
             return default
 
-    def __contains__(self, x):
-        return self.get(getattr(x, "name", x)) is not None
+    def __contains__(self, x: object) -> bool:
+        return self.get(getattr(x, "name", x)) is not None  # ty: ignore[invalid-argument-type]
 
-    def mine(self, name):
-        """The agent of this name that you started, or None."""
+    def mine(self, name: str | None) -> Agent | None:
+        """The agent of this name that reports to you, or None."""
         return super().get(name)
 
-    def tagged(self, tag):
+    def tagged(self, tag: str) -> list[Agent]:
         """Those with a tag: for a in agents.tagged("review"): a.tell("…")"""
         return [a for a in self.values() if "-".join(tag.strip("# ").split()) in a.tags]
 
 
 agents = Agents()
-_objects = weakref.WeakValueDictionary()  # every Agent that somebody here holds, also those that others have started
+# every other Agent that somebody here holds, also those that report to others, so that it is right when it has another parent
+_objects: weakref.WeakValueDictionary[str, Agent] = weakref.WeakValueDictionary()
+ENDED = "done", "failed", "stopped"
 
 
 class Agent:
-    """An agent. It begins with copies of your kit.py, lib/ and live/.
+    """An agent: `me`, or another one. One that you start begins with copies of your kit.py, lib/ and live/.
 
     Attributes, besides those in kit.py:
-        .running: bool
-        .tags: list[str]
+        .name: str; .task: str; .tags: list[str]; .running: bool
+        .context, .window, .tokens: int; .cost: float  # US dollars, without its agents
         .root: str  # the folder it works in; with worktree=True that of its branch, made from the last commit
         .diff() -> str  # what it changed there
 
@@ -75,37 +93,137 @@ class Agent:
         for a in me.agents.tagged("review"): a.tell("Skip the tests.")
     """
 
-    turn = sent = 0  # sent: messages from here
-    ended = None  # when it did, for turn.go_back()
+    turn, sent = "", 0  # sent: messages from here
+    ended: float | None = None  # when it did, for turn.go_back()
+    _id: str | None = None  # of its last report, see attention.put()
     told = True  # False from the moment it is done until that has gone through attention.policy
 
-    def __init__(self, name, task, root=None, tags=(), known=True, turn=0):
+    def __init__(
+        self,
+        name: str,
+        task: str,
+        root: Path | str | None = None,
+        tags: Iterable[str] = (),
+        known: bool = True,
+        turn: str = "",
+    ) -> None:
         self.name, self.task, self.root, self.tags = name, task, root or state.root, list(tags)
-        self.status, self.said, self.started = "starting", "", time.time()  # said: its last message as a text
-        self.value = None  # the last message that fits returns=, as JSON, also after the user has asked it something
+        # _status, _said, _value: what lane has sent of those that report here; all others are asked for each time
+        self._status, self._said, self.started = "starting", "", time.time()
+        # the last message that fits returns=, as JSON, also after the user has asked it something
+        self._value: str | None = None
         self.done, self.quiet = threading.Event(), False
         self.turn = turn  # those started in the same turn report together
-        _objects[id(self)] = self
+        _objects[name] = self
         if known:
             agents[name] = self
 
-    @property
-    def running(self):
-        return not self.done.is_set()
+    def __reduce__(self) -> tuple[Any, ...]:
+        """A copy of the one that holds it, see fork=, has the same agent."""
+        return _find, (self.name,)
+
+    def _now(self) -> SessionInfo:
+        return state.call("agent.list", name=self.name)["agents"][0]
 
     @property
-    def report(self):
+    def mine(self) -> bool:
+        """Does it report to you?"""
+        return agents.mine(self.name) is not None
+
+    @property
+    def status(self) -> str:
+        if self.mine:
+            return self._status
+        try:
+            x = self._now()
+        except RuntimeError:  # its conversation is not open any more
+            return "gone"
+        return plain(x["status"], x["parent"])
+
+    folder = property(
+        lambda self: state.home / "s" / self.name, doc="Its folder: kit.py, lib/, live/ and ui/ are in it."
+    )
+    model = property(lambda self: self._now()["model"])
+    thinking = property(lambda self: self._now()["thinking"])
+    context = property(
+        lambda self: self._now()["context"], doc="Tokens of its conversation, as of the last step."
+    )
+    window = property(lambda self: self._now()["window"])
+    tokens = property(
+        lambda self: sum(self._now()["usage"].get(k, 0) for k in ("input", "cached", "written", "output")),
+        doc="All that it has used so far.",
+    )
+    cost = property(lambda self: self._now()["usage"]["cost"], doc="US dollars so far, without its agents.")
+    jobs = property(
+        lambda self: {j["name"]: j for j in self._now()["jobs"]},
+        doc="What runs in it now. Of others only what lane says of it, as dicts.",
+    )
+
+    @property
+    def parent(self) -> Agent | None:
+        """The agent that gets its report, or None. me.parent.tell(text) reaches it before that."""
+        name = self._now()["parent"]
+        return agents[name] if name else None
+
+    @parent.setter
+    def parent(self, to: Agent) -> None:
+        state.call("agent.parent", name=self.name, parent=to.name)
+        if to.name != state.id:
+            left(self.name)  # lane says so, too, but that may come after the answer
+
+    @property
+    def agents(self) -> Agents:
+        """The agents below it: for a in lead.agents; .tagged(tag) gives some. me.agents["name"] is any agent here."""
+        return Agents({x["name"]: agents[x["name"]] for x in everyone() if x["parent"] == self.name})
+
+    @property
+    def messages(self) -> list[ChatMessage]:
+        """Its conversation as it sees it: dicts with role ("system", "user", "assistant", "tool"), content, and tool_calls."""
+        from .turn import NONE, load
+
+        return load(self.folder / "messages.jsonl", "[still running]" if self.running else NONE)
+
+    @property
+    def history(self) -> list[ChatMessage]:
+        """All messages of its conversation, also those compacted away since."""
+        from .compact import history
+
+        return history(self.folder / "messages.jsonl")
+
+    @property
+    def cells(self) -> list[Past]:
+        """The texts of its earlier cells in order, also from before a restart; c.run() runs one here. One that failed ends before the line that did."""
+        from .cells import past
+
+        return past(self.folder / "cells.jsonl")
+
+    @property
+    def running(self) -> bool:
+        return not self.done.is_set() if self.mine else self.status not in (*ENDED, "idle")
+
+    @property
+    def report(self) -> Any:
         """Its last message, or the value for returns=. For one that failed or was stopped, why."""
-        return self.said if self.value is None or self.status in ("failed", "stopped") else json.loads(self.value)
+        x = {"status": self._status, "report": self._said, "data": self._value} if self.mine else self._now()
+        return (
+            x["report"]
+            if x["data"] is None or x["status"] in ("failed", "stopped")
+            else json.loads(x["data"])
+        )
 
-    def wait(self, timeout=None):
+    def wait(self, timeout: float | None = None) -> Any:
         """Wait until the agent has finished its current work and return its report. Raises if it has failed or was stopped.
         If an agent writes to you meanwhile, this goes on in the background."""
         from . import attention, cells, turn
         from .jobs import Job
 
-        if not agents.mine(self.name):
-            raise RuntimeError(f"you did not start {self.name}, so its report does not come to you; ask it with tell(), its answer will wake you")
+        def check() -> None:
+            if not self.mine:
+                raise RuntimeError(
+                    f"{self.name} does not report to you, but to {self._now()['parent'] or 'nobody'}"
+                )
+
+        check()
         end = None if timeout is None else time.monotonic() + timeout
         self.quiet = True  # you get the report here, so you are not told again
         job = cells.owner()
@@ -113,6 +231,7 @@ class Agent:
             job.waits = True
         try:
             while not self.done.wait(0.05):
+                check()
                 self.quiet = True  # also after a tell() from elsewhere
                 if attention.asked() and turn.engine["job"] is job:
                     turn.background()
@@ -123,45 +242,77 @@ class Agent:
             if isinstance(job, Job):
                 job.cut = True
             raise
-        attention.drop(self.name)
-        report = {"name": self.name, "status": self.status, "report": self.said}
-        if isinstance(job, Job):
-            job.reports += (report,)
+        attention.drop(self, held=True)
+        report = {"name": self.name, "status": self._status, "report": self._said, "id": self._id}
+        if isinstance(job, Job) and job.running:  # a thread can outlive its cell
+            job.reports += ((self, report),)
         else:
-            state.send("waited", **report)
-        if self.status in ("failed", "stopped"):
+            state.send("forget", ids=[self._id])
+        if self._status in ("failed", "stopped"):
             if isinstance(job, Job):
                 job.cut = True  # the reports of others that this cell had already are not lost
-            raise RuntimeError(f"agent {self.name} {'failed' if self.status == 'failed' else 'was stopped'}: {self.said}".rstrip(": "))
+            raise RuntimeError(
+                f"agent {self.name} {'failed' if self._status == 'failed' else 'was stopped'}: {self._said}".rstrip(
+                    ": "
+                )
+            )
         return self.report
 
-    def again(self):
+    def again(self) -> None:
         """It has new work."""
         from . import attention
 
         self.done.clear()
         self.quiet, self.ended = False, None
-        attention.earlier(self.name)
+        attention.earlier(self)
 
-    def tell(self, text):
-        """Send a message. A finished agent starts working again."""
+    def tell(self, text: str) -> str | None:
+        """Send a message, which also answers what it has asked you. A finished agent starts working again, and its parent gets a new report."""
         return tell(self.name, text)
 
-    def stop(self):
+    def ask(self, text: str) -> Thread:
+        """Ask it something: a job, whose .wait() gives the answer, else that comes as a message. It answers with tell(), or with what it says at
+        the end of its turn. If it has reported already, its report stays."""
+        from .jobs import Text, Thread
+
+        # sent here, as a tell() answers the oldest question
+        said = state.request("question", name=self.name, text=str(text))
+
+        def answer() -> Any:
+            x = said()
+            if x.get("report"):  # which you read only once
+                if job.quiet:
+                    return self.wait()
+                job.shown = "its report is the answer"
+            return Text(x["text"])
+
+        job = Thread(answer, name=f"ask-{self.name}", backgrounded=True)
+        return job
+
+    def stop(self) -> None:
+        """End an agent below you, and all agents below that one. To keep one of those, give it another parent before."""
         state.call("agent.stop", name=self.name)
 
-    def diff(self):
+    def diff(self) -> str:
         """What an agent with its own worktree changed since it began: commits, changes and new files."""
         if why := box.gone(Path(self.root), state.home):
             raise RuntimeError(f"no diff: {why}")
         own = state.home / "trees" in Path(self.root).parents
-        r = subprocess.run(["bash", "-c", DIFF, "bash", "own" if own else ""], cwd=self.root, capture_output=True, text=True, errors="replace")
+        r = subprocess.run(
+            ["bash", "-c", DIFF, "bash", "own" if own else ""],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
         if r.returncode:
             raise RuntimeError(f"no diff: {r.stderr.strip()}")
         return r.stdout
 
-    def __repr__(self):
-        first = (self.said or self.task).strip().splitlines() or [""]
+    def __repr__(self) -> str:
+        first = (
+            str(self._said if self.mine else self._now()["report"]) or self.task
+        ).strip().splitlines() or [""]
         return f"<agent {' #'.join([self.name, *self.tags])}: {self.status}, {time.time() - self.started:.0f}s: {first[0][:80]}>"
 
 
@@ -179,46 +330,85 @@ _n = itertools.count(1)
 _starting = threading.Lock()
 
 
-def _name(task, name):
+def _name(task: str, name: str | None) -> str:
     base = name or "-".join(re.findall(r"[a-z0-9]+", task.lower())[:3])[:24] or "agent"
     return box.plain(base)
 
 
-def start(task, name=None, *, tags=None, model=None, thinking=None, worktree=False, cwd=None, fork=False, returns=None):
+def start(
+    task: str,
+    name: str | None = None,
+    *,
+    tags: Iterable[str] | str | None = None,
+    model: str | None = None,
+    thinking: str | None = None,
+    worktree: bool = False,
+    cwd: Path | str | None = None,
+    fork: Agent | bool | None = None,
+    returns: Any = None,
+    agents: Iterable[Agent] = (),
+) -> Agent:
     """agent() in kit.py. It gets copies of your kit.py, lib/ and live/, and a fork your plugins/, conversation and values, too; what it
-    changes in them stays with it. A worktree begins with your last commit, without what is not committed. Tags only group
+    changes in them stays with it. agents: those that report to the new one from now on. fork= another agent: all that is copied is of that one. A worktree begins with your last commit, without what is not committed. Tags only group
     agents, for the user and for me.agents.tagged()."""
     if not task.strip():
         raise ValueError("the task is empty")
     from . import turn
 
-    at = root = state.path(cwd) if cwd else Path(state.root)
+    now = f"{state.run} {turn.turns}"  # a new process counts anew
+    mine = not fork or fork is True or fork.name == state.id  # what is copied is of this one
+    team = [a.name for a in agents]
+    at = root = state.path(cwd) if cwd else Path(state.root if mine else fork.root)
     with _starting:  # two at once would get the same name
         name = _name(task, name)
         if worktree:
             tree = _worktree(at, name)
-            root = tree / _git(at, "rev-parse", "--show-prefix").stdout.strip()  # the project may be a folder in the repository
+            # the project may be a folder in the repository
+            root = tree / _git(at, "rev-parse", "--show-prefix").stdout.strip()
             root.mkdir(parents=True, exist_ok=True)
-        copies = {}
+        copies: dict[str, str] = {}
         try:
             tags = tags if isinstance(tags, str) else [*(tags or ())]
             returns = returns and schema(returns)
-            copies = _inherit(fork)
-            new = state.call("spawn", name=name, task=task, root=str(root), model=model, thinking=thinking, tags=tags, returns=returns, **copies)
+            copies = _inherit(fork) if mine else {"like": fork.name}
+            new = state.call(
+                "spawn",
+                name=name,
+                task=task,
+                root=str(root),
+                model=model,
+                thinking=thinking,
+                tags=tags,
+                returns=returns,
+                agents=team,
+                turn=now,
+                **copies,
+            )
         except BaseException:  # it was refused, or returns= is no type
             shutil.rmtree(copies.get("fork", ""), ignore_errors=True)
             if worktree:
                 _no_worktree(at, tree)
             raise
-        a = Agent(new["name"], task, root, new.get("tags") or (), turn=turn.turns)  # with a number if there is or was one of this name
-        a.status = new.get("status", a.status)
+        for x in team:
+            left(x)
+        # with a number if there is or was one of this name
+        a = Agent(new["name"], task, root, new.get("tags") or (), turn=now)
+        a._status = new.get("status", a._status)
         return a
 
 
-PLAIN = {str: "string", int: "integer", float: "number", bool: "boolean", type(None): "null", list: "array", dict: "object"}
+PLAIN = {
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    type(None): "null",
+    list: "array",
+    dict: "object",
+}
 
 
-def schema(t):
+def schema(t: Any) -> dict[str, Any]:
     """The JSON schema of a type; a dict is one already. What only pydantic knows, it is asked for."""
     try:
         return t if isinstance(t, dict) else schema_of(t)
@@ -226,11 +416,13 @@ def schema(t):
         try:
             from pydantic import TypeAdapter
         except ImportError:
-            raise TypeError(f"returns= takes a JSON schema or a type such as list[dict], a TypedDict or a dataclass, not {t!r}") from None
+            raise TypeError(
+                f"returns= takes a JSON schema or a type such as list[dict], a TypedDict or a dataclass, not {t!r}"
+            ) from None
         return TypeAdapter(t).json_schema()
 
 
-def schema_of(t):
+def schema_of(t: Any) -> dict[str, Any]:
     """The same without pydantic; a TypeError if it is none of those types."""
     of, args = typing.get_origin(t), typing.get_args(t)
     if t in PLAIN or t is None:
@@ -246,25 +438,39 @@ def schema_of(t):
     if of in (typing.Union, types.UnionType):
         return {"anyOf": [schema_of(x) for x in args]}
     if dataclasses.is_dataclass(t):
-        need = [f.name for f in dataclasses.fields(t) if f.default is f.default_factory is dataclasses.MISSING]
+        need = [
+            f.name for f in dataclasses.fields(t) if f.default is f.default_factory is dataclasses.MISSING
+        ]
     elif typing.is_typeddict(t):
-        marks = {k: getattr(typing.get_origin(v), "_name", None) for k, v in typing.get_type_hints(t, include_extras=True).items()}  # by name, as Python 3.10 has none
+        # by name, as Python 3.10 has none
+        marks = {
+            k: getattr(typing.get_origin(v), "_name", None)
+            for k, v in typing.get_type_hints(t, include_extras=True).items()
+        }
         # __required_keys__ alone does not know the marks if annotations are texts
-        need = sorted(k for k, m in marks.items() if m == "Required" or m != "NotRequired" and k in t.__required_keys__)
+        need = sorted(
+            k for k, m in marks.items() if m == "Required" or m != "NotRequired" and k in t.__required_keys__
+        )
     else:
         raise TypeError(t)
-    return {"type": "object", "properties": {k: schema_of(v) for k, v in typing.get_type_hints(t).items()}, "required": need}
+    return {
+        "type": "object",
+        "properties": {k: schema_of(v) for k, v in typing.get_type_hints(t).items()},
+        "required": need,
+    }
 
 
-def _git(at, *args):
+def _git(at: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], cwd=at, capture_output=True, text=True)
 
 
-def _worktree(at, name):
+def _worktree(at: Path, name: str) -> Path:
     """A new folder in .lane/trees with a branch of the same name. What an earlier agent of this name did stays."""
     trees, base = state.home / "trees", f"{state.id}-{name}"
     tree, n = base, 2
-    while (trees / tree).exists() or not _git(at, "show-ref", "-q", "--verify", f"refs/heads/lane/{tree}").returncode:
+    while (trees / tree).exists() or not _git(
+        at, "show-ref", "-q", "--verify", f"refs/heads/lane/{tree}"
+    ).returncode:
         tree, n = f"{base}-{n}", n + 1
     r = _git(at, "worktree", "add", "-q", "-b", f"lane/{tree}", str(trees / tree), "HEAD")
     if r.returncode:  # after a full disk, for example, git leaves the branch
@@ -273,20 +479,26 @@ def _worktree(at, name):
     return trees / tree
 
 
-def _no_worktree(at, tree):
+def _no_worktree(at: Path, tree: Path) -> None:
     """Take back what _worktree() has made."""
     _git(at, "worktree", "remove", "--force", str(tree)), _git(at, "branch", "-D", f"lane/{tree.name}")
 
 
-def _inherit(full):
+def _inherit(full: Agent | bool | None) -> dict[str, str]:
     """What a new agent gets from this one: always its kit.py, lib/ and live/; in a fork also the conversation and namespace."""
     out = {"lib": str(state.make(state.dir / "lib"))}
     if full:
         from . import cells, turn
 
-        snap = state.dir / "fork" / f"{state.run}.{next(_n)}"  # one that waits for a place may still need that of an earlier run
+        # one that waits for a place may still need that of an earlier run
+        snap = state.dir / "fork" / f"{state.run}.{next(_n)}"
         snap.mkdir(parents=True)
-        turn.save(snap / "messages.jsonl", turn.closed(turn.messages, "[while this ran, the copy was made]"))
+        with suppress(RuntimeError):
+            state.call("agent.list", own=True)  # by its answer, all that was said is in the file
+        # all of it goes along, also what was shortened away; the reset says what stands now
+        said = [m for m in past.read(state.dir / "messages.jsonl") if "role" in m or "reset" in m]
+        now = turn.closed(turn.messages, "[while this ran, the copy was made]")
+        turn.save(snap / "messages.jsonl", [*said, {"reset": now}])
         for name in ("cells.jsonl", "known.jsonl", "cwd", "env.sh", "env.json"):
             if (state.dir / name).exists():
                 shutil.copy(state.dir / name, snap)
@@ -301,17 +513,17 @@ def _inherit(full):
 class Small(io.BytesIO):
     """Refuses what is too large at once, before there is a copy of it in memory."""
 
-    def __init__(self, most):
+    def __init__(self, most: int) -> None:
         super().__init__()
         self.most = most
 
-    def write(self, data):
+    def write(self, data: ReadableBuffer) -> int:
         if self.tell() + memoryview(data).nbytes > self.most:
             raise ValueError("too large")
         return super().write(data)
 
 
-def save_values(path, limit=50_000_000):
+def save_values(path: Path | str, limit: int = 50_000_000) -> list[str]:
     """Pickle each value of the namespace on its own, functions and classes as names; skip what cannot travel."""
     import pickle
 
@@ -329,16 +541,17 @@ def save_values(path, limit=50_000_000):
     return left
 
 
-def tell(name, text):
+def tell(name: str, text: str) -> str | None:
     """Send a message to any agent by name, or to "user"."""
     if name == "user":
         from .display import show
 
         return show(text)
-    a = agents.mine(name) or Agent(name, "", known=False)
-    finished, before = a.done.is_set(), a.status
+    if not (a := agents.mine(name)):
+        return state.call("tell", name=name, text=str(text))["result"]
+    finished, before = a.done.is_set(), a._status
     if finished:
-        a.status = "working"
+        a._status = "working"
     a.sent += 1
     a.again()
     try:
@@ -346,21 +559,31 @@ def tell(name, text):
     except BaseException:
         a.sent -= 1
         if finished:
-            a.status = before
+            a._status = before
             a.done.set()
         raise
 
 
-def everyone():
+def _find(name: str) -> Agent:
+    return agents[name]
+
+
+def plain(status: str, parent: str | None = "") -> str:
+    """The status of an agent as kit.py lists them. One that waits for something of its own, or is about to report, has not finished."""
+    at_it = status in ("background", "frozen") or status == "idle" and parent is not None
+    return "working" if at_it else status
+
+
+def everyone() -> list[SessionInfo]:
     """All agents in this run, not only yours."""
     return state.call("agent.list")["agents"]
 
 
-def renamed(old, new):
+def renamed(old: str, new: str) -> None:
     """The user has given an agent another name: this one, or one that somebody here knows."""
     from . import attention
 
-    state.id, state.parent = (new if x == old else x for x in (state.id, state.parent))
+    state.id, state.parent = (new if x == old else x for x in (state.id, state.parent))  # ty: ignore[invalid-assignment]
     with _starting:  # perhaps start() is just about to enter it
         a = agents.mine(old)
     if a:  # what the loop still has to tell of it is told before that
@@ -369,41 +592,66 @@ def renamed(old, new):
             time.sleep(0.002)
         agents[new] = a
         agents.pop(old, None)
-    for x in _objects.valuerefs():
-        if (x := x()) and x.name == old:
-            x.name = new
+    if x := _objects.pop(old, None):
+        x.name, _objects[new] = new, x
     with attention.lock:
         for x in attention.inbox if a else ():
-            if type(x["about"]) is str and x["about"] == old:
-                x["about"], x["text"] = new, x["text"].replace(f"[agent {old} ", f"[agent {new} ", 1)
+            if x["about"] is a:
+                x["text"] = x["text"].replace(f"[agent {old} ", f"[agent {new} ", 1)
 
 
-def update(msg):
+def left(name: str) -> None:
+    """One of our agents reports to another one from now on, also what it has reported already and nobody here has read."""
+    from . import attention
+
+    if a := agents.pop(name, None):
+        a.quiet, a.told = False, True
+        attention.forget(lambda x: x["about"] is a)
+    attention.release()
+
+
+def update(msg: Request) -> Event | None:
     """The supervisor reports on one of our agents. Returns the event that comes of it."""
     a, its = agents.mine(msg["name"]), None
     if a is None:  # perhaps start() is just about to enter it
         with _starting:
             a = agents.mine(msg["name"])
-    if a is None:  # started before this session was restarted
-        a = Agent(msg["name"], msg.get("task", ""), msg.get("root"), msg.get("tags") or ())
-        a.sent = msg.get("sent", 0)
+    if a is None:  # started before this session was restarted, or by another agent
+        if a := _objects.get(msg["name"]):
+            agents[a.name] = a
+        else:
+            a = Agent(msg["name"], msg.get("task", ""), msg.get("root"), msg.get("tags") or ())
+        a.sent, a.turn = msg.get("sent", 0), msg.get("turn") or a.turn
     from . import attention
 
-    if msg["status"] in ("done", "failed", "stopped") and msg.get("read", a.sent) < a.sent and not msg.get("known"):
+    if (
+        msg["status"] in ("done", "failed", "stopped")
+        and msg.get("read", a.sent) < a.sent
+        and not msg.get("known")
+    ):
         # it had finished before it read your last message, so this is not the answer to that
-        state.hold(attention.describe({**msg, "on": "agent.done", "agent": a.name}))
+        text = attention.describe({**msg, "on": "agent.done", "agent": a.name})
+        attention.put(text, about="hold()", id=msg.get("id"))
         return None
-    a.status = msg["status"]
+    a._status = plain(msg["status"])
     if msg.get("report") is not None:
-        a.said, a.value = msg["report"], msg.get("data")
-    if a.status in ("done", "failed", "stopped"):
+        a._said, a._value = msg["report"], msg.get("data")
+    if a._status in ENDED:
         new = not msg.get("known")
         a.told, a.ended = a.told and not new, a.ended or msg.get("ended")
+        a._id = msg.get("id", a._id)  # before done, as wait() then says that you have it
         a.done.set()
         if new:
             a.ended = time.time()
-            its = state.loop.emit("agent.done", agent=a.name, status=a.status, report=a.said, by_user=msg.get("by_user", False))
-    elif a.status == "working" and a.done.is_set():  # someone gave it new work
+            its = state.loop.emit(
+                "agent.done",
+                _id=msg.get("id"),
+                agent=a.name,
+                status=a._status,
+                report=a._said,
+                by_user=msg.get("by_user", False),
+            )
+    elif a.done.is_set():  # someone gave it new work
         a.again()
     attention.release()
     return its

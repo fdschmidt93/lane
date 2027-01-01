@@ -1,4 +1,5 @@
 """The history: its screen, and going back or making a copy from any message, on a real supervisor with real sessions."""
+
 import asyncio
 import json
 import re
@@ -22,6 +23,7 @@ TILL = "import os, time\nwhile not os.path.exists('go'): time.sleep(0.02)"  # a 
 
 def sent(log):
     """A model that keeps what it was sent, and answers "re: " and the last message."""
+
     def step(body):
         log.append([m["content"] for m in body["messages"][1:]])
         return "re: " + body["messages"][-1]["content"].splitlines()[-1]
@@ -37,7 +39,11 @@ async def talk(ui, s, *said):
 
 def block(s, text):
     """The last block with this text."""
-    return [b["id"] for b in past.blocks(rows(s, "blocks.jsonl"))[1].values() if text in (b.get("text"), b.get("md"))][-1]
+    return [
+        b["id"]
+        for b in past.blocks(rows(s, "blocks.jsonl"))[1].values()
+        if text in (b.get("text"), b.get("md"))
+    ][-1]
 
 
 def rows(s, file):
@@ -74,14 +80,25 @@ async def test_resume_in_the_middle_and_into_what_was_cut(start):  # noqa: F811
     got = await ui.ask("back", session="main", block=old)  # what was cut is still there
     assert got["text"] == "three" and texts(s) == ["re: one", "re: two"]
     await talk(ui, s, "four")
-    assert log[-1][:4] == ["one", "re: one", "two", "re: two"] and "other" not in str(log[-1]) and str(log[-1]).count(GOES_ON) == 1
+    assert (
+        log[-1][:4] == ["one", "re: one", "two", "re: two"]
+        and "other" not in str(log[-1])
+        and str(log[-1]).count(GOES_ON) == 1
+    )
     got = await ui.ask("back", session="main", block=block(s, "re: one"))  # after an answer
     assert got["text"] == "" and texts(s, "user") == ["one"] and texts(s) == ["re: one"]
     n = len(rows(s, "messages.jsonl"))
     await ui.ask("back", session="main", block=block(s, "re: one"))
     assert len(rows(s, "messages.jsonl")) == n + 2  # the same place, and the line that says so
     said = (await ui.ask("history", session="main"))["conversations"][0]["blocks"]
-    assert {b.get("text"): b["cut"] for b in said if b["kind"] == "user"} == {"one": False, "two": True, "three": True, "other": True, "more": True, "four": True}
+    assert {b.get("text"): b["cut"] for b in said if b["kind"] == "user"} == {
+        "one": False,
+        "two": True,
+        "three": True,
+        "other": True,
+        "more": True,
+        "four": True,
+    }
 
 
 async def test_after_a_restart_nothing_cut_comes_back(start):  # noqa: F811
@@ -97,7 +114,9 @@ async def test_after_a_restart_nothing_cut_comes_back(start):  # noqa: F811
     ui = await Ui.open(sup)
     await talk(ui, s, "next")
     assert log[-1][:2] == ["one", "re: one"] and "two" not in str(log[-1]) and log[-1][2].startswith(GOES_ON)
-    assert (await ui.ask("back", session="main", block=block(s, "three")))["text"] == "three" and texts(s) == ["re: one", "re: two"]
+    assert (await ui.ask("back", session="main", block=block(s, "three")))["text"] == "three" and texts(
+        s
+    ) == ["re: one", "re: two"]
 
 
 async def test_resume_before_a_shortening(start):  # noqa: F811
@@ -115,7 +134,9 @@ async def test_resume_before_a_shortening(start):  # noqa: F811
     assert log[-1][0] == "one" and log[-1][2].startswith("two word") and len(log[-1]) == 6
     main, s = s, sup.sessions[a]
     await until(lambda: s.status == "idle")
-    assert (await ui.ask("back", session=a, block=block(main, "three")))["text"] == "three"  # the copy has the past, too
+    assert (await ui.ask("back", session=a, block=block(main, "three")))[
+        "text"
+    ] == "three"  # the copy has the past, too
     assert user_texts([m["content"] for m in past.messages(rows(s, "messages.jsonl"))[1:]])[0] == "one"
 
 
@@ -127,7 +148,10 @@ def earlier(s):
 
 async def test_resume_while_a_call_runs(start):  # noqa: F811
     log = []
-    slow = {"python": "import time\nfrom lane.live import jobs\nx = 5\nbg(bash, 'sleep 60', name='dev')\nprint('begun')\nwhile True: time.sleep(0.05)", "wait": 100}
+    slow = {
+        "python": "import time\nfrom lane.live import jobs\nx = 5\nbg(bash, 'sleep 60', name='dev')\nprint('begun')\nwhile True: time.sleep(0.05)",
+        "wait": 100,
+    }
     sup = await start({"main": [sent(log), slow, *[sent(log)] * 5]})
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one")
@@ -136,10 +160,14 @@ async def test_resume_while_a_call_runs(start):  # noqa: F811
     await until(lambda: any(j["name"] == "dev" for j in s.jobs))
     ui.send("user", session="main", text="queued")
     await until(lambda: s.unread)
-    assert (await ui.ask("back", session="main", block=block(s, "two")))["text"] == "two\nqueued"  # you have both again
+    assert (await ui.ask("back", session="main", block=block(s, "two")))[
+        "text"
+    ] == "two\nqueued"  # you have both again
     await until(lambda: s.status == "paused")
     await asyncio.sleep(0.6)
-    assert len(log) == 1 and texts(s, "user") == ["one"] and not s.pending and not s.unread  # no half turn, and the queued one does not begin one
+    assert (
+        len(log) == 1 and texts(s, "user") == ["one"] and not s.pending and not s.unread
+    )  # no half turn, and the queued one does not begin one
     await talk(ui, s, "three")
     assert "running now: job dev]" in log[-1][2] and len(log[-1]) == 4 and "queued" not in str(log[-1])
     ui.send("python", session="main", text="print(x)")
@@ -151,7 +179,7 @@ async def test_what_you_ran_by_hand_goes_with_the_place(start):  # noqa: F811
     sup = await start({"main": [sent(log)] * 3})
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one")
-    done = lambda: [b["output"] for b in s.blocks.values() if b["kind"] == "tool" and b["state"] == "done"]  # noqa: E731
+    done = lambda: [b["output"] for b in s.blocks.values() if b["kind"] == "tool" and b["state"] == "done"]
     ui.send("bash", session="main", text="echo first")
     await until(lambda: done() == ["first"])
     ui.send("bash", session="main", text="echo after")
@@ -183,12 +211,26 @@ async def test_messages_that_came_as_one_go_together(start):  # noqa: F811
     go.set()
     await until(lambda: "re: b" in texts(s) and s.status == "idle")
     assert (await ui.ask("back", session="main", block=block(s, "b")))["text"] == "a\nb"
-    assert texts(s, "user") == ["start"] and [b["kind"] for b in s.blocks.values()] == ["user", "text", "tool"]
+    assert texts(s, "user") == ["start"] and [b["kind"] for b in s.blocks.values()] == [
+        "user",
+        "text",
+        "tool",
+    ]
 
 
 async def test_fork_while_it_works_and_both_go_on(start):  # noqa: F811
     log, copy = [], []
-    sup = await start({"main": [sent(log), {"python": "def f(): return 7\ny = [1, 2]\n" + TILL, "wait": 100}, sent(log), sent(log)], "main-2": [sent(copy)] * 3})
+    sup = await start(
+        {
+            "main": [
+                sent(log),
+                {"python": "def f(): return 7\ny = [1, 2]\n" + TILL, "wait": 100},
+                sent(log),
+                sent(log),
+            ],
+            "main-2": [sent(copy)] * 3,
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one")
     ui.send("python", session="main", text="z = {'a': 1}\ndef g(): return 8", quiet=True)
@@ -199,13 +241,22 @@ async def test_fork_while_it_works_and_both_go_on(start):  # noqa: F811
     before = (s.dir / "messages.jsonl").read_text()
     got = await ui.ask("fork", session="main", block=block(s, "two"))
     a = sup.sessions[got["name"]]
-    assert got == {**got, "name": "main-2", "text": "two"} and a.parent is None and texts(a) == ["re: one"] and texts(a, "user") == ["one"]
+    assert (
+        got == {**got, "name": "main-2", "text": "two"}
+        and a.parent is None
+        and texts(a) == ["re: one"]
+        and texts(a, "user") == ["one"]
+    )
     assert s.status == "working" and (s.dir / "messages.jsonl").read_text() == before
     await until(lambda: a.status == "idle")
     ui.send("python", session="main-2", text="from lane.live import libs\nimport mine\nprint(z, g(), mine.n)")
     await until(lambda: any(b.get("output") == "{'a': 1} 8 3" for b in a.blocks.values()))
     await talk(ui, a, "else")
-    assert copy[-1][:2] == ["one", "re: one"] and copy[-1][2].startswith("[You are now main-2, a copy of 'main' that the user made at this point") and copy[-1][3].endswith("else")
+    assert (
+        copy[-1][:2] == ["one", "re: one"]
+        and copy[-1][2].startswith("[You are now main-2, a copy of 'main' that the user made at this point")
+        and copy[-1][3].endswith("else")
+    )
     (sup.root / "go").touch()
     assert "variables are as they are now" in copy[-1][2]  # not as they were there
     await until(lambda: s.status == "idle")  # it went on
@@ -216,27 +267,46 @@ async def test_fork_while_it_works_and_both_go_on(start):  # noqa: F811
 
 async def test_a_copy_shows_the_call_that_still_runs(start):  # noqa: F811
     log = []
-    sup = await start({"main": ["re: one", {"say": "I look", "python": "import time; time.sleep(60)", "wait": 100}], "btw": [sent(log)], **{n: [sent(log)] for n in ("main-2", "main-3")}})
+    sup = await start(
+        {
+            "main": ["re: one", {"say": "I look", "python": "import time; time.sleep(60)", "wait": 100}],
+            "btw": [sent(log)],
+            **{n: [sent(log)] for n in ("main-2", "main-3")},
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one")
     await busy(ui, s, "two")
-    kinds = lambda name: [b["kind"] for b in sup.sessions[name].blocks.values()]  # noqa: E731
+    kinds = lambda name: [b["kind"] for b in sup.sessions[name].blocks.values()]
     for at in block(s, "I look"), None:
         a = sup.sessions[(await ui.ask("fork", session="main", block=at))["name"]]
         call = list(a.blocks.values())[-1]
-        assert kinds(a.name) == ["user", "text", "user", "text", "tool"] and call["state"] != "running" and "still running" in call["output"]
+        assert (
+            kinds(a.name) == ["user", "text", "user", "text", "tool"]
+            and call["state"] != "running"
+            and "still running" in call["output"]
+        )
     await talk(ui, a, "else")
     assert call["output"] in log[-1]  # the agent reads the same
     a = sup.sessions[(await ui.ask("fork", session="main", aside="and?"))["name"]]
     await until(lambda: "re: and?" in texts(a))
     assert call["output"] in log[-1] and kinds("btw")[4] == "tool"
-    assert kinds((await ui.ask("fork", session="main", block=block(s, "re: one")))["name"]) == ["user", "text"]
+    assert kinds((await ui.ask("fork", session="main", block=block(s, "re: one")))["name"]) == [
+        "user",
+        "text",
+    ]
     assert list(s.blocks.values())[-1]["state"] == "running"
 
 
 async def test_an_older_conversation_stays_as_it_is(start):  # noqa: F811
     log = []
-    sup = await start({"main": [sent(log), {"python": "def f(): return 7"}, "re: two", *[sent(log)] * 3], "main-2": [sent(log)] * 3, "main-3": [sent(log)]})
+    sup = await start(
+        {
+            "main": [sent(log), {"python": "def f(): return 7"}, "re: two", *[sent(log)] * 3],
+            "main-2": [sent(log)] * 3,
+            "main-3": [sent(log)],
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one", "two")
     await sup.close()
@@ -246,7 +316,9 @@ async def test_an_older_conversation_stays_as_it_is(start):  # noqa: F811
     old = next(d for d in (sup.home / "s").iterdir() if d.name.startswith("main."))
     files = {f.name: f.read_bytes() for f in old.iterdir() if f.is_file()}
     said = {c["name"]: c for c in (await ui.ask("history"))["conversations"]}
-    assert said[old.name]["open"] is False and [b.get("text") or b.get("md") for b in said[old.name]["blocks"]] == ["one", "re: one", "two", "", "re: two"]
+    assert said[old.name]["open"] is False and [
+        b.get("text") or b.get("md") for b in said[old.name]["blocks"]
+    ] == ["one", "re: one", "two", "", "re: two"]
     got = await ui.ask("fork", session=old.name, block=None)
     assert got["name"] == "main-2" and got["text"] == ""
     a = sup.sessions["main-2"]
@@ -255,9 +327,15 @@ async def test_an_older_conversation_stays_as_it_is(start):  # noqa: F811
     ui.send("python", session="main-2", text="for c in me.cells: c.run()\nf()")
     await until(lambda: any(b.get("output") == "7" for b in a.blocks.values()))
     await talk(ui, a, "three")
-    assert log[-1][0] == "one" and log[-1][-1].endswith("three") and "Nothing above has been run in it" in str(log[-1])
+    assert (
+        log[-1][0] == "one"
+        and log[-1][-1].endswith("three")
+        and "Nothing above has been run in it" in str(log[-1])
+    )
     got = await ui.ask("fork", session=old.name, block=said[old.name]["blocks"][2]["id"])
-    assert got == {**got, "name": "main-3", "text": "two"} and texts(sup.sessions["main-3"], "user") == ["one"]
+    assert got == {**got, "name": "main-3", "text": "two"} and texts(sup.sessions["main-3"], "user") == [
+        "one"
+    ]
     await until(lambda: sup.sessions["main-3"].status == "idle")
     assert {f.name: f.read_bytes() for f in old.iterdir() if f.is_file()} == files and old.is_dir()
 
@@ -267,53 +345,29 @@ async def test_conversations_of_agents_are_marked(start):  # noqa: F811
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="go")
     await until(lambda: "ok" in texts(s))
-    assert {c["name"]: c["agent"] for c in (await ui.ask("history"))["conversations"]} == {"main": False, "kid": True}
+    assert {c["name"]: c["agent"] for c in (await ui.ask("history"))["conversations"]} == {
+        "main": False,
+        "kid": True,
+    }
 
 
 async def test_resume_an_agent_that_has_finished(start):  # noqa: F811
     log = []
-    sup = await start({"main": [{"python": "agent('look', name='kid').wait(20)"}, "ok"], "kid": ["found it", sent(log)]}, idleAgentSeconds=0)
+    sup = await start(
+        {"main": [{"python": "agent('look', name='kid').wait(20)"}, "ok"], "kid": ["found it", sent(log)]},
+        idleAgentSeconds=0,
+    )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="go")
     await until(lambda: "ok" in texts(s))
     kid = sup.sessions["kid"]
     await until(lambda: kid.closing == "asleep" and not kid.running)
-    assert (await ui.ask("back", session="kid", block=block(kid, "look")))["text"] == "look" and texts(kid, "user") == []
+    assert (await ui.ask("back", session="kid", block=block(kid, "look")))["text"] == "look" and texts(
+        kid, "user"
+    ) == []
     ui.send("user", session="kid", text="look again")
     await until(lambda: "re: look again" in texts(kid))
     assert "found it" not in str(log[-1])
-
-
-def log_of(*said):
-    """The two files of an older lane: neither ids in the messages nor times in the blocks."""
-    messages, blocks = [{"role": "system", "content": "s"}], []
-    for i, (q, a) in enumerate(said):
-        messages += [{"role": "user", "content": q + "\n\n[your thinking level: high]"}, {"role": "assistant", "content": a}]
-        blocks += [{"id": f"m-1766000000000.1-{i}q", "kind": "user", "text": q}, {"id": f"m-1766000000000.1-{i}a", "kind": "text", "md": a}]
-    return messages, blocks
-
-
-def test_a_log_without_ids_and_two_equal_messages():
-    messages, blocks = log_of(("go", "yes"), ("go on", "no"), ("go", "yes"))
-    said, shown, text = past.upto(messages, blocks, "m-1766000000000.1-2q")
-    assert len(said) == 5 and list(past.blocks(shown)[0]) == [b["id"] for b in blocks[:4]] and text == "go"
-    assert len(past.upto(messages, blocks, "m-1766000000000.1-0q")[0]) == 1
-    assert len(past.upto(messages, blocks, "m-1766000000000.1-2a")[0]) == 7 and len(past.upto(messages, blocks, "m-1766000000000.1-0a")[0]) == 3
-    assert past.upto(messages, blocks)[0] == messages
-    with pytest.raises(LookupError):
-        past.upto(messages, blocks, "x")
-
-
-def test_a_log_without_ids_never_takes_the_wrong_place():
-    n = lambda at: len(past.upto(messages, blocks, f"m-1766000000000.1-{at}")[0])  # noqa: E731
-    messages, blocks = log_of(("please run these:\nyes\nno", "ok"), ("two", "Steps:\nDone.\nmore"), ("yes", "Done."), ("last", "x"))
-    assert (n("2q"), n("2a")) == (5, 7)  # not where it is only a line of another one
-    messages.insert(3, {"role": "user", "content": "[agent kid done]\nIs it safe?\nyes"})
-    messages[8]["content"] = "[b1 finished]\nlast"
-    assert (n("2q"), n("3q")) == (6, 8)  # the last one came with other news
-    messages[6]["content"] = "[b2 finished]\nyes"
-    with pytest.raises(LookupError):  # two could be it
-        n("2q")
 
 
 async def test_two_equal_messages_with_ids(start):  # noqa: F811
@@ -348,15 +402,24 @@ async def test_what_you_send_while_it_still_goes_back(start):  # noqa: F811
     await busy(ui, s, "two")
     first = asyncio.create_task(ui.ask("back", session="main", block=block(s, "one")))
     await asyncio.sleep(0.1)
-    back = asyncio.create_task(ui.ask("back", session="main", block=block(s, "two")))  # another choice: the last one counts
+    back = asyncio.create_task(
+        ui.ask("back", session="main", block=block(s, "two"))
+    )  # another choice: the last one counts
     await asyncio.sleep(0.1)
     ui.send("user", session="main", text="new")
     await back
     assert "another place" in (await first)["error"]
     await until(lambda: "re: new" in texts(s) and s.status == "idle")
-    assert log[-1][:2] == ["one", "re: one"] and "new" in log[-1][-1] and "two" not in str(log[-1]) and "long C call" not in str(log[-1])
+    assert (
+        log[-1][:2] == ["one", "re: one"]
+        and "new" in log[-1][-1]
+        and "two" not in str(log[-1])
+        and "long C call" not in str(log[-1])
+    )
     assert texts(s, "user") == ["one", "new"]
-    assert [b.get("text") for b in past.blocks(rows(s, "blocks.jsonl"))[0].values() if b["kind"] == "user"] == ["one", "new"]
+    assert [
+        b.get("text") for b in past.blocks(rows(s, "blocks.jsonl"))[0].values() if b["kind"] == "user"
+    ] == ["one", "new"]
 
 
 async def test_its_process_ends_while_it_goes_back(start):  # noqa: F811
@@ -377,10 +440,12 @@ async def test_back_in_a_copy_to_before_it_was_made(start):  # noqa: F811
     await talk(ui, s, "one", "two")
     a = sup.sessions[(await ui.ask("fork", session="main", block=None))["name"]]
     await until(lambda: a.status == "idle")
-    system = lambda: past.messages(rows(a, "messages.jsonl"))[0]["content"]  # noqa: E731
+    system = lambda: past.messages(rows(a, "messages.jsonl"))[0]["content"]
     before = system()
     await ui.ask("back", session="main-2", block=block(a, "two"))
-    assert "You are main, an agent" in before and "You are main-2, an agent" in system()  # it does not take itself for the original
+    assert (
+        "You are main, an agent" in before and "You are main-2, an agent" in system()
+    )  # it does not take itself for the original
     await talk(ui, a, "three")
     assert log[-1][:2] == ["one", "re: one"]
 
@@ -393,20 +458,35 @@ async def test_blocks_of_a_call_that_is_cut(start):  # noqa: F811
     await talk(ui, s, "one", "two")
     assert (await ui.ask("back", session="main", block=block(s, "two")))["text"] == "two"
     await asyncio.sleep(1)
-    assert [b["kind"] for b in s.blocks.values()] == ["user", "text"] == [b["kind"] for b in past.blocks(rows(s, "blocks.jsonl"))[0].values()]
+    assert (
+        [b["kind"] for b in s.blocks.values()]
+        == ["user", "text"]
+        == [b["kind"] for b in past.blocks(rows(s, "blocks.jsonl"))[0].values()]
+    )
 
 
-def test_blocks_stand_in_the_order_in_which_they_began():
-    ended = ["main-17.1-1", "main-17.1-4", "sup-17-2", "sup-17-3", "main-17.1-3", "main-17.1-2", "sup-17-5", "main-17.6-1"]
-    kinds = {"main-17.1-1": "user", "main-17.1-3": "tool", "main-17.1-4": "table", "sup-17-2": "agent", "sup-17-3": "agent"}
-    order = ["main-17.1-1", "main-17.1-2", "main-17.1-3", "main-17.1-4", "sup-17-2", "sup-17-3", "sup-17-5", "main-17.6-1"]
-    for name in "main", "sup-tests":
-        its = lambda ids: [i.replace("main", name) for i in ids]  # noqa: B023, E731
-        assert [list(x) for x in past.blocks({"id": j, "kind": kinds.get(i, "text")} for i, j in zip(ended, its(ended), strict=True))] == [its(order)] * 2
+async def test_the_order_is_the_same_when_it_is_open_again(start):  # noqa: F811
+    """Also of what lane says: a new process, and then what the user runs in it."""
+    sup = await start({"main": [{"python": "show({'a': 1}, name='x')\nprint(1)"}, "one"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until(lambda: "one" in texts(s) and s.status == "idle")
+    for n in range(2):
+        ui.send("restart")
+        await until(lambda n=n: len(texts(s, "notice")) > n and s.status == "idle")
+        ui.send("bash", text=f"echo {n}")
+        await until(lambda n=n: [b.get("output") for b in s.blocks.values()][-1:] == [f"{n}"])
+    stood = [i for i, b in s.blocks.items() if "pane" not in b]
+    await sup.close()
+    sup = await start()
+    s = sup.new(resume=True)
+    assert [i for i, b in s.blocks.items() if "pane" not in b][: len(stood)] == stood
 
 
 async def test_what_a_call_shows_stays_below_it(start):  # noqa: F811
-    sup = await start({"main": [{"python": "show([{'a': 1}])\nagent('x', name='kid').wait(20)"}, "re: one"], "kid": ["ok"]})
+    sup = await start(
+        {"main": [{"python": "show([{'a': 1}])\nagent('x', name='kid').wait(20)"}, "re: one"], "kid": ["ok"]}
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one")
     before = list(s.blocks)
@@ -416,7 +496,15 @@ async def test_what_a_call_shows_stays_below_it(start):  # noqa: F811
 
 
 async def test_an_answer_whose_call_shortened_the_conversation(start):  # noqa: F811
-    sup = await start({"main": ["ok", {"python": "from lane.live import compact\nprint('it ran', compact.compact(5))"}, "re: two"]})
+    sup = await start(
+        {
+            "main": [
+                "ok",
+                {"python": "from lane.live import compact\nprint('it ran', compact.compact(5))"},
+                "re: two",
+            ]
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="word " * 9000)
     await until(lambda: "ok" in texts(s) and s.status == "idle")
@@ -430,8 +518,20 @@ async def test_an_answer_whose_call_shortened_the_conversation(start):  # noqa: 
 async def test_what_it_had_read_after_the_place_is_not_known(start, copy):  # noqa: F811
     """You change a file, the agent reads that, and you go back to before it did, or make a copy there: it must not write its old text over your change."""
     old = {"python": "open('a.txt', 'w').write('from memory')"}
-    sup = await start({n: [{"python": "print(open('a.txt').read(), open('b.txt').read())"}, "re: one", {"python": "print(open('a.txt').read())"}, "re: two", *[old, "re: three"] * 2]
-                       if n == "main" else [old, "re: three"] for n in ("main", "main-2")})
+    sup = await start(
+        {
+            n: [
+                {"python": "print(open('a.txt').read(), open('b.txt').read())"},
+                "re: one",
+                {"python": "print(open('a.txt').read())"},
+                "re: two",
+                *[old, "re: three"] * 2,
+            ]
+            if n == "main"
+            else [old, "re: three"]
+            for n in ("main", "main-2")
+        }
+    )
     a, b = sup.root / "a.txt", sup.root / "b.txt"
     a.write_text("mine\n"), b.write_text("b\n")
     s, ui = sup.new(), await Ui.open(sup)
@@ -443,7 +543,10 @@ async def test_what_it_had_read_after_the_place_is_not_known(start, copy):  # no
     s = sup.sessions[got["name"]] if copy else s
     await talk(ui, s, "three")
     said = str([x.get("output") for x in s.blocks.values()])
-    assert a.read_text() == "mine\nand yours\n" and "a.txt was changed by you or somebody else, in the part of the conversation that was cut," in said
+    assert (
+        a.read_text() == "mine\nand yours\n"
+        and "a.txt was changed by you or somebody else, in the part of the conversation that was cut," in said
+    )
     assert copy or "+and yours" in said  # the difference
 
 
@@ -457,7 +560,12 @@ rang = []
 def ring(): rang.append(1)
 loop.timer(500, look); loop.timer(60, look, repeat=True); loop.timer(0, ring)
 while not rang: time.sleep(0.01)"""
-    sup = await start({"main": [{"python": "import time\n" + first}, "re: one", {"python": later}, "re: two", sent(log)], "kid": [{"python": "import time; time.sleep(60)", "wait": 100}]})
+    sup = await start(
+        {
+            "main": [{"python": "import time\n" + first}, "re: one", {"python": later}, "re: two", sent(log)],
+            "kid": [{"python": "import time; time.sleep(60)", "wait": 100}],
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="one")
     await until(lambda: "re: one" in texts(s))
@@ -468,13 +576,24 @@ while not rang: time.sleep(0.01)"""
     ui.send("user", session="main", text="three")
     await until(lambda: log)
     line = next(x for x in log[-1] if x.startswith(GOES_ON))
-    assert "ended since: job build (ok), timer → ring (rang); running now: agent kid, timer in " in line and line.endswith("s → look, timer every 60s → look]")
+    assert (
+        "ended since: job build (ok), timer → ring (rang); running now: agent kid, timer in " in line
+        and line.endswith("s → look, timer every 60s → look]")
+    )
 
 
 async def test_the_line_about_going_back_is_as_things_are(start):  # noqa: F811
     """Also before the first message, where nothing is left, and there is one line however often you go back. News that waits is not told twice."""
     log = []
-    sup = await start({"main": [{"python": "j = bg(bash, 'until [ -e go ]; do sleep 0.05; done', name='build')"}, "re: go", *[sent(log)] * 3]})
+    sup = await start(
+        {
+            "main": [
+                {"python": "j = bg(bash, 'until [ -e go ]; do sleep 0.05; done', name='build')"},
+                "re: go",
+                *[sent(log)] * 3,
+            ]
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="go")
     await until(lambda: "re: go" in texts(s) and s.status == "idle")
@@ -488,15 +607,27 @@ async def test_the_line_about_going_back_is_as_things_are(start):  # noqa: F811
     await until(lambda: not s.jobs)
     await ui.ask("back", session="main", block=block(s, "way 2"))
     await talk(ui, s, "way 3")
-    assert log[-1][0].endswith("as they are now]") and log[-1][1] == "[shell build finished]\nway 3" and len(log[-1]) == 2
+    assert (
+        log[-1][0].endswith("as they are now]")
+        and log[-1][1] == "[shell build finished]\nway 3"
+        and len(log[-1]) == 2
+    )
 
 
 async def test_what_runs_beside_the_turn_goes_on(start):  # noqa: F811
     """A job that asks you, and a command of yours; the question of the turn that you cut goes with it."""
     ask = "from lane.api import ask\nprint('it is', ask('{}'))"
-    sup = await start({"main": [{"python": ask.format("red?"), "wait": 0.1}, "re: one", {"python": ask.format("blue?"), "wait": 100}]})
+    sup = await start(
+        {
+            "main": [
+                {"python": ask.format("red?"), "wait": 0.1},
+                "re: one",
+                {"python": ask.format("blue?"), "wait": 100},
+            ]
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
-    asked = lambda: [a["question"] for a in sup.asks.values()]  # noqa: E731
+    asked = lambda: [a["question"] for a in sup.asks.values()]
     await talk(ui, s, "one")
     ui.send("bash", session="main", text="until [ -e go ]; do sleep 0.05; done; echo mine")
     await until(lambda: any(b.get("by") == "user" for b in s.blocks.values()))
@@ -506,11 +637,24 @@ async def test_what_runs_beside_the_turn_goes_on(start):  # noqa: F811
     await until(lambda: asked() == ["red?"])
     ui.send("answer", id=next(iter(sup.asks)), answer="red")
     (sup.root / "go").touch()
-    await until(lambda: {"mine"} <= {b.get("output") for b in s.blocks.values()} and [j["how"] for j in s.jobs_ended] == [""])
+    await until(
+        lambda: (
+            {"mine"} <= {b.get("output") for b in s.blocks.values()}
+            and [j["how"] for j in s.jobs_ended] == [""]
+        )
+    )
 
 
 async def test_held_back_with_a_timer_it_is_paused(start):  # noqa: F811
-    sup = await start({"main": ["re: one", {"python": "t = loop.timer(0.1, lambda: wake('look'), repeat=True)\nt['at'] += 9"}, "re: two"]})
+    sup = await start(
+        {
+            "main": [
+                "re: one",
+                {"python": "t = loop.timer(0.1, lambda: wake('look'), repeat=True)\nt['at'] += 9"},
+                "re: two",
+            ]
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one", "two")
     await ui.ask("back", session="main", block=block(s, "two"))
@@ -519,7 +663,12 @@ async def test_held_back_with_a_timer_it_is_paused(start):  # noqa: F811
 
 async def test_an_agent_reports_into_a_cut_conversation(start):  # noqa: F811
     log = []
-    sup = await start({"main": [sent(log), {"python": "a = agent('look', name='kid')"}, "re: two", sent(log)], "kid": [{"python": TILL}, "found it"]})
+    sup = await start(
+        {
+            "main": [sent(log), {"python": "a = agent('look', name='kid')"}, "re: two", sent(log)],
+            "kid": [{"python": TILL}, "found it"],
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one")
     earlier(s)
@@ -540,22 +689,42 @@ async def test_damaged_logs(start):  # noqa: F811
     two = block(s, "two")
     for f in ("messages.jsonl", "blocks.jsonl"):
         with open(s.dir / f, "ab") as x:
-            x.write(b'\xff\xfe rubbish\n[1]\n5\nnull\n{"role": "user", "content": "x", "blocks": []}\n{"id": ["a"], "kind": 5}\n{"id": "q", "kind": "user", "text": 5, "time": "x"}\n{"cut')
-    for op, kw in (("history", {}), ("fork", {"session": "main", "block": two}), ("back", {"session": "main", "block": two})):
+            x.write(
+                b'\xff\xfe rubbish\n[1]\n5\nnull\n{"role": "user", "content": "x", "blocks": []}\n{"id": ["a"], "kind": 5}\n{"id": "q", "kind": "user", "text": 5, "time": "x"}\n{"cut'
+            )
+    for op, kw in (
+        ("history", {}),
+        ("fork", {"session": "main", "block": two}),
+        ("back", {"session": "main", "block": two}),
+    ):
         assert not (await asyncio.wait_for(ui.ask(op, **kw), 8)).get("error"), op
     await talk(ui, s, "again")
 
 
 async def test_what_the_agent_had_read_in_the_part_that_is_cut(start):  # noqa: F811
     log, begin = [], {"python": "a = agent('look', name='kid')\nj = bg(bash, 'sleep 0.2', name='train')"}
-    sup = await start({"main": [begin, "I wait for both", "one is through", "both are through", *[sent(log)] * 3], "kid": ["THE REPORT"]})
+    sup = await start(
+        {
+            "main": [begin, "I wait for both", "one is through", "both are through", *[sent(log)] * 3],
+            "kid": ["THE REPORT"],
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="go")
-    await until(lambda: "both are through" in texts(s) and s.status == "idle" or "one is through" in texts(s) and not s.jobs and s.status == "idle" and not s.waiting_for)
+    await until(
+        lambda: (
+            "both are through" in texts(s)
+            and s.status == "idle"
+            or "one is through" in texts(s)
+            and not s.jobs
+            and s.status == "idle"
+            and not s.waiting_for
+        )
+    )
     for text in "and?", "and now?":  # the second time only the line of the first one can say it
         await ui.ask("back", session="main", block=block(s, "I wait for both"))
         ui.send("user", session="main", text=text)
-        await until(lambda: log and text in log[-1][-1] and s.status == "idle")  # noqa: B023
+        await until(lambda: log and text in log[-1][-1] and s.status == "idle")
         assert "kid (done)" in log[-1][-2] and "train (ok)" in log[-1][-2]
 
 
@@ -570,11 +739,23 @@ async def test_after_going_back_it_waits_for_nothing(start):  # noqa: F811
 
 
 async def test_going_back_in_an_agent_that_waits(start):  # noqa: F811
-    sup = await start({"main": [{"python": "agent('look', name='kid')"}, "I wait"], "kid": [{"python": "bg(bash, 'sleep 30')"}, "I wait, too", "re: go on"]})
+    sup = await start(
+        {
+            "main": [{"python": "agent('look', name='kid')"}, "I wait"],
+            "kid": [{"python": "bg(bash, 'sleep 30')"}, "I wait, too", "re: go on"],
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="go")
-    await until(lambda: "kid" in sup.sessions and "I wait, too" in texts(sup.sessions["kid"]) and sup.sessions["kid"].waiting_for)
+    await until(
+        lambda: (
+            "kid" in sup.sessions
+            and "I wait, too" in texts(sup.sessions["kid"])
+            and sup.sessions["kid"].waiting_for
+        )
+    )
     kid = sup.sessions["kid"]
+    await until(lambda: "I wait, too" in str(rows(kid, "blocks.jsonl")))
     await ui.ask("back", session="kid", block=block(kid, "I wait, too"))
     await asyncio.sleep(0.6)  # some pongs
     assert kid.status == "paused" and not kid.reported and texts(s) == [None, "I wait"]  # it has not finished
@@ -584,7 +765,12 @@ async def test_going_back_in_an_agent_that_waits(start):  # noqa: F811
 
 async def test_the_shell_of_a_copy(start):  # noqa: F811
     look = {"python": "%%bash\npwd; echo $RUN; basename $LANE_JOB"}
-    sup = await start({"main": [{"python": "%%bash\nmkdir sub; cd sub; export RUN=7"}, "re: go"], "main-2": [look, "re: where"]})
+    sup = await start(
+        {
+            "main": [{"python": "%%bash\nmkdir sub; cd sub; export RUN=7"}, "re: go"],
+            "main-2": [look, "re: where"],
+        }
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "go")
     a = sup.sessions[(await ui.ask("fork", session="main", block=None))["name"]]
@@ -594,15 +780,28 @@ async def test_the_shell_of_a_copy(start):  # noqa: F811
 
 async def test_the_shell_of_a_copy_of_an_agent_with_a_worktree(start):  # noqa: F811
     look = {"python": "%%bash\npwd"}
-    sup = await start({"exp": [{"python": "agent('look', name='kid', worktree=True).wait(20)"}, "re: go"], "kid": [look, "seen"], "kid-2": [look, "re: where"]})
-    subprocess.run("git init -q . && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m x", shell=True, cwd=sup.root, check=True)
+    sup = await start(
+        {
+            "exp": [{"python": "agent('look', name='kid', worktree=True).wait(20)"}, "re: go"],
+            "kid": [look, "seen"],
+            "kid-2": [look, "re: where"],
+        }
+    )
+    subprocess.run(
+        "git init -q . && git -c user.name=a -c user.email=a@b commit -q --allow-empty -m x",
+        shell=True,
+        cwd=sup.root,
+        check=True,
+    )
     sup.new()
     s, ui = sup.new("exp"), await Ui.open(sup)
     await talk(ui, s, "go")
     await ui.ask("end", session="exp")
     a = sup.sessions[(await ui.ask("fork", session="kid", block=None))["name"]]
     await talk(ui, a, "where")
-    assert [b["output"] for b in a.blocks.values() if b["kind"] == "tool"][-1] == str(sup.root) == str(a.root)  # as it is told
+    assert (
+        [b["output"] for b in a.blocks.values() if b["kind"] == "tool"][-1] == str(sup.root) == str(a.root)
+    )  # as it is told
 
 
 async def test_a_copy_of_a_copy_goes_back_to_the_first_one(start):  # noqa: F811
@@ -624,7 +823,7 @@ async def test_names_of_copies(start):  # noqa: F811
     for name, copy in ("lr-3", "lr-3-2"), ("main", "main-2"), ("main-2", "main-3"):
         s = sup.sessions.get(name) or sup.new(name)
         ui.send("user", session=name, text="x")
-        await until(lambda: "done" in texts(s) and s.status == "idle")  # noqa: B023
+        await until(lambda: "done" in texts(s) and s.status == "idle")
         assert (await ui.ask("fork", session=name, block=None))["name"] == copy
 
 
@@ -654,7 +853,11 @@ async def test_a_cell_that_still_runs_stands_before_the_place(start):  # noqa: F
 
 
 async def test_the_cost_of_what_was_cut_stays(start):  # noqa: F811
-    paid = lambda text: {"message": {"role": "assistant", "content": text}, "finish": "stop", "usage": {"input": 9, "output": 1, "cost": 1.0}}  # noqa: E731
+    paid = lambda text: {
+        "message": {"role": "assistant", "content": text},
+        "finish": "stop",
+        "usage": {"input": 9, "output": 1, "cost": 1.0},
+    }
     sup = await start({"main": [paid("re: one"), paid("re: two")]})
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "one", "two")
@@ -668,12 +871,19 @@ async def test_the_cost_of_what_was_cut_stays(start):  # noqa: F811
 async def test_names_in_other_scripts(start):  # noqa: F811
     sup = await start()
     ui = await Ui.open(sup)
-    assert [(await ui.ask("new", name=n))["name"] for n in ("оценка", "データ", "Überblick", "a b")] == ["agent", "agent-2", "Uberblick", "a-b"]
+    assert [(await ui.ask("new", name=n))["name"] for n in ("оценка", "データ", "Überblick", "a b")] == [
+        "agent",
+        "agent-2",
+        "Uberblick",
+        "a-b",
+    ]
     assert (await ui.ask("new", name="all"))["name"] == "all-2"  # `/stop all` means all of them
 
 
 async def test_a_name_that_an_agent_had_is_not_taken(start):  # noqa: F811
-    sup = await start({"exp": [{"python": "agent('look', name='tests').wait(20)"}, "re: go"], "tests": ["it has looked"]})
+    sup = await start(
+        {"exp": [{"python": "agent('look', name='tests').wait(20)"}, "re: go"], "tests": ["it has looked"]}
+    )
     sup.new()
     s, ui = sup.new("exp"), await Ui.open(sup)
     await talk(ui, s, "go")
@@ -693,8 +903,16 @@ def test_what_the_search_finds():
     assert found("sandbox", *said) == [said[0], said[2]]
     assert found("sndbx", *said) == [said[0], said[2]]  # letters are missing; far apart they do not count
     assert found("tests sand", *said) == [said[2]]  # words in any order
-    assert found("conf", "a config", "cxoxnxf", "deconfuse") == ["cxoxnxf", "deconfuse", "a config"]  # the best is the last
-    assert found("turnpy", "see turn.py") == ["see turn.py"] and found("/new(", "run /new( now") and not found("zzz", *said)
+    assert found("conf", "a config", "cxoxnxf", "deconfuse") == [
+        "cxoxnxf",
+        "deconfuse",
+        "a config",
+    ]  # the best is the last
+    assert (
+        found("turnpy", "see turn.py") == ["see turn.py"]
+        and found("/new(", "run /new( now")
+        and not found("zzz", *said)
+    )
     assert found("ab", "a b", "a\nb") == []
     assert hs.line("first\n\n- the **second** place\nlast", ["secnd", "place"]) == "the second place"
     assert hs.line("İ" * 50 + "\nfoo target\nbar", ["target"]) == "foo target"
@@ -702,9 +920,26 @@ def test_what_the_search_finds():
 
 
 def test_no_search_takes_long():
-    texts_ = "=" * 78 + " 3 passed", "|" + "-" * 80 + "|", "0" * 60, "A" * 200, "/usr/lib/aaaa/aaaaaaa/aaaaaaaaaaaaaaaa"
+    texts_ = (
+        "=" * 78 + " 3 passed",
+        "|" + "-" * 80 + "|",
+        "0" * 60,
+        "A" * 200,
+        "/usr/lib/aaaa/aaaaaaa/aaaaaaaaaaaaaaaa",
+    )
     t = time.perf_counter()
-    for query in ("-------------->", "=" * 40, "=" * 14 + "x", "0" * 13 + "1", "a" * 19 + "b", "(", "[", "\\", "x" * 3000, "日本"):
+    for query in (
+        "-------------->",
+        "=" * 40,
+        "=" * 14 + "x",
+        "0" * 13 + "1",
+        "a" * 19 + "b",
+        "(",
+        "[",
+        "\\",
+        "x" * 3000,
+        "日本",
+    ):
         found(query, *texts_)
         [(hs.line(x, [query]), hs.marks(x, [query])) for x in texts_]
     assert time.perf_counter() - t < 1
@@ -731,7 +966,11 @@ def test_a_search_in_parts_comes_to_an_end():
 
 def test_only_a_part_of_a_long_message_is_drawn():
     text = "\n".join(f"line {i}" for i in range(9000))
-    assert hs.part("short", ["x"], 100) == "short" and hs.part(text, [], 100).startswith("line 0\n") and len(hs.part(text, [], 100)) < 110
+    assert (
+        hs.part("short", ["x"], 100) == "short"
+        and hs.part(text, [], 100).startswith("line 0\n")
+        and len(hs.part(text, [], 100)) < 110
+    )
     assert "line 7000\n" in hs.part(text, ["7000"], 100) and hs.part(text, ["7000"], 100).startswith("…")
 
 
@@ -812,15 +1051,21 @@ async def test_a_change_of_mind(start):  # noqa: F811
             await until(lambda q=q: f"re: {q}" in screen(app) and app.session["status"] == "idle")
         for more, left in (("", ""), (" x", "two x")):
             await pilot.press("ctrl+r", "ctrl+b", "enter")
-            await until(lambda: box.text == "two" and texts(s, "user") == ["one"] and "re: two" not in screen(app))
+            await until(
+                lambda: box.text == "two" and texts(s, "user") == ["one"] and "re: two" not in screen(app)
+            )
             await pilot.press(*more)
             app.run_command("/history re two")
-            await until(lambda: isinstance(app.screen, hs.History) and app.screen.row and app.screen.row["cut"])
+            await until(
+                lambda: isinstance(app.screen, hs.History) and app.screen.row and app.screen.row["cut"]
+            )
             await pilot.press("ctrl+b", "enter")
             await until(lambda: "re: two" in screen(app))
             assert box.text == left
         assert box.past == ["one", "two"]  # it is not kept again and again
-        await pilot.press("ctrl+c", *"draft", "up", *" y", "ctrl+r", "ctrl+b", "enter")  # what you made of an earlier one, and what you were writing before
+        await pilot.press(
+            "ctrl+c", *"draft", "up", *" y", "ctrl+r", "ctrl+b", "enter"
+        )  # what you made of an earlier one, and what you were writing before
         await until(lambda: box.text == "two" and "re: two" not in screen(app))
         await pilot.press("up", "up")
         assert box.text == "draft"
@@ -854,7 +1099,9 @@ async def test_enter_takes_it_into_your_message(start):  # noqa: F811
         await pilot.press(*"so: ", "ctrl+r", "enter")
         await until(lambda: box.text == "so: build the parser\nand test it")
         assert app.typing and app.current == "main"
-        await pilot.press("ctrl+c", *"now,please", *["left"] * 6, "ctrl+r", "enter")  # it does not run into yours
+        await pilot.press(
+            "ctrl+c", *"now,please", *["left"] * 6, "ctrl+r", "enter"
+        )  # it does not run into yours
         await until(lambda: box.text == "now, build the parser\nand test it please")
         await pilot.press("ctrl+c", "ctrl+r", "tab", *"two")  # an answer of another conversation
         await until(lambda: app.screen.hits and app.screen.row["name"] == "other")
@@ -867,7 +1114,14 @@ async def test_going_there_shows_the_line_that_was_found(start):  # noqa: F811
     sup = await start()
     s = sup.new()
     sup.block(s, {"kind": "user", "text": "tell me all"})
-    sup.block(s, {"kind": "text", "state": "done", "md": "\n\n".join(f"paragraph {i}" + " with the needle" * (i == 40) for i in range(80))})
+    sup.block(
+        s,
+        {
+            "kind": "text",
+            "state": "done",
+            "md": "\n\n".join(f"paragraph {i}" + " with the needle" * (i == 40) for i in range(80)),
+        },
+    )
     async with Run(sup) as (app, pilot):
         await pilot.press("ctrl+r", *"needle")
         await until(lambda: "with the needle" in drawn(app))
@@ -881,23 +1135,40 @@ async def test_all_conversations(start):  # noqa: F811
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "how do kites fly")
     await sup.close()
-    sup = await start({"main": [{"python": "agent('look', name='kid').wait(20)"}, "ok"], "kid": ["a kite was found"]})
+    sup = await start(
+        {"main": [{"python": "agent('look', name='kid').wait(20)"}, "ok"], "kid": ["a kite was found"]}
+    )
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
         await until(lambda: "ok" in screen(app) and app.session["status"] == "idle")
         await pilot.press("ctrl+r", "tab")
         await until(lambda: any(not r["open"] for r in app.screen.hits))
-        assert {r["name"].split(".")[0] for r in app.screen.hits} == {"main"} and app.screen.hits[-1]["name"] == "main"
+        assert {r["name"].split(".")[0] for r in app.screen.hits} == {"main"} and app.screen.hits[-1][
+            "name"
+        ] == "main"
         await until(lambda: "main       › go" in drawn(app) and "main       › how" in drawn(app))
-        assert len({str(app.screen.one(r, False, 80).get_style_at_offset(app.console, 7)) for r in app.screen.hits}) == 2  # the name shows which one is open
+        assert (
+            len(
+                {
+                    str(app.screen.one(r, False, 80).get_style_at_offset(app.console, 7))
+                    for r in app.screen.hits
+                }
+            )
+            == 2
+        )  # the name shows which one is open
         await pilot.press(*"kite")
         assert {r["name"].split(".")[0] for r in app.screen.hits} == {"main", "kid"}
         await pilot.press("ctrl+up", "ctrl+up", "ctrl+up")
-        assert chosen(app) == "how do kites fly" and [k[::2] for k in app.screen.keys()[:2]] == [("enter", "take it"), ("ctrl+g", "open it")]
+        assert chosen(app) == "how do kites fly" and [k[::2] for k in app.screen.keys()[:2]] == [
+            ("enter", "take it"),
+            ("ctrl+g", "open it"),
+        ]
         await pilot.press("ctrl+g")
         await until(lambda: app.current == "main-2" and "re: how do kites fly" in screen(app))
-        assert app.query_one(Prompt).text == "" and app.here().data["text"] == "how do kites fly"  # it goes there
+        assert (
+            app.query_one(Prompt).text == "" and app.here().data["text"] == "how do kites fly"
+        )  # it goes there
         await pilot.press("ctrl+r", "tab", *"kites")
         await until(lambda: len(app.screen.hits) == 2)  # a copy has the same messages: they are listed once
         assert all(r["open"] for r in app.screen.hits)
@@ -914,7 +1185,14 @@ async def test_any_terminal(start, size):  # noqa: F811
     sup = await start()
     s = sup.new()
     sup.block(s, {"kind": "user", "text": "what \x1b[31m[bold]is[/] it 日本語 " * 9})
-    sup.block(s, {"kind": "text", "md": "# It\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nx = 1\n```", "state": "done"})
+    sup.block(
+        s,
+        {
+            "kind": "text",
+            "md": "# It\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\nx = 1\n```",
+            "state": "done",
+        },
+    )
     async with Run(sup) as (app, pilot):
         await pilot.resize_terminal(*size)
         await pilot.press("ctrl+r", *"is", "up", "down", "pagedown", "tab", "tab")
@@ -949,10 +1227,13 @@ async def test_what_is_gone_when_you_choose_it(start):  # noqa: F811
     sup = await start()
     sup.seen = "main"
     s, other = sup.new(), sup.new("other")
-    sup.block(s, {"id": "a", "kind": "user", "text": "an apple"}), sup.block(other, {"kind": "user", "text": "a pear"})
+    (
+        sup.block(s, {"id": "a", "kind": "user", "text": "an apple"}),
+        sup.block(other, {"kind": "user", "text": "a pear"}),
+    )
     ui = await Ui.open(sup)
     async with Run(sup) as (app, pilot):
-        told = lambda: [n.message for n in app._notifications]  # noqa: E731
+        told = lambda: [n.message for n in app._notifications]
         await pilot.press("ctrl+r")
         sup.tell_clients("blocks", session="main", blocks=[])  # another interface went back
         await until(lambda: not app.blocks["main"])
@@ -970,10 +1251,22 @@ async def test_what_is_gone_when_you_choose_it(start):  # noqa: F811
 async def test_the_preview_goes_to_a_path_that_is_longer_than_a_line(start):  # noqa: F811
     path = "/data/experiments/2026-12/loader-refactor/seed-3/checkpoints/step-00012000/metrics.json"
     sup = await start()
-    sup.block(sup.new(), {"kind": "text", "state": "done", "md": "\n\n".join(["some words"] * 60 + [f"It is in {path} now."] + ["more"] * 40)})
+    sup.block(
+        sup.new(),
+        {
+            "kind": "text",
+            "state": "done",
+            "md": "\n\n".join(["some words"] * 60 + [f"It is in {path} now."] + ["more"] * 40),
+        },
+    )
     async with Run(sup) as (app, pilot):
         app.run_command(f"/history {path}")
-        await until(lambda: isinstance(app.screen, hs.History) and "metrics.json" in "".join(x[45:] for x in drawn(app).split("\n")[:-4]))
+        await until(
+            lambda: (
+                isinstance(app.screen, hs.History)
+                and "metrics.json" in "".join(x[45:] for x in drawn(app).split("\n")[:-4])
+            )
+        )
 
 
 async def test_a_copy_in_the_open_interface(start):  # noqa: F811
@@ -1068,7 +1361,15 @@ async def test_a_new_conversation_with_the_name_of_a_closed_one(start):  # noqa:
 async def test_five_thousand_blocks(start):  # noqa: F811
     sup = await start()
     s = sup.new()
-    s.blocks = {str(i): {"id": str(i), "kind": "text" if i % 2 else "user", "md" if i % 2 else "text": f"number {i} " + "some words about the sandbox and more\n" * 30, "time": i} for i in range(5000)}
+    s.blocks = {
+        str(i): {
+            "id": str(i),
+            "kind": "text" if i % 2 else "user",
+            "md" if i % 2 else "text": f"number {i} " + "some words about the sandbox and more\n" * 30,
+            "time": i,
+        }
+        for i in range(5000)
+    }
     async with Run(sup) as (app, pilot):
         app.push_screen(hs.History())
         await pilot.pause()
@@ -1116,7 +1417,12 @@ async def test_ctrl_r_as_in_a_shell(start):  # noqa: F811
 async def test_btw(start):  # noqa: F811
     """It knows what was said, also of a call that still runs, and that one is not disturbed."""
     aside, log = [], []
-    sup = await start({"main": [sent(log), {"python": "x = 1\n" + TILL, "wait": 100}, sent(log), sent(log)], "btw": [sent(aside)] * 2})
+    sup = await start(
+        {
+            "main": [sent(log), {"python": "x = 1\n" + TILL, "wait": 100}, sent(log), sent(log)],
+            "btw": [sent(aside)] * 2,
+        }
+    )
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "one")
@@ -1127,7 +1433,12 @@ async def test_btw(start):  # noqa: F811
         await until(lambda: "btw" in sup.sessions and "re: which file was it?" in texts(sup.sessions["btw"]))
         assert s.status == "working" and app.current == "main"
         a = sup.sessions["btw"]
-        assert a.parent is None and "one" in aside[0] and "two" in aside[0] and "still running this" in aside[0][-3]
+        assert (
+            a.parent is None
+            and "one" in aside[0]
+            and "two" in aside[0]
+            and "still running this" in aside[0][-3]
+        )
         assert "on the side" in aside[0][-2] and aside[0][-1].endswith("which file was it?")
         await until(lambda: "btw: re: which file was it?" in drawn(app))  # in the line of agents
         (sup.root / "go").touch()
@@ -1147,19 +1458,26 @@ async def test_a_second_question_on_the_side(start):  # noqa: F811
         await until(lambda: "re: 1" in screen(app) and s.status == "idle")
         for text in "first", "second":
             await say(app, pilot, f"/btw {text}")
-            await until(lambda text=text: "btw" in app.sessions and text in texts(sup.sessions["btw"], "user"))  # the name is free again
+            await until(
+                lambda text=text: "btw" in app.sessions and text in texts(sup.sessions["btw"], "user")
+            )  # the name is free again
             app.run_command("/agents btw")
             await until(lambda: app.current == "btw")
             await say(app, pilot, "/close")
             await until(lambda: [*app.sessions] == ["main"] and app.current == "main")
-        assert sum("first" in str(c["blocks"]) for c in sup.history()) == 1  # and the first one is still there
+        assert (
+            sum("first" in str(c["blocks"]) for c in sup.history()) == 1
+        )  # and the first one is still there
 
 
 async def test_closing_goes_back_to_where_it_came_from(start):  # noqa: F811
-    sup = await start({n: [sent([])] * 9 for n in ("main", "main-2", "main-3", "main-4", "btw", "third", "other")})
+    sup = await start(
+        {n: [sent([])] * 9 for n in ("main", "main-2", "main-3", "main-4", "btw", "third", "other")}
+    )
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "apple", "pear")
     async with Run(sup) as (app, pilot):
+
         async def on(name):
             await until(lambda: app.current == name and app.session and app.session["status"] == "idle")
 
@@ -1212,7 +1530,9 @@ async def test_copies_are_told_apart(start):  # noqa: F811
         while app.screen.row["name"] != "main-2":
             await pilot.press("up")
         await pilot.press("ctrl+b")
-        await until(lambda: "main-2" in str(getattr(app.screen, "label", "")) and "cherry" in app.screen.label)  # not the one you are in
+        await until(
+            lambda: "main-2" in str(getattr(app.screen, "label", "")) and "cherry" in app.screen.label
+        )  # not the one you are in
 
 
 async def test_a_hit_is_where_the_message_still_is(start):  # noqa: F811
@@ -1221,10 +1541,13 @@ async def test_a_hit_is_where_the_message_still_is(start):  # noqa: F811
     s, ui = sup.new(), await Ui.open(sup)
     await talk(ui, s, "start", "idea walrus")
     async with Run(sup) as (app, pilot):
+
         async def hit(word):
             await until(lambda: not isinstance(app.screen, hs.History))
             app.run_command(f"/history --all {word}")
-            await until(lambda: isinstance(app.screen, hs.History) and app.screen.everywhere and not app.screen.coming)
+            await until(
+                lambda: isinstance(app.screen, hs.History) and app.screen.everywhere and not app.screen.coming
+            )
             r, keys = app.screen.hits[0], [what for _, _, what in app.screen.keys()]
             await pilot.press("escape")
             return r["name"], keys
@@ -1246,7 +1569,9 @@ async def test_a_hit_is_where_the_message_still_is(start):  # noqa: F811
     async with Run(sup) as (app, pilot):
         assert (await hit("start"))[0].startswith("main.")  # where it was said, not a copy
         name, keys = await hit("cherry")
-        assert name.startswith("main.") and "open it" not in keys and "fork from there" in keys  # it would open without it
+        assert (
+            name.startswith("main.") and "open it" not in keys and "fork from there" in keys
+        )  # it would open without it
 
 
 async def test_the_list_that_lane_begins_with(start):  # noqa: F811
@@ -1259,7 +1584,9 @@ async def test_the_list_that_lane_begins_with(start):  # noqa: F811
     async with app.run_test(size=(120, 40)) as pilot:
         await until(lambda: isinstance(app.screen, hs.History) and app.screen.hits)
         await pilot.press("tab")
-        assert app.screen.everywhere and chosen(app) == "one" and "this conversation" not in drawn(app)  # there is none
+        assert (
+            app.screen.everywhere and chosen(app) == "one" and "this conversation" not in drawn(app)
+        )  # there is none
 
 
 async def test_a_copy_does_not_hide_what_it_was_made_from(start):  # noqa: F811
@@ -1315,15 +1642,25 @@ async def test_all_conversations_have_one_row_each(start):  # noqa: F811
         await until(lambda x=x, text=text: text in texts(x, "user") and x.status == "idle")
     async with Run(sup) as (app, pilot):
         app.run_command("/history --all")
-        await until(lambda: isinstance(app.screen, hs.History) and not app.screen.coming and len(app.screen.hits) == 2)
+        await until(
+            lambda: isinstance(app.screen, hs.History) and not app.screen.coming and len(app.screen.hits) == 2
+        )
         await until(lambda: "build the parser  … now" in drawn(app) and "look at the logs" in drawn(app))
         await pilot.press(*"parser")
         assert chosen(app) == "build the parser"
         await pilot.press(*["backspace"] * 6, "ctrl+r", "enter")
         await until(lambda: app.current == "other")
         assert app.typing  # you can write at once
-        await ui.ask("back", session="main", block=block(s, "build the parser"))  # to before all that was said there
+        await ui.ask(
+            "back", session="main", block=block(s, "build the parser")
+        )  # to before all that was said there
         app.run_command("/history --all")
-        await until(lambda: isinstance(app.screen, hs.History) and not app.screen.coming and [r["name"] for r in app.screen.hits] == ["main", "other"])
+        await until(
+            lambda: (
+                isinstance(app.screen, hs.History)
+                and not app.screen.coming
+                and [r["name"] for r in app.screen.hits] == ["main", "other"]
+            )
+        )
         await pilot.press("ctrl+r", "enter")
         await until(lambda: app.current == "main")

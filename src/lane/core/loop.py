@@ -1,4 +1,7 @@
 """The event loop. Events, rules, timers and failures are ordinary lists of ordinary dicts."""
+
+from __future__ import annotations
+
 import asyncio
 import collections
 import contextlib
@@ -15,9 +18,15 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable, Coroutine, Mapping
+from types import CodeType, FrameType
+from typing import TYPE_CHECKING, Any
 
 from . import procs
 from .live import Registry
+
+if TYPE_CHECKING:
+    from lane.core.live import Live
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__))) + os.sep
 
@@ -29,12 +38,15 @@ class Stop(BaseException):
 class Event(dict):
     """An event is a dict; fields also read as attributes: e.text, e["text"]. e.job is the job itself, e["job"] its name."""
 
-    _rule = None  # the rule whose handler caused it; that one does not hear of it, or it would start itself for ever
-    _rules = None  # those that it is for, if a file that is being loaded sends it: also the new ones of that file
+    # the rule whose handler caused it; that one does not hear of it, or it would start itself for ever
+    _rule: Entry | None = None
+    # those that it is for, if a file that is being loaded sends it: also the new ones of that file
+    _rules: list[dict[str, Any]] | None = None
     _given = False  # have all rules got it, and the agent what it says?
-    _job = None  # the job that ended; a new one may have its name by now
+    _job: Any = None  # the job that ended; a new one may have its name by now
+    _id: str | None = None  # of what lane keeps until the agent has read of this
 
-    def __getattr__(self, k):
+    def __getattr__(self, k: str) -> Any:
         if k == "job" and self._job is not None:
             return self._job
         try:
@@ -42,12 +54,12 @@ class Event(dict):
         except KeyError:
             raise AttributeError(f"event {self.get('on')!r} has no {k!r}; it has {', '.join(self)}") from None
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         rest = " ".join(f"{k}={_short(v)}" for k, v in self.items() if k not in ("id", "on", "at"))
         return f"<event {self.get('id')} {self.get('on')} {rest}>"
 
 
-def _short(v, n=60):
+def _short(v: object, n: int = 60) -> str:
     s = repr(v)
     return s if len(s) <= n else s[: n - 1] + "…"
 
@@ -55,27 +67,37 @@ def _short(v, n=60):
 class Entry(dict):
     """A rule or a timer: an ordinary dict that prints as one line."""
 
-    def stop(self):
+    def stop(self) -> None:
         """It does not run again."""
         self["table"].drop(lambda x: x is self)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         off = " OFF" if self.get("off") else ""
         if "at" in self:
-            when = f"every {self['every']:g}s" if self.get("every") else f"in {max(0, self['at'] - time.time()):.0f}s"
-            return f"{self.get('what') or 'timer'} {when} → {name_of(self.get('do'))}{off}"
+            when = (
+                f"every {self['every']:g}s"
+                if self.get("every")
+                else f"in {max(0, self['at'] - time.time()):.0f}s"
+            )
+            return f"timer {when} → {name_of(self.get('do'))}{off}"
         return f"on {self.get('on')!r} → {name_of(self.get('do'))}{off} ({self.get('hits', 0)} hits)"
 
 
-def interrupt(ident, exc=Stop):
+def interrupt(ident: int, exc: type[BaseException] | None = Stop) -> None:
     """Raise `exc` in another thread as soon as it runs Python code again."""
     ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), ctypes.py_object(exc) if exc else None)
 
 
 @functools.lru_cache(1000)
-def _withs(code):
+def _withs(code: CodeType) -> set[int | None]:
     """The lines where a `with` stands. Python comes there again at its end, where nothing would give the lock back after an exception."""
-    at = {i.offset for i in dis.get_instructions(code) if i.opname in ("SETUP_WITH", "SETUP_ASYNC_WITH", "BEFORE_WITH", "BEFORE_ASYNC_WITH") or i.opname == "LOAD_SPECIAL" and "exit" in i.argrepr}
+    at = {
+        i.offset
+        for i in dis.get_instructions(code)
+        if i.opname in ("SETUP_WITH", "SETUP_ASYNC_WITH", "BEFORE_WITH", "BEFORE_ASYNC_WITH")
+        or i.opname == "LOAD_SPECIAL"
+        and "exit" in i.argrepr
+    }
     return {line for begin, end, line in code.co_lines() if any(begin <= x < end for x in at)}
 
 
@@ -88,20 +110,21 @@ class Forcer:
     SPARED = (HERE + "live/attention.py", HERE + "live/cells.py", threading.__file__, traceback.__file__)
     ENDS = ("/live/attention.py", "/live/cells.py", "/_weakrefset.py", "/weakref.py")
 
-    def __init__(self):
-        self.targets, self.on, self.lock = {}, False, threading.Lock()
+    def __init__(self) -> None:
+        self.targets: dict[int, tuple[Callable[[], bool], bool]] = {}  # thread -> (active, raise again)
+        self.on, self.lock = False, threading.Lock()
 
-    def once(self, ident, active):
+    def once(self, ident: int, active: Callable[[], bool]) -> None:
         """Raise in thread `ident` one time, unless active() has become false."""
         self._aim(ident, (active, False))
 
-    def add(self, ident, active):
+    def add(self, ident: int, active: Callable[[], bool]) -> None:
         """Keep raising in thread `ident` while active() is true: for code that swallows Stop."""
         self._aim(ident, (active, True))
         if hasattr(sys, "monitoring"):
             self.interrupt(ident, active)
 
-    def interrupt(self, ident, active, exc=Stop):
+    def interrupt(self, ident: int, active: Callable[[], bool], exc: type[BaseException] = Stop) -> None:
         """The other way, for a thread that stays on one line: wait for a moment when it is not in spared code."""
         for _ in range(200):
             with self.lock:
@@ -112,20 +135,22 @@ class Forcer:
                         del self.targets[ident]
                     interrupt(ident, exc)
                     f = sys._current_frames().get(ident)
-                    if f and f.f_code is threading.Condition.wait.__code__:  # it would sleep on, for ever if what it waits for was stopped, too
+                    if (
+                        f and f.f_code is threading.Condition.wait.__code__
+                    ):  # it would sleep on, for ever if what it waits for was stopped, too
                         with contextlib.suppress(KeyError, RuntimeError):
                             f.f_locals["waiter"].release()
                     return
             time.sleep(0.001)
 
-    def remove(self, ident):
+    def remove(self, ident: int) -> None:
         with self.lock:
             self.targets.pop(ident, None)
             if self.on and not self.targets:
                 sys.monitoring.set_events(self.TOOL, 0)
                 self.on = False
 
-    def _aim(self, ident, target):
+    def _aim(self, ident: int, target: tuple[Callable[[], bool], bool]) -> None:
         mon = getattr(sys, "monitoring", None)
         with self.lock:
             if not target[0]():
@@ -140,20 +165,26 @@ class Forcer:
         if not mon:
             threading.Thread(target=self._press, args=(ident, target), daemon=True).start()
 
-    def _spared(self, code):
+    def _spared(self, code: CodeType) -> bool:
         f = code.co_filename
         if code.co_name in ("policy", "describe"):  # of attention.py; the loop waits for them
             return False
-        return f in self.SPARED or f.startswith(HERE + "core/") or "/IPython/core/" in f or f.endswith(self.ENDS)
+        return (
+            f in self.SPARED or f.startswith(HERE + "core/") or "/IPython/core/" in f or f.endswith(self.ENDS)
+        )
 
-    def _free(self, ident):
+    def _free(self, ident: int) -> bool:
         """Is the thread outside the code that must not be hit? Waiting may be interrupted anywhere."""
         f = sys._current_frames().get(ident)
         if f is None or f.f_code.co_name == "wait":
             return f is not None
-        return not self._spared(f.f_code) if hasattr(sys, "monitoring") else f.f_code.co_filename != threading.__file__
+        return (
+            not self._spared(f.f_code)
+            if hasattr(sys, "monitoring")
+            else f.f_code.co_filename != threading.__file__
+        )
 
-    def _line(self, code, line):
+    def _line(self, code: CodeType, line: int) -> None:
         me = threading.get_ident()
         active, again = self.targets.get(me) or (None, False)
         if active and not self._spared(code) and line not in _withs(code) and active():
@@ -161,7 +192,7 @@ class Forcer:
                 self.targets.pop(me, None)
             raise Stop
 
-    def _press(self, ident, target):
+    def _press(self, ident: int, target: tuple[Callable[[], bool], bool]) -> None:
         """For Python 3.10 and 3.11."""
         while True:
             with self.lock:
@@ -177,9 +208,13 @@ class Forcer:
 class _Pressing(Stop):
     """Made in the thread that it hits, where it traces the code that catches it, to hit that as well."""
 
-    def __init__(self):
-        def trace(frame, event, arg):
-            if event == "line" and not force._spared(frame.f_code) and frame.f_lineno not in _withs(frame.f_code):
+    def __init__(self) -> None:
+        def trace(frame: FrameType, event: str, arg: object) -> Callable[..., Any]:
+            if (
+                event == "line"
+                and not force._spared(frame.f_code)
+                and frame.f_lineno not in _withs(frame.f_code)
+            ):
                 raise Stop  # this ends the tracing
             return trace
 
@@ -193,10 +228,10 @@ force = Forcer()
 class Guard:
     """Runs code that another thread may stop."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.ident, self.active, self.tries = threading.get_ident(), False, 0
 
-    def run(self, fn):
+    def run(self, fn: Callable[[], Any]) -> tuple[Any, BaseException | None]:
         """(value, error) of fn(). When this returns, no Stop can hit the thread any more."""
         self.ident, value, error, begun = threading.get_ident(), None, None, False
         while True:
@@ -214,7 +249,7 @@ class Guard:
             except BaseException as e:
                 error = error or e
 
-    def press(self):
+    def press(self) -> None:
         """Stop the code; call it again, with pauses, for code that does not end."""
         self.tries += self.active
         how = {1: force.once, 2: force.interrupt, 3: force.interrupt, 4: force.add}.get(self.tries)
@@ -222,18 +257,18 @@ class Guard:
             how(self.ident, lambda: self.active)
 
 
-def aside(fn, late=None):
+def aside(fn: Callable[[], Any], late: threading.Event | None = None) -> Any:
     """fn() on a thread of its own, so that a Stop ends the waiting for it also while it sits in one long call. Then it and its processes are ended, too.
     So they are when the event `late` comes, with a TimeoutError."""
     guard, done, out = Guard(), threading.Event(), []
 
-    def work():
+    def work() -> None:
         out.extend(guard.run(fn))
         done.set()
 
-    def end():
+    def end() -> None:
         for _ in range(4):
-            force.interrupt(thread.ident, lambda: guard.active)
+            force.interrupt(thread.ident, lambda: guard.active)  # ty: ignore[invalid-argument-type]
             for pid in procs.below(thread.native_id, False):
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGTERM)
@@ -259,19 +294,19 @@ class Patient:
     """`with loop.patient(tell):` calls tell(thread) once if what this thread does in there takes longer than somebody should wait without a word.
     The time in which it waits for an answer of the user does not count. If tell() returns False it is asked again. It never runs after the end."""
 
-    def __init__(self, loop, tell, seconds):
+    def __init__(self, loop: Loop, tell: Callable[[threading.Thread], object], seconds: float) -> None:
         self.loop, self.tell, self.seconds, self.thread = loop, tell, seconds, threading.current_thread()
 
-    def __enter__(self):
+    def __enter__(self) -> None:
         self.since = time.monotonic()
         with self.loop.telling:
             self.loop.waits.append(self)
 
-    def __exit__(self, *error):
+    def __exit__(self, *error: object) -> None:
         with self.loop.telling:
             self.loop.waits.remove(self)
 
-    def look(self):
+    def look(self) -> None:
         now = time.monotonic()
         if getattr(self.thread, "lane_asks", False):
             self.since = now
@@ -285,7 +320,7 @@ class Patient:
 class Log(list):
     """The last events."""
 
-    def append(self, event):
+    def append(self, event: Event) -> None:
         super().append(event)
         del self[:-2000]
 
@@ -305,57 +340,94 @@ class Loop:
         loop.on("agent.done", lambda e: wake(f"{e.agent}: {e.report}"), status="failed")
     """
 
-    rules, timers = property(lambda self: self._rules), property(lambda self: self._timers)  # change the lists; new ones in their place would be deaf
+    # change the lists; new ones in their place would be deaf
+    rules = property(lambda self: self._rules)
+    timers = property(lambda self: self._timers)
 
-    def __init__(self, live):
+    def __init__(self, live: Live) -> None:
         self.live = live
-        self.pending = collections.deque()
+        self.pending: collections.deque[Event] = collections.deque()
         self._rules, self._timers = Registry(live), Registry(live)
-        self.log, self.failed = Log(), []
-        self.rang = collections.deque(maxlen=100)  # (when, whose, what) of timers that are through
+        self.log = Log()
+        self.failed: list[dict[str, Any]] = []  # {"event", "rule", "error"}
+        # (when, whose, what) of timers that are through
+        self.rang: collections.deque[tuple[float, str | None, str]] = collections.deque(maxlen=100)
         self.limit = 2.0  # seconds that what runs on the loop itself may take: `where` and `after`. Handlers have threads
         self.patience = 10.0  # seconds after which you and the user hear of code that others wait for
-        self.waits, self.telling = [], threading.RLock()  # see Patient
+        self.waits: list[Patient] = []
+        self.telling = threading.RLock()  # see Patient
         self.report = lambda text, wake=False: None  # how failures reach the agent
-        self.slow = lambda rule, thread: None  # tells that a handler does not end
-        self.after = lambda event: None  # runs once all rules were given an event (attention)
+        # tells that a handler does not end
+        self.slow: Callable[[Entry, threading.Thread], object] = lambda rule, thread: None
+        # runs once all rules were given an event (attention)
+        self.after: Callable[[Event], object] = lambda event: None
         self.ran = lambda rule: None  # runs on the thread of a handler when it has ended (failed commands)
-        self.local = threading.local()  # .rule: the rule whose handler runs on this thread, .event: what it got
-        self.last = {"on": "attention", "do": None, "off": False}
-        self.ids, self.lock, self.now, self.thread = itertools.count(1), threading.RLock(), None, None
+        # .rule: the rule whose handler runs on this thread, .event: what it got
+        self.local = threading.local()
+        self.last: dict[str, Any] = {"on": "attention", "do": None, "off": False}
+        self.ids, self.lock = itertools.count(1), threading.RLock()
+        self.now: tuple[float, Guard] | None = None  # since when what runs on the loop itself does
+        self.thread: threading.Thread | None = None
         self.cv = threading.Condition(self.lock)
 
-    def patient(self, tell, seconds=None):
+    def patient(self, tell: Callable[[threading.Thread], object], seconds: float | None = None) -> Patient:
         return Patient(self, tell, seconds or self.patience)
 
     # -- events ------------------------------------------------------------------------------------
-    def emit(self, _event, _rule=None, _job=None, **kw):
+    def emit(
+        self, _event: str, _rule: Entry | None = None, _job: Any = None, _id: str | None = None, **kw: Any
+    ) -> Event:
         """Put an event on the loop; handlers registered with on(...) get it."""
         e, by = Event(id=next(self.ids), on=_event, at=time.time(), **kw), getattr(self.local, "rule", None)
         # a handler for "*" does not hear of its own events either; one for "step" that emits "step" means it
         e._rule, e._job = _rule or (by if by and by.get("on") != _event else None), _job
+        e._id = _id
         e._rules = self.rules.now() if self.live.change else None
         with self.lock:
             self.pending.append(e)
             self.cv.notify()
         return e
 
-    def on(self, pattern, do, where=None, **match):
+    def on(
+        self,
+        pattern: str,
+        do: Callable[..., object],
+        where: Callable[..., object] | None = None,
+        **match: object,
+    ) -> Entry:
         """Register `do` for events whose name matches `pattern` (wildcards allowed) and whose fields are those in `match`."""
         if not isinstance(pattern, str) or not callable(do):
-            raise TypeError(f"it takes the name of an event and a function, not {_short(pattern)} and {_short(do)}")
-        rule = Entry(on=pattern, do=do, where=where, match=match, key=((pattern, match), identity(do)), off=False, hits=0, table=self.rules)
+            raise TypeError(
+                f"it takes the name of an event and a function, not {_short(pattern)} and {_short(do)}"
+            )
+        rule = Entry(
+            on=pattern,
+            do=do,
+            where=where,
+            match=match,
+            key=((pattern, match), identity(do)),
+            off=False,
+            hits=0,
+            table=self.rules,
+        )
         rule["close"] = lambda: self.halt(rule)
         with self.rules.lock:  # no event sees both or none
             self.rules.add(rule)
             self.rules.drop(lambda r: replaces(rule, r))
         return rule
 
-    def timer(self, seconds, do, repeat=False, what=""):
+    def timer(self, seconds: float, do: Callable[..., object], repeat: bool = False) -> Entry:
         if not callable(do):
             raise TypeError(f"it takes seconds and a function, not {_short(do)}")
         seconds = max(0, float(seconds))
-        t = Entry(at=time.time() + seconds, every=max(0.01, seconds) if repeat else None, do=do, what=what, off=False, table=self.timers, close=lambda: self.halt(t))
+        t = Entry(
+            at=time.time() + seconds,
+            every=max(0.01, seconds) if repeat else None,
+            do=do,
+            off=False,
+            table=self.timers,
+            close=lambda: self.halt(t),
+        )
         t["key"] = ("timer", identity(do)) if repeat else None
         self.timers.drop(lambda x: replaces(t, x))
         self.timers.add(t)
@@ -367,19 +439,23 @@ class Loop:
         return t
 
     # -- running -------------------------------------------------------------------------------------
-    def start(self):
+    def start(self) -> None:
         self.thread = threading.Thread(target=self._run, name="lane-loop", daemon=True)
         self.thread.start()
         threading.Thread(target=self._watch, name="lane-watch", daemon=True).start()
 
-    def _next(self):
+    def _next(self) -> tuple[Event | None, Entry | None]:
         """Wait for the next event or due timer."""
         with self.cv:
             while True:
                 if self.pending:
                     return self.pending.popleft(), None
                 now = time.time()
-                t = min((t for t in list(self.timers) if "at" in t and not t.get("off") and not t.get("fired")), key=lambda t: t["at"], default=None)
+                t = min(
+                    (t for t in list(self.timers) if "at" in t and not t.get("off") and not t.get("fired")),
+                    key=lambda t: t["at"],
+                    default=None,
+                )
                 if t and t["at"] <= now:
                     if t.get("every"):
                         t["at"] = max(t["at"] + t["every"], now + 0.01)
@@ -388,7 +464,7 @@ class Loop:
                     return None, t
                 self.cv.wait(min(1, t["at"] - now) if t else 1)  # not longer: the list may be changed by hand
 
-    def _run(self):
+    def _run(self) -> None:
         while True:
             try:
                 event, timer = self._next()
@@ -396,20 +472,28 @@ class Loop:
                     if timer.get("busy"):  # the last run still works
                         timer["missed"] = True
                     else:
-                        self.queue(timer, Event(id=next(self.ids), on="timer", at=time.time(), what=timer.get("what", "")))
+                        self.queue(
+                            timer,
+                            Event(id=next(self.ids), on="timer", at=time.time()),
+                        )
                 else:
-                    self.handle(event)
+                    self.handle(event)  # ty: ignore[invalid-argument-type]
             except Stop:
                 pass  # a stop that arrived just after its handler had ended
             except Exception as e:  # the loop itself must go on
                 with contextlib.suppress(Exception):
                     self.report(f"event loop: {type(e).__name__}: {e}")
 
-    def handle(self, event):
+    def handle(self, event: Event) -> None:
         self.log.append(event)
         for rule in event._rules or list(self.rules):
             try:
-                if not rule.get("off") and rule is not event._rule and fnmatch.fnmatchcase(event["on"], rule["on"]) and self._fits(rule, event):
+                if (
+                    not rule.get("off")
+                    and rule is not event._rule
+                    and fnmatch.fnmatchcase(event["on"], rule["on"])
+                    and self._fits(rule, event)
+                ):
                     rule["hits"] = rule.get("hits", 0) + 1
                     self.queue(rule, event)
             except Exception as e:  # it was put there by hand
@@ -420,14 +504,18 @@ class Loop:
         finally:
             event._given = True
 
-    def _fits(self, rule, event):
-        return all(event.get(k) == v for k, v in rule.get("match", {}).items()) and (not rule.get("where") or self._call(rule, event, rule["where"]))
+    def _fits(self, rule: dict[str, Any], event: Event) -> object:
+        return all(event.get(k) == v for k, v in rule.get("match", {}).items()) and (
+            not rule.get("where") or self._call(rule, event, rule["where"])
+        )
 
-    def at_work(self, event):
+    def at_work(self, event: Event) -> bool:
         """Has a rule still to get this event, or does its handler still work on it?"""
-        return not event._given or any(event is x for r in list(self.rules) for x in (r.get("now"), *r.get("todo", ())))
+        return not event._given or any(
+            event is x for r in list(self.rules) for x in (r.get("now"), *r.get("todo", ()))
+        )
 
-    def queue(self, rule, event):
+    def queue(self, rule: dict[str, Any], event: Event | str) -> None:
         """Run the handler of a rule beside the loop: one run at a time and in order, on a thread that lives while there
         is work. So a handler may take its time, and different rules do not wait for each other."""
         with self.lock:
@@ -438,7 +526,7 @@ class Loop:
                 threading.Thread(target=self._work, args=(rule,), name="lane-handler", daemon=True).start()
                 rule["busy"] = True
 
-    def _work(self, rule):
+    def _work(self, rule: Entry) -> None:
         self.local.rule = rule
         while True:
             with self.lock:
@@ -456,26 +544,26 @@ class Loop:
                     self.report(f"event loop: {type(e).__name__}: {e}")
         if rule.get("fired"):
             self.timers.take(lambda t: t is rule)
-            self.rang.append((time.time(), rule["src"][0], f"{rule.get('what') or 'timer'} → {name_of(rule['do'])}"))
+            self.rang.append((time.time(), rule["src"][0], f"timer → {name_of(rule['do'])}"))
 
-    def halt(self, rule):
+    def halt(self, rule: dict[str, Any]) -> None:
         """The rule is gone: stop its handler, unless that is what removes it. What waits for it goes to its new version, if there is one."""
         new = next((r for r in list(self.rules) if replaces(r, rule)), None)
         with self.lock:
             rule["gone"] = new or True
             todo, rule["todo"] = rule.get("todo", ()), collections.deque()
             for event in todo if new else ():
-                self.queue(new, event)
+                self.queue(new, event)  # ty: ignore[invalid-argument-type]
         if rule.get("busy") and getattr(self.local, "rule", None) is not rule:
             threading.Thread(target=self._press, args=(rule,), name="lane-halt", daemon=True).start()
 
-    def _press(self, rule):
+    def _press(self, rule: dict[str, Any]) -> None:
         for _ in range(4):
             if "guard" in rule:
                 rule["guard"].press()
             time.sleep(0.3)
 
-    def _call(self, rule, event, fn=None):
+    def _call(self, rule: dict[str, Any], event: Event | str, fn: Callable[..., object] | None = None) -> Any:
         """Run the function of a rule, or `fn`, its `where`, so that it can be stopped."""
         do, guard, here = fn or rule["do"], Guard(), threading.current_thread() is self.thread
         if here:
@@ -483,7 +571,7 @@ class Loop:
         else:
             rule["guard"] = guard
 
-        def run():
+        def run() -> Any:
             value = do(event) if _wants_event(do) else do()
             return asyncio.run(awaited(value)) if inspect.iscoroutine(value) else value
 
@@ -496,12 +584,12 @@ class Loop:
             rule.get("told", set()).discard(_kind(event))
         return value
 
-    def _failure(self, rule, event, e, here):
+    def _failure(self, rule: dict[str, Any], event: Event | str, e: BaseException, here: bool) -> None:
         """Keep it for retry(). The agent is told once per kind of event, until the function works again."""
         stopped, gone, kind = isinstance(e, Stop), rule.get("gone"), _kind(event)
         if stopped and gone is True:  # that was the wish
             return
-        traceback.clear_frames(e.__traceback__)  # else it would keep all values of its functions
+        let_go(e)
         self.failed.append({"event": event, "rule": rule, "error": e})
         del self.failed[:-50]
         why, then = _where(e), "Fix it, then loop.retry()"
@@ -516,13 +604,17 @@ class Loop:
         if kind in rule.setdefault("told", set()):
             return
         rule["told"].add(kind)
-        name = rule.get("on") or f"timer {rule.get('what') or ''}".strip()
-        what = f"handler {name_of(rule['do'])} for {name!r}" if rule is not self.last else "policy(e) or describe(e) of attention.py"
+        name = rule.get("on") or "timer"
+        what = (
+            f"handler {name_of(rule['do'])} for {name!r}"
+            if rule is not self.last
+            else "policy(e) or describe(e) of attention.py"
+        )
         # an agent at rest would wait for ever for what a handler was to tell it; but a failure at its own steps must not cause new ones
         own = kind.startswith(("turn.", "tool.", "ui.")) or kind == "user"
         self.report(f"{what} failed: {why}. {then}", wake=not own)
 
-    def _watch(self):
+    def _watch(self) -> None:
         while True:
             time.sleep(0.05)
             now = self.now
@@ -533,9 +625,11 @@ class Loop:
                     x.look()
 
     # -- repair ----------------------------------------------------------------------------------------
-    def retry(self):
+    def retry(self) -> str:
         """Run failed events again, each only through the handler that failed."""
-        todo, self.failed[:] = {id(f["rule"] if f["rule"].get("at") else f): f for f in self.failed}, []  # a timer once
+        # a timer once
+        todo = {id(f["rule"] if f["rule"].get("at") else f): f for f in self.failed}
+        self.failed[:] = []
         for f in todo.values():
             f["rule"]["off"], f["rule"]["told"] = False, set()
             rule = next((r for r in [*self.rules, *self.timers] if replaces(r, f["rule"])), f["rule"])
@@ -543,23 +637,41 @@ class Loop:
                 self._call(rule, f["event"])
         return f"{len(todo)} retried, {len(self.failed)} failed again"
 
-    def __repr__(self):
-        n = lambda x, w: f"{len(x)} {w}"  # noqa: E731
-        head = ", ".join([n(self.pending, "pending"), n(self.rules, "rules"), n(self.timers, "timers"), n(self.failed, "failed")])
+    def __repr__(self) -> str:
+        n = lambda x, w: f"{len(x)} {w}"
+        head = ", ".join(
+            [
+                n(self.pending, "pending"),
+                n(self.rules, "rules"),
+                n(self.timers, "timers"),
+                n(self.failed, "failed"),
+            ]
+        )
         rows = [f"  {Entry(x)!r}" for x in [*self.rules, *self.timers]]
         rows += [f"  FAILED {f['event']} {_where(f['error'])}" for f in self.failed]
         return "\n".join([f"loop: {head}", *rows])
 
 
-def _kind(event):
+def _kind(event: Event | str) -> str:
     return event["on"] if isinstance(event, Event) else "line"  # of a job's output, see on_line()
 
 
-def name_of(f):
+def let_go(e: BaseException | None) -> None:
+    """An error that is kept no longer keeps the values of the functions that it came through, such as a model on the GPU."""
+    todo, seen = [e], set()
+    while todo:
+        if isinstance(e := todo.pop(), BaseException) and id(e) not in seen:
+            seen.add(id(e))
+            traceback.clear_frames(e.__traceback__)
+            inside: Any = getattr(e, "exceptions", ()) if hasattr(e, "derive") else ()  # of a group
+            todo += [e.__cause__, e.__context__, *inside]
+
+
+def name_of(f: object) -> str:
     return getattr(f, "lane_label", None) or getattr(f, "__qualname__", None) or repr(f)
 
 
-def _where(e):
+def _where(e: BaseException) -> str:
     tb, last = e.__traceback__, None
     while tb:
         if not tb.tb_frame.f_code.co_filename.startswith(HERE + "core"):
@@ -570,7 +682,7 @@ def _where(e):
     return f"{type(e).__name__}: {e}{at}"
 
 
-async def awaited(coro):
+async def awaited(coro: Coroutine[Any, Any, Any]) -> Any:
     """Run it in a loop that wakes up now and then: a Stop can only hit code that does something."""
     task = asyncio.ensure_future(coro)
     while not task.done():
@@ -578,7 +690,7 @@ async def awaited(coro):
     return task.result()
 
 
-def signature(fn):
+def signature(fn: Callable[..., object]) -> inspect.Signature:
     """inspect.signature(), also where a type is named that is not there, such as one imported under `if TYPE_CHECKING:`."""
     if sys.version_info < (3, 14):
         return inspect.signature(fn)
@@ -587,23 +699,27 @@ def signature(fn):
     return inspect.signature(fn, annotation_format=Format.FORWARDREF)
 
 
-def _wants_event(fn):
+def _wants_event(fn: Callable[..., object]) -> bool:
     """Has it a place for the event? The n of `lambda n=n: …` is none."""
     try:
         p = next(iter(signature(fn).parameters.values()), None)
     except (TypeError, ValueError):
         return True
-    return p is not None and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL) and (p.default is p.empty or p.default is None)
+    return (
+        p is not None
+        and p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)
+        and (p.default is p.empty or p.default is None)
+    )
 
 
-def identity(f):
+def identity(f: object) -> tuple[str, str, int] | None:
     """What a function is known by when its cell or file runs again: module, name, and the object of a method. A lambda has
     none, nor what was made inside another function: each of them is a new one."""
     name, owner = getattr(f, "__qualname__", None) or repr(f), getattr(f, "__self__", None)
     return None if "<" in name and owner is None else (getattr(f, "__module__", ""), name, id(owner))
 
 
-def replaces(new, old):
+def replaces(new: Mapping[str, Any], old: Mapping[str, Any]) -> bool:
     """Is `old`, a rule, timer or hook, an earlier version of `new`: from the same cell or file, or moved from a cell to a file as it was?"""
     (when, who), (when_old, who_old) = new.get("key") or (None, None), old.get("key") or (None, None)
     if new is old or not who or not who_old or when != when_old or who[1:] != who_old[1:]:
@@ -611,7 +727,7 @@ def replaces(new, old):
     return who[0] == who_old[0] or who_old[0] == "__main__" and _does(new["do"]) == _does(old["do"])
 
 
-def _does(f):
+def _does(f: Any) -> object:
     """What a function does, wherever it stands."""
     c = f if inspect.iscode(f) else getattr(inspect.unwrap(f), "__code__", None)
     return (c.co_code, c.co_names, [_does(x) if inspect.iscode(x) else x for x in c.co_consts]) if c else f

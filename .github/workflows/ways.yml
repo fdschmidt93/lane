@@ -3,7 +3,7 @@ name: ways
 on:
   push:
     branches: [main]
-    paths: &paths [src/lane/ui/**, src/lane/cli.py, src/lane/client.py, src/lane/core/desktop.py, src/lane/core/supervisor.py, tools/ways.py, tools/desk/desk.py, tools/desk/hop.sh, README.md, uv.lock, .github/workflows/ways.yml]
+    paths: &paths [src/lane/ui/**, src/lane/cli.py, src/lane/lanes.py, src/lane/client.py, src/lane/core/desktop.py, src/lane/core/supervisor.py, src/lane/core/connection.py, src/lane/core/session.py, tools/ways.py, tools/desk/desk.py, tools/desk/hop.sh, README.md, uv.lock, .github/workflows/ways.yml]
   pull_request:
     paths: *paths
   workflow_dispatch:

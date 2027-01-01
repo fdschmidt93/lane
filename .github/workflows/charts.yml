@@ -1,0 +1,31 @@
+# Charts and pages with the real tgk, in the version and with the checksum that src/lane/skills/visuals/ui/_tg.py names: does it say and draw what lane expects, and does the wall hold?
+name: charts
+on:
+  push:
+    branches: [main]
+    paths: &paths [src/lane/skills/visuals/**, src/lane/live/charts.py, src/lane/core/box.py, tests/tg.py, tests/test_visuals.py, .github/workflows/charts.yml]
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      LANE_WALK_TG: /home/runner/tgk/bin/tg
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap ripgrep libgl1 libegl1 libgl1-mesa-dri fonts-dejavu-core
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # for the wall, as in check.yml
+      - run: uv sync
+      - uses: actions/cache@v6
+        id: tgk
+        with:
+          path: /home/runner/tgk
+          key: tgk-linux-${{ hashFiles('src/lane/skills/visuals/ui/_tg.py') }}
+      - if: steps.tgk.outputs.cache-hit != 'true'
+        run: PYTHONPATH=src/lane/skills/visuals/ui uv run python -c "import _tg; _tg.fetch('/home/runner/lane'); print(_tg.program('/home/runner/lane').parents[1].rename('/home/runner/tgk'))"
+      - run: uv run tools/check.py tests/test_visuals.py tests/test_visuals_promises.py -vv -n 2

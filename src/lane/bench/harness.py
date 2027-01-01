@@ -1,4 +1,7 @@
 """The harnesses that can be tested, behind one interface: Lane and Pi. A new one needs start(), say(), got() and logs()."""
+
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import functools
@@ -7,67 +10,128 @@ import re
 import shlex
 import shutil
 import sys
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Self
 
 from lane.core import past
+from lane.core.wire import BlockInfo, Request, SessionInfo, arguments
 
-from .case import Call, Note, Run
+from .case import Call, Case, Note, Run
 from .relay import KEY
 from .report import lines as rows
 from .wall import HOME, PORT, used, wall
 
+if TYPE_CHECKING:
+    from .run import Scripted
 
-extra = functools.cache(lambda name: Path(name).read_text().strip())  # read once, so that all runs have the same
+extra = functools.cache(
+    lambda name: Path(name).read_text().strip()
+)  # read once, so that all runs have the same
 
 
 class Harness:
     """One agent program in its wall. `words`: what --with says after its name; `code`: the tree of lane under test."""
-    ended = "it has ended"
 
-    def __init__(self, words=(), code=None):
+    ended = "it has ended"
+    conf: Callable[[], None]  # of each harness, as got() is
+    provider: Scripted  # for the cases that measure
+    if TYPE_CHECKING:
+
+        def got(self, m: dict[str, Any]) -> None: ...
+
+    def __init__(self, words: Sequence[str] = (), code: str | None = None) -> None:
         self.code, self.text = code, "\n\n".join(extra(w[1:]) for w in words if w[0] == "@")
         self.words, self.options = words, [w for w in words if w[0] != "@"]
 
-    def prepare(self, id, case, folder, model, number, think, relay):
+    def prepare(
+        self,
+        id: str,
+        case: Case | None,
+        folder: Path | str,
+        model: dict[str, Any],
+        number: int,
+        think: str,
+        relay: str,
+    ) -> Self:
         """For one run: its folder has work/ and gets home/."""
-        self.case, self.folder, self.model, self.number, self.think, self.relay = case, Path(folder), model, number, think, relay
+        self.case, self.folder, self.model = case, Path(folder), model
+        self.number, self.think, self.relay = number, think, relay
         self.home, self.memory = self.folder / "home", 0
         self.home.mkdir(exist_ok=True)
-        self.providers = {"providers": {model["provider"]: {"baseUrl": f"http://127.0.0.1:{PORT}/{id}/{number}", "apiKey": KEY, "models": [model["model"]]}}}
+        self.providers = {
+            "providers": {
+                model["provider"]: {
+                    "baseUrl": f"http://127.0.0.1:{PORT}/{id}/{number}",
+                    "apiKey": KEY,
+                    "models": [model["model"]],
+                }
+            }
+        }
         self.conf()
-        self.process, self.over, self.running, self.begun = None, "", {}, []
+        self.process: asyncio.subprocess.Process | None = None
+        self.over = ""
+        self.running: dict[str, str] = {}
+        self.begun: list[str] = []
         return self
 
-    def behind(self, command, binds=(), **env):
+    def behind(
+        self, command: Sequence[str], binds: Mapping[Any, str] | tuple[()] = (), **env: str
+    ) -> list[str]:
         c, relay = self.case, {self.relay: "/run/relay"} if self.relay else {}
-        binds = {**({self.code: "/opt/lane"} if self.code else {}), **relay, **(c.binds if c else {}), **dict(binds)}
-        return wall(command, self.folder / "work", c.at if c else f"{HOME}/project", self.home, binds, c.path if c else (), PYTHONPATH="/opt/lane" if self.code else "", **env)
+        binds = {
+            **({self.code: "/opt/lane"} if self.code else {}),
+            **relay,
+            **(c.binds if c else {}),
+            **dict(binds),
+        }
+        return wall(
+            command,
+            self.folder / "work",
+            c.at if c else f"{HOME}/project",
+            self.home,
+            binds,
+            c.path if c else (),
+            PYTHONPATH="/opt/lane" if self.code else "",
+            **env,
+        )
 
-    def put(self, name, value):
+    def put(self, name: str, value: dict[str, Any]) -> None:
         p = self.home / name
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(value))
 
-    async def open(self, *command, **env):
+    async def open(self, *command: str, **env: str) -> None:
         """Start it as a program that takes and gives lines of JSON."""
         with open(self.folder / "stderr.txt", "ab") as err:
-            self.process = await asyncio.create_subprocess_exec(*self.behind(command, **env), env={}, stdin=-1, stdout=-1, stderr=err, start_new_session=True, limit=2**28)
-        self.over, self.running, self.begun = "", {}, []  # calls that run now, and all since the user has said something
+            self.process = await asyncio.create_subprocess_exec(
+                *self.behind(command, **env),  # ty: ignore[invalid-argument-type]
+                env={},
+                stdin=-1,
+                stdout=-1,
+                stderr=err,
+                start_new_session=True,
+                limit=2**28,
+            )
+        self.over = ""
+        # calls that run now, and all since the user has said something
+        self.running = {}
+        self.begun = []
         self.reader = asyncio.create_task(self.read(self.process))
 
-    async def read(self, process):
-        async for line in process.stdout:
+    async def read(self, process: asyncio.subprocess.Process) -> None:
+        async for line in process.stdout:  # ty: ignore[not-iterable]
             with contextlib.suppress(ValueError):
                 self.got(json.loads(line))
         if not self.over:
             last = (self.folder / "stderr.txt").read_text(errors="replace").strip().splitlines()[-1:]
             self.over = f"not done: {self.ended}{': ' + last[0][:300] if last else ''}"
 
-    def send(self, **m):
+    def send(self, **m: object) -> None:
         with contextlib.suppress(OSError, RuntimeError):
             self.process.stdin.write(json.dumps(m).encode() + b"\n")
 
-    async def close(self):
+    async def close(self) -> None:
         """End it. What it has said is in its logs."""
         if self.process:
             self.over = self.over or "closed"
@@ -81,7 +145,7 @@ class Harness:
             await self.reader
             self.process = None
 
-    def weigh(self):
+    def weigh(self) -> float:
         """MiB that it uses now."""
         now = used(self.process.pid) if self.process else 0
         self.memory = max(self.memory, now)
@@ -90,34 +154,48 @@ class Harness:
 
 class Lane(Harness):
     """lane, driven by the client protocol as the interface and lane.embed do it."""
+
     ended = "lane has ended"
 
-    def conf(self):
+    def conf(self) -> None:
         self.put(".config/lane/models.json", self.providers)
-        self.put(".config/lane/settings.json", {
-            "python": [sys.executable], "defaultProvider": self.model["provider"], "defaultModel": self.model["model"]["id"],
-            "defaultThinkingLevel": self.think, **(self.case.settings if self.case else {}), **dict(map(setting, self.options))})
+        self.put(
+            ".config/lane/settings.json",
+            {
+                "python": [sys.executable],
+                "defaultProvider": self.model["provider"],
+                "defaultModel": self.model["model"]["id"],
+                "defaultThinkingLevel": self.think,
+                **(self.case.settings if self.case else {}),
+                **dict(map(setting, self.options)),
+            },
+        )
 
-    async def start(self):
-        self.name, self.sessions, self.asked, self.stopped = None, {}, None, False
+    async def start(self) -> None:
+        self.name: str | None = None
+        self.sessions: dict[str, SessionInfo] = {}
+        self.asked: int | None = None
+        self.stopped: bool | None = False
         await self.open(sys.executable, "-P", "/run/inside.py", "lane")
         self.send(op="new", name="main", own=True, **({"instructions": self.text} if self.text else {}))
-        while not self.name and not self.over:
+        while not self.name and not self.over:  # ty: ignore[redundant-condition]
             await asyncio.sleep(0.02)
 
-    def say(self, text):
+    def say(self, text: str) -> None:
         self.asked, self.stopped = None, self.stopped and None  # None: it was, before
         self.begun = []
         command = text.startswith("/") and not text.startswith("/skill")
-        self.send(op="command", session=self.name, line=text) if command else self.send(op="user", session=self.name, text=text)
+        self.send(op="command", session=self.name, line=text) if command else self.send(
+            op="user", session=self.name, text=text
+        )
 
-    def stop(self):
+    def stop(self) -> None:
         """End its turn, its agents and what runs beside it."""
         self.stopped = True
         self.send(op="stop", session=self.name, all=True)
         self.send(op="python", session=self.name, text="for j in [*me.jobs.values()]: j.stop()", quiet=True)
 
-    def got(self, m):
+    def got(self, m: Request) -> None:
         op, me = m["op"], m.get("session") == self.name if m["op"] == "block" else False
         if op == "session":
             s = self.sessions[m["session"]["name"]] = m["session"]
@@ -136,65 +214,92 @@ class Lane(Harness):
                 self.running[m["block"]["id"]] = args = str(m["block"].get("args"))
                 self.begun.append(args)
 
-    def rests(self, running=False):
+    def rests(self, running: bool = False) -> bool:
         """Has it nothing more to do? running: it may rest while something it started goes on."""
         me = self.sessions.get(self.name)
         if self.stopped:
             return not me or me["status"] != "working"
-        return bool(me and self.asked and me["heard"] >= self.asked and me["status"] == "idle" and (me["rests"] or running))
+        return bool(
+            me
+            and self.asked
+            and me["heard"] >= self.asked
+            and me["status"] in ("idle", "background")
+            and (me["rests"] or running)
+        )
 
-    def logs(self):
+    def logs(self) -> list[Run]:
         """The Runs of its sessions, one after the other."""
         return lane_runs(self.folder / "work/.lane/s")
 
-    def script(self, step):
+    def script(self, step: dict[str, str]) -> dict[str, str]:
         return {"ipython": step["python"] if "python" in step else f"%%bash\n{step['shell']}"}
 
     interface = property(lambda self: [sys.executable, "-P", "-m", "lane.cli"])
 
-    def once(self, task):
+    def once(self, task: str) -> list[str]:
         return [sys.executable, "-P", "-m", "lane.cli", "run", task]
 
 
-def lane_runs(folder):
+def lane_runs(folder: Path | str) -> list[Run]:
     """The conversations in a .lane/s folder as Runs, subagents below those that started them."""
-    folder, runs, below = Path(folder), {}, set()
-    old = {d.readlink().name for d in folder.glob("*") if d.is_symlink()}  # one that is open under another name than that of its folder
-    for d in sorted((p.parent for p in folder.glob("*/messages.jsonl") if p.parent.name not in old), key=lambda d: (len(d.name), d.name)):
+    folder = Path(folder)
+    runs: dict[str, Run] = {}
+    below: set[str] = set()
+    old = {
+        d.readlink().name for d in folder.glob("*") if d.is_symlink()
+    }  # one that is open under another name than that of its folder
+    for d in sorted(
+        (p.parent for p in folder.glob("*/messages.jsonl") if p.parent.name not in old),
+        key=lambda d: (len(d.name), d.name),
+    ):
         runs[d.name] = lane_run(d)
     for name in runs:
-        for a in {a["name"]: a for b in rows(folder / name / "blocks.jsonl") if b.get("kind") == "agent" for a in [b]}.values():
-            if a["name"] in runs and a["name"] not in below:
-                below.add(a["name"])
-                runs[name].agents.append(runs[a["name"]])
-                runs[a["name"]].task = a.get("task") or ""
+        its = {b["name"]: b for b in rows(folder / name / "blocks.jsonl") if b.get("kind") == "agent"}
         for a in rows(folder / name / "agents.jsonl"):
-            if a.get("name") in below:
-                runs[a["name"]].status = a.get("status") or runs[a["name"]].status
+            if a.get("moved"):  # it has another parent now, whose file goes on
+                its.pop(a["name"], None)
+            elif a.get("name"):
+                its[a["name"]] = {**its.get(a["name"], {}), **a}
+        for n in its.keys() & runs.keys() - below:
+            below.add(n)
+            runs[name].agents.append(runs[n])
+            runs[n].task = its[n].get("task") or ""
+            runs[n].status = its[n].get("status") or runs[n].status
     return [r for n, r in runs.items() if n not in below and r.log]
 
 
-def lane_run(d):
+def lane_run(d: Path) -> Run:
     """One conversation from its logs."""
-    blocks = list(past.blocks(rows(d / "blocks.jsonl"))[1].values())
+    blocks: list[BlockInfo] = list(past.blocks(rows(d / "blocks.jsonl"))[1].values())
     tools = [b for b in blocks if b.get("kind") == "tool" and b.get("by") != "user"]
-    run, calls, first, times = Run(d.name), {}, True, [b["time"] for b in blocks if b.get("time")]
+    run, first, times = Run(d.name), True, [b["time"] for b in blocks if b.get("time")]
+    calls: dict[str, Call] = {}
     for m in rows(d / "messages.jsonl"):
         role, text = m.get("role"), m.get("content") or ""
         if role == "system":
             run.prompt = len(text)
         elif role == "assistant":
             run.steps += 1
-            run.log += [Note(run.steps, k, t) for k, t in (("thought", m.get("reasoning_content")), ("said", text)) if t]
+            run.log += [
+                Note(run.steps, k, t)
+                for k, t in (("thought", m.get("reasoning_content")), ("said", text))
+                if t
+            ]
             for c in m.get("tool_calls") or []:
                 try:
-                    args = json.loads(c["arguments"] or "{}")
-                    args = args if isinstance(args, dict) else {}
+                    args = arguments(c["arguments"])
                 except ValueError:
                     args = {}
                 b = next((b for b in tools if b["args"] == args), {})
                 tools = [x for x in tools if x is not b]
-                calls[c["id"]] = call = Call(run.steps, "python" if c["name"] == "ipython" else c["name"], str(args.pop("code", args.pop("script", "")) or c["arguments"]), b.get("output") or "", b.get("seconds") or 0.0, args=args)
+                calls[c["id"]] = call = Call(
+                    run.steps,
+                    "python" if c["name"] == "ipython" else c["name"],
+                    str(args.pop("code", args.pop("script", "")) or c["arguments"]),
+                    b.get("output") or "",
+                    b.get("seconds") or 0.0,
+                    args=args,
+                )
                 run.log.append(call)
         elif role == "tool" and (call := calls.get(m["tool_call_id"])):
             call.output = call.output or text
@@ -203,52 +308,81 @@ def lane_run(d):
         elif role == "user":
             run.thinking = m.get("thinking") or run.thinking
             said = m.get("said")
-            run.log += [Note(run.steps, "user", said if isinstance(said, str) else text)] if said or first else []
-            run.log += [Note(run.steps, "heard", text)] if isinstance(said, str) or not said and not first else []
+            run.log += (
+                [Note(run.steps, "user", said if isinstance(said, str) else text)] if said or first else []
+            )
+            run.log += (
+                [Note(run.steps, "heard", text)] if isinstance(said, str) or not said and not first else []
+            )
             first = False
     seconds = [b["time"] + int(b.get("seconds") or 0) for b in blocks if b.get("time")]
     run.began, run.ended = (min(times), max(seconds)) if times else (0.0, 0.0)
     return run
 
 
-def error(call):
+def error(call: Call) -> str:
     """The line that says what went wrong in a call, "" if nothing did."""
-    if m := re.search(r"\[((?:exit -?\d+( before the pipe)?)|stopped after [^]\n]*)\]\s*$", call.output[-80:]):
+    if m := re.search(
+        r"\[((?:exit -?\d+( before the pipe)?)|stopped after [^]\n]*)\]\s*$", call.output[-80:]
+    ):
         return m[1]
-    m = re.search(r"^(?:  .*:\d+ in .*|  File \".*|\[tool failed\])\n(?:.*\n)*?((?:\w+\.)*\w*(?:Error|Exception|Interrupt|Exit)\b.*)", call.output, re.M)
+    m = re.search(
+        r"^(?:  .*:\d+ in .*|  File \".*|\[tool failed\])\n(?:.*\n)*?((?:\w+\.)*\w*(?:Error|Exception|Interrupt|Exit)\b.*)",
+        call.output,
+        re.M,
+    )
     return m[1] if m else ""
 
 
 class Pi(Harness):
     """pi (github.com/earendil-works/pi) in its RPC mode. What follows its name in --with are options of its own."""
+
     ended = "pi has ended"
 
-    def conf(self):
+    def conf(self) -> None:
         if not shutil.which("pi"):
             raise SystemExit("--with pi: there is no pi in your PATH")
         self.put(".pi/agent/models.json", self.providers)
-        self.args = ["pi", "--provider", self.model["provider"], "--model", self.model["model"]["id"], "--thinking", self.think or "off", *self.options, *(["--append-system-prompt", self.text] if self.text else [])]
+        self.args = [
+            "pi",
+            "--provider",
+            self.model["provider"],
+            "--model",
+            self.model["model"]["id"],
+            "--thinking",
+            self.think or "off",
+            *self.options,
+            *(["--append-system-prompt", self.text] if self.text else []),
+        ]
 
     env = {"PI_OFFLINE": "1", "PI_SKIP_VERSION_CHECK": "1"}
 
-    async def start(self):
+    async def start(self) -> None:
         self.busy, self.failed = False, ""
-        await self.open(sys.executable, "-P", "/run/inside.py", *self.args, "--mode", "rpc", "--approve", **self.env)
+        await self.open(
+            sys.executable, "-P", "/run/inside.py", *self.args, "--mode", "rpc", "--approve", **self.env
+        )
 
-    def say(self, text):
+    def say(self, text: str) -> None:
         self.send(type="steer" if self.busy else "prompt", message=text)
         self.busy, self.begun = True, []
 
-    def stop(self):
+    def stop(self) -> None:
         self.send(type="abort")
 
-    def got(self, m):
+    def got(self, m: dict[str, Any]) -> None:
         kind = m.get("type")
         if kind == "response" and m.get("command") in ("prompt", "steer") and not m.get("success"):
             self.over = f"not done: {m.get('error')}"
         elif kind == "message_end" and m["message"].get("role") == "assistant":
-            self.failed = m["message"].get("stopReason") == "error" and f"not done: {m['message'].get('errorMessage')}"
-        elif kind == "agent_settled" or kind == "response" and (m.get("data") or {}).get("disposition") == "handled":
+            self.failed = (
+                m["message"].get("stopReason") == "error" and f"not done: {m['message'].get('errorMessage')}"
+            )
+        elif (
+            kind == "agent_settled"
+            or kind == "response"
+            and (m.get("data") or {}).get("disposition") == "handled"
+        ):
             self.busy, self.over = False, self.over or self.failed  # it has given up
         elif kind == "tool_execution_start":
             self.running[m["toolCallId"]] = args = str(m.get("args"))
@@ -258,28 +392,34 @@ class Pi(Harness):
         elif kind == "extension_ui_request" and m["method"] in ("select", "confirm", "input", "editor"):
             self.send(type="extension_ui_response", id=m["id"], cancelled=True)
 
-    def rests(self, running=False):
+    def rests(self, running: bool = False) -> bool:
         return not self.busy
 
-    def logs(self):
+    def logs(self) -> list[Run]:
         return pi_runs(self.home / ".pi/agent/sessions")
 
-    def script(self, step):
-        return {"bash": {"command": step["shell"] if "shell" in step else f"python3 - <<'STEP'\n{step['python']}\nSTEP"}}
+    def script(self, step: dict[str, str]) -> dict[str, dict[str, str]]:
+        return {
+            "bash": {
+                "command": step["shell"] if "shell" in step else f"python3 - <<'STEP'\n{step['python']}\nSTEP"
+            }
+        }
 
     interface = property(lambda self: self.args)
 
-    def once(self, task):
+    def once(self, task: str) -> list[str]:
         return [*self.args, "-p", "--no-session", task]
 
 
-def pi_runs(folder):
+def pi_runs(folder: Path | str) -> list[Run]:
     return [pi_run(f) for f in sorted(Path(folder).rglob("*.jsonl"))]
 
 
-def pi_run(file):
+def pi_run(file: Path) -> Run:
     """One conversation from pi's session file."""
-    run, calls, times = Run(file.stem), {}, []
+    run = Run(file.stem)
+    calls: dict[str, Call] = {}
+    times: list[float] = []
     text = lambda c: c if isinstance(c, str) else "".join(b.get("text", "") for b in c or [])
     for row in rows(file):
         m = row.get("message") or {}
@@ -289,8 +429,12 @@ def pi_run(file):
             run.steps += 1
             for b in m["content"]:
                 if b["type"] == "toolCall":
-                    args = dict(b.get("arguments") or {})
-                    code = args.pop("command", None) if b["name"] == "bash" else json.dumps(args, ensure_ascii=False)
+                    args: dict[str, Any] = dict(b.get("arguments") or {})
+                    code = (
+                        args.pop("command", None)
+                        if b["name"] == "bash"
+                        else json.dumps(args, ensure_ascii=False)
+                    )
                     calls[b["id"]] = call = Call(run.steps, b["name"], code or "", args=args)
                     call.seconds = -(m.get("timestamp") or 0) / 1000
                     run.log.append(call)
@@ -309,7 +453,7 @@ def pi_run(file):
     return run
 
 
-def join(runs):
+def join(runs: list[Run]) -> Run:
     """Several sessions of a case as one Run."""
     out = Run("main")
     for r in runs:
@@ -319,11 +463,14 @@ def join(runs):
         out.agents += r.agents
         out.steps += r.steps
         out.prompt, out.thinking = out.prompt or r.prompt, out.thinking or r.thinking
-    out.began, out.ended = min((r.began for r in runs), default=0.0), max((r.ended for r in runs), default=0.0)
+    out.began, out.ended = (
+        min((r.began for r in runs), default=0.0),
+        max((r.ended for r in runs), default=0.0),
+    )
     return out
 
 
-def setting(word):
+def setting(word: str) -> tuple[str, Any]:
     """maxAgents=4 as (name, value). What is not JSON is a text."""
     name, _, value = word.partition("=")
     try:
@@ -332,7 +479,7 @@ def setting(word):
         return name, value
 
 
-def harness(spec, code):
+def harness(spec: str, code: str | None) -> Lane | Pi:
     """What --with names: lane, a folder with lane's source, or pi; then words for it. code: the copy of that lane."""
     name, *words = shlex.split(spec) or [""]
     if not name:

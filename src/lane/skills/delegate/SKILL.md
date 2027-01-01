@@ -33,7 +33,7 @@ checks those of each area, and the user watches the table fill.
 write(".lane/lib/review.py", '''
 """Review of this project. Change BRIEF or AREAS, then review.run() again."""
 from crew import survey
-from lane_kit import show
+from lane.api import show
 
 BRIEF = """Find bugs that a user of this project would meet: wrong results, lost data, hangs. Change nothing."""
 AREAS = {  # name of the agent: what it looks at
@@ -55,7 +55,7 @@ bg(review.run)  # you are woken with the rows
 
 - The goal says what is true at the end, how that can be seen, and what has to stay as it is; not how to get there.
 - Is there no test for it, one agent writes some from the goal alone, before another one builds.
-- `fork=True` gives an agent all that was said here. That helps who builds and spoils who checks.
+- `fork=me` gives an agent all that was said here. That helps who builds and spoils who checks.
 - What a check finds twice goes into the next goals, or into a function in your copy of crew.py.
 - `open` is not empty after all rounds: now look yourself, decide, and say it to the user.
 - A change of a few lines you make yourself, and let `faults()` look at it.

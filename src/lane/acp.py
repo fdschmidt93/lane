@@ -1,4 +1,7 @@
 """The Agent Client Protocol: editors drive lane."""
+
+from __future__ import annotations
+
 import asyncio
 import base64
 import contextlib
@@ -9,8 +12,9 @@ import logging
 import os
 import re
 import time
-from inspect import isawaitable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
 import acp
@@ -20,20 +24,30 @@ from pydantic import ValidationError
 from lane.client import ENDED, source
 from lane.core import past
 from lane.core.config import LEVELS
+from lane.core.wire import BlockInfo, ModelInfo, Request, SessionInfo
+
+if TYPE_CHECKING:
+    from acp.connection import StreamEvent
+    from acp.exceptions import RequestError
+
+    from lane.client import Client
 
 log = logging.getLogger(__name__)
 LIMIT = 50 * 1024 * 1024  # longest protocol line
 STOP_WAIT = 5  # seconds in which a stop should have come through
 PICTURES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
 MCP = "MCP servers: /mcp, /mcp login, logout, reconnect, enable or disable [server]"
+McpServer = sc.HttpMcpServer | sc.SseMcpServer | sc.McpServerStdio  # what an editor gives for an MCP server
 
 
-def problem(text):
+def problem(text: str) -> RequestError:
     """An error whose sentence the editor shows to the user."""
     return acp.RequestError(-32603, text)
 
 
-async def serve(root, connect, chosen=None):
+async def serve(
+    root: Path | str, connect: Callable[[], Awaitable[Client]], chosen: dict[str, Any] | None = None
+) -> None:
     """Speak ACP on stdin/stdout until the editor closes them.
 
     `await connect()` gives a client connection to the supervisor: `send(op, **fields)`, and `async for message in it`.
@@ -55,25 +69,40 @@ async def serve(root, connect, chosen=None):
 
 # -- the agent --------------------------------------------------------------------------------------------------------
 
+
 class Open:
     """A lane session the editor has open."""
 
-    def __init__(self, name):
-        self.name, self.ready, self.silent = name, False, False  # silent: note what there is, without a word to the editor
-        self.sent = {}  # what the editor already has: text by (block, field), tool calls by block id
-        self.last = None  # (kind of chunk, block) of the last text sent
-        self.prompts, self.notes, self.question, self.error, self.commands, self.meter, self.config = [], [], None, None, None, None, None
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.ready = False
+        # note what there is, without a word to the editor
+        self.silent = False
+        # what the editor already has: text by (block, field), tool calls by block id
+        self.sent: dict[tuple[str, str] | str, Any] = {}
+        # (kind of chunk, block) of the last text sent
+        self.last: tuple[type[sc.ContentChunk], str] | None = None
+        self.prompts: list[Prompt] = []
+        self.notes: list[str] = []
+        self.question: str | None = None
+        self.error: str | None = None
+        self.commands: dict[str, str] | None = None
+        self.meter: tuple[int, int, float | None] | None = None
+        self.config: list[sc.SessionConfigOptionSelect] | None = None
 
 
 class Prompt:
     """One session/prompt request that waits for its turn to end."""
 
-    def __init__(self, text, loose, started):
-        self.done = asyncio.get_running_loop().create_future()
+    def __init__(self, text: str, loose: bool, started: bool) -> None:
+        self.done: asyncio.Future[sc.StopReason] = asyncio.get_running_loop().create_future()
         self.loose = loose  # a command or an answer: there may be no turn at all
         self.text = None if loose else text  # until lane has repeated it
-        self.n = None  # the number of the request, see `heard` in docs/internals.md
-        self.started, self.echoed, self.cancelled, self.timer = started, False, False, None
+        self.n: int | None = None  # the number of the request, see `heard` in docs/internals.md
+        self.started = started
+        self.echoed = False
+        self.cancelled = False
+        self.timer: asyncio.TimerHandle | None = None
 
 
 class LaneAgent:
@@ -82,39 +111,62 @@ class LaneAgent:
     Everything that goes to the editor passes one queue (`inbox`), so updates always come before the answer that ends a turn.
     """
 
-    def __init__(self, root, connect, chosen=None):
-        self.chosen = chosen or {}  # model and level of the command line, for each conversation that this editor opens
-        self.root, self.connect, self.editor, self.gone = Path(root).resolve(), connect, None, False
-        self.lane, self.lock, self.inbox, self.tasks = None, asyncio.Lock(), asyncio.Queue(), set()
-        self.sessions, self.blocks, self.ui, self.asks = {}, {}, {}, {}
-        self.models, self.open, self.asking, self.waiting = [], {}, {}, {}
-        self.threads = {}  # {conversation: its MCP servers} that the editor has open, also after lane or somebody in a terminal has ended them
-        self.begun = set()  # conversations that run because this editor opened them
+    def __init__(
+        self,
+        root: Path | str,
+        connect: Callable[[], Awaitable[Client]] | None,
+        chosen: dict[str, Any] | None = None,
+    ) -> None:
+        # model and level of the command line, for each conversation that this editor opens
+        self.chosen = chosen or {}
+        self.root = Path(root).resolve()
+        self.connect = connect
+        self.editor: acp.Client | None = None
+        self.gone = False
+        self.lane: Client | None = None
+        self.lock = asyncio.Lock()
+        self.inbox: asyncio.Queue[Request] = asyncio.Queue()
+        self.tasks: set[asyncio.Task[None]] = set()
+        self.sessions: dict[str, SessionInfo] = {}
+        self.notes: list[
+            str
+        ] = []  # what lane says when one connects, such as what of the project is not used
+        self.blocks: dict[str, dict[str, BlockInfo]] = {}
+        self.ui: dict[str, Any] = {}
+        self.asks: dict[str, Request] = {}
+        self.models: list[ModelInfo] = []
+        self.open: dict[str, Open] = {}
+        self.asking: dict[str, asyncio.Task[None]] = {}
+        # by rid, or "state" for the first picture, whose result is None
+        self.waiting: dict[str, asyncio.Future[Any]] = {}
+        # {conversation: its MCP servers} that the editor has open, also after lane or somebody in a terminal has ended them
+        self.threads: dict[str, list[McpServer] | None] = {}
+        self.begun: set[str] = set()  # conversations that run because this editor opened them
         self.n = itertools.count(1)
 
-    def on_connect(self, editor):
+    def on_connect(self, editor: acp.Client) -> None:
         self.editor = editor
 
-    def spawn(self, coro):
+    def spawn(self, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
         t = asyncio.create_task(coro)
         self.tasks.add(t)
         t.add_done_callback(self.tasks.discard)
         return t
 
-    async def close(self):
+    async def close(self) -> None:
         self.gone = True
         for t in list(self.tasks):
             t.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
     # -- the connection to lane --------------------------------------------------------------------------------
-    async def attach(self):
+    async def attach(self) -> None:
         """Connect to the supervisor once and wait for its first picture of everything."""
         async with self.lock:
             if self.lane is not None:
                 return
             try:
-                lane = await self.connect()
+                lane = await self.connect()  # ty: ignore[not-callable]
             except Exception as e:
                 raise problem(f"lane could not start for {self.root}: {e}") from e
             self.lane, first = lane, asyncio.get_running_loop().create_future()
@@ -127,9 +179,11 @@ class LaneAgent:
                 await asyncio.wait_for(first, 30)
             except TimeoutError:
                 self.lane = None
-                raise problem(f"lane's supervisor for {self.root} does not answer; end it and try again") from None
+                raise problem(
+                    f"lane's supervisor for {self.root} does not answer; end it and try again"
+                ) from None
 
-    async def read(self, lane):
+    async def read(self, lane: Client) -> None:
         why = "it ended"
         try:
             async for m in lane:
@@ -138,17 +192,15 @@ class LaneAgent:
             why = f"{type(e).__name__}: {e}"
         self.inbox.put_nowait({"op": "lost", "why": why, "lane": lane})
 
-    async def send(self, op, **fields):
+    async def send(self, op: str, **fields: object) -> None:
         if self.lane is None:
             raise problem("lane is not connected; send it again")
         try:
-            out = self.lane.send(op, **fields)
-            if isawaitable(out):
-                await out
+            self.lane.send(op, **fields)
         except OSError as e:
             raise problem(f"lane's supervisor went away ({e}); send it again") from e
 
-    async def request(self, op, wait=30, **fields):
+    async def request(self, op: str, wait: float = 30, **fields: object) -> Request:
         rid = f"acp{next(self.n)}"
         f = self.waiting[rid] = asyncio.get_running_loop().create_future()
         try:
@@ -162,7 +214,7 @@ class LaneAgent:
             raise problem(m["error"])
         return m
 
-    async def pump(self):
+    async def pump(self) -> None:
         while True:
             m = await self.inbox.get()
             try:
@@ -172,13 +224,22 @@ class LaneAgent:
             except Exception as e:
                 log.exception("could not pass on %r", m.get("op"))
                 for o in self.open.values():
-                    self.fail(o, f"lane acp could not pass on a message ({type(e).__name__}: {e}); please report this")
+                    self.fail(
+                        o,
+                        f"lane acp could not pass on a message ({type(e).__name__}: {e}); please report this",
+                    )
 
-    async def other(self, m):
+    async def other(self, m: Request) -> None:
         """Messages an editor has no use for, such as ui.do."""
 
     # -- what the editor asks for --------------------------------------------------------------------------------
-    async def initialize(self, protocol_version, client_capabilities=None, client_info=None, **_):
+    async def initialize(
+        self,
+        protocol_version: int,
+        client_capabilities: sc.ClientCapabilities | None = None,
+        client_info: sc.Implementation | None = None,
+        **_: object,
+    ) -> acp.InitializeResponse:
         from importlib.metadata import version
 
         return acp.InitializeResponse(
@@ -189,11 +250,17 @@ class LaneAgent:
                 prompt_capabilities=sc.PromptCapabilities(embedded_context=True, image=True),
                 mcp_capabilities=sc.McpCapabilities(http=True, sse=True),
                 session_capabilities=sc.SessionCapabilities(
-                    list=sc.SessionListCapabilities(), resume=sc.SessionResumeCapabilities(), close=sc.SessionCloseCapabilities(), delete=sc.SessionDeleteCapabilities()),
+                    list=sc.SessionListCapabilities(),
+                    resume=sc.SessionResumeCapabilities(),
+                    close=sc.SessionCloseCapabilities(),
+                    delete=sc.SessionDeleteCapabilities(),
+                ),
             ),
         )
 
-    async def new_session(self, cwd, mcp_servers=None, **_):
+    async def new_session(
+        self, cwd: str, mcp_servers: list[McpServer] | None = None, **_: object
+    ) -> acp.NewSessionResponse:
         """A new conversation, with a name of its own, so that session/load finds it again."""
         self.check(cwd)
         await self.attach()
@@ -202,14 +269,20 @@ class LaneAgent:
         o = await self.enter(name, mcp_servers)
         return acp.NewSessionResponse(session_id=name, config_options=o.config)
 
-    async def load_session(self, cwd, session_id, mcp_servers=None, **_):
+    async def load_session(
+        self, cwd: str, session_id: str, mcp_servers: list[McpServer] | None = None, **_: object
+    ) -> acp.LoadSessionResponse:
         return acp.LoadSessionResponse(config_options=await self.back(cwd, session_id, mcp_servers))
 
-    async def resume_session(self, cwd, session_id, mcp_servers=None, **_):
+    async def resume_session(
+        self, cwd: str, session_id: str, mcp_servers: list[McpServer] | None = None, **_: object
+    ) -> sc.ResumeSessionResponse:
         """As load, but the editor has the conversation already, so it is not sent again."""
-        return sc.ResumeSessionResponse(config_options=await self.back(cwd, session_id, mcp_servers, silent=True))
+        return sc.ResumeSessionResponse(
+            config_options=await self.back(cwd, session_id, mcp_servers, silent=True)
+        )
 
-    async def close_session(self, session_id, **_):
+    async def close_session(self, session_id: str, **_: object) -> sc.CloseSessionResponse:
         """End what this editor has opened. A conversation that ran before, as in a terminal, goes on there, without what the editor had asked."""
         if o := self.open.get(session_id):
             if o.prompts:
@@ -222,7 +295,7 @@ class LaneAgent:
         self.threads.pop(session_id, None)
         return sc.CloseSessionResponse()
 
-    async def delete_session(self, session_id, **_):
+    async def delete_session(self, session_id: str, **_: object) -> sc.DeleteSessionResponse:
         await self.attach()
         if o := self.open.get(session_id):
             self.leave(o)
@@ -230,14 +303,16 @@ class LaneAgent:
         await self.request("delete", name=session_id)
         return sc.DeleteSessionResponse()
 
-    def leave(self, o):
+    def leave(self, o: Open) -> None:
         self.open.pop(o.name, None)
         self.begun.discard(o.name)
         for p in list(o.prompts):
             p.cancelled = True
             self.settle(o, p)
 
-    async def back(self, cwd, session_id, mcp_servers, silent=False):
+    async def back(
+        self, cwd: str | Path, session_id: str, mcp_servers: list[McpServer] | None, silent: bool = False
+    ) -> list[sc.SessionConfigOptionSelect] | None:
         """Open a conversation that there is. Returns its options."""
         self.check(cwd)
         await self.attach()
@@ -246,7 +321,9 @@ class LaneAgent:
             await self.request("new", name=session_id, resume=True, **self.chosen)
             self.begun.add(session_id)
         if session_id not in self.sessions:
-            raise problem(f"lane has no session {session_id!r}; there are: {', '.join(self.sessions) or 'none'}")
+            raise problem(
+                f"lane has no session {session_id!r}; there are: {', '.join(self.sessions) or 'none'}"
+            )
         o = await self.enter(session_id, mcp_servers)
         o.silent = silent
         done = asyncio.get_running_loop().create_future()
@@ -254,33 +331,57 @@ class LaneAgent:
         await done
         return o.config
 
-    async def list_sessions(self, cwd=None, **_):
+    async def list_sessions(self, cwd: str | None = None, **_: object) -> sc.ListSessionsResponse:
         """The open conversations, and those that editors had here before, the newest first."""
         await self.attach()
-        names = [*self.sessions, *sorted({p.parent.name for p in self.root.glob(".lane/s/chat-*-*/messages.jsonl") if "." not in p.parent.name} - set(self.sessions), reverse=True)]
-        return sc.ListSessionsResponse(sessions=[sc.SessionInfo(session_id=n, cwd=cwd or str(self.root), title=self.title(n)) for n in names if self.here(cwd)])
+        names = [
+            *self.sessions,
+            *sorted(
+                {
+                    p.parent.name
+                    for p in self.root.glob(".lane/s/chat-*-*/messages.jsonl")
+                    if "." not in p.parent.name
+                }
+                - set(self.sessions),
+                reverse=True,
+            ),
+        ]
+        return sc.ListSessionsResponse(
+            sessions=[
+                sc.SessionInfo(session_id=n, cwd=cwd or str(self.root), title=self.title(n))
+                for n in names
+                if self.here(cwd)
+            ]
+        )
 
-    def kept(self, name):
+    def kept(self, name: str) -> Iterator[BlockInfo]:
         """The blocks of a conversation on disk."""
-        with contextlib.suppress(OSError), open(self.root / ".lane" / "s" / name / "blocks.jsonl", errors="replace") as f:
-            yield from past.rows(f)
+        with contextlib.suppress(OSError):
+            yield from past.read(self.root / ".lane" / "s" / name / "blocks.jsonl")
 
-    def title(self, name):
+    def title(self, name: str) -> str:
         """The first thing that was said in a conversation."""
         said = next((b.get("text") for b in self.kept(name) if b.get("kind") == "user"), None)
         return _line(said or self.sessions.get(name, {}).get("task") or name, 80)
 
-    def here(self, cwd):
+    def here(self, cwd: str | Path | None) -> bool:
         """The editor may have only a part of the project open."""
         return cwd is None or Path(cwd).resolve().is_relative_to(self.root)
 
-    def check(self, cwd):
+    def check(self, cwd: str | Path) -> None:
         if not self.here(cwd):
-            raise problem(f"this lane works in {self.root}, but the editor asked for {cwd}; open that folder, or start `lane acp` in {cwd}")
+            raise problem(
+                f"this lane works in {self.root}, but the editor asked for {cwd}; open that folder, or start `lane acp` in {cwd}"
+            )
 
-    async def enter(self, name, mcp_servers):
+    async def enter(self, name: str, mcp_servers: list[McpServer] | None) -> Open:
         old, o = self.open.get(name), Open(name)
-        o.notes += (await self.request("mcp", session=name, what="give", servers={s.name: _entry(s) for s in mcp_servers or []})).get("wrong") or []
+        o.notes, self.notes = self.notes, []  # once, in the first conversation
+        o.notes += (
+            await self.request(
+                "mcp", session=name, what="give", servers={s.name: _entry(s) for s in mcp_servers or []}
+            )
+        ).get("wrong") or []
         try:
             m = await self.request("models")
             self.models = [x for x in m["models"] if x.get("available", True)]
@@ -293,38 +394,55 @@ class LaneAgent:
         await self.send("open", session=name)
         return o
 
-    def sent(self, event):
+    def sent(self, event: StreamEvent) -> None:
         """Watches outgoing messages: updates for a new session may only follow the answer that names it."""
         result = event.message.get("result")
         if event.direction.value == "outgoing" and isinstance(result, dict) and "sessionId" in result:
             self.inbox.put_nowait({"op": "opened", "session": result["sessionId"], "done": None})
 
-    async def set_config_option(self, config_id, session_id, value, **_):
+    async def set_config_option(
+        self, config_id: str, session_id: str, value: str | bool, **_: object
+    ) -> acp.SetSessionConfigOptionResponse:
         o = await self.at(session_id)
         option = next((c for c in self.options(session_id) if c.id == config_id), None)
         if option is None:
-            raise problem(f"lane has no option {config_id!r}; there are: {', '.join(c.id for c in self.options(session_id))}")
+            raise problem(
+                f"lane has no option {config_id!r}; there are: {', '.join(c.id for c in self.options(session_id))}"
+            )
         if not value or value not in [x.value for x in option.options]:
             raise problem(f"{value!r} is not a choice for {config_id}")
         if value != option.current_value:
-            await self.request("set", session=session_id, **{config_id: value})
+            await self.request("set", session=session_id, **{config_id: value})  # ty: ignore[invalid-argument-type]
         o.config = self.options(session_id)
         return acp.SetSessionConfigOptionResponse(config_options=o.config)
 
-    def options(self, name):
+    def options(self, name: str) -> list[sc.SessionConfigOptionSelect]:
         """The model and how much it thinks, as choices."""
         s = self.sessions[name]
-        out = [_select("model", "Model", "model", s.get("model"), {f"{m['provider']}/{m['id']}": m.get("name") or m["id"] for m in self.models})]
+        out = [
+            _select(
+                "model",
+                "Model",
+                "model",
+                s.get("model"),
+                {f"{m['provider']}/{m['id']}": m.get("name") or m["id"] for m in self.models},
+            )
+        ]
         fit = s.get("levels") or LEVELS  # none: the model is not known
         if len(fit) > 1:
-            out.append(_select("thinking", "Thinking", "thought_level", s.get("thinking"), {x: x for x in fit}))
+            out.append(
+                _select("thinking", "Thinking", "thought_level", s.get("thinking"), {x: x for x in fit})
+            )
         return out
 
-    def commands(self, name):
+    def commands(self, name: str) -> dict[str, str]:
         """The slash commands of a session: {name: help}."""
-        return {"mcp": MCP, **{k: x for k, x in (self.ui.get(f"{name}:commands:{name}") or {}).items() if k != "mcp"}}
+        return {
+            "mcp": MCP,
+            **{k: x for k, x in (self.ui.get(f"{name}:commands:{name}") or {}).items() if k != "mcp"},
+        }
 
-    async def at(self, name):
+    async def at(self, name: str) -> Open:
         """What the editor has open. If it has ended meanwhile, it goes on, as after `lane -c` in a terminal."""
         if name not in self.threads:
             raise problem(f"session {name!r} is not open; load it first")
@@ -332,7 +450,18 @@ class LaneAgent:
             await self.back(self.root, name, self.threads[name], silent=True)
         return self.open[name]
 
-    async def prompt(self, session_id, prompt, **_):
+    async def prompt(
+        self,
+        session_id: str,
+        prompt: list[
+            sc.TextContentBlock
+            | sc.ImageContentBlock
+            | sc.AudioContentBlock
+            | sc.ResourceContentBlock
+            | sc.EmbeddedResourceContentBlock
+        ],
+        **_: object,
+    ) -> acp.PromptResponse:
         """Hand the text to lane and wait until the agent's turn is over. What it does later, when a job or an agent of its own
         has ended, the editor sees as updates: it could not send a message while a prompt goes on."""
         o, text = await self.at(session_id), _words(prompt, lambda b: self.picture(session_id, b))
@@ -341,7 +470,9 @@ class LaneAgent:
         name = text.strip().split()[0][1:] if text.strip().startswith("/") else None
         if name == "mcp":
             work = self.spawn(self.mcp(o, *text.split()[1:3]))
-            if "login" not in text.split():  # that asks something, and an editor sends no answer while a prompt goes on
+            if (
+                "login" not in text.split()
+            ):  # that asks something, and an editor sends no answer while a prompt goes on
                 await work
             return acp.PromptResponse(stop_reason="end_turn")
         command = name in self.commands(session_id)
@@ -367,7 +498,7 @@ class LaneAgent:
         finally:
             self.settle(o, p)
 
-    def picture(self, name, b):
+    def picture(self, name: str, b: sc.ImageContentBlock) -> str:
         """Keep a picture with the conversation. Returns how a message names it."""
         if b.mime_type not in PICTURES:
             raise problem(f"lane takes pictures as {', '.join(PICTURES.values())}, not {b.mime_type}")
@@ -375,24 +506,34 @@ class LaneAgent:
             data = base64.b64decode(b.data, validate=True)
         except ValueError:
             raise problem("the picture is damaged: its data is not base64") from None
-        f = self.root / ".lane/s" / name / "images" / f"{hashlib.sha256(data).hexdigest()[:16]}.{PICTURES[b.mime_type]}"
+        f = (
+            self.root
+            / ".lane/s"
+            / name
+            / "images"
+            / f"{hashlib.sha256(data).hexdigest()[:16]}.{PICTURES[b.mime_type]}"
+        )
         f.parent.mkdir(exist_ok=True)
         f.write_bytes(data)
         return f" @{os.path.relpath(f, self.folder(name))} "
 
-    def folder(self, name):
+    def folder(self, name: str) -> Path:
         """Where a session works: an agent can have a worktree of its own."""
         return Path(self.sessions[name].get("root") or self.root)
 
-    async def mcp(self, o, what="text", name=None):
+    async def mcp(self, o: Open, what: str = "text", name: str | None = None) -> None:
         """/mcp, whose results are text here."""
         try:
-            text = (await self.request("mcp", 330, session=o.name, what="text" if what == "list" else what, name=name)).get("result")
+            text = (
+                await self.request(
+                    "mcp", 330, session=o.name, what="text" if what == "list" else what, name=name
+                )
+            ).get("result")
         except acp.RequestError as e:
             text = str(e)
         await self.tell(o, text or "")
 
-    async def cancel(self, session_id, **_):
+    async def cancel(self, session_id: str, **_: object) -> None:
         if not (o := self.open.get(session_id)):  # nothing of it runs
             return
         for p in o.prompts:
@@ -406,24 +547,30 @@ class LaneAgent:
                 self.asking[ask].cancel()
             await self.send("answer", id=ask, answer=None)
 
-    async def halt(self, name):
+    async def halt(self, name: str) -> None:
         await self.send("unqueue", session=name)  # what it has not read yet would start its next turn
         await self.send("stop", session=name)
 
     # -- the end of a turn ------------------------------------------------------------------------------------------
-    def later(self, seconds, o, p):
+    def later(self, seconds: float, o: Open, p: Prompt) -> None:
         """End the prompt after a while, unless something else happens first."""
         if p.timer:
             p.timer.cancel()
-        p.timer = asyncio.get_running_loop().call_later(seconds, self.inbox.put_nowait, {"op": "timeup", "open": o, "prompt": p})
+        p.timer = asyncio.get_running_loop().call_later(
+            seconds, self.inbox.put_nowait, {"op": "timeup", "open": o, "prompt": p}
+        )
 
-    async def on_timeup(self, m):
+    async def on_timeup(self, m: Request) -> None:
         o, p = m["open"], m["prompt"]
-        if p in o.prompts and p.cancelled and self.sessions.get(o.name, {}).get("status") in ("working", "frozen"):
+        if (
+            p in o.prompts
+            and p.cancelled
+            and self.sessions.get(o.name, {}).get("status") in ("working", "frozen")
+        ):
             await self.tell(o, "lane was told to stop but is still busy.")
         self.settle(o, p)
 
-    def settle(self, o, p, error=None):
+    def settle(self, o: Open, p: Prompt, error: str | None = None) -> None:
         if p.timer:
             p.timer.cancel()
         if p in o.prompts:
@@ -436,11 +583,11 @@ class LaneAgent:
         else:
             p.done.set_result("cancelled" if p.cancelled else "end_turn")
 
-    def fail(self, o, text):
+    def fail(self, o: Open, text: str) -> None:
         for p in list(o.prompts):
             self.settle(o, p, text)
 
-    def judge(self, o):
+    def judge(self, o: Open) -> None:
         """Which prompts are over?"""
         s = self.sessions[o.name]
         for p in list(o.prompts):
@@ -454,15 +601,16 @@ class LaneAgent:
                 self.settle(o, p, None if p.started else o.error)
 
     # -- messages from lane -------------------------------------------------------------------------------------------
-    async def on_state(self, m):
+    async def on_state(self, m: Request) -> None:
         self.sessions = {s["name"]: s for s in m["sessions"]}
         self.blocks = {n: {b["id"]: b for b in bs} for n, bs in (m.get("blocks") or {}).items()}
         self.ui, self.asks = dict(m.get("ui") or {}), {a["id"]: a for a in m.get("asks") or []}
+        self.notes = [str(x) for x in m.get("notes") or []]
         first = self.waiting.pop("state", None)
         if first and not first.done():
             first.set_result(None)
 
-    async def on_lost(self, m):
+    async def on_lost(self, m: Request) -> None:
         if m["lane"] is not self.lane:
             return
         self.lane, text = None, f"lane's supervisor went away ({m['why']}); your next message starts it again"
@@ -476,16 +624,16 @@ class LaneAgent:
             t.cancel()
         self.asking.clear()
 
-    async def on_ending(self, m):
+    async def on_ending(self, m: Request) -> None:
         for o in self.open.values():
             self.fail(o, f"{ENDED}; your next message starts it again")
 
-    async def on_answer(self, m):
+    async def on_answer(self, m: Request) -> None:
         f = self.waiting.get(m.get("rid"))
         if f and not f.done():
             f.set_result(m)
 
-    async def on_opened(self, m):
+    async def on_opened(self, m: Request) -> None:
         """The editor knows the session now: show what it does not have yet, then what waits."""
         o = self.open.get(m["session"])
         try:
@@ -501,57 +649,64 @@ class LaneAgent:
                     await self.put(a)
         except Exception as e:
             if m["done"] and not m["done"].done():
-                m["done"].set_exception(problem(f"lane acp could not show the session {m['session']} ({type(e).__name__}: {e}); please report this"))
+                m["done"].set_exception(
+                    problem(
+                        f"lane acp could not show the session {m['session']} ({type(e).__name__}: {e}); please report this"
+                    )
+                )
             raise
         if m["done"] and not m["done"].done():
             m["done"].set_result(None)
 
-    async def on_session(self, m):
+    async def on_session(self, m: Request) -> None:
         s = m["session"]
-        old = self.sessions.get(s["name"], {})
-        self.sessions[s["name"]] = {**old, **s}
+        self.sessions[s["name"]] = s
         o = self.open.get(s["name"])
         if o and o.ready:
             await self.extras(o)
             self.judge(o)
 
-    async def on_gone(self, m):
+    async def on_gone(self, m: Request) -> None:
         self.sessions.pop(m["name"], None), self.blocks.pop(m["name"], None)
         self.begun.discard(m["name"])
         o = self.open.pop(m["name"], None)
         if o:
             self.fail(o, f"the session {m['name']} was closed")
 
-    async def on_ui_set(self, m):
+    async def on_ui_set(self, m: Request) -> None:
         self.ui[f"{m['session']}:{m['name']}"] = m["value"]
         for o in self.open.values():
             if o.ready:
                 await self.extras(o)
 
-    async def on_notify(self, m):
+    async def on_notify(self, m: Request) -> None:
         o = self.owner(m.get("session"))
         if o:
-            await self.tell(o, "\n\n".join(x for x in (f"**{m['title']}**" if m.get("title") else "", m["text"]) if x))
+            await self.tell(
+                o, "\n\n".join(x for x in (f"**{m['title']}**" if m.get("title") else "", m["text"]) if x)
+            )
 
-    async def on_delta(self, m):
+    async def on_delta(self, m: Request) -> None:
         o = self.open.get(m["session"])
         if o and o.ready:
             if m.get("reset"):  # the model starts over, as the note before has said
                 o.sent.pop((m["block"], "text"), None), o.sent.pop((m["block"], "reasoning"), None)
             if m.get("note"):  # why nothing comes
-                await self.tell(o, m["note"] + (f" in {m['again'] - time.time():.0f} s." if m.get("again") else ""))
+                await self.tell(
+                    o, m["note"] + (f" in {m['again'] - time.time():.0f} s." if m.get("again") else "")
+                )
             for field, kind in (("reasoning", sc.AgentThoughtChunk), ("text", sc.AgentMessageChunk)):
                 if m.get(field):
                     key = (m["block"], field)
                     o.sent[key] = o.sent.get(key, "") + m[field]
                     await self.chunk(o, kind, m["block"], m[field])
 
-    async def on_blocks(self, m):
+    async def on_blocks(self, m: Request) -> None:
         self.blocks[m["session"]] = {b["id"]: b for b in m["blocks"]}
 
-    async def on_block(self, m):
+    async def on_block(self, m: Request) -> None:
         mine, b = self.blocks.setdefault(m["session"], {}), m["block"]
-        b = mine[b["id"]] = b if "pane" in b else {**mine.get(b["id"], {}), **b}  # in the pane it is replaced as a whole
+        mine[b["id"]] = b
         if b.get("state") == "gone":
             del mine[b["id"]]
         o = self.open.get(m["session"])
@@ -561,17 +716,23 @@ class LaneAgent:
             p = next((p for p in o.prompts if p.text and p.text == b.get("text")), None)
             if p:  # the editor shows this message already
                 o.sent[b["id"], "text"], p.text = p.text, None
-            p = p or next((p for p in o.prompts if not p.echoed and not p.loose), None)  # a hook may have changed its words
+            p = p or next(
+                (p for p in o.prompts if not p.echoed and not p.loose), None
+            )  # a hook may have changed its words
             if p:
                 p.echoed = True
-        failed = b["kind"] == "notice" and str(b.get("text")).startswith("turn failed: ") and any(not p.cancelled for p in o.prompts)
+        failed = (
+            b["kind"] == "notice"
+            and str(b.get("text")).startswith("turn failed: ")
+            and any(not p.cancelled for p in o.prompts)
+        )
         if not failed:  # else it is the error with which the prompt ends
             await self.show(o, b)
         if b["kind"] == "notice" and "pane" not in b and b.get("level") == "error":
             o.error = b.get("text")
 
     # -- questions -------------------------------------------------------------------------------------------------------
-    def owner(self, name):
+    def owner(self, name: str | None) -> Open | None:
         """The open session a message belongs to: the session itself or the nearest one above it. What belongs to a conversation that is
         not open here is left to others; what belongs to none, such as a question about an MCP server, goes to the first one."""
         if name is None:
@@ -580,17 +741,19 @@ class LaneAgent:
             name = self.sessions.get(name, {}).get("parent")
         return self.open.get(name)
 
-    def asks_in(self, ask):
+    def asks_in(self, ask: Request) -> Open | None:
         """The open session in which a question is asked: that of an agent that it is from, or may be from."""
         return next((o for name in ask.get("maybe") or [ask.get("session")] if (o := self.owner(name))), None)
 
-    async def on_ask(self, m):
-        if (old := self.asks.get(m["id"])) and old["question"] != m["question"]:  # another client has answered this field of a form
+    async def on_ask(self, m: Request) -> None:
+        if (old := self.asks.get(m["id"])) and old["question"] != m[
+            "question"
+        ]:  # another client has answered this field of a form
             await self.on_asked(m)
         self.asks[m["id"]] = m
         await self.put(m)
 
-    async def on_asked(self, m):
+    async def on_asked(self, m: Request) -> None:
         self.asks.pop(m["id"], None)
         if m["id"] in self.asking:
             self.asking[m["id"]].cancel()  # answered in another client
@@ -600,7 +763,7 @@ class LaneAgent:
         for a in list(self.asks.values()):  # one that had to wait
             await self.put(a)
 
-    async def put(self, ask):
+    async def put(self, ask: Request) -> None:
         """Show a question. Choices become a permission request; ACP has nothing stable for free text, so that ends the turn."""
         o = self.asks_in(ask)
         if o is None or ask["id"] in self.asking or o.question == ask["id"]:
@@ -617,21 +780,32 @@ class LaneAgent:
         for p in list(o.prompts):
             self.settle(o, p)
 
-    async def permit(self, o, ask, text):
+    async def permit(self, o: Open, ask: Request, text: str) -> None:
         choices = {str(i): x for i, x in enumerate(ask["options"])}
         answer = None
         try:
             r = await self.editor.request_permission(
                 session_id=o.name,
-                tool_call=sc.ToolCallUpdate(tool_call_id=f"ask-{ask['id']}", title=_line(text), kind="other", status="pending", content=[_text(text)]),
-                options=[sc.PermissionOption(option_id=i, name=x, kind=_kind_of_choice(x)) for i, x in choices.items()],
+                tool_call=sc.ToolCallUpdate(
+                    tool_call_id=f"ask-{ask['id']}",
+                    title=_line(text),
+                    kind="other",
+                    status="pending",
+                    content=[_text(text)],
+                ),
+                options=[
+                    sc.PermissionOption(option_id=i, name=x, kind=_kind_of_choice(x))
+                    for i, x in choices.items()
+                ],
             )
             if r.outcome.outcome == "selected":
                 answer = choices.get(r.outcome.option_id)
         except ConnectionError:
             return  # the editor left; the question stays open for other clients
         except (acp.RequestError, ValidationError) as e:
-            await self.tell(o, f"The editor could not ask “{_line(text)}” ({_line(str(e))}); it counts as not answered.")
+            await self.tell(
+                o, f"The editor could not ask “{_line(text)}” ({_line(str(e))}); it counts as not answered."
+            )
         finally:
             if self.asking.get(ask["id"]) is asyncio.current_task():
                 del self.asking[ask["id"]]
@@ -639,39 +813,49 @@ class LaneAgent:
         await self.send("answer", id=ask["id"], answer=answer)
 
     # -- what the editor sees -----------------------------------------------------------------------------------------------
-    async def update(self, o, update):
+    async def update(self, o: Open, update: sc.BaseModel) -> None:
         if not o.silent:
-            await self.editor.session_update(session_id=o.name, update=update)
+            await self.editor.session_update(session_id=o.name, update=update)  # ty: ignore[invalid-argument-type]
 
-    async def chunk(self, o, kind, bid, text):
+    async def chunk(self, o: Open, kind: type[sc.ContentChunk], bid: str, text: str) -> None:
         """Text of a block. Editors join neighbouring chunks, so another block starts a new paragraph."""
         if o.last and o.last[0] is kind and o.last[1] != bid:
             text = "\n\n" + text
         o.last = (kind, bid)
         await self.update(o, kind(content=sc.TextContentBlock(text=text), message_id=bid))
 
-    async def tell(self, o, text):
+    async def tell(self, o: Open, text: str) -> None:
         await self.chunk(o, sc.AgentMessageChunk, f"acp-{next(self.n)}", text)
 
-    async def write(self, o, kind, bid, field, full):
+    async def write(
+        self, o: Open, kind: type[sc.ContentChunk], bid: str, field: str, full: str | None
+    ) -> None:
         """Bring the text of a block up to date. Sent text cannot be taken back: a change is sent again from its line on."""
         old = o.sent.get((bid, field), "")
         if not full or full == old:
             return
         o.sent[bid, field] = full
         if full.startswith(old):
-            await self.chunk(o, kind, bid, full[len(old):])
+            await self.chunk(o, kind, bid, full[len(old) :])
         else:
             same = len(os.path.commonprefix([old, full]))
-            await self.chunk(o, kind, bid, "\n\n" + full[full.rfind("\n", 0, same) + 1:])
+            await self.chunk(o, kind, bid, "\n\n" + full[full.rfind("\n", 0, same) + 1 :])
 
-    async def extras(self, o):
+    async def extras(self, o: Open) -> None:
         """Slash commands, choices and the context meter, when they changed."""
         commands = self.commands(o.name)
         if commands != (o.commands or {}):
             o.commands = dict(commands)
             hint = sc.UnstructuredCommandInput(hint="arguments")
-            await self.update(o, sc.AvailableCommandsUpdate(available_commands=[sc.AvailableCommand(name=n, description=h or n, input=hint) for n, h in commands.items()]))
+            await self.update(
+                o,
+                sc.AvailableCommandsUpdate(
+                    available_commands=[
+                        sc.AvailableCommand(name=n, description=h or n, input=hint)
+                        for n, h in commands.items()
+                    ]
+                ),
+            )
         config = self.options(o.name)
         if config != o.config:
             o.config = config
@@ -682,12 +866,26 @@ class LaneAgent:
         meter = (s.get("context") or 0, s.get("window") or 0, cost)
         if meter[1] and meter != o.meter:
             o.meter = meter
-            await self.update(o, sc.UsageUpdate(used=meter[0], size=meter[1], cost=None if cost is None else sc.Cost(amount=cost, currency="USD")))
+            await self.update(
+                o,
+                sc.UsageUpdate(
+                    used=meter[0],
+                    size=meter[1],
+                    cost=None if cost is None else sc.Cost(amount=cost, currency="USD"),
+                ),
+            )
 
-    async def show(self, o, b):
+    async def show(self, o: Open, b: BlockInfo) -> None:
         kind, bid = b["kind"], b["id"]
         if "pane" in b:  # a tool call, as its content can be replaced
-            await self.tool(o, bid, title=b["pane"], kind="other", status="completed", content=[_text(text)] if (text := _markdown(b)) else [])
+            await self.tool(
+                o,
+                bid,
+                title=b["pane"],
+                kind="other",
+                status="completed",
+                content=[_text(text)] if (text := _markdown(b)) else [],
+            )
         elif kind == "user":
             await self.write(o, sc.UserMessageChunk, bid, "text", b.get("text"))
         elif kind == "text":
@@ -697,35 +895,58 @@ class LaneAgent:
             await self.write(o, sc.AgentThoughtChunk, bid, "text", b.get("text"))
         elif kind == "tool":
             state = {"running": "in_progress", "failed": "failed"}.get(b.get("state"), "completed")
-            await self.tool(o, bid, title=_title(b), kind=_kind(b), status=state, raw_input=b.get("args"), content=_content(b))
+            await self.tool(
+                o,
+                bid,
+                title=_title(b),
+                kind=_kind(b),
+                status=state,
+                raw_input=b.get("args"),
+                content=_content(b),
+            )
         elif kind == "diff" and (parts := _hunks(b.get("diff") or "")):
             root = self.folder(o.name)
             await self.tool(
-                o, bid, title=b.get("title") or "edited files", kind="edit", status="completed",
-                content=[sc.FileEditToolCallContent(path=str(root / f), old_text=old, new_text=new) for f, _, old, new in parts],
+                o,
+                bid,
+                title=b.get("title") or "edited files",
+                kind="edit",
+                status="completed",
+                content=[
+                    sc.FileEditToolCallContent(path=str(root / f), old_text=old, new_text=new)
+                    for f, _, old, new in parts
+                ],
                 locations=[sc.ToolCallLocation(path=str(root / f), line=line) for f, line, _, _ in parts],
             )
         else:
             await self.write(o, sc.AgentMessageChunk, bid, "text", _markdown(b))
 
-    async def tool(self, o, bid, **fields):
+    async def tool(self, o: Open, bid: str, **fields: Any) -> None:
         new = bid not in o.sent
         if o.sent.get(bid) != fields:
-            o.sent[bid], o.last = fields, None
-            await self.update(o, (sc.ToolCallStart if new else sc.ToolCallProgress)(tool_call_id=bid, **fields))
+            o.sent[bid] = fields
+            if new:  # a change of one that is there stands where that is, and not between two texts
+                o.last = None
+            await self.update(
+                o, (sc.ToolCallStart if new else sc.ToolCallProgress)(tool_call_id=bid, **fields)
+            )
 
 
-def _select(id, name, category, current, choices):
+def _select(
+    id: str, name: str, category: str, current: str | None, choices: dict[str, str]
+) -> sc.SessionConfigOptionSelect:
     current = current or ""
     if current not in choices:
         choices = {current: current or "(not chosen)", **choices}
     options = [sc.SessionConfigSelectOption(value=v, name=n) for v, n in choices.items()]
-    return sc.SessionConfigOptionSelect(id=id, name=name, category=category, current_value=current, options=options)
+    return sc.SessionConfigOptionSelect(
+        id=id, name=name, category=category, current_value=current, options=options
+    )
 
 
-def _entry(s):
+def _entry(s: McpServer) -> dict[str, str | list[str] | dict[str, str]]:
     """An MCP server from the editor, as an entry of mcp.json."""
-    pairs = lambda rows: {x.name: x.value for x in rows or []}  # noqa: E731
+    pairs = lambda rows: {x.name: x.value for x in rows or []}
     if isinstance(s, sc.McpServerStdio):
         out = {"command": s.command, "args": s.args, "env": pairs(s.env)}
     else:
@@ -733,9 +954,18 @@ def _entry(s):
     return {k: v for k, v in out.items() if v}
 
 
-def _words(blocks, picture):
+def _words(
+    blocks: Iterable[
+        sc.TextContentBlock
+        | sc.ImageContentBlock
+        | sc.AudioContentBlock
+        | sc.ResourceContentBlock
+        | sc.EmbeddedResourceContentBlock
+    ],
+    picture: Callable[[sc.ImageContentBlock], str],
+) -> str:
     """A prompt as text: files are named by path, attached text is quoted, and a picture is a file, too."""
-    out = []
+    out: list[str] = []
     for b in blocks:
         if b.type == "text":
             out.append(b.text)
@@ -746,45 +976,54 @@ def _words(blocks, picture):
         elif b.type == "image":
             out.append(picture(b))
         else:
-            raise problem(f"lane takes text, pictures and files here, not {b.type}; save it to a file and name the file")
+            raise problem(
+                f"lane takes text, pictures and files here, not {b.type}; save it to a file and name the file"
+            )
     return "".join(out)
 
 
-def _path(uri):
+def _path(uri: str) -> str:
     u = urlparse(uri)
     return unquote(u.path) + (f"#{u.fragment}" if u.fragment else "") if u.scheme == "file" else uri
 
 
-def _line(text, limit=120):
+def _line(text: str, limit: int = 120) -> str:
     """The first line that says something, shortened."""
     lines = [x.strip() for x in text.splitlines() if x.strip()] or [""]
     return lines[0][:limit] + (" …" if len(lines) > 1 or len(lines[0]) > limit else "")
 
 
-def _fence(text, lang=""):
+def _fence(text: str, lang: str = "") -> str:
     ticks = "`" * max([3, *(len(x) + 1 for x in re.findall(r"`+", text))])
     return f"{ticks}{lang}\n{text.rstrip(chr(10))}\n{ticks}"
 
 
-def _text(text):
+def _text(text: str) -> sc.ContentToolCallContent:
     return sc.ContentToolCallContent(content=sc.TextContentBlock(text=text))
 
 
-def _title(b):
+def _title(b: BlockInfo) -> str:
     if b.get("title"):
         return b["title"]
     code = source(b)[1]
-    return _line(code) if code else _line(f"{b.get('tool')} {json.dumps(b.get('args') or {}, ensure_ascii=False)}")
+    return (
+        _line(code)
+        if code
+        else _line(f"{b.get('tool')} {json.dumps(b.get('args') or {}, ensure_ascii=False)}")
+    )
 
 
-def _kind(b):
+def _kind(b: BlockInfo) -> str:
     name = (b.get("tool") or "").lower()
     if name in ("python", "bash"):
         return "execute"
-    return next((k for k in ("read", "edit", "delete", "move", "search", "fetch", "think", "execute") if k in name), "other")
+    return next(
+        (k for k in ("read", "edit", "delete", "move", "search", "fetch", "think", "execute") if k in name),
+        "other",
+    )
 
 
-def _kind_of_choice(text):
+def _kind_of_choice(text: str) -> sc.PermissionOptionKind:
     """How an editor draws a choice; what it means is decided by lane alone."""
     word = (re.findall(r"\w+", text.lower()) or [""])[0]
     if word in ("no", "not", "never", "deny", "reject", "cancel", "stop", "skip", "don", "dont"):
@@ -792,7 +1031,7 @@ def _kind_of_choice(text):
     return "allow_always" if word == "always" else "allow_once"
 
 
-def _content(b):
+def _content(b: BlockInfo) -> list[sc.ContentToolCallContent]:
     if b.get("md"):
         return [_text(b["md"])]
     (lang, code), out = source(b), (b.get("output") or "").strip("\n")
@@ -800,21 +1039,24 @@ def _content(b):
     return [_text(x) for x in parts + ([_fence(out)] if out else [])]
 
 
-def _markdown(b):
+def _markdown(b: BlockInfo) -> str:
     """say, file, notice, a diff without hunks, and kinds that plugins made up."""
     title = f"**{b['title']}**\n\n" if b.get("title") else ""
     if b.get("md"):
         return title + b["md"]
     if b["kind"] == "file":
-        return (title or f"**{b.get('path')}:{b.get('line')}**\n\n") + _fence(b.get("code") or "", Path(b.get("path") or "").suffix[1:])
+        return (title or f"**{b.get('path')}:{b.get('line')}**\n\n") + _fence(
+            b.get("code") or "", Path(b.get("path") or "").suffix[1:]
+        )
     if b["kind"] == "diff":
         return title + _fence(b.get("diff") or "", "diff")
     return title + ("Error: " if b.get("level") == "error" else "") + (b.get("text") or "")
 
 
-def _hunks(diff):
+def _hunks(diff: str) -> list[tuple[str, int, str | None, str]]:
     """[(path, line, old text or None, new text)] of a unified diff, one per hunk."""
-    out, old_name, name, a, b = [], "", "", 0, 0
+    out: list[tuple[str, int, list[str], list[str]]] = []
+    old_name, name, a, b = "", "", 0, 0
     for x in diff.split("\n"):
         if a > 0 or b > 0:
             if x[:1] != "+" and x[:1] != "\\":
@@ -827,7 +1069,12 @@ def _hunks(diff):
             old_name = x[4:].split("\t")[0]
         elif x.startswith("+++ "):
             name = x[4:].split("\t")[0]
-            if old_name.startswith("a/") and name == "/dev/null" or name.startswith("b/") and old_name in ("/dev/null", "a/" + name[2:]):
+            if (
+                old_name.startswith("a/")
+                and name == "/dev/null"
+                or name.startswith("b/")
+                and old_name in ("/dev/null", "a/" + name[2:])
+            ):
                 old_name, name = re.sub("^a/", "", old_name), re.sub("^b/", "", name)
         elif m := re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", x):
             a, b = (int(n) if n else 1 for n in (m[1], m[3]))

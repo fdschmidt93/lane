@@ -1,4 +1,5 @@
 """Defects found in review of the live loader, the loop, the session and its tools; each of these failed before."""
+
 import importlib
 import json
 import os
@@ -50,6 +51,7 @@ def project(tmp_path):
 
 # -- live modules -------------------------------------------------------------------------------------------
 
+
 def test_a_name_that_moves_to_another_function_does_not_rewrite_the_first(lib):  # noqa: F811
     text = "def f(): return 'f'\ndef g(): return 'g'\ncb = {x}\nclass K:\n    run = {x}\n    other = {n}\n"
     m = lib.new(src(text, x="f", n="1"))
@@ -98,12 +100,23 @@ def test_objects_keep_their_state_when_a_method_changes(lib):  # noqa: F811
 def test_a_longer_import_line_runs_nothing_else(lib):  # noqa: F811
     m = lib.new("from os import path\nimport json\nmade = [path.join('a', 'b')]\nd = json.loads('[]')\n")
     m.made.append(1), m.d.append(1)
-    lib.edit(m, "from os import path, sep\nimport json, re\nmade = [path.join('a', 'b')]\nd = json.loads('[]')\n")
+    lib.edit(
+        m, "from os import path, sep\nimport json, re\nmade = [path.join('a', 'b')]\nd = json.loads('[]')\n"
+    )
     assert m.made == ["a/b", 1] and m.d == [1] and m.sep == "/" and m.re.escape("a") == "a"
-    lib.edit(m, "from posixpath import join as path\nimport json, re\nmade = [path('a', 'c')]\nd = json.loads('[]')\n")
+    lib.edit(
+        m,
+        "from posixpath import join as path\nimport json, re\nmade = [path('a', 'c')]\nd = json.loads('[]')\n",
+    )
     assert m.made == ["a/c"]
-    lib.edit(m, "from posixpath import join as path\nfrom posixpath import basename as path\nimport json, re\nmade = [path('a/c')]\nd = json.loads('[]')\n")
-    lib.edit(m, "from posixpath import join as path\nfrom posixpath import dirname as path\nimport json, re\nmade = [path('a/c')]\nd = json.loads('[]')\n")
+    lib.edit(
+        m,
+        "from posixpath import join as path\nfrom posixpath import basename as path\nimport json, re\nmade = [path('a/c')]\nd = json.loads('[]')\n",
+    )
+    lib.edit(
+        m,
+        "from posixpath import join as path\nfrom posixpath import dirname as path\nimport json, re\nmade = [path('a/c')]\nd = json.loads('[]')\n",
+    )
     assert m.made == ["a"]
 
 
@@ -113,7 +126,11 @@ def test_registrations_of_a_project_module_survive_an_edit_elsewhere_in_it(proje
     project.main["proj1"] = importlib.import_module("proj1")
     project.write("proj1", src(text, n="2"))
     done, failed = project.sync()
-    assert not failed and sorted((r["what"], r["do"]()) for r in project.rules) == [("a", 1), ("b", 2)] and project.main["proj1"].b() == 2
+    assert (
+        not failed
+        and sorted((r["what"], r["do"]()) for r in project.rules) == [("a", 1), ("b", 2)]
+        and project.main["proj1"].b() == 2
+    )
     project.write("proj1", src(text, n="2").replace("liverules.add('a', a)\n", ""))
     project.sync()
     assert [r["what"] for r in project.rules] == ["b"]
@@ -131,7 +148,10 @@ def test_a_failed_edit_keeps_what_others_registered_meanwhile(lib):  # noqa: F81
     helper = lib.write("import liverules\nliverules.add('helper')\n")
     __import__("importlib").invalidate_caches()
     with pytest.raises(ZeroDivisionError):
-        lib.edit(m, f"import liverules\nliverules.add('mine')\nx = 1\nimport {helper}\nliverules.add('half')\n1/0\n")
+        lib.edit(
+            m,
+            f"import liverules\nliverules.add('mine')\nx = 1\nimport {helper}\nliverules.add('half')\n1/0\n",
+        )
     assert [r["what"] for r in lib.rules] == ["mine", "helper"]
 
 
@@ -153,7 +173,10 @@ def test_names_never_vanish_while_an_edit_fails(lib):  # noqa: F811
     try:
         for _ in range(30):
             with pytest.raises(ZeroDivisionError):
-                lib.live.load(m.__name__, "x = 1\ndef f(): return x\n" + "".join(f"n{i} = {i}\n" for i in range(3000)) + "1/0\n")
+                lib.live.load(
+                    m.__name__,
+                    "x = 1\ndef f(): return x\n" + "".join(f"n{i} = {i}\n" for i in range(3000)) + "1/0\n",
+                )
     finally:
         stop.set(), t.join(), sys.setswitchinterval(was)
     assert not bad
@@ -202,30 +225,48 @@ def test_super_works_in_decorated_methods_after_an_edit(lib):  # noqa: F811
 
 def test_subclasses_keep_the_one_class_they_come_from(lib):  # noqa: F811
     names = [f"C{i}" for i in range(12)]
-    text = "class C0:\n    def f(self): return {n}\n" + "".join(f"class {b}({a}): pass\n" for a, b in zip(names, names[1:]))
+    text = "class C0:\n    def f(self): return {n}\n" + "".join(
+        f"class {b}({a}): pass\n" for a, b in zip(names, names[1:])
+    )
     m = lib.new(src(text, n="1"))
     first = [getattr(m, n) for n in names]
     lib.edit(m, src(text, n="2"))
-    assert [getattr(m, n) for n in names] == first and m.C11.__mro__[:-1] == tuple(reversed(first)) and m.C11().f() == 2
+    assert (
+        [getattr(m, n) for n in names] == first
+        and m.C11.__mro__[:-1] == tuple(reversed(first))
+        and m.C11().f() == 2
+    )
 
 
 def test_enum_members_held_elsewhere_stay_members(lib):  # noqa: F811
     m = lib.new("import enum\nclass E(enum.Enum):\n    A = 1\n    B = 2\nclass N(enum.IntEnum):\n    A = 1\n")
     held = [m.E.A, m.E.B, m.N.A]
-    lib.edit(m, "import enum\nclass E(enum.Enum):\n    A = 1\n    B = 3\n    C = 4\nclass N(enum.IntEnum):\n    A = 1\n    D = 2\n")
-    assert held[0] is m.E.A is m.E(1) is m.E["A"] and list(m.E)[0] is held[0] and m.E.B.value == 3 and held[2] is m.N.A
+    lib.edit(
+        m,
+        "import enum\nclass E(enum.Enum):\n    A = 1\n    B = 3\n    C = 4\nclass N(enum.IntEnum):\n    A = 1\n    D = 2\n",
+    )
+    assert (
+        held[0] is m.E.A is m.E(1) is m.E["A"]
+        and list(m.E)[0] is held[0]
+        and m.E.B.value == 3
+        and held[2] is m.N.A
+    )
     assert isinstance(held[0], m.E) and held[0].name == "A" and [e.name for e in m.E] == ["A", "B", "C"]
 
 
 def test_line_numbers_of_decorated_functions(lib):  # noqa: F811
-    helper = lib.new("import functools\ndef deco(f):\n    @functools.wraps(f)\n    def w(*a):\n        return f(*a)\n    return w\n")
+    helper = lib.new(
+        "import functools\ndef deco(f):\n    @functools.wraps(f)\n    def w(*a):\n        return f(*a)\n    return w\n"
+    )
     text = f"from {helper.__name__} import deco\n@deco\ndef f():\n    return 1/0\n"
     m = lib.new(text)
     lib.edit(m, "# a\n# b\n" + text)
     with pytest.raises(ZeroDivisionError) as e:
         m.f()
-    assert [(os.path.basename(x.filename), x.lineno, x.line) for x in traceback.extract_tb(e.value.__traceback__)[1:]] == [
-        (f"{helper.__name__}.py", 5, "return f(*a)"), (f"{m.__name__}.py", 6, "return 1/0")]
+    assert [
+        (os.path.basename(x.filename), x.lineno, x.line)
+        for x in traceback.extract_tb(e.value.__traceback__)[1:]
+    ] == [(f"{helper.__name__}.py", 5, "return f(*a)"), (f"{m.__name__}.py", 6, "return 1/0")]
 
 
 def test_edits_that_need_each_other_load_in_one_pass(lib):  # noqa: F811
@@ -248,7 +289,9 @@ def test_a_failed_file_is_tried_again_when_what_it_needs_arrives(lib):  # noqa: 
 
 def test_the_standard_library_and_installed_packages_are_not_followed(project):
     live = Live({})
-    top = os.path.dirname(os.path.dirname(os.path.realpath(os.__file__)))  # lane in a home folder that holds uv's Pythons
+    top = os.path.dirname(
+        os.path.dirname(os.path.realpath(os.__file__))
+    )  # lane in a home folder that holds uv's Pythons
     live.add_root(top)
     assert live._root(os.__file__) is None and live._root(json.__file__) is None and live._root(f"{top}/x.py")
 
@@ -256,7 +299,13 @@ def test_the_standard_library_and_installed_packages_are_not_followed(project):
 def test_loaded_files_cost_little_memory(project):
     import tracemalloc
 
-    project.write("proj3", "\n".join(f"def f{i}(a, b=1):\n    x = [a, b, {i}]\n    return {{'x': x, 'y': a + b * {i}}}\n" for i in range(3000)))
+    project.write(
+        "proj3",
+        "\n".join(
+            f"def f{i}(a, b=1):\n    x = [a, b, {i}]\n    return {{'x': x, 'y': a + b * {i}}}\n"
+            for i in range(3000)
+        ),
+    )
     tracemalloc.start()
     try:
         import proj3
@@ -269,29 +318,46 @@ def test_loaded_files_cost_little_memory(project):
 
 # -- a real session -----------------------------------------------------------------------------------------
 
+
 def stopped(s, timeout=8):
     s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent), timeout)
 
 
 def test_two_cells_can_await_at_once_and_stop_reaches_them(lane):
-    s = lane([{"python": "import asyncio\nawait asyncio.sleep(1.5); 'slow'", "wait": 0.2}, {"python": "await asyncio.sleep(0.01); 'quick'"}, "ok", "late",
-              {"python": "import asyncio\nwhile True:\n    left = 1\n    await asyncio.sleep(30)"}, "never"])
+    s = lane(
+        [
+            {"python": "import asyncio\nawait asyncio.sleep(1.5); 'slow'", "wait": 0.2},
+            {"python": "await asyncio.sleep(0.01); 'quick'"},
+            "ok",
+            "late",
+            {"python": "import asyncio\nwhile True:\n    left = 1\n    await asyncio.sleep(30)"},
+            "never",
+        ]
+    )
     s.turn("go")
     assert [m["content"] for m in s.messages if m["role"] == "tool"][1] == "'quick'"
     s.wait_for(lambda: s.messages[-1]["content"] == "late")
     assert "'slow'" in s.messages[-2]["content"]
     s.wire.send("user", text="go")
-    s.wait_for(lambda: any("left = 1" in b["args"].get("code", "") for b in s.blocks.values() if b["kind"] == "tool"))
+    s.wait_for(
+        lambda: any("left = 1" in b["args"].get("code", "") for b in s.blocks.values() if b["kind"] == "tool")
+    )
     time.sleep(0.4)
     t = time.time()
     s.wire.send("stop")
     stopped(s)
-    assert time.time() - t < 1.5 and s.messages[-1]["content"] == "[stopped by the user]" and s.py("await asyncio.sleep(0); 5") == "5"
+    assert (
+        time.time() - t < 1.5
+        and s.messages[-1]["content"] == "[stopped by the user]"
+        and s.py("await asyncio.sleep(0); 5") == "5"
+    )
 
 
 def test_a_cell_always_ends(lane):
     s = lane()
-    out = s.py("class Bad(Exception):\n    def __str__(self): raise RuntimeError('no')\ntry: raise Bad()\nexcept Bad as e: raise ValueError('x') from e")
+    out = s.py(
+        "class Bad(Exception):\n    def __str__(self): raise RuntimeError('no')\ntry: raise Bad()\nexcept Bad as e: raise ValueError('x') from e"
+    )
     assert "ValueError: x" in out
     s.py("""def f():\n    try: raise Bad()\n    except Bad as e: raise ValueError('y') from e\nj = bg(f)""")
     time.sleep(0.3)
@@ -309,11 +375,14 @@ def test_a_plugin_that_exits_does_not_end_the_session(lane, tmp_path):
 
 def test_the_supervisor_connection_is_not_inherited(lane):
     s = lane()
-    n = s.py("import os; n = [f for f in os.listdir('/proc/self/fd')]; len([1 for f in n if os.path.exists(f'/proc/self/fd/{f}') and int(f) > 2 and os.get_inheritable(int(f))])")
+    n = s.py(
+        "import os; n = [f for f in os.listdir('/proc/self/fd')]; len([1 for f in n if os.path.exists(f'/proc/self/fd/{f}') and int(f) > 2 and os.get_inheritable(int(f))])"
+    )
     assert n == "0"
 
 
 # -- shell ------------------------------------------------------------------------------------------------------
+
 
 def test_the_folder_given_to_bash_is_used(lane, tmp_path):
     s = lane()
@@ -324,11 +393,13 @@ def test_the_folder_given_to_bash_is_used(lane, tmp_path):
 def test_shell_state_with_own_traps_and_a_vanished_folder(lane, tmp_path):
     s = lane()
     assert s.run("bash", "trap 'echo bye' EXIT\nexport A='x\ny'; mkdir sub; cd sub; true").strip() == "bye"
-    assert s.run("bash", "echo \"$A\"; basename \"$PWD\"") == "x\ny\nsub"
+    assert s.run("bash", 'echo "$A"; basename "$PWD"') == "x\ny\nsub"
     s.run("bash", "rmdir ../sub")
-    assert "is gone" in s.run("bash", "pwd") and s.run("bash", "echo \"$A\"; pwd") == f"x\ny\n{tmp_path}"
+    assert "is gone" in s.run("bash", "pwd") and s.run("bash", 'echo "$A"; pwd') == f"x\ny\n{tmp_path}"
     assert s.run("bash", "set -eu; export B=2; false") == "[exit 1]" and s.run("bash", "echo $B") == "2"
-    assert s.run("bash", "export PATH=/nowhere C=3") == "[ok, no output]" and "C=3" in s.run("bash", "echo C=$C")
+    assert s.run("bash", "export PATH=/nowhere C=3") == "[ok, no output]" and "C=3" in s.run(
+        "bash", "echo C=$C"
+    )
     assert os.stat(s.dir / "env.sh").st_mode & 0o077 == 0
 
 
@@ -344,7 +415,10 @@ def test_environment_changes_in_python_and_unset_in_bash_both_count(lane, tmp_pa
 
 def test_a_script_that_cannot_start_leaves_no_job(lane):
     s = lane()
-    assert "FileNotFoundError" in s.py("bash('true', cwd='/nope')") and s.py("[j for j in me.jobs.running() if j.kind == 'shell']") == "[]"
+    assert (
+        "FileNotFoundError" in s.py("bash('true', cwd='/nope')")
+        and s.py("[j for j in me.jobs.running() if j.kind == 'shell']") == "[]"
+    )
 
 
 def test_only_own_jobs_are_adopted(lane, tmp_path):
@@ -352,7 +426,13 @@ def test_only_own_jobs_are_adopted(lane, tmp_path):
     try:
         d = tmp_path / ".lane/s/main"
         (d / "out").mkdir(parents=True)
-        rec = {"name": "old", "pid": other.pid, "path": str(d / "out/b1.txt"), "code": str(d / "out/b1.code"), "script": "x"}
+        rec = {
+            "name": "old",
+            "pid": other.pid,
+            "path": str(d / "out/b1.txt"),
+            "code": str(d / "out/b1.code"),
+            "script": "x",
+        }
         (d / "jobs.jsonl").write_text('{"torn\n' + json.dumps(rec) + "\n")
         s = lane(restarted="test")
         assert s.py("[j for j in me.jobs.running() if j.kind == 'shell']") == "[]"
@@ -363,10 +443,19 @@ def test_only_own_jobs_are_adopted(lane, tmp_path):
 
 # -- output -------------------------------------------------------------------------------------------------------
 
+
 def test_escape_codes_binary_and_progress_lines(lane):
     s = lane()
-    assert s.run("bash", r"printf 'a \033]8;;http://x\033\\link\033]8;;\033\\ b\n'; echo keep; printf '\033]0;t\007c\033(B\n'") == "a link b\nkeep\nc"
-    assert s.run("bash", r"printf '10%%\r100%%\r\n'; printf 'x\000\001y\n'; printf '50%%\r'") == "100%\nxy\n50%"
+    assert (
+        s.run(
+            "bash",
+            r"printf 'a \033]8;;http://x\033\\link\033]8;;\033\\ b\n'; echo keep; printf '\033]0;t\007c\033(B\n'",
+        )
+        == "a link b\nkeep\nc"
+    )
+    assert (
+        s.run("bash", r"printf '10%%\r100%%\r\n'; printf 'x\000\001y\n'; printf '50%%\r'") == "100%\nxy\n50%"
+    )
 
 
 def test_a_flood_of_output_does_not_fill_the_memory(lane):
@@ -375,17 +464,31 @@ def test_a_flood_of_output_does_not_fill_the_memory(lane):
     s.py("import os; from lane.api import turn")
     before = int(s.py(peak))
     # a file with a hole: it is large to read, but takes no space on the disk
-    out = s.py("from lane.live import turn; j = bg(bash, 'echo first'); j.wait(); os.truncate(j.path, 200_000_000); open(j.path, 'a').write('\\nlast'); t = j.fresh(); print(len(t), turn.view(t.replace('\\0', '.'), j))", 60)
-    assert out.startswith("2000001 first") and out.endswith("last") and len(out) < 51_000 and "left out" in out
+    out = s.py(
+        "from lane.live import turn; j = bg(bash, 'echo first'); j.wait(); os.truncate(j.path, 200_000_000); open(j.path, 'a').write('\\nlast'); t = j.fresh(); print(len(t), turn.view(t.replace('\\0', '.'), j))",
+        60,
+    )
+    assert (
+        out.startswith("2000001 first") and out.endswith("last") and len(out) < 51_000 and "left out" in out
+    )
     assert int(s.py(peak)) - before < 60_000
 
 
 def test_output_split_in_the_middle_of_a_character(lane):
     s = lane()
-    out = s.py("import os\nopen('t', 'wb').write('é'.encode()[:1])\nj = bg(bash, 'true'); j.wait(); j.path = __import__('pathlib').Path('t'); j.done.clear()\na = j.fresh(); open('t', 'ab').write('é'.encode()[1:]); a, j.fresh()")
+    out = s.py(
+        "import os\nopen('t', 'wb').write('é'.encode()[:1])\nj = bg(bash, 'true'); j.wait(); j.path = __import__('pathlib').Path('t'); j.done.clear()\na = j.fresh(); open('t', 'ab').write('é'.encode()[1:]); a, j.fresh()"
+    )
     assert out == "('', 'é')"
-    s.py("import subprocess\nr = subprocess.run(['python3', '-c', 'import sys; sys.stdout.write(\"x\" + \"é\" * 200000)'])")
-    assert s.py("j = [x for x in me.jobs if x.name.startswith('c')][-2]; j.out.count('\\ufffd'), j.out.count('é')") == "(0, 200000)"
+    s.py(
+        "import subprocess\nr = subprocess.run(['python3', '-c', 'import sys; sys.stdout.write(\"x\" + \"é\" * 200000)'])"
+    )
+    assert (
+        s.py(
+            "j = [x for x in me.jobs if x.name.startswith('c')][-2]; j.out.count('\\ufffd'), j.out.count('é')"
+        )
+        == "(0, 200000)"
+    )
 
 
 def test_writelines(lane):
@@ -402,7 +505,10 @@ def test_shown_values_are_not_kept_for_ever(lane):
     assert s.py("gc.collect(); w() is None") == "True"
     for i in range(6):
         s.py("'x' * 1000000")
-    assert int(s.py("sum(len(str(o)) for v in get_ipython().history_manager.outputs.values() for o in v)")) < 1000
+    assert (
+        int(s.py("sum(len(str(o)) for v in get_ipython().history_manager.outputs.values() for o in v)"))
+        < 1000
+    )
 
 
 @pytest.mark.parametrize("python", pythons())

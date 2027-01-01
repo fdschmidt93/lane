@@ -1,4 +1,5 @@
 """Selecting with the mouse, copying, pasting and quoting."""
+
 import os
 import time
 from pathlib import Path
@@ -16,7 +17,9 @@ from lane.ui.app import LaneApp, Prompt
 from lane.ui.lines import unwrap
 
 WORDS = "The login code trusts the **user name** it gets and never checks the password again, which is why a stolen cookie is enough to get in for good."
-REPLY = f"## Finding\n\n{WORDS}\n\n- first point\n- second point\n\n```python\ndef f(x):\n    return x + 1\n```\n"
+REPLY = (
+    f"## Finding\n\n{WORDS}\n\n- first point\n- second point\n\n```python\ndef f(x):\n    return x + 1\n```\n"
+)
 
 
 def at(app, word):
@@ -90,14 +93,25 @@ async def test_paste_reaches_the_message_from_anywhere(start):  # noqa: F811
 
 
 def test_unwrap():
-    assert unwrap(["a long line that", "goes on"], "a **long** line that goes on", [-1, 9]) == "a long line that goes on"
+    assert (
+        unwrap(["a long line that", "goes on"], "a **long** line that goes on", [-1, 9])
+        == "a long line that goes on"
+    )
     assert unwrap(["x = 1", "y = 2"], "```\nx = 1\ny = 2\n```", [9, 9]) == "x = 1\ny = 2"
-    assert unwrap(["https://example.org/a", "bc/d"], "see https://example.org/abc/d", [-1, 9]) == "https://example.org/abc/d"
+    assert (
+        unwrap(["https://example.org/a", "bc/d"], "see https://example.org/abc/d", [-1, 9])
+        == "https://example.org/abc/d"
+    )
     assert unwrap(["NAME", "AGE"], "NAME        AGE", [5, 9]) == "NAME        AGE"
-    assert unwrap(["a line that", "goes on"], "do[it](\na line that goes on (so)", [-1, 9]) == "a line that goes on"  # no link
+    assert (
+        unwrap(["a line that", "goes on"], "do[it](\na line that goes on (so)", [-1, 9])
+        == "a line that goes on"
+    )  # no link
     lines = [f"{i} some words" for i in range(5000)]
     began = time.process_time()
-    assert unwrap(lines, "\n".join(lines), [-1] * 5000) == "\n".join(lines) and time.process_time() - began < 3  # each line once, not all of them for each
+    assert (
+        unwrap(lines, "\n".join(lines), [-1] * 5000) == "\n".join(lines) and time.process_time() - began < 3
+    )  # each line once, not all of them for each
 
 
 def test_code_inside_code_has_its_own_colours():
@@ -132,14 +146,43 @@ async def drag_all(app, pilot, w):
 LONG = "so many words that it does not fit on one line of this window and goes on below it"
 
 
-@pytest.mark.parametrize("block, want", [
-    ({"kind": "tool", "tool": "bash", "args": {"script": "seq 12"}, "output": "\n".join(map(str, range(1, 13)))}, "✓ $ seq 12\n" + "\n".join(f"  {i}" for i in range(1, 13))),
-    ({"kind": "text", "md": "Run git add git commit:\n\n```\ngit add\ngit commit\n```"}, "Run git add git commit:\n\n git add\n git commit"),
-    ({"kind": "text", "md": f"> a quote with {LONG}"}, f"a quote with {LONG}"),
-    ({"kind": "text", "md": f"See [the docs](https://example.org/docs) and https://example.org/{'very/long/' * 9}url now"}, f"See the docs and https://example.org/{'very/long/' * 9}url now"),
-    ({"kind": "text", "md": "日本語のテキストはとても長い。" * 8}, "日本語のテキストはとても長い。" * 8),
-    ({"kind": "file", "path": "a.py", "line": 9, "code": f"def f():\n    return 1  # {LONG}\n\n12 and 13"}, f"a.py:9\ndef f():\n    return 1  # {LONG}\n\n12 and 13"),
-], ids=["numbers", "commands", "quote", "link", "wide", "file"])
+@pytest.mark.parametrize(
+    "block, want",
+    [
+        (
+            {
+                "kind": "tool",
+                "tool": "bash",
+                "args": {"script": "seq 12"},
+                "output": "\n".join(map(str, range(1, 13))),
+            },
+            "✓ $ seq 12\n" + "\n".join(f"  {i}" for i in range(1, 13)),
+        ),
+        (
+            {"kind": "text", "md": "Run git add git commit:\n\n```\ngit add\ngit commit\n```"},
+            "Run git add git commit:\n\n git add\n git commit",
+        ),
+        ({"kind": "text", "md": f"> a quote with {LONG}"}, f"a quote with {LONG}"),
+        (
+            {
+                "kind": "text",
+                "md": f"See [the docs](https://example.org/docs) and https://example.org/{'very/long/' * 9}url now",
+            },
+            f"See the docs and https://example.org/{'very/long/' * 9}url now",
+        ),
+        ({"kind": "text", "md": "日本語のテキストはとても長い。" * 8}, "日本語のテキストはとても長い。" * 8),
+        (
+            {
+                "kind": "file",
+                "path": "a.py",
+                "line": 9,
+                "code": f"def f():\n    return 1  # {LONG}\n\n12 and 13",
+            },
+            f"a.py:9\ndef f():\n    return 1  # {LONG}\n\n12 and 13",
+        ),
+    ],
+    ids=["numbers", "commands", "quote", "link", "wide", "file"],
+)
 async def test_a_copy_has_the_lines_of_the_text(ui, block, want):  # noqa: F811
     fake, app, pilot = await ui((80, 40))
     fake.block(**block, state="done")
@@ -197,12 +240,20 @@ async def test_a_quote_is_not_run_as_python(ui):  # noqa: F811
     await until(lambda: len(fake.of("user")) == 2)
     await pilot.press(*">1+1", "enter")
     await until(lambda: fake.of("python"))
-    assert fake.of("user")[0]["text"] == "> import os; os.remove('x')\n\nwhy" and [m["text"] for m in fake.of("python")] == ["1+1"]
+    assert fake.of("user")[0]["text"] == "> import os; os.remove('x')\n\nwhy" and [
+        m["text"] for m in fake.of("python")
+    ] == ["1+1"]
 
 
 async def test_returns_and_colours_in_output(ui):  # noqa: F811
     fake, app, pilot = await ui()
-    fake.block(kind="tool", tool="bash", args={"script": "cat dos.txt"}, output="\x1b[31mone\x1b[0m\r\ntwo\r\n10%\r99%\r\n", state="done")
+    fake.block(
+        kind="tool",
+        tool="bash",
+        args={"script": "cat dos.txt"},
+        output="\x1b[31mone\x1b[0m\r\ntwo\r\n10%\r99%\r\n",
+        state="done",
+    )
     await until(lambda: app.items())
     await pilot.press("tab", "enter")
     await settle(pilot)
@@ -244,7 +295,14 @@ async def test_an_emoji_is_one_letter_for_the_keys(ui):  # noqa: F811
     fake, app, pilot = await ui()
     box = app.query_one(Prompt)
     box.put("a👍🏽b❤️👩‍👩‍👧e\u0301")
-    for keys, text in ((["backspace"], "a👍🏽b❤️👩‍👩‍👧e"), (["backspace"] * 2, "a👍🏽b❤️"), (["left", "left", "backspace"], "ab❤️"), (["delete"], "a❤️"), (["delete"], "a"), (["left", "delete"], "")):
+    for keys, text in (
+        (["backspace"], "a👍🏽b❤️👩‍👩‍👧e"),
+        (["backspace"] * 2, "a👍🏽b❤️"),
+        (["left", "left", "backspace"], "ab❤️"),
+        (["delete"], "a❤️"),
+        (["delete"], "a"),
+        (["left", "delete"], ""),
+    ):
         await pilot.press(*keys)
         assert box.text == text
 
@@ -327,30 +385,42 @@ CODE = 'def report(rows):\n    return "\\n".join(name.ljust(20) + "   " + str(va
 @pytest.mark.parametrize("width", [68, 80, 88, 100, 120])
 async def test_wide_gaps_stay_where_the_window_breaks_a_line(ui, width):  # noqa: F811
     fake, app, pilot = await ui((width, 40))
-    fake.block(id="pods", kind="tool", tool="bash", args={"script": "kubectl get pods"}, output=PODS, state="done", by="user")
+    fake.block(
+        id="pods",
+        kind="tool",
+        tool="bash",
+        args={"script": "kubectl get pods"},
+        output=PODS,
+        state="done",
+        by="user",
+    )
     fake.block(id="code", kind="text", md=f"```python\n{CODE}\n```", state="done")
     await until(lambda: "report" in seen(app))
     await settle(pilot)
-    assert [x.split() for x in (await drag_all(app, pilot, app.widget("pods"))).splitlines()[1:]] == [x.split() for x in PODS.splitlines()]
+    assert [x.split() for x in (await drag_all(app, pilot, app.widget("pods"))).splitlines()[1:]] == [
+        x.split() for x in PODS.splitlines()
+    ]
     x, y = find(app, "def report")
     await pull(app, pilot, (x, y), (width - 5, app.widget("code").content_region.bottom - 1))
     assert app.clipboard == CODE
 
 
-async def test_the_pane_and_a_long_text_can_be_copied(ui):  # noqa: F811
+async def test_the_pane_can_be_copied(ui):  # noqa: F811
     fake, app, pilot = await ui((140, 40))
-    fake.block(id="p", kind="file", pane="log", path="train.log", code="first line\nCUDA out of memory\nlast line", line=1, state="done")
+    fake.block(
+        id="p",
+        kind="file",
+        pane="log",
+        path="train.log",
+        code="first line\nCUDA out of memory\nlast line",
+        line=1,
+        state="done",
+    )
     await until(lambda: "CUDA" in seen(app))
     await settle(pilot)
     x, y = find(app, "CUDA")
     await pull(app, pilot, (x, y), (x + 17, y))
     assert app.clipboard == "CUDA out of memory"
-    app.read("first\na new line\nlast")  # as a plugin does it
-    await until(lambda: "a new line" in seen(app))
-    await settle(pilot)
-    x, y = find(app, "a new line")
-    await pull(app, pilot, (x, y), (x + 9, y))
-    assert app.clipboard == "a new line"
 
 
 @pytest.mark.parametrize("how", ["q", "right click"])
@@ -398,7 +468,11 @@ async def test_ctrl_c_and_ctrl_x_take_what_is_selected(ui):  # noqa: F811
     app, pilot, box = await three(ui, copyOnSelect=False)
     await drag(app, pilot, "alpha", "alpha", -1)
     await pilot.press("ctrl+c")
-    assert app.clipboard == "alpha" and not app.screen.get_selected_text() and [n.message for n in app._notifications] == ["copied"]
+    assert (
+        app.clipboard == "alpha"
+        and not app.screen.get_selected_text()
+        and [n.message for n in app._notifications] == ["copied"]
+    )
     await pilot.press("ctrl+c")
     assert "ctrl+c again" in list(app._notifications)[-1].message
     await pilot.press(*"one two", "shift+left", "shift+left", "shift+left", "ctrl+c")
@@ -461,7 +535,9 @@ async def test_a_word_after_emoji_and_wide_letters(ui, word):  # noqa: F811
     assert app.clipboard == word
 
 
-@pytest.mark.parametrize("a, b, want", [(0, 3, "日本"), (0, 4, "日本語"), (1, 5, "日本語"), (17, 17, ""), (17, 18, "👍🏽")])
+@pytest.mark.parametrize(
+    "a, b, want", [(0, 3, "日本"), (0, 4, "日本語"), (1, 5, "日本語"), (17, 17, ""), (17, 18, "👍🏽")]
+)
 async def test_both_halves_of_a_wide_letter(ui, a, b, want):  # noqa: F811
     app, pilot = await asked_twice(ui, PARTS)
     x, y = find(app, "日本語")
@@ -489,6 +565,8 @@ async def test_a_notice_is_no_part_of_what_you_select_below_it(ui):  # noqa: F81
     await app.screen.mount(ToastRack(id="textual-toastrack"))  # tests have none
     app.notify("\n".join(["it says something"] * 3))
     await until(lambda: "it says something" in seen(app))
-    x, y = next((x.index("many"), y) for y, x in enumerate(seen(app).splitlines()) if "many" in x and "it says" in x)
+    x, y = next(
+        (x.index("many"), y) for y, x in enumerate(seen(app).splitlines()) if "many" in x and "it says" in x
+    )
     await pull(app, pilot, (x, y), (x + 58, y))
     assert app.clipboard == line[:59] and "it says something" in seen(app)

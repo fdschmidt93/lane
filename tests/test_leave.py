@@ -1,4 +1,5 @@
 """Which conversations end when you leave: those that no other window has open, and none if you detach or lose the connection."""
+
 import asyncio
 
 import pytest
@@ -15,7 +16,7 @@ async def two(sup, one, two):
     for name in (one, two):
         out.append(c := await Ui.open(sup))
         c.send("shows", session=name)
-        await until(lambda: any(x.shows == name for x in sup.clients))  # noqa: B023
+        await until(lambda: any(x.shows == name for x in sup.clients))
         await asyncio.sleep(0.05)
     return out
 
@@ -29,7 +30,9 @@ async def test_the_last_window_ends_everything(start):  # noqa: F811
         await send(app, pilot, "/new other", "enter")
         await until(lambda: app.current == "other")
         await pilot.press("ctrl+c")
-        await until(lambda: any("end 1 agent" in n.message and "/detach" in n.message for n in app._notifications))
+        await until(
+            lambda: any("end 1 agent" in n.message and "/detach" in n.message for n in app._notifications)
+        )
         assert not sup.over.is_set()
         await pilot.press("ctrl+c")
         await until(sup.over.is_set)
@@ -57,7 +60,9 @@ async def test_a_window_beside_another_one_ends_only_its_own(start, how):  # noq
             await pilot.press(how, how)
         await until(lambda: left)
         assert [*sup.sessions] == ["main"] and s.status == "working" and not sup.over.is_set()
-        assert (await beside.ask("reopen"))["name"] == "other" and "go" in texts(sup.sessions["other"], "user")  # as `lane -c` does
+        assert (await beside.ask("reopen"))["name"] == "other" and "go" in texts(
+            sup.sessions["other"], "user"
+        )  # as `lane -c` does
 
 
 async def test_two_windows_with_the_same_conversation(start):  # noqa: F811
@@ -117,7 +122,7 @@ async def test_an_interface_that_starts_again_is_the_same_window(start):  # noqa
     for name in ("other", "main"):
         c = await Ui.open(sup)
         c.send("hello", window="w"), c.send("shows", session=name)
-        await until(lambda: any(x.id == "w" and x.shows == name for x in sup.clients))  # noqa: B023
+        await until(lambda: any(x.id == "w" and x.shows == name for x in sup.clients))
         sup.sessions["other"].windows &= {"w"}
         if name == "other":
             c.w.close()
@@ -147,7 +152,12 @@ async def test_a_window_whose_interface_begins_anew_still_counts(start):  # noqa
         holds = await Ui.open(sup)
         holds.send("hold", window=id)
     a, b = await two(sup, "main", "main")
-    a.send("hello", window="a"), a.send("shows", session="main"), b.send("hello", window="b"), b.send("shows", session="main")
+    (
+        a.send("hello", window="a"),
+        a.send("shows", session="main"),
+        b.send("hello", window="b"),
+        b.send("shows", session="main"),
+    )
     a.send("user", text="go")
     await working(s)
     b.w.close()  # /reload
@@ -268,7 +278,9 @@ async def test_two_windows_share_all_but_what_you_type(start):  # noqa: F811
 
 
 async def test_an_answer_that_comes_too_late_is_no_message(start):  # noqa: F811
-    sup = await start({"main": [{"python": "from lane.api import ask\nprint(ask('Release now?', ['yes', 'no']))"}, "done"]})
+    sup = await start(
+        {"main": [{"python": "from lane.api import ask\nprint(ask('Release now?', ['yes', 'no']))"}, "done"]}
+    )
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await send(app, pilot, "go", "enter")
@@ -293,3 +305,30 @@ async def test_closing_says_what_has_ended_with_it(start):  # noqa: F811
         await until(lambda: "it runs" in texts(sup.sessions["docs"]))
         await send(app, pilot, "/close", "enter")
         await until(lambda: any("1 job ended" in n.message for n in app._notifications))
+
+
+async def test_a_window_that_has_just_come_keeps_the_conversation_it_gets(start):  # noqa: F811
+    """The other one leaves before lane hears what the new one shows."""
+    sup = await start({"main": ["before", "done"]})
+    s = sup.new()
+    one = await Ui.open(sup)
+    one.send("shows", session="main"), one.send("user", text="first")
+    await until(lambda: "before" in texts(s) and s.rests)
+    new = await Ui.open(sup)
+    assert (await one.ask("leave"))["stays"] == [] and not s.closing
+    new.send("shows", session="main"), new.send("user", text="hello?")
+    await until(lambda: "done" in texts(s))
+    new.send("leave")
+    await until(sup.over.is_set)
+
+
+async def test_nobody_joins_a_lane_that_ends(start):  # noqa: F811
+    """Who was connected by then hears that, and starts another one."""
+    sup = await start()
+    sup.new()
+    c = await Ui.open(sup)
+    over = sup.close()  # from here on, also if it has done nothing yet
+    c.send("hold", rid=1, window="b")
+    await asyncio.wait_for(c.task, 5)
+    assert not c.of("answer")
+    await over

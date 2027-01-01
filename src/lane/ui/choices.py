@@ -1,18 +1,71 @@
 """A list to choose from, as long as you like: it draws only the lines you see."""
+
+from __future__ import annotations
+
+import asyncio
 import os
+import time
+from collections.abc import Callable, Iterable
+from typing import Any
 
 from rich.cells import cell_len
+from rich.text import Text
+from textual import events
+from textual.events import Key
+from textual.geometry import Size
 from textual.message import Message
 from textual.strip import Strip
 from textual.widget import Widget
 
-
 HOME = os.path.realpath(os.path.expanduser("~"))
 
 
-def short(path):
+class Again:
+    """For what ends or reaches more than you may have meant: the first press says what, the same one again does it."""
+
+    SECONDS, HELD = 3, 0.1
+
+    def __init__(self) -> None:
+        self.what: object = None
+        self.when = 0.0
+        self.last: Key | None = None
+        self.held = False
+
+    def key(self, event: Key) -> None:
+        """Every key that is pressed, and each time that one repeats itself while it is held down."""
+        last, self.last = self.last, event
+        self.held = last is not None and last.key == event.key and event.time - last.time < self.HELD
+
+    def __call__(self, what: object) -> bool:
+        """Is this the second time?"""
+        before, when, self.what, self.when = self.what, self.when, what, time.monotonic()
+        if second := before == what and self.when - when < self.SECONDS:
+            self.what = None  # the next one is a first again
+        return second
+
+    async def pressed(self, what: object) -> bool:
+        """Is this the second press? A key that is held down is one: it comes again and again, the first time only after a while."""
+        if self.held and self.what == what:
+            return False
+        last, when = self.last, self.when
+        if not self(what):
+            return False
+        await asyncio.sleep(self.HELD)
+        if self.last is last or self.last.key != last.key:
+            return True
+        self.what, self.when = what, when
+        return False
+
+
+def span(n: float) -> str:
+    """Seconds as one number with its unit, such as 5m; days from the second one on."""
+    units = ("d", 86400, 172800), ("h", 3600, 3600), ("m", 60, 60), ("s", 1, 0)
+    return next(f"{max(0, int(n)) // size}{unit}" for unit, size, least in units if max(0, n) >= least)
+
+
+def short(path: str) -> str:
     """A folder as you would write it."""
-    return "~" + path[len(HOME):] if f"{path}/".startswith(f"{HOME}/") else path
+    return "~" + path[len(HOME) :] if f"{path}/".startswith(f"{HOME}/") else path
 
 
 class Choices(Widget, can_focus=False):
@@ -24,49 +77,57 @@ class Choices(Widget, can_focus=False):
     class Chosen(Message):
         """You clicked on a row, which is now the chosen one."""
 
-    def __init__(self, draw, rows=(), **more):
+    def __init__(self, draw: Callable[[Any, bool, int], Text], rows: Iterable[Any] = (), **more: Any) -> None:
         super().__init__(**more)
         self.draw, self.rows, self.at, self.top = draw, list(rows), 0, 0
 
     @property
-    def row(self):
+    def row(self) -> Any:
         return self.rows[self.at] if self.rows else None
 
-    def get_content_height(self, container, viewport, width):
+    def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
         return len(self.rows) + self.head
 
     @property
-    def room(self):
+    def room(self) -> int:
         return max(1, self.size.height - self.head)
 
-    def show(self, rows, at=0, keep=False):
+    def show(self, rows: list[Any], at: int = 0, keep: bool = False) -> None:
         """Other rows; keep: without moving the list."""
         room, before = self.size.height - self.head, len(self.rows)
         self.rows, self.at, self.top = rows, at, self.top if keep else 0
         self.move(0)
-        if len(rows) != before and min(len(rows), before) <= room:  # else it stays as high as it is, and that saves most of the work
+        if (
+            len(rows) != before and min(len(rows), before) <= room
+        ):  # else it stays as high as it is, and that saves most of the work
             self.refresh(layout=True)
 
-    def move(self, n):
+    def move(self, n: int) -> None:
         """n rows on; it goes along with the chosen one."""
         self.at = max(0, min(self.at + n, len(self.rows) - 1))
         self.top = max(0, self.at - self.room + 1, min(self.top, self.at, len(self.rows) - self.room))
         self.refresh()
 
-    def on_resize(self):
+    def on_resize(self) -> None:
         self.move(0)
 
-    def render_line(self, y):
+    def render_line(self, y: int) -> Strip:
         i, width, style = self.top + y - self.head, self.size.width, self.rich_style
         if not 0 <= i < len(self.rows):
             return Strip.blank(width, style)
         text = self.draw(self.rows[i], i == self.at, width)
         text.end, console = "", self.app.console
-        if i == self.at and "reverse" in str(text.style) + "".join(str(s.style) for s in text.spans[:1]):  # dim on the bright bar cannot be read
+        if i == self.at and "reverse" in str(text.style) + "".join(
+            str(s.style) for s in text.spans[:1]
+        ):  # dim on the bright bar cannot be read
             text.spans = [s for s in text.spans if s.style != "dim"]
-        return Strip(text.render(console)).adjust_cell_length(width).apply_style(style + console.get_style(text.style))  # also what is behind it
+        return (
+            Strip(text.render(console))
+            .adjust_cell_length(width)
+            .apply_style(style + console.get_style(text.style))
+        )  # also what is behind it
 
-    def on_click(self, event):
+    def on_click(self, event: events.Click) -> None:
         event.stop()
         at = event.get_content_offset(self)
         if at and 0 <= (i := self.top + at.y - self.head) < len(self.rows):
@@ -74,28 +135,37 @@ class Choices(Widget, can_focus=False):
             self.move(0)
             self.post_message(self.Chosen())
 
-    def on_mouse_scroll_down(self, event, n=1):
+    def on_mouse_scroll_down(self, event: events.MouseEvent, n: int = 1) -> None:
         event.stop()
         self.move(n)
 
-    def on_mouse_scroll_up(self, event):
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
         self.on_mouse_scroll_down(event, -1)
 
 
-CONTROL = {**{i: 0x2400 + i for i in range(32) if i not in (9, 10)}, 127: 0x2421, **{i: 0xFFFD for i in range(128, 160)}}
+CONTROL = {
+    **{i: 0x2400 + i for i in range(32) if i not in (9, 10)},
+    127: 0x2421,
+    **dict.fromkeys(range(128, 160), 65533),
+}
 
 
-def letter(event):
+def letter(event: events.Key) -> bool:
     """Whether a key is a character of a text, also one that you do not see, such as the one that joins emoji, or joins or parts letters in Persian."""
-    return event.is_printable or len(event.character or "") == 1 and event.character >= "\xa0"
+    return event.is_printable or len(event.character or "") == 1 and event.character >= "\xa0"  # ty: ignore[unsupported-operator]
 
 
-def safe(text):
+def safe(text: object) -> str:
     """A text whose orders to the terminal are shown instead of sent."""
     return str(text).translate(CONTROL)
 
 
-def cut(text, width, end=False):
+def keys_line(keys: Iterable[tuple[str, str]], gap: int = 3, style: str = "dim") -> Text:
+    """[(key, what it does)] in one line."""
+    return Text(" " * gap).join(Text.assemble((k, "bold"), " ", (str(what), style)) for k, what in keys)
+
+
+def cut(text: str, width: int, end: bool = False) -> str:
     """A plain text that is not wider than this; end: keep its end, which says most of a path."""
     if cell_len(text) <= width:
         return text

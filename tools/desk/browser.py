@@ -1,5 +1,6 @@
 """The browser on another computer than lane, for signing in: opens the address that is written to url.txt, and writes to back.txt where it
 is sent at the end, as it cannot open that 127.0.0.1 page itself."""
+
 import time
 import urllib.error
 import urllib.request
@@ -7,7 +8,7 @@ from pathlib import Path
 
 
 class Stay(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *a):
+    def redirect_request(self, *a: object) -> None:
         return None
 
 

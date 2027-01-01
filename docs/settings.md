@@ -31,11 +31,10 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 | `compaction.keepRecentTokens` | a whole number from 0 on |  | About so many of the last tokens stay as they are; the default is 20000. |
 | `compaction.modelOverrides` | an object, {…} |  | The same for single models: `{"deepseek/deepseek-flash": {"reserveTokens": 100000}}`. |
 | `contextFiles` | true or false | `true` | Agents get AGENTS.md or CLAUDE.md of the project and of your settings folder. Counts in new conversations. |
-| `retry.enabled` | true or false | `true` | When the provider is busy or the connection breaks. |
-| `retry.maxRetries` | a whole number from 0 on | `10` | How often a model call is tried again. |
-| `retry.baseDelayMs` | a whole number from 0 on | `2000` | The wait before the first of these tries; it doubles each time. |
-| `retry.maxAgentDelayMs` | a whole number from 0 on | `10000` | The wait grows up to this; each may take up to twice as long, so that agents do not all come back at once. With the defaults lane tries for about two minutes. If the provider names a time, that counts instead, but if it is more than a minute and more than this, lane does not try again. |
-| `httpIdleTimeoutMs` | a whole number from 1 on | `600000` | A model call that sends nothing for so long has failed. |
+| `retry.enabled` | true or false | `true` | When the provider is busy or the connection breaks, for two minutes at most. If the provider wants a longer wait, lane stops at once and says so. At a limit the two minutes begin again whenever the model answers another agent. |
+| `retry.maxRetries` | a whole number from 0 on | no limit | Stop after so many, even if the two minutes are not over. |
+| `retry.baseDelayMs` | a whole number from 0 on | `2000` | The wait before the first of these tries, unless the provider names one. It doubles each time, up to 10 seconds, and may take up to twice as long, so that agents do not all come back at once. |
+| `httpIdleTimeoutMs` | a whole number from 1 on | `600000` | A model call that brings nothing of a reply for so long has failed. |
 
 ## Agents
 
@@ -43,7 +42,7 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 |---|---|---|---|
 | `maxAgents`\* | a whole number from 1 on | no limit | More wait for their turn. |
 | `idleAgentSeconds` | a number of seconds from 0 on | `300` | Only the process of a finished agent ends; a message brings it back. |
-| `freezeSeconds`\* | a number of seconds from 1 on | `30` | For an agent whose Python does not answer for so long. |
+| `freezeSeconds`\* | a number of seconds from 1 on | `600` | The Python of an agent does not answer during a long call into C code, such as `json.loads` of some GB. After 30 s the agent is shown as frozen; after this time its process ends, and with it all variables. `/restart` ends it at once, `Esc` once it is shown as frozen. |
 | `python`\* | a text or a list of texts, ["…"] | the project's | A command that starts Python. Counts after /restart. |
 
 ## Safety
@@ -68,5 +67,4 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 | Setting | Value | Default | |
 |---|---|---|---|
 | `skills` | a list of texts, ["…"] | `[]` | Beside .agents/skills, .claude/skills and skills in your settings folder. |
-| `bashTool` | true or false | `false` | Agents have a tool of its own for bash beside python. Counts after /restart. |
 | `shellCommandPrefix`\* | a text | nothing | Bash runs this first, such as shopt -s expand_aliases. |

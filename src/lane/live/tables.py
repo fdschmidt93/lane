@@ -1,4 +1,7 @@
-"""Values as tables and curves, for show()."""
+"""Files and values as rows, and as tables for show()."""
+
+from __future__ import annotations
+
 import csv
 import dataclasses
 import hashlib
@@ -9,19 +12,25 @@ import json
 import re
 import sys
 import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 MOST = 10_000  # rows that the screen gets
 WIDE = 200  # columns; where each row has other keys, as in {query: {document: score}}, all of them would be a cell for each pair
 LONG = 2000  # characters of one cell
 FEW = 50  # rows in the block itself, which goes through the process that all agents share, and in the log of the agent
+Table = dict[str, Any]  # {"columns": names, "rows": lists of cells, "total": how many rows there are, …}
+
+
+END: Any = object()  # after the last one
 
 
 class Half(ValueError):
     """There is nothing in a file yet, or only half of what is being written."""
 
 
-def table(value, most=MOST):
+def table(value: Any, most: int = MOST) -> Table | None:
     """{columns, rows, total} of a DataFrame, an array, a list of dicts, tuples or dataclasses, or a dict. None: it is no table."""
     try:
         got = _frame(value, most) or _records(value, most)
@@ -30,126 +39,34 @@ def table(value, most=MOST):
         columns, rows = _narrow(*got[:2])
         if got[3:]:
             rows = ([None if isinstance(x, float) and x != x else x for x in r] for r in rows)
-        return {"columns": [str(c) for c in columns], "rows": [[_cell(x) for x in r] for r in rows], "total": got[2]}
+        return {
+            "columns": [str(c) for c in columns],
+            "rows": [[cell(x) for x in r] for r in rows],
+            "total": got[2],
+        }
     except (AttributeError, TypeError, ValueError):  # it only looked like one
         return None
 
 
-def _narrow(columns, rows):
+def _narrow(
+    columns: Sequence[Any], rows: Iterable[Iterable[Any]]
+) -> tuple[Sequence[Any], Iterable[Iterable[Any]]]:
     """At most WIDE columns, and one that says how many more there are."""
     if len(columns) <= WIDE:
         return columns, rows
-    return [*columns[:WIDE], f"… {len(columns) - WIDE:,} more columns"], ([*itertools.islice(r, WIDE), None] for r in rows)
+    return [*columns[:WIDE], f"… {len(columns) - WIDE:,} more columns"], (
+        [*itertools.islice(r, WIDE), None] for r in rows
+    )
 
 
-LINES = 12  # curves in one picture; more cannot be told apart
-POINTS = 400  # of all curves together, which is more than a terminal has columns
+def no_number(x: object) -> bool:
+    """Is it how nan and infinite are written?"""
+    return isinstance(x, str) and x.lower() in ("nan", "inf", "-inf", "infinity", "-infinity")
 
 
-def curves(value, y, x=None, by=None):
-    """{lines, more, x, ends, md} of the columns y over x: by default "step" if there is one, else the number of the row. by: a line for each value
-    of this column. value: what can be a table, or an iterator of dicts, of which only what is drawn is kept."""
-    if not hasattr(value, "__next__"):
-        value = _dicts(value, [*([y] if isinstance(y, str) else y), x or "step", by])
-    ys, seen, lines, broke = [y] if isinstance(y, str) else list(y), {}, {}, {}  # broke: {line: where it is no number any more}
-    for n, row in enumerate(value, 1):
-        if x is None and not lines and "step" in row:
-            x = "step"
-        seen.update(row)
-        at = _cell(row.get(x)) if x else n
-        if at in (None, "", "nan") or at in INFINITE:
-            continue
-        for k in ys:
-            v = _cell(row.get(k))
-            name = " ".join([str(row.get(by))] * bool(by) + [k] * (not by or len(ys) > 1))
-            line = lines.get(name, [])
-            if type(v) in (int, float):
-                lines[name] = line
-                line.append((at, v))
-                broke.pop(name, None)
-                if len(line) >= 40 * POINTS:
-                    line[:] = _thin(line, 20 * POINTS)
-            elif str(row.get(k)).lower() in ("nan", *INFINITE):
-                broke.setdefault(name, at)
-                lines[name] = line
-    if not seen:
-        raise Half("it is empty")
-    later, drawn = [k for k in ys if k not in seen], any(lines.values())
-    if missing := [k for k in (x, by, *(() if drawn else later)) if k and k not in seen]:
-        raise ValueError(f"there is no column {missing[0]!r}, but {', '.join(map(str, seen))}")
-    if not drawn:
-        raise ValueError(f"there are no numbers in {', '.join(ys)}")
-    names = None
-    if any(isinstance(at, str) for line in lines.values() for at, _ in line):  # dates and names have no distance: one after the other
-        order = {at: i for i, at in enumerate(sorted({at for line in lines.values() for at, _ in line}, key=_counted))}
-        names = [*map(str, order)]
-        lines = {k: [(order[at], v) for at, v in line] for k, line in lines.items()}
-    if str(x).endswith("step"):
-        lines = {k: _resumed(line) for k, line in lines.items()}
-    few = dict(sorted(lines.items(), key=lambda o: not o[1])[:LINES])  # those that never had a number last
-    out = [{"name": k, "points": _thin(sorted(line, key=lambda p: p[0]), max(20, POINTS // len(few))), **({"nan": broke[k]} if k in broke else {})} for k, line in few.items()]
-    more = len(lines) - len(few)
-    md = "\n".join(f"- {_said(o, names)}" for o in out) + (f"\n\n… {more} more" if more else "") + (f"\n\nno column so far: {', '.join(later)}" if later else "")
-    return {"lines": out, "more": more, "later": later, "x": x or "row", "ends": names and [names[0], names[-1]], "md": md}
-
-
-INFINITE = ("inf", "-inf", "infinity", "-infinity")
-
-
-def _dicts(value, wanted):
-    """The rows of a value, of a DataFrame only the columns that are wanted: all of them would take long."""
-    if hasattr(value, "columns") and hasattr(value, "head") and all(w in value.columns for w in wanted if w not in ("step", None)):
-        value = value[[c for c in value.columns if c in wanted]]
-    if isinstance(value, (list, tuple)) and value and all(isinstance(r, dict) for r in value):
-        return map(_flat, value)
-    try:
-        got = _frame(value, sys.maxsize, sys.maxsize) or _records(value, sys.maxsize)
-    except (AttributeError, TypeError, ValueError):
-        got = None
-    if not got or not got[0]:
-        raise ValueError("there is no table in it")
-    names = [str(c) for c in got[0]]
-    return (dict(zip(names, r, strict=True)) for r in got[1])
-
-
-def _resumed(line):
-    """Of a run that went on from an earlier step only what counts. If steps go back often, the rows have another order, such as the newest first."""
-    if sum(b[0] < a[0] for a, b in itertools.pairwise(line)) > max(1, len(line) / 3):
-        return line
-    out = []
-    for p in line:
-        while out and out[-1][0] >= p[0]:
-            out.pop()
-        out.append(p)
-    return out
-
-
-def _counted(x):
+def counted(x: object) -> str:
     """For sorting: checkpoint-500 comes before checkpoint-1000."""
     return re.sub(r"\d+", lambda m: m[0].zfill(20), str(x))
-
-
-def _thin(points, most):
-    """At most this many points: of each stretch the lowest and the highest, so that no peak gets lost, and always the last."""
-    if len(points) <= most:
-        return points
-    size, out = -(-len(points) // (most // 2 - 1)), []
-    for i in range(0, len(points), size):
-        part = range(i, min(i + size, len(points)))
-        out += [points[j] for j in sorted({min(part, key=lambda j: points[j][1]), max(part, key=lambda j: points[j][1])})]
-    return out if out[-1] == points[-1] else [*out, points[-1]]
-
-
-def _said(line, names=None, some=8):
-    """A curve in words: a few points, evenly, then the lowest and the highest."""
-    p = line["points"]
-    if not p:
-        return f"{line['name']}: no number (nan or infinite) from {line['nan']} on"
-    pick = [p[round(i * (len(p) - 1) / (some - 1))] for i in range(some)] if len(p) > some else p
-    word = lambda q: f"{q[1]:.4g} at {names[q[0]] if names else format(q[0], '.10g')}"  # noqa: E731
-    low, high = (f(p, key=lambda q: q[1]) for f in (min, max))
-    end = f"; no number any more (nan or infinite) from {line['nan']} on" if "nan" in line else ""
-    return f"{line['name']}: {', '.join(map(word, pick))} (last){end}; lowest {word(low)}, highest {word(high)}"
 
 
 FILES = (".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".parquet")
@@ -157,15 +74,15 @@ LOGS = (".log", ".out", ".txt")
 LARGEST = 300_000_000  # bytes of a JSON file: it can only be read as a whole, which takes about eight times as much memory
 
 
-def read(path):
+def read(path: Path) -> tuple[Table | None, str]:
     """The same of a file, with how many lines are "damaged", if any, and what in it that is: "" or "#results". None: it holds no table.
     Of lines only those are read that are shown; the others are counted."""
     kind = path.suffix.lower()
     if kind in (".json", ".parquet"):
-        value, what = _whole(path)
+        value, what = whole(path)
         return table(value), what
-    with _text(path) as f:
-        some = _lines(f, bad := []) if kind not in (".csv", ".tsv") else _records_of(f, kind)
+    with Lines(path) as f:
+        some = _values(f, bad := []) if kind not in (".csv", ".tsv") else _records_of(f, kind)
         rows = list(itertools.islice(some, MOST + (kind in (".csv", ".tsv"))))
         if kind not in (".csv", ".tsv"):
             t, more = table(rows), sum(1 for x in f if x.strip()) if len(rows) == MOST else 0
@@ -174,89 +91,218 @@ def read(path):
             width = max(map(len, rows))
             rows = [r + [""] * (width - len(r)) for r in rows]
             columns, rows = _narrow(rows[0], rows[1:])
-            t, more = {"columns": columns, "rows": [[_cell(x) for x in r] for r in zip(*map(_numbers, zip(*rows, strict=True)), strict=True)]}, sum(1 for _ in some)
+            t = {
+                "columns": columns,
+                "rows": [
+                    [cell(x) for x in r] for r in zip(*map(_numbers, zip(*rows, strict=True)), strict=True)
+                ],
+            }
+            more = sum(1 for _ in some)
         else:
             t = None
         if not t:
             raise Half("there is no table in it yet")
-        return {**t, "total": len(t["rows"]) + more}, ""
+        return {**t, "total": len(t["rows"]) + more}, ""  # ty: ignore[invalid-argument-type]
 
 
-def read_curves(path, **of):
-    """The curves of a file, and what in it they are of."""
-    kind = path.suffix.lower()
-    if kind in (".json", ".parquet"):
-        value, what = _whole(path)
-        return curves(value, **of), what
-    with _text(path) as f:
-        if kind in (".csv", ".tsv"):
-            some = _records_of(f, kind)
-            head = next(some, [])
-            return curves(({k: _number(x) for k, x in zip(head, r, strict=False)} for r in some), **of), ""
-        bad = []
-        return curves((_flat(x) for x in _lines(f, bad) if isinstance(x, dict)), **of) | ({"damaged": len(bad)} if bad else {}), ""
+def rows(
+    source: Any, root: Path | str = ".", notes: dict[str, Any] | None = None, place: Place | None = None
+) -> Iterator[dict[str, Any]]:
+    """The dicts of a file, a DataFrame, a list of dicts, tuples or numbers, or {column: values}, one after the other. notes gets how many lines are
+    "damaged" and "what" in the file it is, if there is something to say. Of a file of lines come only those from `place` on, which goes along."""
+    notes = {} if notes is None else notes
+    if isinstance(source, (str, Path)):
+        path = Path(root) / Path(source).expanduser()
+        if path.suffix.lower() in (".json", ".parquet"):
+            value, what = whole(path)
+            notes["what"] = what
+            yield from rows(value)
+            return
+        yield from _rows_from(path, place or Place(), notes)
+        return
+    if hasattr(source, "__next__"):
+        yield from map(_flat, source)
+        return
+    if (
+        isinstance(source, dict)
+        and source
+        and all(isinstance(v, (list, tuple, range)) or getattr(v, "ndim", 0) == 1 for v in source.values())
+    ):
+        yield from (dict(zip(source, r, strict=True)) for r in zip(*source.values(), strict=True))
+        return
+    first = source[0] if isinstance(source, (list, tuple)) and source else None
+    if type(first) in (int, float) or getattr(source, "ndim", 0) == 1 and not hasattr(source, "to_frame"):
+        yield from ({"value": x} for x in source)
+        return
+    # as ECharts has it: the first row is the head
+    if (
+        isinstance(first, (list, tuple))
+        and not hasattr(first, "_fields")
+        and all(isinstance(c, str) for c in first)
+    ):
+        yield from (dict(zip(first, r, strict=True)) for r in source[1:])
+        return
+    if isinstance(source, (list, tuple)) and source and all(isinstance(r, dict) for r in source):
+        yield from map(_flat, source)
+        return
+    try:
+        got = _frame(source, sys.maxsize, sys.maxsize) or _records(source, sys.maxsize)
+    except (AttributeError, TypeError, ValueError):
+        got = None
+    if not got or not got[0]:
+        raise ValueError("there is no table in it")
+    names = [str(c) for c in got[0]]
+    names = ["x", "value"] if names == ["1", "2"] else names  # pairs
+    yield from (dict(zip(names, r, strict=True)) for r in got[1])
 
 
-def _text(path):
-    return open(path, errors="replace", newline="", encoding="utf-8-sig")  # Excel puts a mark before the first heading
+def _text(path: Path) -> io.TextIOWrapper:
+    # Excel puts a mark before the first heading
+    return open(path, errors="replace", newline="", encoding="utf-8-sig")
 
 
-def damaged(t):
-    """What is said of a table or curves if not all lines of the file could be read, else ""."""
+def damaged(t: Table) -> str:
+    """What is said of a table or chart if it does not show all of its data as it is now, else ""."""
     n = t.get("damaged")
-    return f"without {n} damaged line{'s' * (n > 1)}" if n else ""
+    lines = f"without {n} damaged line{'s' * (n > 1)}" if n else ""
+    return "; ".join(filter(None, [lines, t.get("without"), t.get("asof") and f"data of {t['asof']}"]))
 
 
-def _lines(f, bad):
+@dataclasses.dataclass
+class Place:
+    """Where the last row of a file of lines begins that was read, and what is before it: how many lines, the numbers of the damaged ones, and how this text
+    begins and ends."""
+
+    at: int = 0
+    line: int = 0
+    bad: list[int] = dataclasses.field(default_factory=list)
+    ends: tuple[bytes, bytes] = b"", b""
+
+    def _ends(self, path: Path) -> tuple[bytes, bytes]:
+        with open(path, "rb") as f:
+            first = f.read(min(self.at, 4096))
+            f.seek(max(0, self.at - 4096))
+            return first, f.read(min(self.at, 4096))
+
+    def mark(self, path: Path) -> None:
+        self.ends = self._ends(path)
+
+    def holds(self, path: Path) -> bool:
+        """Has the file only grown since mark()?"""
+        return self._ends(path) == self.ends
+
+
+class Lines:
+    """The lines of a text file from a place on, `at` which byte the next one begins, and how many came."""
+
+    def __init__(self, path: Path, at: int = 0, line: int = 0) -> None:
+        self.path, f = path, open(path, "rb")
+        # Excel puts a mark before the first heading
+        self.at, self.line = at or 3 * (f.read(3) == b"\xef\xbb\xbf"), line
+        f.seek(self.at)
+        self.f = io.TextIOWrapper(f, "utf-8", "surrogateescape", newline="")
+
+    def __enter__(self) -> Lines:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.f.close()
+
+    def __iter__(self) -> Lines:
+        return self
+
+    def __next__(self) -> str:
+        x = next(self.f)
+        self.line += 1
+        if x.isascii():
+            self.at += len(x)
+            return x
+        raw = x.encode("utf-8", "surrogateescape")
+        self.at += len(raw)
+        return raw.decode("utf-8", "replace")
+
+
+def _rows_from(path: Path, place: Place, notes: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    kind, bad = path.suffix.lower(), [*place.bad]
+    with Lines(path) as top:
+        head = next(_records_of(top, kind), []) if kind in (".csv", ".tsv") else None
+        begin = top.at if head else 0
+    with Lines(path, max(place.at, begin), place.line) as f:
+        some = _values(f, bad) if head is None else _records_of(f, kind)
+        while (now := (f.at, f.line, len(bad))) and (x := next(some, END)) is not END:
+            if isinstance(x, dict if head is None else list):
+                place.at, place.line, place.bad = *now[:2], bad[: now[2]]
+                yield (
+                    _flat(x)
+                    if isinstance(x, dict)
+                    else {k: _number(v) for k, v in zip(head or (), x, strict=False)}
+                )
+    notes["damaged"] = notes.get("damaged", 0) + len(bad)
+
+
+def _values(f: Lines, bad: list[int]) -> Iterator[Any]:
     """The values of JSON lines. Of those that are none, as when a run was killed while it wrote, the numbers go to `bad`. A last line without an end
     is still being written."""
-    for n, x in enumerate(f, 1):
+    for x in f:
         if x.strip():
             try:
                 yield json.loads(x)
             except ValueError:
                 if x.endswith("\n"):
-                    bad.append(n)
-                if len(bad) == 20 > n - 20:
-                    raise ValueError(f"these are no JSON lines, such as line {n}: {x.strip()[:80]}") from None
+                    bad.append(f.line)
+                if len(bad) == 20 > f.line - 20:
+                    raise ValueError(
+                        f"these are no JSON lines, such as line {f.line}: {x.strip()[:80]}"
+                    ) from None
 
 
-def _records_of(f, kind):
+def _records_of(f: Lines, kind: str) -> Iterator[list[str]]:
     csv.field_size_limit(1 << 30)  # what a model wrote may be long
+    with Lines(f.path) as top:
+        first = next(top, "")
     sep = "\t" if kind == ".tsv" else ","
-    spaced = {x[:1] for x in f.readline().split(sep)[1:]} == {" "}  # "step, loss"
-    f.seek(0)
+    spaced = {x[:1] for x in first.split(sep)[1:]} == {" "}  # "step, loss"
     return (r for r in csv.reader(f, delimiter=sep, skipinitialspace=spaced) if r)
 
 
-def _whole(path):
+def whole(path: Path) -> tuple[Any, str]:
     """(value, what in the file it is) of a file that can only be read as a whole."""
     if path.suffix.lower() == ".parquet":
         return _parquet(path), ""
     if path.stat().st_size > LARGEST:
-        raise ValueError(f"{path.name} has {path.stat().st_size / 1e6:,.0f} MB; only as JSON lines or CSV can a file of this size be shown in part")
+        raise ValueError(
+            f"{path.name} has {path.stat().st_size / 1e6:,.0f} MB; only as JSON lines or CSV can a file of this size be shown in part"
+        )
     try:
         with _text(path) as f:
             value = json.load(f)
     except ValueError as e:
         raise Half(f"it is no whole JSON: {e}") from None
-    lists = [k for k, v in value.items() if isinstance(v, list) and _records(v)] if isinstance(value, dict) else []
-    return (value[lists[0]], f"#{lists[0]}") if len(lists) == 1 else (value, "")  # {"when": …, "results": […]}
+    lists = (
+        [k for k, v in value.items() if isinstance(v, list) and _records(v)]
+        if isinstance(value, dict)
+        else []
+    )
+    # {"when": …, "results": […]}
+    return (value[lists[0]], f"#{lists[0]}") if len(lists) == 1 else (value, "")
 
 
-def save(t, out):
+def save(t: Table, out: Path) -> Table:
     """Write the rows for the interface, which reads them itself. Returns what a block says of the table: few rows, and where all are."""
     few = {**t, "rows": t["rows"][:FEW], "md": markdown(t)}
-    if len(t["rows"]) > FEW:
-        out.parent.mkdir(exist_ok=True)
-        part = out.with_suffix(f".{threading.get_ident()}.part")  # several jobs may show it at once
-        part.write_text(text := json.dumps(t["rows"]))
-        part.replace(out)  # nobody sees half of it
-        few |= {"all": out.name, "stamp": hashlib.sha256(text.encode(errors="replace")).hexdigest()[:16]}
-    return few
+    return few | aside(t["rows"], out) if len(t["rows"]) > FEW else few
 
 
-def _parquet(path):
+def aside(value: Any, out: Path) -> dict[str, str]:
+    """Put it into a file of its own, which only the interface reads: what a block says of that."""
+    out.parent.mkdir(exist_ok=True)
+    part = out.with_suffix(f".{threading.get_ident()}.part")  # several jobs may show it at once
+    part.write_text(text := json.dumps(value))
+    part.replace(out)  # nobody sees half of it
+    return {"all": out.name, "stamp": hashlib.sha256(text.encode(errors="replace")).hexdigest()[:16]}
+
+
+def _parquet(path: Path) -> Any:
     for name in ("polars", "pandas"):
         try:
             return importlib.import_module(name).read_parquet(path)
@@ -270,28 +316,36 @@ def _parquet(path):
 MARKS = re.compile(r"[\\`*\[<&~|]|(?<![^\W_])_|_(?![^\W_])")  # an _ within a word, as in eval_loss, is none
 
 
-def literal(x):
+def literal(x: float | str) -> str:
     """A text that Markdown shows as it is, in one line."""
     return MARKS.sub(r"\\\g<0>", str(x)).replace("\n", " ")
 
 
-def markdown(t, most=FEW):
+def markdown(t: Table, most: int = FEW) -> str:
     """For those who cannot draw it themselves."""
-    line = lambda cells: "| " + " | ".join("" if x is None else literal(x) for x in cells) + " |"  # noqa: E731
+    line = lambda cells: "| " + " | ".join("" if x is None else literal(x) for x in cells) + " |"
     more = t["total"] - min(most, len(t["rows"]))
-    return "\n".join([line(t["columns"]), "|" + "---|" * len(t["columns"]), *map(line, t["rows"][:most])]) + (f"\n\n… {more:,} more rows" if more else "")
+    return "\n".join([line(t["columns"]), "|" + "---|" * len(t["columns"]), *map(line, t["rows"][:most])]) + (
+        f"\n\n… {more:,} more rows" if more else ""
+    )
 
 
-def plain(t):
+def plain(t: Table) -> str:
     """For the agent: as short as it gets."""
     out = io.StringIO()
     rows = t["rows"][:FEW]
-    csv.writer(out, lineterminator="\n").writerows([t["columns"], *(["" if x is None else x for x in r] for r in rows)])
+    csv.writer(out, lineterminator="\n").writerows(
+        [t["columns"], *(["" if x is None else x for x in r] for r in rows)]
+    )
     more = t["total"] - len(rows)
-    return out.getvalue().rstrip("\n") + (f"\n… {more:,} more rows" if more else "") + (f"\n[{damaged(t)}]" if damaged(t) else "")
+    return (
+        out.getvalue().rstrip("\n")
+        + (f"\n… {more:,} more rows" if more else "")
+        + (f"\n[{damaged(t)}]" if damaged(t) else "")
+    )
 
 
-def _frame(v, most=MOST, wide=WIDE):
+def _frame(v: Any, most: int = MOST, wide: int = WIDE) -> tuple[Any, ...] | None:
     """pandas, polars, numpy and what can be turned into them, without importing any."""
     if isinstance(v, type):
         return None
@@ -306,14 +360,22 @@ def _frame(v, most=MOST, wide=WIDE):
     top = v.head(most)
     if not hasattr(v, "itertuples"):
         return v.columns, top.rows(), len(v)
-    numbered = type(v.index).__name__ == "RangeIndex" and getattr(v.index, "name", None) is None  # it says nothing
-    names, rows = [] if numbered else ["" if n is None else n for n in v.index.names], top.itertuples(index=not numbered, name=None)
+    # such an index says nothing
+    numbered = type(v.index).__name__ == "RangeIndex" and getattr(v.index, "name", None) is None
+    names = [] if numbered else ["" if n is None else n for n in v.index.names]
+    rows = top.itertuples(index=not numbered, name=None)
     if len(names) > 1:
         rows = ((*r[0], *r[1:]) for r in rows)
-    return [*names, *(" ".join(map(str, c)) if isinstance(c, tuple) else c for c in v.columns)], rows, len(v), True  # nan is what pandas has for a missing value
+    # nan is what pandas has for a missing value
+    return (
+        [*names, *(" ".join(map(str, c)) if isinstance(c, tuple) else c for c in v.columns)],
+        rows,
+        len(v),
+        True,
+    )
 
 
-def _records(v, most=MOST):
+def _records(v: Any, most: int = MOST) -> tuple[Any, ...] | None:
     if isinstance(v, dict) and v:
         if all(isinstance(x, dict) for x in v.values()):  # {"run 1": {…}, "run 2": {…}}
             return _records([{"": k, **x} for k, x in v.items()], most)
@@ -332,15 +394,15 @@ def _records(v, most=MOST):
     return None
 
 
-def _flat(d, before=""):
+def _flat(d: Mapping[str, Any], before: str = "") -> dict[str, Any]:
     """{"metrics": {"acc": 1}} → {"metrics.acc": 1}"""
-    out = {}
+    out: dict[str, Any] = {}
     for k, x in d.items():
         out |= _flat(x, f"{before}{k}.") if isinstance(x, dict) and x else {f"{before}{k}": x}
     return out
 
 
-def _cell(x):
+def cell(x: Any) -> float | str | None:
     if type(x) is not float and hasattr(x, "item") and getattr(x, "ndim", 1) == 0:  # a number of numpy
         x = x.item()
     if x is None or type(x).__name__ in ("NAType", "NaTType"):  # these are what pandas has for it
@@ -354,7 +416,7 @@ def _cell(x):
 NUMBER = re.compile(r"-?(0|[1-9]\d*)(\.\d+([eE][-+]?\d+)?|[eE][-+]\d+)?")
 
 
-def _number(x):
+def _number(x: str) -> float | str:
     """A number if this is how one is written: not 007, a hash like 1234e5, or nan."""
     if not NUMBER.fullmatch(x):
         return x
@@ -362,23 +424,34 @@ def _number(x):
     return v if abs(v) < 1e300 else x
 
 
-def _numbers(column):
+def _numbers(column: Sequence[str]) -> Sequence[float | str | None]:
     """A column of a CSV file: numbers if all in it are and none loses anything by it, as version 3.10 would."""
-    given = [x for x in column if x and x.lower() not in ("nan", *INFINITE)]
+    given = [x for x in column if x and not no_number(x)]
     after = [x.partition(".")[2] for x in given if "e" not in x.lower()]
-    if not given or any(isinstance(_number(x), str) for x in given) or len({len(d) for d in after}) > 1 and any(d.endswith("0") and d != "0" for d in after):
+    if (
+        not given
+        or any(isinstance(_number(x), str) for x in given)
+        or len({len(d) for d in after}) > 1
+        and any(d.endswith("0") and d != "0" for d in after)
+    ):
         return column
     return [_number(x) if x else None for x in column]
 
 
-if __name__ == "__main__":  # reading a large file would hold up the interpreter of the agent, so this is a process of its own
-    sys.path.pop(0)  # the folder of this file: its modules are none of the packages one may need here
+def answer(make: Callable[[], object]) -> None:
+    """Print what make() gives, or why it fails, for _apart() in display.py."""
     try:
-        if len(sys.argv) > 3:
-            got, what = read_curves(Path(sys.argv[1]), **json.loads(sys.argv[3]))
-        else:
-            got, what = read(Path(sys.argv[1]))
-            got = got and save(got, Path(sys.argv[2]))
-        print(json.dumps({**got, "what": what} if got else {}))
+        print(json.dumps(make()))
     except (OSError, ValueError, MemoryError) as e:
         print(json.dumps({"error": str(e) or type(e).__name__, "half": isinstance(e, Half)}))
+
+
+def _saved(path: Path, out: Path) -> Table:
+    got, what = read(path)
+    return {**save(got, out), "what": what} if got else {}
+
+
+# reading a large file would hold up the interpreter of the agent, so this is a process of its own
+if __name__ == "__main__":
+    sys.path.pop(0)  # the folder of this file: its modules are none of the packages one may need here
+    answer(lambda: _saved(Path(sys.argv[1]), Path(sys.argv[2])))
