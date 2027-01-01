@@ -1174,6 +1174,11 @@ class Supervisor:
             self.new()
         return self._latest().name
 
+    def keep_open(self) -> None:
+        """For a lane that `lane -r` or an editor starts: what was open last is not open in it, and is still what `lane -c` goes on with."""
+        if (self.home / "s" / "open.json").exists():
+            self.missed, self.wanted = self._were_open()
+
     def asked_for(self) -> str | None:
         """The sandbox that the command line has asked for, now or, with -c, before; None also for `off`: then the settings count."""
         return kind if (kind := self.given.get("sandbox")) != "off" else None

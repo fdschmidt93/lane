@@ -159,6 +159,8 @@ async def serve(root: Path, opts: dict[str, Any]) -> None:
             raise
     if opts["resume"] is not None:
         sup.reopen() if opts["resume"] else sup.new()
+    else:
+        sup.keep_open()
     entry = sup.socket.with_suffix(".json")
     about = json.dumps(
         {
@@ -959,7 +961,7 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
             fail(str(e) or "lane is just ending here")
     if what != "acp" and not (sys.stdin and sys.stdin.isatty()):
         fail('the interface needs a terminal; without one use `lane run "task"`', 2)
-    asked = a.sandbox or a.resume and config.sandbox(root)
+    asked = a.sandbox or (a.resume or a.choose) and config.sandbox(root)
     if socket and asked and asyncio.run(sandbox_of(socket)) != asked:
         fail(
             f"the lane that runs in {here} does not have the sandbox `{asked}`{'' if a.sandbox else ', which it had when you left'}; end it with `lane stop`, then start again",
@@ -974,7 +976,7 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
         "defaultModel": a.model,
         "defaultThinkingLevel": a.thinking,
         "spendingCap": a.cap,
-        "sandbox": a.sandbox,
+        "sandbox": a.sandbox or (a.choose and config.sandbox(root) or None),
     }
     if a.model:
         given["defaultProvider"], given["defaultModel"] = (

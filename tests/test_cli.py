@@ -201,9 +201,12 @@ def test_choose_a_conversation(place):
     t.until("the second one")
     t.type("first\r")  # as fast as it goes
     t.until("esc back")  # at the message that was found
-    assert json.loads((place[0] / ".lane/s/open.json").read_text())["open"] == ["main"]
+    assert lane(place, "@main", "and more").returncode == 0
+    kept(place, "main", "and more")
     t.type("\x03\x03\x03")
     t.end()
+    # the other one is still among those that `lane -c` opens
+    assert {*json.loads((place[0] / ".lane/s/open.json").read_text())["open"]} == {"main", "exp"}
 
 
 def test_run_without_a_model_says_what_to_do(place):
@@ -561,6 +564,11 @@ def test_going_on_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
         ({"sandbox": "on"}, None, True, "on"),
     ):
         assert asyncio.run(one(given, resume, act)) == kind, (given, resume, act)
+    t = Term(["-r"], root, os.environ)
+    t.until("esc close")
+    assert asyncio.run(cli.sandbox_of(cli.find(root))) == "on"
+    t.type("\x1b"), t.until("idle"), t.type("\x03\x03"), t.end()
+    assert not cli.find(root) and cli.config.sandbox(root) == "on"
     socket = cli.start(root, {}, None)  # as an editor does
     try:
         t = Term(["-c"], root, os.environ)

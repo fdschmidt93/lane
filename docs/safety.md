@@ -9,7 +9,7 @@ Agents run with your permissions.
 | `--sandbox closed` | only in the project | only the project, without a network |
 | `--sandbox readonly` | nothing | only the project, without a network |
 
-The sandbox needs Linux and `bwrap` (the package `bubblewrap`). `lane -c` keeps what you chose; `--sandbox off` ends it.
+The sandbox needs Linux and `bwrap` (the package `bubblewrap`). `lane -c` and `lane -r` keep what you chose; `--sandbox off` ends it.
 
 ## What a project brings
 
