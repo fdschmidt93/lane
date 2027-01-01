@@ -1104,9 +1104,11 @@ async def test_when_nothing_happens_nothing_is_sent(drawn, monkeypatch, seed):
         await asyncio.sleep(0.05)
     new = [what for _, what in film.pictures[pictures:]]
     mine = new.count("p1")
-    assert mine < 3 + 3 * (time.monotonic() - began) and all(new.count(x) < 2 for x in {*new} - {"p1"}), (
+    others = {x: new.count(x) for x in {*new} - {"p1"}}
+    assert mine < 3 + 3 * (time.monotonic() - began), new
+    assert all(n < 4 for n in others.values()), (
         new
-    )  # once, if it was behind a dialog until now
+    )  # if it was behind a dialog until now, also as the mouse comes onto it and leaves
 
 
 def test_a_heatmap_has_the_names_that_it_is_given(lane):

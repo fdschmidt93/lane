@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 
@@ -93,8 +94,14 @@ async def start(tmp_path, monkeypatch):
     monkeypatch.setattr(sv, "PING", 0.2)
     monkeypatch.setitem(sys.modules, "lane.core.mcp_host", types.SimpleNamespace(McpHost=NoMcp))
     monkeypatch.setattr(sv.Supervisor, "load_models", lambda self: None)
-    made, root = [], tmp_path / "project"
+    made, root, save, others = [], tmp_path / "project", sv.Supervisor._save, []
     root.mkdir()
+
+    def saved(sup, s):  # two at once would write the same rows
+        threading.current_thread() is threading.main_thread() or others.append(s.name)
+        save(sup, s)
+
+    monkeypatch.setattr(sv.Supervisor, "_save", saved)
 
     async def go(scripts=None, **settings):
         scripts = scripts or {}
@@ -120,6 +127,7 @@ async def start(tmp_path, monkeypatch):
     for sup in made:
         if not sup.over.is_set():
             await sup.close()
+    assert not others, "a thread beside the loop has written to these conversations"
 
 
 def texts(s, kind="text"):

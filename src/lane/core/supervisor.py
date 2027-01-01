@@ -1380,7 +1380,8 @@ class Supervisor:
         a.blocks = past.blocks(rows)[0]
         if self._counts(a):
             self._note_open()
-        await asyncio.to_thread(self._copy_shown, folder, a)
+        for b in await asyncio.to_thread(self._copy_shown, folder, a):
+            self._pin(a, b)
         self.tell_clients("blocks", session=a.name, blocks=list(a.blocks.values()))
         return a, text
 
@@ -1398,20 +1399,22 @@ class Supervisor:
             and not _by_user(b)
         ]
 
-    def _copy_shown(self, folder: Path, a: Session) -> None:
-        """The pane of another conversation and the rows of its tables."""
-        sha = lambda id: hashlib.sha256(id.encode()).hexdigest()[:16]
+    def _copy_shown(self, folder: Path, a: Session) -> list[BlockInfo]:
+        """Copy the rows of the tables of another conversation. Returns what is in its pane, for that of `a`. It may take long, so it runs in a thread,
+        where nothing may write to a conversation."""
+        sha, pane = lambda id: hashlib.sha256(id.encode()).hexdigest()[:16], []
         for b in self._read_pane(folder.name).values():
             id = f"{a.ids}-pane-{b['pane']}"
             with contextlib.suppress(OSError):
                 if b.get("all"):
                     self._copy_rows(folder, b["all"], a.dir, b2 := f"{sha(id)}.json")
                     b = {**b, "all": b2}
-            self._pin(a, {**b, "id": id})
+            pane.append({**b, "id": id})
         for b in list(a.blocks.values()):
             if b.get("all") and "pane" not in b:
                 with contextlib.suppress(OSError):
                     self._copy_rows(folder, b["all"], a.dir, b["all"])
+        return pane
 
     def _copy_rows(self, folder: Path, name: str, to: Path, new: str) -> None:
         with (
