@@ -1,5 +1,6 @@
 """/name: a conversation or an agent gets another name while it runs, and that holds everywhere."""
 
+import asyncio
 import io
 import json
 import os
@@ -10,6 +11,7 @@ from conftest import reply
 from test_agents_ui import dock
 from test_history import rows, sent, talk
 from test_supervisor import Ui, start, texts, until  # noqa: F401
+from test_team import after
 from test_ui import Prompt, Run, panel, say, screen
 
 from lane.core import past
@@ -162,7 +164,7 @@ def answers(log):
 
 async def test_a_report_that_waits(start):  # noqa: F811
     """Those of a team wait for each other. It is read once, under the new name."""
-    log = []
+    log, begun = [], asyncio.Event()
     sup = await start(
         {
             "main": [
@@ -171,12 +173,14 @@ async def test_a_report_that_waits(start):  # noqa: F811
                 sent(log),
                 sent(log),
             ],
-            "kid": ["the first"],
+            "kid": [after(begun, "the first")],
             "slow": [{"python": WAIT}, "the second"],
         }
     )
     main, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
+    await until(lambda: "started" in texts(main) and main.status == "idle")
+    begun.set()
     await until(
         lambda: (
             "slow" in sup.sessions

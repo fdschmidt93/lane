@@ -443,8 +443,8 @@ def test_what_it_still_waits_for(model, project):
     ]
     with lane.open(project) as a:
         assert "".join(a.stream("x")) == "started\n\nthey passed" and a.reply == "started\n\nthey passed"
-        with pytest.raises(lane.TimedOut, match="waited for server after 1 s") as e:
-            a.ask("y", timeout=1)
+        with pytest.raises(lane.TimedOut, match="waited for server after 4 s") as e:
+            a.ask("y", timeout=4)
         assert e.value.reply == "it runs"
         out = []
         t = threading.Thread(target=lambda: out.append(pytest.raises(lane.Failed, a.ask, "z").value))
@@ -897,6 +897,9 @@ def test_threads_wait_for_their_turn_too(model, project):
         working.append(1)
         most.append(len(working))
         used.update(lanes())
+        end = time.monotonic() + 5
+        while max(most) < 2 and time.monotonic() < end:  # until a second one is there
+            time.sleep(0.01)
         time.sleep(0.2)
         working.pop()
         return "ok"

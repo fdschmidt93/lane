@@ -194,7 +194,10 @@ async def test_messages_that_came_as_one_go_together(start):  # noqa: F811
 
     async def wait(body=None):
         await go.wait()
-        return {"python": "1"}
+        both = (
+            "import time\nfrom lane.live import attention\nwhile len(attention.inbox) < 2: time.sleep(0.01)"
+        )
+        return {"python": both}
 
     sup = await start({"main": [lambda b: wait(), "re: b"]})
     s, ui = sup.new(), await Ui.open(sup)
@@ -780,7 +783,8 @@ async def test_the_screen(start):  # noqa: F811
         await until(lambda: type(app.screen).__name__ == "Pick")
         await pilot.press("enter")
         await until(lambda: app.query_one(Prompt).text == "two pears" and "three plums" not in screen(app))
-        assert "re: one apple" in screen(app) and app.query_one(Prompt).past[-1] == "a draft" and app.typing
+        await until(lambda: "re: one apple" in screen(app))
+        assert app.query_one(Prompt).past[-1] == "a draft" and app.typing
         await pilot.press("enter")
         await until(lambda: "re: two pears" in screen(app) and app.session["status"] == "idle")
         assert len(past.messages(rows(s, "messages.jsonl"))) == 6
@@ -1150,7 +1154,7 @@ async def test_copies_are_told_apart(start):  # noqa: F811
         await pilot.press("down")
         await until(lambda: "esc back" in dock(app))
         for name, title in ("main", "apple"), ("btw", "which one"), ("main-2", "cherry"):
-            assert re.search(rf"{name} +{title}", dock(app))
+            await until(lambda n=name, t=title: re.search(rf"{n} +{t}", dock(app)))
         await pilot.press("escape", "ctrl+r", "tab")
         await until(lambda: not app.screen.coming and any(r["name"] == "main-2" for r in app.screen.hits))
         while app.screen.row["name"] != "main-2":

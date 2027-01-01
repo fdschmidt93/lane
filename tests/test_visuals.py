@@ -697,7 +697,8 @@ async def test_formulas_and_diagrams_are_pictures_and_copied_as_they_were_writte
     md = f"First:\n\n{formula}\n\nwith $x_i \\ge 0$, then\n\n{diagram}\n\n```mermaid\nnonsense\n```\n\nEnd."
     fake.block(id="t", kind="text", md=md)
     pictures = lambda: seen(app).count("\U0010eeee") > 50
-    await until(lambda: pictures() and "cannot be drawn: it makes no sense" in seen(app), 15)
+    drawn_all = lambda: pictures() and "∑ᵢ" not in seen(app)  # until then the formula stands there as text
+    await until(lambda: drawn_all() and "cannot be drawn: it makes no sense" in seen(app), 15)
     assert "sum" not in seen(app) and "flowchart" not in seen(app) and "xᵢ ≥ 0" in seen(app)
     rows = seen(app).split("\n")
     first, last = (next(i for i, x in enumerate(rows) if word in x) for word in ("First", "nonsense"))

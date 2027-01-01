@@ -90,7 +90,7 @@ async def test_you_can_show_it_your_screen(start):  # noqa: F811
     sup.new()
     async with Run(sup) as (app, pilot):
         app.submit("go")
-        await until(lambda: "the first answer" in seen(app))
+        await until(lambda: "the first answer" in seen(app) and "main idle" in seen(app))
         app.submit("/look")
         await settle(pilot, 8)
         app.submit("what is this?")

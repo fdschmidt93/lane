@@ -395,23 +395,13 @@ def late(call):
 
 
 def test_a_cell_in_the_background_hides_only_the_jobs_it_waits_for(lane):
-    s = lane(
-        [
-            {
-                "python": "import time\nbg(bash, 'true', name='train')\nwhile not me.folder.joinpath('go').exists(): time.sleep(0.05)",
-                "wait": 0.1,
-            },
-            "waiting",
-            "seen",
-            "seen",
-            {
-                "python": "js = [bg(bash, f'sleep {x}') for x in (0.5, 0.2, 0.3)]\nfor j in js: j.wait()\nprint('all')",
-                "wait": 0.1,
-            },
-            "waiting",
-            "seen",
-        ]
-    )
+    first = "import time\nbg(bash, 'true', name='train')\nwhile not me.folder.joinpath('go').exists(): time.sleep(0.05)"
+    three = "js = [bg(bash, f'sleep {x}') for x in (0.5, 0.2, 0.3)]\nfor j in js: j.wait()\nprint('all')"
+
+    def step(body):  # how many of these there are depends on what comes together
+        return {"python": three, "wait": 0.1} if "again" in body["messages"][-1]["content"] else "seen"
+
+    s = lane([{"python": first, "wait": 0.1}, "waiting", *[step] * 6])
     s.turn("go")
     told(s, "[shell train finished]")
     assert "c1" in s.py("me.jobs.running()")

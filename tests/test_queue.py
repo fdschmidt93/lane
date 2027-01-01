@@ -403,5 +403,4 @@ async def test_ctrl_b_lets_the_agent_go_on_beside_what_runs(start):  # noqa: F81
         await pilot.press("enter")
         await until(lambda: any(b.get("tool") == "bash" for b in s.blocks.values()))
         await pilot.press("ctrl+b")
-        await until(lambda: "I go on meanwhile" in screen(app), 5)
-        assert s.jobs
+        await until(lambda: "I go on meanwhile" in screen(app) and s.jobs, 5)

@@ -126,6 +126,7 @@ async def test_click_into_an_agent_steer_it_and_go_back(start):  # noqa: F811
         await pilot.press("left")
         await until(lambda: app.current == "main")
         assert app.query_one(Prompt).text == "half a thought"
+        await until(lambda: any(p.op == "agent" for p in main.pending) and main.heard == main.told)
         assert "the login is fine" not in log(main)  # db was started with it and still works
         await say(app, pilot, "how far are they?")
         await until(lambda: "the login is fine" in log(main))
@@ -172,7 +173,9 @@ async def test_stop_for_good_tells_the_parent(start):  # noqa: F811
     main = sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
-        await until(lambda: "waiting" in texts(main) and all(sup.sessions[n].busy for n in ("review", "db")))
+        works = {"review": "sleep 40", "db": "sleep 41"}
+        begun = lambda n: sup.sessions[n].begun and works[n] in log(sup.sessions[n])
+        await until(lambda: "waiting" in texts(main) and all(map(begun, works)))
         await say(app, pilot, "/stop review")
         await until(lambda: app.sessions["review"]["status"] == "stopped")
         await asyncio.sleep(0.4)
@@ -416,8 +419,8 @@ async def test_a_failure_says_why_and_stays_until_you_look(start):  # noqa: F811
         await say(app, pilot, "go")
         await until(lambda: "✗ review" in dock(app))
         await pilot.press("down")
-        await until(lambda: "esc back" in dock(app))
-        assert "▌○ main" in dock(app) and "tab next: 1 failed" in dock(app)  # you always land where you are
+        await until(lambda: "esc back" in dock(app) and "▌○ main" in dock(app))  # it has read of the failure
+        assert "tab next: 1 failed" in dock(app)  # you always land where you are
         app.draw_panels()
         app.draw_panels()
         assert "tab next: 1 failed" in dock(app)  # also after a while

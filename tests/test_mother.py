@@ -62,8 +62,7 @@ print(json.dumps({'mother': os.getppid(), 'own session': os.getsid(0) == os.getp
         }
     assert all(map(alive, low))
     await sup.end(kids[0])  # one ends at once, and with what it has forked
-    await until(lambda: not alive(low[0]))
-    assert len(m.children) == 2
+    await until(lambda: not alive(low[0]) and len(m.children) == 2)
     pids = [m.proc.pid, *m.children, *low]
     await sup.close()
     await until(lambda: not any(map(alive, pids)))

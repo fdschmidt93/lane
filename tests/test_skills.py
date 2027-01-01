@@ -58,11 +58,13 @@ def test_each_is_a_command_also_a_new_one(lane, tmp_path):
     skill(tmp_path)
     s.wire.send("command", line="/skill release now")
     s.wait_for(lambda: s.messages[-1]["role"] == "assistant" and "now" in s.messages[-2]["content"])
+    s.wait_for(lambda: "release" in names())
     assert BODY in s.messages[-2]["content"] and names()["release"]["help"] == "Make a release"
     skill(tmp_path, "PDF Processing", body="Use pdftotext.")
     s.wire.send("command", line="/skill PDF-Processing a.pdf")
     s.wait_for(lambda: s.messages[-1]["role"] == "assistant" and "a.pdf" in s.messages[-2]["content"])
-    assert "Use pdftotext." in s.messages[-2]["content"] and "PDF-Processing" in names()
+    assert "Use pdftotext." in s.messages[-2]["content"]
+    s.wait_for(lambda: "PDF-Processing" in names())
 
 
 def test_the_list_follows_the_folders_while_nothing_runs(lane, tmp_path):

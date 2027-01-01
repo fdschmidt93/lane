@@ -262,6 +262,13 @@ old, late = me.agents['old'], agent('t', name='late')
 old.parent = late.parent = lead
 print(lead.running)
 """
+    moved = asyncio.Event()
+
+    async def lead(body):
+        if "old news" in str(body["messages"][-1]["content"]):
+            await moved.wait()
+        return "heard"
+
     sup = await start(
         {
             "main": [
@@ -277,7 +284,7 @@ print(lead.running)
             "old": ["old news"],
             "low": ["low news"],
             "late": [{"python": SLOW}, "late news"],
-            "lead": ["first", "second", "third", "fourth"],
+            "lead": [lead] * 4,
         }
     )
     s, _ = sup.new(), sup.new("other")
@@ -285,7 +292,9 @@ print(lead.running)
     ui.send("user", text="go")
     await until(lambda: "one" in texts(s) and s.status == "idle", 40)
     ui.send("user", text="more")
-    await until(lambda: "two" in texts(s) and "old news" in said(sup, "lead"), 40)
+    await until(lambda: "two" in texts(s), 40)
+    moved.set()
+    await until(lambda: "old news" in said(sup, "lead"), 40)
     assert (
         said(sup, "main").count("NO") >= 3
         and "no error" not in said(sup, "main").split('"role": "tool"')[-1]
@@ -1262,15 +1271,16 @@ def runs(pid):
 
 
 async def test_a_question_to_an_agent_that_cannot_start_is_answered(start):
-    ask = {"python": "a.ask('why?')"}
+    asks = [{"python": "a.ask('why?')"}] * 2
+
+    def main(body):
+        return asks.pop() if asks and "ask it" in str(body["messages"]) else "x"
+
     sup = await start(
         {
             "main": [
                 {"python": "import os\nos.mkdir('sub')\na = agent('t', name='a', cwd='sub')"},
-                *["x"] * 2,
-                ask,
-                ask,
-                "asked twice",
+                *[main] * 9,
             ],
             "a": ["a done"],
         },
@@ -1287,7 +1297,9 @@ async def test_a_question_to_an_agent_that_cannot_start_is_answered(start):
     await until(lambda: not sup.sessions["a"].running)
     (sup.root / "sub").rmdir()
     ui.send("user", text="ask it")
-    await until(lambda: said(sup, "main").count("RuntimeError: agent a failed: cannot start") == 2, 20)
+    # equal ends are told in one message
+    await until(lambda: said(sup, "main").count("ended with exit 1") == 2, 20)
+    assert "RuntimeError: agent a failed: cannot start" in said(sup, "main")
 
 
 async def test_what_nobody_has_read_outlives_lane(start):

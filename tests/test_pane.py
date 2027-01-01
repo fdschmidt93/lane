@@ -1433,7 +1433,7 @@ async def test_a_job_that_updates_a_tile_does_not_open_it_again(start):  # noqa:
         await until(lambda n=was: now()["rows"][0][0] > n + 5, 15)
         assert now()["closed"]
     sup.steer(s, "show it")
-    await until(lambda: not now()["closed"], 15)
+    await until(lambda: not now().get("closed"), 15)
 
 
 def test_stacks_lie_on_each_other_and_a_band_is_no_curve():

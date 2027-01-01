@@ -716,6 +716,7 @@ def test_what_died_says_how_to_go_on(model, tmp_path):
 
 
 def test_two_windows_at_once(model, tmp_path):
+    model.script["*"] = [lambda body: "re " + body["messages"][-1]["content"]] * 4
     ts = [Term([], tmp_path / "project", os.environ) for _ in range(2)]
     for t in ts:
         t.until("main idle")
@@ -726,7 +727,7 @@ def test_two_windows_at_once(model, tmp_path):
             t.type("/quit\r")
         assert [t.end() for t in ts[:-1]] == [0] * (len(ts) - 1)
         ts = ts[-1:]
-        ts[0].until("main idle"), ts[0].type("hello?\r"), ts[0].until("done")
+        ts[0].until("main idle"), ts[0].type(f"hello {wait}\r"), ts[0].until(f"re hello {wait}")
     ts[0].type("\x03\x03")
     assert ts[0].end() == 0 and not cli.running()
 

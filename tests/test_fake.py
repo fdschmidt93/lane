@@ -205,8 +205,9 @@ async def test_a_script_goes_on(one):
     for _ in range(4):  # else there is nothing to shorten
         await say("word " * 9000)
     await say(
-        "> loop.timer(0.3, lambda: wake('ERROR no space')) ;; I wait. ;; ;; > print('woken') ;; It ended. ;; ;; > print('more') ;; The end."
+        "> t = loop.timer(0.1, lambda: (me.folder / 'end').exists() and (t.stop(), wake('ERROR no space')), repeat=True) ;; I wait. ;; ;; > print('woken') ;; It ended. ;; ;; > print('more') ;; The end."
     )
+    (s.dir / "end").touch()
     await until(lambda: texts(s)[-1] == "It ended.")
     ui.send("command", line="/compact", session=s.name)
     await until(

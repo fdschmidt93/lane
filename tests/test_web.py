@@ -886,7 +886,7 @@ SLOW = """(() => { const real = window.fetch; window.fetch = async (url, o) => {
 
 def test_messages_over_a_slow_line(serve, model, browser, tmp_path):
     """Two before the chat has its id belong to one chat; and the answer to a request may come after all events."""
-    model.script["*"] = [{"bash": "until [ -e go ]; do sleep 0.05; done"}, "one", "two"]
+    model.script["*"] = [{"bash": "until [ -e go ]; do sleep 0.05; done", "wait": 60}, "one", "two"]
     let_go = "(window.held.forEach((yes) => yes()), window.held = null, 0)"
     p = Page(browser, f"{serve(lambda r: 'me')}/")
     p.js(SLOW)
@@ -907,8 +907,7 @@ def test_messages_over_a_slow_line(serve, model, browser, tmp_path):
     p.until("$$('.answer').length === 2 && $$('.user').length === 3 && window.held.length")
     time.sleep(0.3)
     p.js(let_go)
-    time.sleep(0.3)
-    assert p.js("chat.chat.status") == "idle"
+    p.until("chat.chat.status === 'idle'")
 
 
 def test_the_page_in_the_documentation(serve, model, browser):
