@@ -578,22 +578,24 @@ for x in (me.parent, me.agents['z'], me.agents['main'], me):
 
 
 async def test_an_agent_with_a_repeating_timer_is_at_work(start):
-    """Else one that looks after something every ten minutes would be through after its first turn."""
+    """Else one that looks after something every ten minutes would be through after its first turn. As such a timer does not end by itself, the
+    agent hears once that its report waits for it."""
+    timer = "t = loop.timer(0.1, lambda: me.folder.joinpath('end').exists() and (t.stop(), wake('look')), repeat=True)"
     sup = await start(
         {
             "main": [{"python": "agent('t', name='w')"}, "started", "read"],
-            "w": [
-                {"python": "t = loop.timer(0.5, lambda: (t.stop(), wake('look')), repeat=True)"},
-                "I am watching",
-                "it has ended",
-            ],
+            "w": [{"python": timer}, "I am watching", "I need it", "it has ended"],
         }
     )
     sup.new()
     ui = await Ui.open(sup)
     ui.send("user", text="go")
-    await until(lambda: "it has ended" in said(sup, "main"), 30)
-    assert "I am watching" not in said(sup, "main")
+    await until(lambda: "I need it" in said(sup, "w"), 30)
+    await asyncio.sleep(0.5)
+    w = sup.sessions["w"]
+    assert said(sup, "w").count("main gets your report once") == 1 and not w.reported and not w.busy
+    (w.dir / "end").touch()
+    await until(lambda: "I am watching\\n\\nI need it\\n\\nit has ended" in said(sup, "main"), 30)
 
 
 async def test_what_was_stopped_stays_so_when_lane_comes_back(start):

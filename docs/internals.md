@@ -356,7 +356,8 @@ Only `Enter` and `Tab` wait until the folder of the path you typed has been read
   session folder of the agent that started them says how they stood. One that was at work or had not begun when lane ended has failed; one that was paused still is; one that was closed with `end` is not back.
   With its next step the agent reads what it was not told of them.
 - Any agent can write to any other: `me.agents["name"]` finds those it did not start, too, and `me.parent` is the one that started it.
-  A report is all the answers of the last turn: a word of yours in between does not replace what came before it. It goes only to its parent, so `wait()` is an error for all others.
+  A report is all its answers since it got the work: what it says when a job of its own ends, or to a word of yours in between, does not replace what came before.
+  With `returns=` the last one that fits counts. It is given once its jobs, agents and timers have ended; if only repeating timers are left, the agent is told so once (`notice_timers()`). It goes only to its parent, so `wait()` is an error for all others.
   All others read only what it `tell()`s them.
 - `x.ask(text)` is a job that ends with the answer (`question`, `Session.questions`); without `wait()` its end is a message, and until
   then the one that asks is not done. What is an answer and what a report is decided in `_answer()`: the next `tell()` of x to the one that asks is the

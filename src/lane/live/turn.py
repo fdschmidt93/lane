@@ -55,6 +55,7 @@ engine: dict[str, Any] = {  # how it stands
     "cut": (),  # the blocks that are no longer in the conversation since
     "cuts": 0,  # so many replies one after the other were cut off before anything came of them
     "said": "",  # what run() has reported last, see attention.once()
+    "held": [],  # the repeating timers of which notice_timers() has told
 }
 turns = 0  # so many have begun in this process
 hand = threading.local()  # .block: the command of the user that this thread runs, as on the screen
@@ -691,6 +692,22 @@ def run_calls(calls: list[dict[str, Any]]) -> None:
             told(news, level())
 
 
+def _timers(repeated: bool) -> list[Any]:
+    """Your own that will still ring."""
+    its = [t for t in list(state.loop.timers) if not t.get("off") and t["src"][0] in (None, "__main__")]
+    return [t for t in its if bool(t.get("every")) == repeated]
+
+
+def notice_timers() -> None:
+    """A job ends at some time, a repeating timer does not: an agent whose report waits for nothing else hears of it, once for each."""
+    its = _timers(True) if state.parent else []
+    if its and waiting() == len(its) and any(all(t is not x for x in engine["held"]) for t in its):
+        engine["held"] = its
+        attention.wake(
+            f"[{state.parent} gets your report once your repeating timers have ended: {', '.join(map(repr, its))}. Stop what you no longer need.]"
+        )
+
+
 def waiting() -> int:
     """How many jobs, agents, timers (repeated ones only of an agent that has a parent, none of files) and messages will still wake this agent, and does a
     handler still work on the end of its turn? Until then its work is not finished."""
@@ -698,11 +715,7 @@ def waiting() -> int:
 
     todo: list[object] = [j for j in jobs.jobs if j.backgrounded and not j.quiet and not j.told]
     todo += [a for a in agents.agents if not a.quiet and (a.running or not a.told)]
-    todo += [
-        t
-        for t in list(state.loop.timers)
-        if (state.parent or not t.get("every")) and not t.get("off") and t["src"][0] in (None, "__main__")
-    ]
+    todo += _timers(False) + (_timers(True) if state.parent else [])
     todo = [] if engine["halted"] else todo
     ending = engine["ended"] and state.loop.at_work(engine["ended"])
     return len(todo) + sum(x["wake"] for x in list(attention.inbox)) + bool(ending)
@@ -757,6 +770,8 @@ def turn() -> None:
     # most handlers are quick; what takes longer shows with the next ping
     while state.loop.at_work(engine["ended"]) and time.monotonic() < end:
         time.sleep(0.002)
+    if status == "idle":
+        notice_timers()
     state.send("status", status=status, report=report)
 
 
