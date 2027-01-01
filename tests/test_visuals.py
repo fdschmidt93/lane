@@ -841,6 +841,35 @@ async def test_when_tg_stops_in_the_middle_of_it(drawn, monkeypatch, trouble):
     assert "cannot be drawn" not in seen(app)
 
 
+@pytest.mark.parametrize("answer", ["yes", "no"])
+async def test_where_there_can_be_no_wall_you_are_asked(drawn, tmp_path, monkeypatch, answer):
+    """As in a container that forbids mounts. Nothing runs without the wall before a yes, and /tgk asks again."""
+    fake, app, pilot = await drawn()
+    bwrap = tmp_path / "no/bwrap"
+    (
+        bwrap.parent.mkdir(),
+        bwrap.write_text("#!/bin/sh\necho 'bwrap: no mounts here' >&2; exit 1"),
+        bwrap.chmod(0o755),
+    )
+    monkeypatch.setenv("PATH", f"{bwrap.parent}:{os.environ['PATH']}")
+    fake.block(id="b1", **chart())
+    fake.block(id="p1", pane="loss", **chart())
+    fake.block(id="t1", kind="text", md="So it is:\n\n$$\nx_i^2\n$$\n")
+    await until(lambda: "bwrap: no mounts here" in screen(app) and "Draw without it?" in screen(app), 15)
+    assert not app.sent_codes
+    if answer == "no":
+        await pilot.press("down", "enter")
+        await until(lambda: re.search("[⠀-⣿]", seen(app)), 15)
+        fake.block(id="b2", **chart())
+        await pilot.pause(0.5)
+        assert "Draw without it?" not in screen(app) and not app.sent_codes
+        app.run_command("/tgk")
+        await until(lambda: "Draw without it?" in screen(app), 15)
+    await pilot.press("enter")
+    await until(lambda: any("a=T,U=1" in x for x in app.sent_codes) and not re.search("[⠀-⣿]", seen(app)), 15)
+    await until(lambda: "x_i^2" not in seen(app), 15)
+
+
 async def test_a_tg_that_no_longer_starts_is_not_started_again_and_again(drawn, monkeypatch):
     fake, app, pilot = await drawn()
     fake.block(id="p1", pane="loss", **chart())

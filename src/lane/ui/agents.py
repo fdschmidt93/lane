@@ -46,11 +46,12 @@ if TYPE_CHECKING:
     from lane.ui.app import Dock
 
 Rows = Sequence[tuple[SessionInfo, int]]  # the agents as tree() gives them, each with its depth
-# what has a line in the list: a team with its members, or (None, an agent), and the depth
+# what has a line in the list: a team with its members, "main ✓" with those below main that have finished, or (None, an agent), and the depth
 Line = tuple[None, SessionInfo, int] | tuple[str, list[SessionInfo], int]
 
 CARDS = 8  # more agents than this from one call are one block in the conversation
 MANY = 12  # of a team with more at work than this only those have a line that need you, until you unfold it
+OVER = " ✓"  # ends the key of the line of those that have finished
 NEWS = 20  # seconds: how long the closed line tells what an agent has found
 cards: dict[
     str, BlockInfo
@@ -662,6 +663,29 @@ def head(
     }
 
 
+def finished(key: str, those: Sequence[SessionInfo], depth: int) -> dict[str, Any]:
+    """The line of those that have finished and that you have seen."""
+
+    def turn() -> None:
+        """Show them, or fold them again; closing the list folds them, too."""
+        box.view["finished"] = box.view.get("finished", set()) ^ {key.removesuffix(OVER)}
+        app.draw_panels()
+
+    box = app.base.query_one("#dock")
+    bad = sum(kind(s) == "failed" for s in those)
+    names = dict.fromkeys(f"#{s['tags'][0]}" if s.get("tags") else s["name"] for s in those)
+    return {
+        "id": f"team {key}",
+        "text": Text(
+            "  " * depth + f"✓ {len(those)} finished" + f", {bad} of them failed" * bool(bad), "dim"
+        ),
+        "do": turn,
+        "stay": True,
+        "keys": {},
+        "more": lambda: [Text("  " + ", ".join(names), "dim")],
+    }
+
+
 def write_to(tag: str, team: Iterable[SessionInfo]) -> None:
     """The tag means this team only if no other in the conversation on screen has it."""
     names = [s["name"] for s in team if s["status"] not in ENDED] or [s["name"] for s in team]
@@ -701,11 +725,10 @@ def large(team: Iterable[SessionInfo]) -> bool:
 
 
 def lines(rows: Rows, box: Dock) -> list[Line]:
-    """[(team, its members, depth) or (None, agent, depth)], what has a line: every team, and of its members those that work or need you, or
-    all if it is unfolded. What has one keeps it until the list closes, so nothing moves away while you look."""
-    keep, teams = box.view.setdefault("keep", set()), started(rows)
-    depths: dict[str | None, int] = {None: -1}
-    out: list[Line] = []
+    """What has a line: every agent without a team, every team, and of its members those that work or need you, or all if it is unfolded.
+    What has finished and you have seen, an agent or a whole team, with all below it, is in one line after the others of the same parent.
+    What has a line keeps it until the list closes, so nothing moves away while you look."""
+    keep, stay, teams = box.view.setdefault("keep", set()), box.view.setdefault("stay", set()), started(rows)
     keep |= {app.current, (box.at or [""])[-1]}
     inside, up = set(), app.current
     while up in app.sessions:
@@ -718,45 +741,44 @@ def lines(rows: Rows, box: Dock) -> list[Line]:
         key = team.get(s["name"])
         if s.get("parent") in quiet or key and large(teams[key]) and not open_[key]:
             quiet.add(s["name"])
-    for s, _ in reversed(rows):  # children come before their parents
-        if s["name"] in keep or (needs(s) if s["name"] in quiet else shows(s)):
-            keep |= {s["name"], s.get("parent")}
-    for s, _ in rows:
-        name, parent = s["name"], s.get("parent") if s.get("parent") in app.sessions else None
-        if parent not in depths:  # it has no line itself
-            continue
-        key, depth = team.get(name), min(depths[parent] + 1, 6)
-        if key:
-            if f"team {key}" not in depths:
-                depths[f"team {key}"] = depth
-                out.append((key, teams[key], depth))
-            if not open_[key] and name not in keep:
-                continue
-            depth += 1
-        depths[name] = depth
-        out.append((None, s, depth))
-    order = {
-        id(x): i for i, x in enumerate(out)
-    }  # members stand below their team, also those started after somebody else
-    top = {
-        s["name"]: next((i for i, x in enumerate(out) if x[0] == k), None)
-        for k, t in teams.items()
-        for s in t
-    }
+    children: dict[str | None, list[SessionInfo]] = {}
+    for s, depth in reversed(rows):  # children come before their parents
+        name, parent = s["name"], s.get("parent") if depth else None
+        children.setdefault(parent, []).insert(0, s)
+        if name in keep or (needs(s) if name in quiet else shows(s)):
+            keep |= {name, parent}
+        if name in keep or name in stay or kind(s) not in ENDED or fresh(s):
+            stay |= {name, parent}
 
-    def place(x: Line) -> list[tuple[int, int]]:
-        path, s = [], x[1] if x[0] is None else x[1][0]
-        if x[0] is not None:
-            path, s = [(order[id(x)], 0)], app.sessions.get(s.get("parent"))
-        while s:
-            path.insert(0, (order[id(at[s["name"]])], 1))
-            if top.get(s["name"]) is not None:
-                path.insert(0, (top[s["name"]], 0))  # ty: ignore[invalid-argument-type]
-            s = app.sessions.get(s.get("parent"))
-        return path
+    def stays(s: SessionInfo) -> bool:
+        return any(x["name"] in stay for x in teams.get(team.get(s["name"], ""), [s]))
 
-    at = {x[1]["name"]: x for x in out if x[0] is None}
-    return sorted(out, key=place)
+    def walk(parent: str | None, depth: int, all_: bool = False) -> Iterator[Line]:
+        """What is below this one; all_: also what has finished has its own line."""
+        those = children.get(parent, [])
+        over = [] if all_ or parent is None else [s for s in those if not stays(s)]
+        yield from each([s for s in those if s not in over], depth, all_)
+        if over:
+            yield f"{parent}{OVER}", over + below(*(s["name"] for s in over)), min(depth, 6)
+            if parent in box.view.get("finished", ()):
+                yield from each(over, depth + 1, True)
+
+    def each(those: Iterable[SessionInfo], depth: int, all_: bool) -> Iterator[Line]:
+        begun = set()
+        for s in those:
+            key = team.get(s["name"])
+            if not key:
+                yield None, s, min(depth, 6)
+                yield from walk(s["name"], depth + 1, all_)
+            elif key not in begun:
+                begun.add(key)
+                yield key, teams[key], min(depth, 6)
+                for x in teams[key]:
+                    if open_[key] or x["name"] in keep:
+                        yield None, x, min(depth + 1, 6)
+                        yield from walk(x["name"], depth + 2, all_ or open_[key])
+
+    return list(walk(None, 0))
 
 
 def unfold(key: str, team: Iterable[SessionInfo]) -> None:
@@ -769,14 +791,16 @@ def unfold(key: str, team: Iterable[SessionInfo]) -> None:
 
 
 def look(box: Dock) -> None:
-    """Once you close the list you have seen the rows that it has shown. The agent on screen lane knows itself."""
-    listed.update(
-        {
-            s["name"]: s["done_at"]
-            for s in app.sessions.values()
-            if app.app_focus and ("agents", s["name"]) in box.lines and fresh(s)
-        }
-    )
+    """Once you close the list you have seen the rows that it has shown, and with a team those that have no row and have not failed.
+    The agent on screen lane knows itself."""
+    if app.app_focus and box.lines:
+        there = {at[1] for at in box.lines if at and at[0] == "agents"}
+        for k, t in started(tree()).items():
+            if f"team {k}" in there:
+                there |= {s["name"] for s in [*t, *below(*(s["name"] for s in t))] if kind(s) != "failed"}
+        listed.update(
+            {s["name"]: s["done_at"] for s in app.sessions.values() if s["name"] in there and fresh(s)}
+        )
     if not box.open:
         for name, at in listed.items():
             app.send("seen", session=name, done_at=at)
@@ -815,22 +839,25 @@ def agents_line() -> tuple[Text | None, list[dict[str, Any]], str] | None:
     else:
         shown = lines(rows, box)
     mates = {s["name"]: t for k, t in teams.items() for s in t}
+    named = [x for x in shown if not (x[0] or "").endswith(OVER)]
     wide = (
         0
         if app.size.width < 60
         else min(
             34,
-            max((len("#" + x[0]["tags"][0] if key else x["name"]) + 2 * d for key, x, d in shown), default=0),  # ty: ignore[invalid-argument-type, invalid-typed-dict-key]
+            max((len("#" + x[0]["tags"][0] if key else x["name"]) + 2 * d for key, x, d in named), default=0),  # ty: ignore[invalid-argument-type, invalid-typed-dict-key]
         )
     )
     models = max(
-        (model(x[0] if key else x).cell_len for key, x, _ in shown if not key or alike(x)),  # ty: ignore[invalid-argument-type, invalid-typed-dict-key]
+        (model(x[0] if key else x).cell_len for key, x, _ in named if not key or alike(x)),  # ty: ignore[invalid-argument-type, invalid-typed-dict-key]
         default=0,
     )
     return (
         line,
         [
-            head(key, x, d, wide, models, work)  # ty: ignore[invalid-argument-type]
+            finished(key, x, d)  # ty: ignore[invalid-argument-type]
+            if (key or "").endswith(OVER)
+            else head(key, x, d, wide, models, work)  # ty: ignore[invalid-argument-type]
             if key
             else row(
                 x,  # ty: ignore[invalid-argument-type]

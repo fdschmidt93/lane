@@ -21,7 +21,21 @@ from urllib.parse import quote
 from _charts import Chart, Charts
 from _dress import dressed
 from _set import Drawing, Setter
-from _tg import VERSION, Event, Tg, View, fetch, lacks, offered, program, there, version, walled
+from _tg import (
+    VERSION,
+    Event,
+    Tg,
+    View,
+    bare,
+    blocked,
+    fetch,
+    lacks,
+    offered,
+    program,
+    there,
+    version,
+    walled,
+)
 from rich.console import Console, ConsoleOptions, Group, RenderableType
 from rich.segment import Segment
 from rich.style import Style
@@ -47,6 +61,7 @@ running: set[str] = set()  # those of them that run or start
 orders = itertools.count()
 asked: list[Worker | None] = []  # the question whether to download tgk
 broken: dict[str, str] = {}  # {"files" or "web": why it does not run here}
+wall: list[str] = []  # why there can be no wall around it here
 
 
 def tg(kind: str) -> Tg:
@@ -76,7 +91,9 @@ def colours(_: object = None) -> None:
 
 
 def wake(kind: str) -> None:
-    if kind not in running and kind not in broken:
+    if kind in broken:  # found out after this one got its place
+        app.call_later(without, kind)
+    elif kind not in running:
         running.add(kind)
         app.call(run, kind)
 
@@ -85,7 +102,17 @@ async def run(kind: str) -> None:
     """As long as somebody wants something of it. If it ends by itself, it begins again; if it does so at once, lane draws without it."""
     began, why = time.monotonic(), None
     try:
-        why = await asyncio.to_thread(lacks, tgs[kind].command[-1]) or await tgs[kind].run(images.cell())
+        t, user = tgs[kind], Path(app.settings["userDir"])
+        why = await asyncio.to_thread(lacks, t.command[-1])
+        if not why and not wall and (held := await asyncio.to_thread(blocked, t.command)):
+            wall.append(held)
+            said(user) is None and app.call(unwalled)
+        if wall and said(user):
+            t.command = bare(t.command[-1], user / "tgk/home")
+        elif wall:
+            why = f"its sandbox cannot be put up ({wall[0]}); /tgk asks whether to go without"
+        began = time.monotonic()
+        why = why or await t.run(images.cell())
     except OSError as e:
         why = str(e)
     finally:
@@ -98,10 +125,15 @@ async def run(kind: str) -> None:
         and not any(d.png for d in drawings.values())
     ):
         broken[kind] = why
-        for v in [v for v in seen.values() if v.view and v.kind == kind and not v.wrong]:
-            v.failed(f"tg does not work here: {why}")
+        without(kind)
     elif why:
         tgs[kind].next()
+
+
+def without(kind: str) -> None:
+    """lane draws itself what this tg was to draw."""
+    for v in [v for v in seen.values() if v.view and v.kind == kind and not v.wrong and kind in broken]:
+        v.failed(f"tg does not work here: {broken[kind]}")
 
 
 def own(path: str | Path, folder: Path | None = None) -> bytes:
@@ -602,6 +634,32 @@ async def offer() -> None:
     app.draw_anew("")
 
 
+def said(user: Path) -> bool | None:
+    """May tgk draw without its wall where that cannot be put up? None: the user has not been asked."""
+    f = user / "tgk/unwalled"
+    return f.read_text() == "yes" if f.is_file() else None
+
+
+async def unwalled() -> None:
+    """Once, where there can be no wall. /tgk asks again."""
+    while app.screen is not app.base or app.base.query_one("#prompt").text:  # you are writing
+        await asyncio.sleep(0.5)
+    yes = await app.pick(
+        f"tgk draws in a sandbox, which cannot be put up here: {wall[0]}. Draw without it? A web page that breaks into tgk could then read your files.",
+        [("yes", "yes, without a sandbox"), ("no", "no, lane draws them as text; /tgk asks again")],
+    )
+    (Path(app.settings["userDir"]) / "tgk/unwalled").write_text("yes" if yes == "yes" else "no")
+    if yes == "yes":
+        broken.clear()
+        for v in [*seen.values()]:
+            v.wrong, v.fails = "", 0
+            if v.view:
+                v.view.changed()
+        for key in [k for k, d in drawings.items() if not d.png]:
+            del drawings[key]
+        app.draw_anew("")
+
+
 @command("tgk", "download the program that draws charts to zoom, and pages")
 async def tgk(args: str) -> None:
     if app.pictures is None:
@@ -609,7 +667,7 @@ async def tgk(args: str) -> None:
             "this terminal shows no pictures, so tgk could draw nothing here; kitty and Ghostty do, also with herdr, but not in tmux"
         )
     if program(app.settings.get("userDir")):
-        return app.notify("tgk is there")
+        return await unwalled() if wall else app.notify("tgk is there")
     await offer() if offered() else app.notify("there is no tgk for this computer")
 
 

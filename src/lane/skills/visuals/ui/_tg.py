@@ -176,6 +176,29 @@ def walled(program: str | Path, folder: str | Path | None = None, net: bool = Fa
     return [*keys, *cmd]
 
 
+def blocked(command: Sequence[str]) -> str | None:
+    """Why the wall of this command cannot be put up here, as in many containers. None: it can."""
+    if not shutil.which("bwrap"):
+        return "bwrap is not installed"
+    try:
+        r = subprocess.run(
+            [*command[:-1], "/usr/bin/true"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return str(e)
+    return ((r.stderr.strip().splitlines() or ["bwrap has failed"])[-1]) if r.returncode else None
+
+
+def bare(program: str | Path, home: Path) -> list[str]:
+    """The command without the wall: it gets no variables of the user, but can read what they can."""
+    home.mkdir(parents=True, exist_ok=True)
+    return ["/usr/bin/env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", str(program)]
+
+
 class Tg:
     """One `tg serve`, with what is drawn in it. wake(): called when somebody wants something and it does not run."""
 

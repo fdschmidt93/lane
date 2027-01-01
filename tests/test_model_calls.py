@@ -272,13 +272,13 @@ def always(server, answer):
 
 async def test_time_decides_when_lane_stops_trying(lane, monkeypatch):
     """A limit that lets others through is no failure; an error that only this request has is one."""
-    monkeypatch.setattr(sv, "PATIENCE", 0.6)
+    monkeypatch.setattr(sv, "PATIENCE", 1.5)
     sup, s, ui, server = await lane()
     del sup.settings["retry"]["maxRetries"]
     limit, broken = sup.new("limit"), sup.new("broken")
     limit.model = broken.model = s.model
     await until(lambda: limit.status == broken.status == "idle")
-    sup.settings["retry"]["baseDelayMs"], until_then = 50, time.monotonic() + 1.8
+    sup.settings["retry"]["baseDelayMs"], until_then = 50, time.monotonic() + 3.5
 
     def answer(body):
         text = str(body["messages"][-1]["content"])

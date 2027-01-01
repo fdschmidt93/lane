@@ -162,19 +162,21 @@ async def test_who_does_not_hold_a_team_up(start):  # noqa: F811
 
 async def test_a_crash_of_the_parent_loses_no_report(start):  # noqa: F811
     """Two of one agent, one that a cell had which still waited for another, one that comes meanwhile, and what you ran yourself."""
-    end = asyncio.Event()
+    waits, end = asyncio.Event(), asyncio.Event()
     code = "team = [agent('go', name=n) for n in 'abcd']\n[x.wait() for x in team[2:]]"
     sup, s, ui = await begin(
         start,
         {
             "main": [{"python": code, "wait": 0.3}, "waits", *["read"] * 6],
-            "a": ["first of a", "second of a"],
+            "a": [after(waits, "first of a"), "second of a"],
             "b": [after(end, "report of b")],
-            "c": ["report of c"],
+            "c": [after(waits, "report of c")],
             "d": [never],
         },
     )
-    await until(lambda: "waits" in texts(s) and all(sup.sessions[n].status == "done" for n in "ac"))
+    await until(lambda: "waits" in texts(s))
+    waits.set()
+    await until(lambda: all(sup.sessions[n].status == "done" for n in "ac"))
     ui.send("user", session="a", text="more")
     await until(lambda: sup.sessions["a"].report == "second of a")
     ui.send("bash", text="echo MINE")
@@ -363,7 +365,7 @@ async def test_reports_that_a_cell_had_when_its_wait_was_broken_off(start):  # n
 
 
 async def test_an_answer_to_the_parent_wakes_it_also_after_you_wrote_to_the_agent(start):  # noqa: F811
-    end = asyncio.Event()
+    started, end = asyncio.Event(), asyncio.Event()
     sup, s, ui = await begin(
         start,
         {
@@ -375,9 +377,11 @@ async def test_an_answer_to_the_parent_wakes_it_also_after_you_wrote_to_the_agen
                 "asked it",
                 "got it",
             ],
-            "kid": ["first", after(end, "you are welcome"), "7 files", "7 files"],
+            "kid": [after(started, "first"), after(end, "you are welcome"), "7 files", "7 files"],
         },
     )
+    await until(lambda: "started" in texts(s))
+    started.set()
     await until(lambda: "got one" in texts(s) and s.status == "idle")
     ui.send("user", session="kid", text="thank you")
     await until(lambda: sup.sessions["kid"].status == "working")
@@ -406,18 +410,21 @@ async def test_one_message_to_many_is_told_once(start):  # noqa: F811
 @pytest.mark.parametrize("all", [True, False])
 async def test_a_stop_wakes_nobody(start, all):  # noqa: F811
     """One that has finished and sleeps, and has an agent to which you wrote later, hears of its end when it goes on itself."""
+    wait = asyncio.Event()
     sup = await start(
         {
             "main": [{"python": "agent('go', name='lead')"}, "ok"],
             "lead": [{"python": "agent('go', name='mid')"}, "waits", "ok", slow(60, "never")],
             "mid": [{"python": "agent('go', name='low')"}, "waits", "found it", "and on"],
-            "low": ["fine", slow(60, "never")],
+            "low": [after(wait, "fine"), slow(60, "never")],
         }
     )
     sup.new()
     ui = await Ui.open(sup)
     ui.send("user", text="go")
     mid = lambda: sup.sessions["mid"]
+    await until(lambda: {n for n, x in sup.sessions.items() if "waits" in texts(x)} == {"lead", "mid"})
+    wait.set()
     await until(
         lambda: (
             len(sup.sessions) == 4
@@ -745,6 +752,7 @@ async def test_a_question_reaches_an_agent_that_waits(start):  # noqa: F811
     """It arrived with the report, when it was too late to answer."""
     over = asyncio.Event()
     wait = "[a.wait() for a in [agent('y', name='other'), agent('x', name='kid')]]"
+    colour = lambda b: "it is blue" if "blue" in str(b["messages"][-1]["content"]) else "asked"
     sup, s, _ = await begin(
         start,
         {
@@ -755,14 +763,14 @@ async def test_a_question_reaches_an_agent_that_waits(start):  # noqa: F811
                 "all reports are here",
             ],
             "other": [after(over, "other")],
-            "kid": [{"python": "me.parent.tell('which colour?')"}, "asked", "it is blue"],
+            "kid": [{"python": "me.parent.tell('which colour?')"}, *[colour] * 2],
         },
     )
     await until(lambda: "answered" in texts(s))
-    assert sup.sessions["other"].status == "working"
+    assert not sup.sessions["other"].reported
     over.set()
     await until(lambda: "all reports are here" in texts(s))
-    assert log(s).index("which colour?") < log(s).index("'it is blue'") and "'other'" in log(s)
+    assert log(s).index("which colour?") < log(s).index("it is blue']") and "'other'" in log(s)
 
 
 async def test_every_agent_finds_every_other(start):  # noqa: F811

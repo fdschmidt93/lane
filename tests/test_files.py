@@ -32,11 +32,13 @@ def during(s, cell="x = bash('touch began; until [ -e go ]; do sleep 0.02; done'
     """While this cell runs, which makes the file `began` and ends when there is a file `go`."""
     began, go = s.tmp / "began", s.tmp / "go"
     began.unlink(missing_ok=True), go.unlink(missing_ok=True)
+    before = {*s.blocks}
     s.wire.send("python", text=cell, quiet=True)
     s.wait_for(began.exists)
     yield
     go.touch()
-    s.wait_for(lambda: all(b.get("state") != "running" for b in s.blocks.values()))
+    now = lambda: [b.get("state") for id, b in s.blocks.items() if id not in before]
+    s.wait_for(lambda: now() and "running" not in now())
 
 
 # -- an old copy must not overwrite what somebody else has changed ------------------------------------------------------

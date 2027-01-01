@@ -66,6 +66,9 @@ team has failed, `@all go on` lets each go on where it was.
 Agents with the same tag, `agent("…", tags="review")`, share one line, `#review  2 working, 5 done`. Those that work or need you have a row below it; while more
 than 12 of them work, only those that need you: they ask, are paused, or have failed and you have not seen it yet. `Enter` on the line shows them all.
 
+What has finished folds into a last line, `✓ 14 finished`, once the list has shown it to you: agents, whole teams, and failures. `Enter` shows them again until
+you close the list. They stay as they are; one that works again has its own line back.
+
 ## Questions
 
 An agent that asks stands first in the line. Inside it the question is above the message box: write a number or your own answer. `Esc` stops the agent, and its

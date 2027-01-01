@@ -48,4 +48,6 @@ herdr draws them, and tmux does not. In herdr lane cannot see which terminal is 
 - Formulas that stand alone (`$$ … $$`, `\[ … \]`) and Mermaid diagrams in an answer are pictures. Simple formulas within a sentence are in letters in every
   terminal: `$\tau = 0.01$` is τ = 0.01.
 - `s` shows the block you are in without pictures, `S` everything. What you copy is always what the agent wrote.
-- A page from the web sees none of your files, and one from a file of the project has no network.
+- A page from the web sees none of your files, and one from a file of the project has no network: tgk runs in a sandbox of its own. Where that cannot be put up, as
+  in many containers, lane asks once whether tgk may draw without it. `/tgk` asks again.
+- On a server, Ubuntu needs `apt install bubblewrap libgl1 libegl1 libgl1-mesa-dri libpulse0 fonts-dejavu-core` for tgk.

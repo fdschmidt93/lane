@@ -425,7 +425,8 @@ async def test_a_failure_says_why_and_stays_until_you_look(start):  # noqa: F811
         await until(lambda: "529 overloaded" in dock(app) and "▌  ✗ review" in dock(app))
         await pilot.press("escape")
         await until(lambda: "✗" not in dock(app))  # you have seen it
-        await pilot.press("down", "down")
+        await select(app, pilot, "team main ✓")
+        await pilot.press("enter", "down")
         await until(lambda: "▌  ✗ review" in dock(app))
         await pilot.press("@", *"go on", "enter")
         await until(lambda: app.sessions["review"]["status"] == "done" and "better now" in dock(app))
@@ -1396,6 +1397,51 @@ async def test_the_tag_is_the_team(ui):  # noqa: F811
     fake.status("three", "done")
     await pilot.press("down")
     await until(lambda: "one-1" in rows() and "3 done" in dock(app))  # you have unfolded it, so it stays
+
+
+async def test_what_has_finished_makes_room(ui):  # noqa: F811
+    """Once you have seen it, in one line with all others; what works, needs you or is new has its own."""
+    now = time.time()
+    for i in range(3):
+        add(ui.fake, f"doc{i}", "done", tags=["docs"], done_at=now)
+    add(ui.fake, "doc2-kid", "done", parent="doc2", done_at=now)  # folded with its team: seen with it, too
+    add(ui.fake, "solo", "done", done_at=now)
+    add(ui.fake, "broke", "failed", done_at=now)
+    add(ui.fake, "lead", "done", done_at=now)
+    add(ui.fake, "under", parent="lead")
+    add(ui.fake, "test0", "done", tags=["tests"], done_at=now)
+    add(ui.fake, "test1", tags=["tests"])
+    fake, app, pilot = await ui((120, 50))
+    rows = lambda: [r["id"][1] for r in app.query_one(Dock).rows]
+
+    async def again(*seen: str, new: str = "") -> None:
+        """Close the list, and open it once it is known that you have seen these."""
+        await pilot.press("escape")
+        await until(lambda: all(app.sessions[n]["seen"] >= app.sessions[n]["done_at"] for n in seen))
+        if new:
+            add(fake, new, "done", done_at=now + 5)
+            await until(lambda: new in app.sessions)
+        await pilot.press("down")
+
+    await pilot.press("down")
+    at_work = ["lead", "under", "team main #tests", "test1"]
+    await until(lambda: rows() == ["main", "team main #docs", "solo", "broke", *at_work])
+    await again("doc2", "doc2-kid", "solo", "broke")
+    folded = ["main", *at_work, "team main ✓"]
+    await until(lambda: rows() == folded)
+    assert "6 finished, 1 of them failed" in dock(app)
+    await select(app, pilot, "team main ✓")
+    await pilot.press("enter")
+    await until(lambda: rows() == [*folded, "team main #docs", "solo", "broke"])
+    add(fake, "test1", "done", tags=["tests"], done_at=now + 5)
+    add(fake, "solo", done_at=None)  # you wrote to it
+    await until(lambda: "2 done" in dock(app) and app.sessions["solo"]["status"] == "working")
+    assert "team main #tests" in rows()  # nothing goes away while you look
+    await again("test1", new="new")
+    await until(lambda: rows() == ["main", "solo", "lead", "under", "new", "team main ✓"])
+    await again("new")
+    await until(lambda: rows() == ["main", "solo", "lead", "under", "team main ✓"])
+    assert "8 finished" in dock(app)
 
 
 async def test_commands_say_whom_they_reach(ui):  # noqa: F811

@@ -108,6 +108,9 @@ class Fake:
                     asks=self.asks,
                     settings=self.settings,
                 )
+            elif m["op"] == "seen" and m["session"] in self.sessions:
+                self.sessions[m["session"]]["seen"] = m["done_at"]
+                self.send("session", session=self.sessions[m["session"]])
             elif m.get("rid"):
                 self.send("answer", rid=m["rid"], **self.answers.get(m["op"], {}))
                 if m["op"] == "leave" and not m.get("dry"):

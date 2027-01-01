@@ -145,8 +145,10 @@ async def test_a_turn_reaches_the_client_and_the_log(start):
     await until(lambda: s.status == "idle")
     assert [m["text"] for m in ui.of("delta")] == ["it is 42"]
     log = [json.loads(x) for x in open(s.dir / "messages.jsonl")]
-    assert [m["role"] for m in log] == ["system", "user", "assistant", "tool", "assistant"]
-    assert re.findall("plugin . failed", log[1]["content"]) == ["plugin x failed", "plugin z failed"]
+    # what the plugins say may come with the first step or the next one
+    assert [m["role"] for m in log if m["role"] != "user"] == ["system", "assistant", "tool", "assistant"]
+    heard = "".join(m["content"] for m in log if m["role"] == "user")
+    assert re.findall("plugin . failed", heard) == ["plugin x failed", "plugin z failed"]
     late = await Ui.open(sup)
     assert "it is 42" in [b.get("md") for b in late.of("state")[0]["blocks"]["main"]]
     assert os.stat(sup.socket).st_mode & 0o077 == 0
@@ -188,7 +190,7 @@ async def test_agents_run_report_and_wake_the_parent(start):
     await until(lambda: "all stopped" in texts(s))
     await asyncio.sleep(0.5)
     assert "woken for nothing" not in texts(s)
-    assert [said(sup, "main").count(w) for w in ("zero", "three")] == [1, 1]
+    assert [said(sup, "main").count(w) for w in ("[agent p0 done]", "three")] == [1, 1]
 
 
 def said(sup, name):

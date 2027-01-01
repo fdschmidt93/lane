@@ -865,28 +865,28 @@ async def test_plugins_of_the_folder_of_a_job_need_trust(model, project, tmp_pat
 
 async def test_no_more_than_max_agents_at_once(model, project, tmp_path):
     """The others wait for their turn, and their timeout does not begin before."""
-    now, most = [0], [0]
+    working, most, cancelled = set(), [], set()
     file = tmp_path / "home/settings.json"
     file.write_text(json.dumps({**json.loads(file.read_text()), "maxAgents": 2}))
 
     def slow(body):
-        now[0] += 1
-        most[0] = max(most[0], now[0])
+        working.add(task := body["messages"][-1]["content"])
+        most.append(len(working - cancelled))  # the model goes on with what nobody waits for any more
         time.sleep(0.8)  # so some wait for longer than their timeout
-        now[0] -= 1
+        working.discard(task)
         return "ok"
 
     model.script["*"] = [slow] * 20
     folders = [tmp_path / f"job{i}" for i in range(8)]
     for d in folders:
         d.mkdir()
-    jobs = [asyncio.create_task(lane.arun("x", d, home=project, timeout=3)) for d in folders]
+    jobs = [asyncio.create_task(lane.arun(d.name, d, home=project, timeout=3)) for d in folders]
     await asyncio.sleep(0.3)
     for i in 0, 1, 4:  # both that have their turn, and one that waits
-        jobs[i].cancel()
+        cancelled.add(folders[i].name), jobs[i].cancel()
     async with asyncio.timeout(60):
         out = await asyncio.gather(*jobs, return_exceptions=True)
-    assert [str(x) for i, x in enumerate(out) if i not in (0, 1, 4)] == ["ok"] * 5 and most[0] == 2
+    assert [str(x) for i, x in enumerate(out) if i not in (0, 1, 4)] == ["ok"] * 5 and max(most) == 2
     assert not lanes()
 
 

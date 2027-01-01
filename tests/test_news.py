@@ -1,6 +1,7 @@
 """What has happened reaches the agent exactly once, whatever its process does meanwhile."""
 
 import asyncio
+import json
 import os
 import signal
 import time
@@ -46,13 +47,14 @@ def tools(s):
 def runs(s):
     """What you ran last has begun, and both processes know of it: the file is there a moment before its first line."""
     f = s.dir / "jobs.jsonl"
-    return f.exists() and f.read_text().endswith("\n") and tools(s) and tools(s)[-1].get("job")
+    job = tools(s) and tools(s)[-1].get("job")
+    return job and f.exists() and any(json.loads(x)["name"] == job for x in f.read_text().split("\n")[:-1])
 
 
 @pytest.mark.parametrize("how", ["kill", "quit"])
 async def test_what_it_has_not_read_goes_to_the_next_process(start, how):  # noqa: F811
     """The end of a job and of a function, a wake() and what you ran yourself, while it is held back."""
-    first = "bg(bash, 'until [ -e go ]; do sleep 0.02; done; echo BUILT', name='build'); bg(lambda: go.wait(), name='fn'); loop.timer(0.4, lambda: wake('THE OVEN'))"
+    first = "bg(bash, 'until [ -e go ]; do sleep 0.02; done; echo BUILT', name='build'); bg(lambda: go.wait(), name='fn'); loop.timer(0.1, lambda: (go.wait(), wake('THE OVEN')))"
     sup, s, ui = await begin(
         start, {"python": f"import threading; go = threading.Event(); {first}"}, "I wait", "ok"
     )

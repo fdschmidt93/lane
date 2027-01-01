@@ -709,8 +709,9 @@ async def test_real_stop(real, model):
     e = await real()
     await e.say("go")
     await e.conn.load_session(cwd=e.root, session_id="kid", mcp_servers=[])
-    work = asyncio.create_task(e.say("faster", "kid"))
     await until(lambda: any(u.title == "sleep 30" for u in e.of("tool_call")), 10)
+    work, waits = asyncio.create_task(e.say("faster", "kid")), Path(e.root, ".lane/s/kid/unread.json")
+    await until(lambda: waits.exists() and "faster" in waits.read_text(), 10)
     await e.conn.cancel(session_id="kid")  # an agent of an agent is only paused
     assert (await work).stop_reason == "cancelled" and "still busy" not in e.text()
 
