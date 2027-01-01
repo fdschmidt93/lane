@@ -166,6 +166,7 @@ class Relay(http.server.BaseHTTPRequestHandler):
             self.send_response(status),
             self.send_header("content-type", "application/json"),
             self.send_header("content-length", str(len(text))),
+            self.send_header("connection", "close"),
             self.end_headers(),
         )
         self.wfile.write(text)

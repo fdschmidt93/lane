@@ -492,6 +492,7 @@ def test_the_relay_keeps_the_key_and_lets_only_the_chosen_model_through(tmp_path
         assert model.paths[-1] == "/v1/chat/completions?version=7"
         r = ask("/abc123/0/chat/completions", {**body, "model": "another"})
         assert r.status_code == 400 and "not chosen" in r.text
+        assert r.headers["connection"] == "close"  # else the next request may go into a connection that ends
         for other in ("/../0/chat/completions", "/abc124/0/chat/completions"):
             assert ask(other, body).status_code == 400
         assert len(model.requests) == 2

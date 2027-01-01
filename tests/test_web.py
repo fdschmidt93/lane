@@ -756,11 +756,9 @@ def test_page(serve, model, browser):
     p = Page(browser, f"{url}/")
     assert p.js("$('.empty').innerText") == "What can I do for you?"
     p.write("Make a file")
-    p.until("chat.chat.status === 'idle' && $('.answer')")
-    assert (
-        p.js("$('.user').innerText") == "Make a file"
-        and p.js("$('.answer .md').innerHTML") == "<p><strong>Done</strong>, see <code>new.txt</code>.</p>"
-    )
+    done = "<p><strong>Done</strong>, see <code>new.txt</code>.</p>"
+    p.until(f"chat.chat.status === 'idle' && $('.answer .md')?.innerHTML === {json.dumps(done)}")
+    assert p.js("$('.user').innerText") == "Make a file"
     assert p.js("$$('.steps').map((s) => s.innerText)") == ["2 steps"] and "+hello" in p.js(
         "$('.file').innerText"
     )
