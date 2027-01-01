@@ -16,7 +16,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from .box import open_own
+from .box import open_own, worktree_of
 
 LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 RESTART, NEW, LANE = "after /restart", "in new conversations", "when lane starts again"
@@ -585,28 +585,12 @@ def trusted(root: Path) -> bool:
 def known(root: Path) -> bool:
     """Is it, or the repository of which it is a worktree, one that you trust?"""
     root, yours = Path(root).resolve(), names(_trust_file(), "projects")
-    return str(root) in yours or bool(main := _worktree_of(root)) and str(main) in yours
+    return str(root) in yours or bool(main := worktree_of(root)) and str(main) in yours
 
 
 def refused(root: Path) -> bool:
     """Have you said no? That of a worktree does not count once you trust its repository."""
     return str(Path(root).resolve()) in names(_trust_file(), "refused") and not known(root)
-
-
-def _worktree_of(root: Path) -> Path | None:
-    """The main folder of a git worktree. Its own .git has to say so, too: all that is here could have come with an archive."""
-    try:
-        with open_own(root / ".git", "r") as f:
-            there = Path(root, f.read(4096).removeprefix("gitdir:").strip()).resolve()
-        with open_own(there / "gitdir", "r") as f:
-            back = Path(there, f.read(4096).strip())
-        return (
-            there.parents[2]
-            if there.parent.parts[-2:] == (".git", "worktrees") and back.samefile(root / ".git")
-            else None
-        )
-    except (OSError, ValueError, IndexError):
-        return None
 
 
 def unused(file: Path, root: Path) -> str | None:

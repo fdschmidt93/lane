@@ -894,6 +894,42 @@ async def test_the_projects_uv_environment_is_used_and_left_alone(start, tmp_pat
     assert files() == before
 
 
+async def test_a_worktree_without_a_lock_file_has_the_packages_of_the_project_and_its_own_code(
+    start, tmp_path
+):
+    """uv chose all versions anew there, and failed at a package that only the project's .venv had."""
+    sup = await start(python=None)
+    root, tree = sup.root, tmp_path / "tree"
+    site = root / ".venv/lib/python3.12/site-packages"
+    for name, code in ("one", "packages/one/src"), ("two", "packages/two"):
+        (root / code).mkdir(parents=True)
+        (root / code / f"{name}.py").write_text("x = 'project'\n")
+        (site / f"{name}-1.dist-info").mkdir(parents=True)
+        url = (root / "packages" / name).as_uri()
+        (site / f"{name}-1.dist-info/direct_url.json").write_text(
+            json.dumps({"url": url, "dir_info": {"editable": True}})
+        )
+    (root / "pyproject.toml").write_text("[project]\nname = 'p'\nversion = '1'\n")
+    (root / ".gitignore").write_text(".venv\n.lane\n")
+    git = "git -c user.name=x -c user.email=x@localhost"
+    subprocess.run(
+        f"git init -q . && git add -A && {git} commit -qm a && git worktree add -q {tree}",
+        shell=True,
+        check=True,
+        cwd=root,
+    )
+    for f in tree.glob("packages/**/*.py"):
+        f.write_text("x = 'worktree'\n")
+    s = sup.new(root=tree)
+    cmd, _, env, *_ = sup._command(s)
+    assert "--no-sync" in cmd and str(root) in cmd
+    show = [sys.executable, "-c", "import one, two; print(one.x, two.x)"]
+    assert subprocess.run(show, env=env, capture_output=True, text=True).stdout == "worktree worktree\n"
+    (tree / "uv.lock").touch()
+    cmd, _, env, *_ = sup._command(s)
+    assert "--frozen" in cmd and str(tree) in cmd and "PYTHONPATH" not in env
+
+
 async def test_a_venv_without_uv_is_told(start, tmp_path, monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda *a, **kw: None)
     root = tmp_path / "project"

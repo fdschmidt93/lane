@@ -61,11 +61,13 @@ PICTURE = 5400
 ASKED = "/restart by the user"  # why a process is a new one
 ENDED = "lane was ended before it had finished"
 CUT_OFF = f"{ENDED}; a message makes it go on"
+SHARED = "the project's uv environment, with the worktree's own code first, as there is no uv.lock"
 UNSURE = "lane ended before it was known whether this ran"
 
 
-def python_for(root: Path, settings: Mapping[str, Any], fresh_tree: bool = False) -> tuple[list[str], str]:
-    """(command, description) that starts Python with the project's packages plus IPython, without changing the project."""
+def python_for(root: Path, settings: Mapping[str, Any], tree_of: Path | None = None) -> tuple[list[str], str]:
+    """(command, description) that starts Python with the project's packages plus IPython, without changing the project.
+    tree_of: the project, if `root` is in a worktree."""
     if settings.get("python"):
         return box.argv(settings["python"]), "your settings"
     uv, root = shutil.which("uv"), Path(root)
@@ -75,8 +77,11 @@ def python_for(root: Path, settings: Mapping[str, Any], fresh_tree: bool = False
             (p / ".venv").exists() for p in (root, project) if p
         ) else "lane's own environment"
     run = [uv, "run", "-q", "--with", "ipython"]
-    if project and fresh_tree:
-        lock = ["--frozen"] if (project / "uv.lock").exists() else []
+    if project and tree_of:
+        lock = ["--frozen"] * any((p / "uv.lock").exists() for p in (project, *project.parents))
+        # without a lock file uv would choose all versions anew, which takes long and may fail
+        if not lock and box.same_project(root, tree_of) and (home := box.venv_of(tree_of)):
+            return [*run, "--no-sync", "--project", str(home), "python"], SHARED
         return [*run, *lock, "--project", str(project), "python"], "this worktree's own uv environment"
     if project and (project / ".venv").exists():
         return [*run, "--no-sync", "--project", str(project), "python"], "the project's uv environment"
@@ -1836,7 +1841,7 @@ class Supervisor:
             return None
         # what session.prepare() loads
         files = [HERE / "api.py", *HERE.glob("core/*.py"), *HERE.glob("live/*.py")]
-        for p in (s.root, *s.root.parents):
+        for p in (s.root, *s.root.parents, self.base(s)):
             # .pth: Python reads them only when it starts
             if any(x.startswith(f"{p}/.venv/") or x == str(p) for x in cmd):
                 files += [p / ".venv/pyvenv.cfg", *p.glob(".venv/lib/python*/site-packages/*.pth")]
@@ -2056,7 +2061,7 @@ class Supervisor:
         if self.boxed == "closed":
             return box.closed(self, s)
         if self.given.get("trusted", True) and not config.refused(self.base(s)) or self.settings["python"]:
-            cmd, what = python_for(s.root, self.settings, fresh_tree=box.worktree(self, s))
+            cmd, what = python_for(s.root, self.settings, self.base(s) if box.worktree(self, s) else None)
         else:  # you were asked and said no: uv would read files of the project, and its Python can be any program
             cmd, what = [sys.executable], box.NO_TRUST
         secret = self.key_variables()
@@ -2065,6 +2070,9 @@ class Supervisor:
             for k, v in os.environ.items()
             if k not in secret and k not in ("VIRTUAL_ENV", "PYTHONPATH", "PYTHONHOME", "LANE_SESSION")
         }
+        if what == SHARED and (home := box.venv_of(self.base(s))):
+            env["PYTHONPATH"] = box.own_code(s.root, self.base(s))
+            env["PATH"] = f"{home / '.venv/bin'}:{env.get('PATH', os.defpath)}"  # for its shell
         return [*(box.writable(self, s) if self.boxed else []), *cmd], what, env, None, None
 
     def _commands_of(self, s: Session) -> list[tuple[int, dict[str, Any]]]:

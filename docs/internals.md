@@ -407,7 +407,7 @@ either; notes then last only as long as the session's process.
 - Everything else in the project is the agent's. Look at it before you run it outside, and before `git add -A`: a folder that is a repository
   of its own brings settings that can start programs.
 - The project's `.venv` is used, but never started outside; if it lacks IPython, that comes from `<user dir>/python/<version>`, made
-  once with uv. A worktree uses the `.venv` of the project, with its own code first.
+  once with uv. A worktree uses the `.venv` of the project, with its own code first (`box.own_code`). Outside of the closed sandbox it does so only if it has no `uv.lock`; else it gets an environment of its own.
 - Folders, libraries and forks for new agents must be in the project, also after following links; the new session copies them itself, so
   it gets only what it may read. No `mcp.add`; with `on` there is.
   The supervisor follows no links when it writes logs, with and without a sandbox.

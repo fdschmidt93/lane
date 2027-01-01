@@ -9,6 +9,7 @@ before any agent ran.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -20,6 +21,8 @@ import unicodedata
 from importlib.util import find_spec
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from . import procs
 
@@ -83,6 +86,51 @@ def inside(path: Path | str, folder: Path, what: str = "path") -> Path:
 def worktree(sup: Supervisor, s: Session) -> bool:
     """Does it work in a folder of git's of its own, and not in the project itself?"""
     return any((p / ".git").is_file() for p in (s.root, *s.root.parents) if not within(sup.base(s), p))
+
+
+def worktree_of(root: Path) -> Path | None:
+    """The main folder of a git worktree. Its own .git has to say so, too: all that is here could have come with an archive."""
+    try:
+        with open_own(root / ".git", "r") as f:
+            there = Path(root, f.read(4096).removeprefix("gitdir:").strip()).resolve()
+        with open_own(there / "gitdir", "r") as f:
+            back = Path(there, f.read(4096).strip())
+        return (
+            there.parents[2]
+            if there.parent.parts[-2:] == (".git", "worktrees") and back.samefile(root / ".git")
+            else None
+        )
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def same_project(root: Path, base: Path) -> tuple[Path, Path] | None:
+    """(top of the worktree, top of the repository) if `root` is in a worktree of the one that `base` is in."""
+    tops = [
+        next((p for p in (x, *x.parents) if (p / ".git").exists()), None)
+        for x in (root.resolve(), base.resolve())
+    ]
+    tree, main = tops
+    if not tree or not main or tree == main or (worktree_of(tree) or tree) != (worktree_of(main) or main):
+        return None
+    return tree, main
+
+
+def venv_of(base: Path) -> Path | None:
+    """The folder whose .venv the project at `base` uses."""
+    return next((p for p in (base, *base.parents) if (p / ".venv").exists()), None)
+
+
+def own_code(root: Path, base: Path) -> str:
+    """PYTHONPATH for a worktree that uses the .venv of the project: what is installed there from folders of the repository comes from here."""
+    places = [root / "src", root]
+    if (tops := same_project(root, base)) and (home := venv_of(base.resolve())):
+        for f in sorted(home.glob(".venv/lib/python*/site-packages/*.dist-info/direct_url.json")):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                at = Path(url2pathname(urlsplit(json.loads(f.read_text("utf-8"))["url"]).path))
+                here = tops[0] / at.relative_to(tops[1])
+                places.append(here / "src" if (here / "src").is_dir() else here)
+    return os.pathsep.join(dict.fromkeys(map(str, places)))
 
 
 def plain(name: str) -> str:
@@ -484,6 +532,6 @@ def closed(sup: Supervisor, s: Session) -> tuple[list[str], str, dict[str, str],
     env = {"LANG": "C.UTF-8", **env, "HOME": HOME, "USER": "agent", "LOGNAME": "agent", "SHELL": "/bin/bash"}
     env["PATH"] = f"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:{Path(cmd[0]).parent}"
     if worktree(sup, s):  # the .venv is that of the project; its own code must still come from here
-        env["PYTHONPATH"] = f"{s.root / 'src'}:{s.root}"
+        env["PYTHONPATH"] = own_code(s.root, sup.base(s))
     keys = [os.path.realpath(sys.executable), "-I", "-S", "-c", NO_KEYS, str(KEYCTL)] if KEYCTL else []
     return [*keys, *box, *cmd], what, env, r, site
