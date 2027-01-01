@@ -351,7 +351,7 @@ async def test_reports_that_a_cell_had_when_its_wait_was_broken_off(start):  # n
     had.set()
     await until(lambda: "agent b1 failed: " in log(s) and "[agent a1 done]\\n2" in log(s) and not s.busy)
     ui.send("user", text="cell two")
-    await until(lambda: "agent b2 still" in log(s) and not s.busy)
+    await until(lambda: "still at work: <agent b2" in log(s) and not s.busy)
     ui.send("user", text="cell three")
     await until(lambda: "a3" in sup.sessions and sup.sessions["a3"].status == "done")
     await asyncio.sleep(0.3)

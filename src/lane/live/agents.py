@@ -246,7 +246,7 @@ class Agent:
                 if attention.asked() and turn.engine["job"] is job:
                     turn.background()
                 if end and time.monotonic() > end:
-                    raise TimeoutError(f"agent {self.name} still {self.status} after {timeout}s")
+                    raise TimeoutError(f"after {timeout}s still at work: {lines([self])}")
         except BaseException:
             self.quiet = False
             if isinstance(job, Job):
@@ -609,7 +609,7 @@ def _line(a: Agent, now: Mapping[str, SessionInfo]) -> str:
     words = a._said if a.mine else ""
     if x and status not in ENDED:
         words = x["report"]
-        its = [f"job {j['name']}" for j in x["jobs"]] + [
+        its = [f"job {j['name']} ({j['title'][:40]})" for j in x["jobs"]] + [
             f"agent {y['name']}" for y in now.values() if y["parent"] == a.name and y["status"] not in ENDED
         ]
         its += [f"{x['timers']} timer{'s' * (x['timers'] > 1)}"] * bool(x["timers"])
