@@ -11,8 +11,10 @@ import hashlib
 import html
 import json
 import math
+import platform
 import re
 import socket
+import sys
 import uuid
 from collections.abc import (
     AsyncGenerator,
@@ -27,6 +29,7 @@ from collections.abc import (
 from contextlib import aclosing, contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from importlib import metadata
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -396,11 +399,20 @@ async def sse(chunks: AsyncIterator[bytes]) -> AsyncGenerator[tuple[str, str]]:
 certificates = functools.cache(httpx2.create_ssl_context)
 
 
+@functools.cache
+def client() -> str:
+    """How lane names itself to a provider: like pi/1.12.0 (linux; node/v24.1.0; x64) of pi."""
+    with contextlib.suppress(metadata.PackageNotFoundError):
+        python = f"python/{platform.python_version()}"
+        return f"lane/{metadata.version('lane')} ({sys.platform}; {python}; {platform.machine()})"
+    return "lane"
+
+
 def headers(model: ModelInfo, own: dict[str, str]) -> httpx2.Headers:
     """Request headers; those of the model, already resolved, win over the API's own."""
     try:
         out = httpx2.Headers(
-            {"user-agent": "lane", "accept": "text/event-stream", "content-type": "application/json", **own}
+            {"user-agent": client(), "accept": "text/event-stream", "content-type": "application/json", **own}
         )
         for k, v in (model.get("headers") or {}).items():
             out[k] = v  # update() would send both of X-A and x-a

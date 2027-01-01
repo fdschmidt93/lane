@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 
 import pytest
 from test_providers import ask, clean, models, server  # noqa: F401
@@ -139,6 +140,9 @@ async def test_a_provider_that_refuses_the_marks_gets_the_plain_request_once(mod
     assert roles(first) == ["user", "assistant", "system", "user"]
     assert second["output_config"] == {"effort": "high"} and roles(second) == ["user", "assistant", "user"]
     assert "mid-conversation" not in server.requests[1]["headers"]["anthropic-beta"]
+    assert re.match(
+        r"lane/\d\S* \(.*python/3", server.requests[1]["headers"]["user-agent"]
+    )  # who it is, for those who run the models
     server.reply(*FINE)
     await ask(model, CHANGED, thinking="high")  # it is not tried again, and the interface tells the cost
     assert len(server.requests) == 3 and server.requests[2]["body"] == second
