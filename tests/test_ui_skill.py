@@ -50,7 +50,7 @@ async def test_the_example_as_it_is(start, kubectl, tmp_path):  # noqa: F811
     assert "set_interval(5, poll)" in (text := (SKILL / "monitor.py").read_text())
     (tmp_path / "monitor.py").write_text(text.replace("(5, poll)", "(0.2, poll)"))  # nobody waits here
     copy = f"write(me.folder / 'ui/jobs.py', open({str(tmp_path / 'monitor.py')!r}).read())\n"
-    all_ = "jobs 2", "◌ train", "● copy", "2 jobs"  # the panel, and the list below the message box
+    all_ = "2 jobs", "◌ train", "● copy"
     look = f"import time\nfrom lane.api import ui\nwhile any(x not in str(ui.look()) for x in {all_}): time.sleep(0.05)\nprint(ui.look())"
     sup = await start({"main": [{"python": copy + look}, "made", "I see it"]})
     config.trust(sup.root)
@@ -119,19 +119,20 @@ async def test_the_example_beside_other_agents(ui, kubectl, tmp_path):  # noqa: 
     fake, app, pilot = await ui(size=(120, 30))
     f = fake.root / ".lane/s/main/ui/jobs.py"
     f.parent.mkdir(parents=True)
-    f.write_text((SKILL / "monitor.py").read_text())
+    f.write_text((SKILL / "monitor.py").read_text().replace("(5, poll)", "(0.2, poll)"))
     app.tick()
-    await until(lambda: wakes(fake) and "jobs 2" in seen(app))
+    await until(lambda: wakes(fake) and "2 jobs" in seen(app))
     for name in ("kid", "main") * 2:
         await app.show_session(name)
         await settle(pilot, 2)
-    await until(lambda: "jobs 2" in seen(app))
+    await until(lambda: "2 jobs" in seen(app))
     (tmp_path / "bin/kubectl").write_text(
-        f"#!/bin/sh\nsleep 0.5\ncat {tmp_path}/bin/jobs\ntouch {tmp_path}/said\n"
+        f"#!/bin/sh\ntouch {tmp_path}/asked\n(sleep 0.5; touch {tmp_path}/said) >/dev/null 2>&1 &\nsleep 0.4\ncat {tmp_path}/bin/jobs\n"
     )
     await app.show_session("kid")
     app.values.clear()  # so that the failure is new
     await app.show_session("main")
+    await until((tmp_path / "asked").exists)
     await app.show_session("kid")
     await until((tmp_path / "said").exists)
     await settle(pilot)

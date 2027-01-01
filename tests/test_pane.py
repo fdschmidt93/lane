@@ -714,13 +714,23 @@ def first(app):
     return [r[0] for r in app.focused.table.rows]
 
 
+async def into(app, pilot, id):
+    """Open this tile, as from the list below the message box."""
+    await until(lambda: id in app.pane.tiles)
+    app.pane.open_tile(app.pane.tiles[id])
+    await until(lambda: app.focused is app.pane.tiles[id])
+    await settle(pilot)
+
+
 async def test_the_pane(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(kind="text", md="the conversation", state="done")
     fake.block(**table(JOBS, id="p1", pane="jobs"))
-    await until(lambda: "4 rows" in seen(app) and "the conversation" in seen(app))
-    assert app.typing and len(app.items()) == 1  # beside, not in the conversation
-    await pilot.press("ctrl+down", "right", "shift+down")
+    await until(lambda: "pane  jobs" in seen(app) and "the conversation" in seen(app))
+    assert app.typing and len(app.items()) == 1  # not in the conversation, and it has not opened by itself
+    await into(app, pilot, "p1")
+    assert "the conversation" not in seen(app)
+    await pilot.press("right", "shift+down")
     assert first(app) == ["train-2", "copy", "train", "eval"]  # as numbers, empty ones last
     await pilot.press(*"train", "down")
     assert first(app) == ["train-2", "train"] and "2 of 4 rows" in seen(app)
@@ -730,11 +740,8 @@ async def test_the_pane(ui):  # noqa: F811
         "train",
         3,
     ]  # sorted, searched and chosen as before
-    await pilot.press("enter")
     await settle(pilot)
-    assert "the conversation" not in seen(app) and re.search(
-        r"n +3 *$", seen(app), re.MULTILINE
-    )  # large, with all of the row
+    assert re.search(r"n +3 *$", seen(app), re.MULTILINE)  # all of the row
     await pilot.press("up", "up")
     fake.block(**table([["train-4", 200], ["train-3", 50], *JOBS], id="p1", pane="jobs"))
     await until(lambda: "4 of 6 rows" in seen(app))
@@ -745,61 +752,154 @@ async def test_the_pane(ui):  # noqa: F811
     await until(lambda: "3 of 5 rows" in seen(app))
     await pilot.press("ctrl+x")
     assert app.clipboard == "job,n\ntrain-2,100\ntrain-3,50\ntrain,3\n"
-    await pilot.press("escape", "escape", "escape")
+    await pilot.press("escape", "escape")  # all rows; the conversation
     await settle(pilot)
-    assert app.typing and "the conversation" in seen(app) and "5 rows" in seen(app)
-    await pilot.press(*"hi", "ctrl+down", "ctrl+down")
+    assert app.typing and "the conversation" in seen(app) and "5 rows" not in seen(app)
+    await pilot.press(*"hi", "ctrl+down")
+    await until(lambda: "5 rows" in seen(app) and not app.typing)
+    await pilot.press("ctrl+down")
     assert app.typing and app.query_one("#prompt").text == "hi"
+
+
+async def test_the_list_of_what_is_shown(ui):  # noqa: F811
+    """It says what is new until you have seen it; from there you open and close. On a Mac the key called delete is backspace."""
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(kind="text", md="the conversation", state="done")
+    for i in range(3):
+        fake.block(**table(JOBS, id=f"p{i}", pane=f"tile{i}"))
+    await until(lambda: "tile0  ·  tile1  ·  tile2" in seen(app))
+    await pilot.press("down")
+    while "tile1" not in str(app.query_one("#dock").row["text"]):
+        await pilot.press("down")
+    await until(lambda: seen(app).count("● tile") == 3)
+    await pilot.press("enter")
+    await until(lambda: "4 rows" in seen(app) and "the conversation" not in seen(app))
+    assert app.focused is app.pane.tiles["p1"]
+    await pilot.press("escape", "down")
+    while "tile1" not in str(app.query_one("#dock").row["text"]):
+        await pilot.press("down")
+    await until(lambda: seen(app).count("● tile") == 2)
+    await pilot.press("backspace")
+    await until(lambda: "p1" not in app.pane.tiles)
+    await pilot.press("delete")  # the one that stands there now
+    await until(lambda: len(app.pane.tiles) == 1)
+    assert "p1" in [m["id"] for m in fake.of("unshow")] and "the conversation" in seen(app)
+    await pilot.press("escape")
+    app.run_command("/show tile1")  # you ask for it, so it opens
+    await until(lambda: app.focused is app.pane.tiles.get("p1") and "4 rows" in seen(app))
+
+
+async def test_what_you_ask_for_opens_as_soon_as_it_is_there(ui):  # noqa: F811
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(kind="text", md="the conversation", state="done")
+    app.run_command("/show r.csv")
+    await until(lambda: fake.of("show"))
+    fake.block(**table(JOBS, id="p2", pane="other"))  # of the agent: it opens nothing
+    await until(lambda: "p2" in app.pane.tiles)
+    await settle(pilot)
+    assert app.typing and "the conversation" in seen(app)
+    fake.block(**table(JOBS, id="p1", pane="r.csv"))
+    await until(lambda: app.focused is app.pane.tiles.get("p1") and "4 rows" in seen(app))
+
+
+async def test_you_write_while_a_tile_is_open(ui):  # noqa: F811
+    """Tab goes between them. Esc brings the conversation back before it stops anything, and so does what you send."""
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(kind="text", md="the conversation", state="done")
+    fake.block(**table(JOBS, id="p1", pane="jobs"))
+    fake.status("main", "working")
+    await into(app, pilot, "p1")
+    await pilot.press("tab", *"why", "shift+tab")
+    assert app.focused is app.pane.tiles["p1"]
+    await pilot.press("tab", "escape")
+    await until(lambda: "the conversation" in seen(app) and "4 rows" not in seen(app))
+    assert app.typing and app.query_one("#prompt").text == "why" and not fake.of("stop")
+    await into(app, pilot, "p1")
+    await pilot.press("tab", "enter")
+    await until(lambda: [m["text"] for m in fake.of("user")] == ["why"] and "the conversation" in seen(app))
+    await pilot.press("escape")
+    await until(lambda: fake.of("stop"))
+
+
+async def test_what_plugins_show_in_the_pane(ui):  # noqa: F811
+    """It is a tile like any other, also a widget, which stays the same one when you close it and want it back."""
+    ui.fake.root.joinpath(".lane/ui").mkdir(exist_ok=True)
+    ui.fake.root.joinpath(".lane/ui/two.py").write_text(
+        "from textual.widgets import Input\nfrom lane.ui.api import app, panel\nbox = Input('in the widget')\n"
+        "@panel('load', 'right')\ndef load(): return app.state.get('load')\n"  # right: as it was called before
+        "@panel('form')\ndef form(): return box\n"
+    )
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(kind="text", md="the conversation", state="done")
+    await until(lambda: "pane  form" in seen(app))
+    fake.send("ui.set", session="main", name="load", value="GPU 81 %")
+    await until(lambda: "load" in seen(app))
+    await into(app, pilot, "panel-load")
+    assert "GPU 81 %" in seen(app)
+    fake.send("ui.set", session="main", name="load", value="GPU 79 %")
+    await until(lambda: "GPU 79 %" in seen(app))
+    for _ in range(2):
+        app.run_command("/show form")
+        await until(lambda: "in the widget" in seen(app))
+        app.pane.close(app.pane.tiles["panel-form"])
+        await until(lambda: "the conversation" in seen(app) and "form" not in seen(app))
+    fake.send("ui.set", session="main", name="load", value=None)
+    await until(lambda: not app.pane.tiles and "load" not in seen(app))
+    assert not app.told
 
 
 async def test_tiles_come_go_and_change_their_kind(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(**table(JOBS, id="p1", pane="jobs.csv"))
     fake.block(kind="say", md="**3** of 9", id="p2", pane="progress")
-    await until(lambda: "3 of 9" in seen(app) and "4 rows" in seen(app))
+    await into(app, pilot, "p2")
+    assert "3 of 9" in seen(app)
+    fake.block(kind="say", md="**4** of 9", id="p2", pane="progress")
+    await until(lambda: "4 of 9" in seen(app))
+    await into(app, pilot, "p1")
+    assert "4 rows" in seen(app)
     fake.block(kind="say", md="no jobs", id="p1", pane="jobs.csv")
     await until(lambda: "no jobs" in seen(app) and "4 rows" not in seen(app))
-    app.pane.tiles["p1"].focus()
+    await until(lambda: app.focused is app.pane.tiles["p1"])
     await pilot.press("delete")
-    await until(lambda: "no jobs" not in seen(app))
-    assert [m["id"] for m in fake.of("unshow")] == ["p1"] and app.focused is app.pane.tiles["p2"]
+    await until(lambda: "no jobs" not in seen(app) and app.typing)
+    assert [m["id"] for m in fake.of("unshow")] == ["p1"]
     fake.block(
         **{**table(JOBS, id="p1", pane="jobs.csv"), "closed": True}
     )  # it has changed, and stays closed
-    fake.block(kind="say", md="**4** of 9", id="p2", pane="progress")
-    await until(lambda: "4 of 9" in seen(app))
-    assert "4 rows" not in seen(app)
+    fake.block(kind="say", md="**5** of 9", id="p2", pane="progress")
+    await settle(pilot)
+    assert [*app.pane.tiles] == ["p2"]
     app.run_command("/show jobs.csv")
     await until(lambda: "4 rows" in seen(app))
     for id in ("p1", "p2"):
         fake.block(kind="", id=id, pane="x", state="gone")
-    await until(lambda: not app.pane.tiles)
-    assert not app.query_one("#right").display and not app.told
+    await until(lambda: not app.pane.tiles and app.typing)
+    assert not app.query_one("#pane").display and not app.told
 
 
 async def test_a_click_on_its_cross_closes_a_tile_and_you_write_on(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
-    for id in ("p1", "p2"):
-        fake.block(**table(JOBS, id=id, pane=f"{id}.csv"))
-    await until(lambda: "p1.csv" in seen(app) and "p2.csv" in seen(app))
-    await settle(pilot)
-    await pilot.press("h", "i")
+    fake.block(**table(JOBS, id="p1", pane="p1.csv"))
+    await into(app, pilot, "p1")
+    await pilot.press("tab", "h", "i")
     writing = app.focused
+    await pilot.click(app.pane.tiles["p1"].head)  # beside it you go into the tile
+    assert app.focused is app.pane.tiles["p1"]
+    await pilot.press("tab")
     await pilot.click(app.pane.tiles["p1"].shut)
     await until(lambda: "p1.csv" not in seen(app))
-    assert [m["id"] for m in fake.of("unshow")] == ["p1"] and "p2.csv" in seen(app)
+    assert [m["id"] for m in fake.of("unshow")] == ["p1"]
     await pilot.press("!")
     assert app.focused is writing and writing.text == "hi!"
-    await pilot.click(app.pane.tiles["p2"].head)  # beside it you go into the tile, as before
-    assert app.focused is app.pane.tiles["p2"]
 
 
 async def test_a_table_is_sorted_and_searched_as_you_had_it(ui):  # noqa: F811
     """Also when it gets another column, and in the next lane."""
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(**table(JOBS, id="p1", pane="jobs"))
-    await until(lambda: "4 rows" in seen(app))
-    await pilot.press("ctrl+down", "right", "shift+down", *"train")
+    await into(app, pilot, "p1")
+    await pilot.press("right", "shift+down", *"train")
     await until(lambda: (fake.of("stand") or [{"stand": {}}])[-1]["stand"].get("search") == "train")
     stand = fake.of("stand")[-1]["stand"]
     fake.block(**{**table([[0.5, *r] for r in JOBS], id="p1", pane="jobs"), "columns": ["acc", "job", "n"]})
@@ -868,9 +968,10 @@ async def test_what_you_have_closed_follows_its_file_again(start):  # noqa: F811
     (sup.root.parent / f"home/tgk/asked-{_tg.VERSION}").touch()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "/show loss")
-        await until(lambda: app.pane.tiles)
+        await until(lambda: app.pane.large)
         (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 7}\n')
         await until(lambda: "n 7" in seen(app), 15)
+        await pilot.press("escape")
         await say(app, pilot, "/show r.jsonl")
         await until(lambda: kinds(s) == ["chart"] * 2, 15)
         assert not [b for b in s.blocks.values() if b.get("level") == "error"]
@@ -910,10 +1011,9 @@ async def test_all_rows_come_in_a_file(ui):  # noqa: F811
     (d / "x.json").write_text(json.dumps(rows))
     b = {**table(rows[:30], id="p1", pane="jobs"), "total": 9000, "all": "../tables/x.json", "stamp": 1}
     fake.block(**b)
-    await until(
-        lambda: "9,000 rows" in seen(app) and app.pane.tiles and len(app.pane.tiles["p1"].table.all) == 9000
-    )
-    await pilot.press("ctrl+down", *"job 8999")
+    await into(app, pilot, "p1")
+    await until(lambda: "9,000 rows" in seen(app) and len(app.pane.tiles["p1"].table.all) == 9000)
+    await pilot.press(*"job 8999")
     await settle(pilot)
     assert first(app) == ["job 8999"]
     (d / "x.json").write_text(json.dumps(rows[::-1]))
@@ -929,12 +1029,9 @@ async def test_curves_on_the_screen(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     c = curves([{"step": i, "loss": 100 - i, "acc": i} for i in range(101)], ["loss", "acc"])
     fake.block(id="p1", pane="run 7", follows="log.jsonl", **c)
+    await into(app, pilot, "p1")
     await until(lambda: "━ loss 0" in seen(app) and "━ acc 100" in seen(app) and "run 7" in seen(app))
-    assert dots(seen(app)) > 50
-    await pilot.press("ctrl+down", "enter")
-    await settle(pilot)
-    assert "━ loss 0" in seen(app) and not app.told
-    await pilot.press("enter")
+    assert dots(seen(app)) > 50 and not app.told
     # as an older lane wrote them; the value of each can be read, however long its name is
     old = {"kind": "curves", "id": "p1", "pane": "run 7", "x": "ステップ", "ends": None, "md": ""}
     for name in "\x1b[31m学習率-実験-{}", "a very long name of a run with lr=0.002 and warmup {} eval_loss":
@@ -947,27 +1044,18 @@ async def test_curves_on_the_screen(ui):  # noqa: F811
 
 
 @pytest.mark.parametrize("size", [(80, 24), (40, 12)])
-async def test_what_is_new_is_in_sight_in_a_small_window(ui, size):  # noqa: F811
-    """The end of a log and all of a curve; and the conversation has at least as much room as the pane below it."""
+async def test_a_tile_in_a_small_window(ui, size):  # noqa: F811
+    """The end of a log and all of a curve: it takes all of the room and no more."""
     fake, app, pilot = await ui(size=size)
     lines = "\n".join(f"line {i}" for i in range(100))
     fake.block(kind="say", md=f"```\n{lines}\n```", end=True, id="p1", pane="log")
-    await until(lambda: "line 99" in seen(app))
     fake.block(id="p2", pane="run", **curves(log(50), "loss"))
-    fake.block(**table(JOBS * 9, id="p3", pane="jobs"))
-    fake.block(kind="say", md="\n\n".join(f"word {i}" for i in range(30)), id="p4", pane="text")
-    await until(lambda: len(app.pane.tiles) == 4)
-    await settle(pilot, 5)
-    assert app.log_view.size.height >= app.query_one("#right").size.height and not app.base.max_scroll_y
-    app.pane.tiles["p1"].focus()
+    await into(app, pilot, "p1")
     await until(lambda: "line 99" in seen(app))
-    app.pane.tiles["p2"].focus()
-    if size == (80, 24):
-        await until(lambda: "└0" in seen(app) and "━ loss" in seen(app))
-    await pilot.press("enter")  # large, it takes all of the room and no more
-    await settle(pilot)
+    await into(app, pilot, "p2")
+    await until(lambda: "└0" in seen(app))
     body = app.pane.tiles["p2"].body
-    assert not body.max_scroll_y and body.size.height > size[1] * 0.4
+    assert not body.max_scroll_y and body.size.height > size[1] * 0.4 and not app.base.max_scroll_y
     assert "└0" in seen(app).splitlines()[body.region.bottom - 1]
 
 
@@ -982,12 +1070,16 @@ async def test_wide_tables(ui):  # noqa: F811
     fake.block(kind="table", id="t1", **wide)
     fake.block(kind="table", id="p1", pane="wide", **wide)
     await until(lambda: "more columns, 8 more rows; enter opens it" in seen(app) and "wide" in seen(app))
-    assert "col0" in seen(app) and "0.1234" in seen(app) and "col25" not in seen(app)
-    await pilot.press("ctrl+down", "left", "shift+down")  # from the first to the last
-    await until(lambda: "col29↓" in seen(app) and "col0 " not in seen(app).split("wide")[-1])
+    app.log_view.scroll_home(animate=False)
+    await until(lambda: re.search(r"0\.1234 +1\.123 +2\.123", seen(app)))  # no number is broken
+    assert "col0" in seen(app) and "col25" not in seen(app)
+    await into(app, pilot, "p1")
+    app.pane.tiles["p1"].full.styles.max_height = 0  # all of the row has each column
+    await pilot.press("left", "shift+down")  # from the first to the last
+    await until(lambda: "col29↓" in seen(app) and "col0 " not in seen(app).split("wide")[1])
     assert round(app.focused.table.rows[0][29], 4) == 48.1234
     await pilot.press("right")
-    await until(lambda: "col0 " in seen(app).split("wide")[-1])
+    await until(lambda: "col0 " in seen(app).split("wide")[1])
     assert not app.told
 
 
@@ -999,67 +1091,52 @@ async def test_cells(ui):  # noqa: F811
     costs += [["\x1b]0;title\x07\x1b[31mred", "0.5"], ["n" * 3000, 12345.0]]
     fake.block(**table(costs, id="p1", pane="costs", trouble="the file is gone"))
     fake.block(**table([["x" * 3000, 1]], id="t1"))
-    await until(lambda: "costs  the file is gone  8 rows" in seen(app))
     await until(lambda: "xxx" in seen(app))
-    assert seen(app).count("x" * 20) < 20 and seen(app).count("n" * 20) < 20  # not all of a long text
+    assert seen(app).count("x" * 20) < 20  # not all of a long text
+    await into(app, pilot, "p1")
+    assert "costs  the file is gone  8 rows" in seen(app) and seen(app).count("n" * 20) < 20
     assert "red" in seen(app) and not any(c in seen(app) for c in "\x1b\x07")
     row = lambda name: next(x.split("│")[-1] for x in seen(app).splitlines() if name in x)
     assert "12,345" in row("nnn") and "12.50" in seen(app)
     assert row("日本語").rstrip().endswith(" 2.40")
     assert "9.10" in row("c c")
-    await pilot.press("ctrl+down", "right", "shift+down")
+    await pilot.press("right", "shift+down")
     assert [x[:3] for x in first(app)] == ["nnn", "e", "a", "c\nc", "日本語", costs[6][0][:3], "b", "d"]
     assert not app.told
     fake.block(**table(JOBS, id="p1", pane="costs", damaged=1))
     await until(lambda: "costs  without 1 damaged line  4 rows" in seen(app))
 
 
-async def test_a_large_tile_stays_large_until_you_leave_it_or_say_something(ui):  # noqa: F811
+async def test_a_tile_stays_open_whatever_becomes_of_it(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(kind="text", md="the conversation", state="done")
     for id in ("p1", "p2"):
         fake.block(**table(JOBS, id=id, pane=id))
-    await until(lambda: len(app.pane.tiles) == 2)
-    await settle(pilot)
-    await pilot.press("ctrl+down", "enter")
+    await into(app, pilot, "p2")
     broken = {"kind": "notice", "text": "it is broken", "level": "error"}
     for b, text in (broken, "it is broken"), (table(JOBS), "train-2"):
         fake.block(**b, id="p2", pane="p2")
         await until(lambda t=text: t in seen(app))
         await settle(pilot)
         assert "the conversation" not in seen(app) and app.focused.b["id"] == "p2"
-    await pilot.press("escape")
-    await until(lambda: "the conversation" in seen(app) and seen(app).count("4 rows") == 2)
-    await pilot.press("ctrl+down", "enter", "ctrl+down", "tab")  # over the message box into what was covered
-    await until(lambda: "the conversation" in seen(app))
-    await pilot.press("escape", "ctrl+down", "enter")
-    await until(lambda: "the conversation" not in seen(app))
-    await pilot.press("ctrl+down", *"why?", "enter")
-    assert fake.of("user")[0]["text"] == "why?"
-    fake.block(kind="user", text="why?")
-    fake.block(kind="text", md="the reason", state="done")
-    await until(lambda: "the reason" in seen(app) and "4 rows" in seen(app))
 
 
-async def test_a_large_tile_leaves_you_where_you_were(ui):  # noqa: F811
-    """In the conversation, whether you make it small again or close it; then you are in the next one, and after the last in your message."""
+async def test_a_tile_leaves_you_where_you_were(ui):  # noqa: F811
+    """In the conversation, whether you go back or close it."""
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(kind="text", md="\n\n".join(f"line {i}." for i in range(200)), state="done")
-    for i in range(4):
-        fake.block(**table([[f"job{i}-{k}", k] for k in range(30)], id=f"p{i}", pane=f"tile{i}"))
-    await until(lambda: len(app.pane.tiles) == 4 and "line 199." in seen(app))
+    fake.block(**table([[f"job{k}", k] for k in range(30)], id="p1", pane="jobs"))
+    await until(lambda: "p1" in app.pane.tiles and "line 199." in seen(app))
     await settle(pilot)
     app.log_view.scroll_to(y=100, animate=False)
     await until(lambda: "line 60." in seen(app))
-    await pilot.press("ctrl+down")
-    for key, there in ("enter", "3"), ("delete", "2"):
-        await pilot.press("enter")
-        await until(lambda: "line 60." not in seen(app))
+    for key in "escape", "delete":
+        await into(app, pilot, "p1")
+        assert "line 60." not in seen(app)
         await pilot.press(key)
-        await until(lambda n=there: "line 60." in seen(app) and f"job{n}-0" in seen(app))
-        assert app.log_view.scroll_y == 100 and app.focused.b["pane"] == f"tile{there}"
-    await pilot.press("delete", "delete", "delete")
-    assert app.typing and not app.pane.tiles and len(fake.of("unshow")) == 4
+        await until(lambda: "line 60." in seen(app) and "job0" not in seen(app))
+        assert app.log_view.scroll_y == 100 and app.typing
+    assert not app.pane.tiles and len(fake.of("unshow")) == 1
 
 
 async def test_letters_do_nothing_outside_the_message_box(ui):  # noqa: F811
@@ -1127,53 +1204,27 @@ def growing(n, id="p1"):
 
 
 async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
-    """The keys stay in the tile in which you are, and what comes is seen."""
+    """The keys stay in the tile in which you are."""
     fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**growing(1000))
-    fake.block(id="p2", pane="run", **curves(log(50), "loss"))
     fake.block(**table(JOBS, id="p3", pane="jobs"))
-    await until(lambda: len(app.pane.tiles) == 3)
-    await settle(pilot)
-    await pilot.press("ctrl+down")
+    await into(app, pilot, "p3")
     tile = app.focused
-    for n, width, key in (1001, 90, "-"), (1002, 130, "2"):
+    for width, key in (90, "-"), (130, "2"):
         await pilot.resize_terminal(width, 40)
-        fake.block(**growing(n))
         await until(lambda w=width: app.size.width == w and "train-2" in seen(app))
         await settle(pilot)
         await pilot.press(key)
         await until(lambda: "1 of 4 rows" in seen(app))
         assert app.focused is tile
     assert tile.table.query_ == "-2"
-    app.pane.tiles["p1"].focus()
-    await until(lambda: "step 1001" in seen(app))
-    app.pane.tiles["p2"].focus()
-    await until(lambda: "━ loss" in seen(app))
-
-
-async def test_what_grows_gets_room_and_what_goes_gives_it(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(id="p2", pane="run", **curves(log(50), "loss"))
-    high = lambda id: app.pane.tiles[id].body.size.height
-    for n in (300, 1, 300):  # the run begins anew
-        fake.block(**growing(n))
-        fake.block(**table([[f"job {i}", i] for i in range(n)], id="p3", pane="jobs"))
-        await until(
-            lambda n=n: (
-                len(app.pane.tiles) == 3
-                and (high("p1") >= 7 and high("p3") >= 7 if n > 1 else high("p1") == 1 and high("p3") == 2)
-            )
-        )
-    before = high("p1")
-    app.pane.close(app.pane.tiles["p2"])
-    await until(lambda: high("p1") > before + 4 and high("p3") > before + 4)
 
 
 async def test_a_log_grows_while_you_read_it(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(**growing(1000))
+    await into(app, pilot, "p1")
     await until(lambda: "step 999" in seen(app))
-    await pilot.press("ctrl+down", "home")
+    await pilot.press("home")
     await settle(pilot)
     fake.block(**growing(1001))
     await settle(pilot, 5)
@@ -1210,7 +1261,7 @@ async def test_all_of_a_long_row(ui):  # noqa: F811
     fake.block(**b)
     await until(lambda: "p1" in app.pane.tiles)
     await settle(pilot)
-    await pilot.press("ctrl+down", "enter")
+    await pilot.press("ctrl+down")
     await settle(pilot)
     said = seen(app)
     assert "line 5 of the answer" in said and not re.search(r"score +0.75", said)
@@ -1234,7 +1285,7 @@ async def test_a_question_while_a_tile_is_large(ui):  # noqa: F811
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     await until(lambda: "p1" in app.pane.tiles)
     await settle(pilot)
-    await pilot.press("ctrl+down", "enter")
+    await pilot.press("ctrl+down")
     fake.ask("q1", "Delete the old table?", ["yes", "no"])
     tile = app.focused
     for width in 130, 90:
@@ -1243,13 +1294,8 @@ async def test_a_question_while_a_tile_is_large(ui):  # noqa: F811
         await settle(pilot)
         # nothing of the conversation is above it
         assert tile.region.height > 30 and seen(app).startswith(" jobs")
-    await pilot.press("enter")
-    for n in range(40, 43):
-        fake.block(**growing(n, id="p2"), closed=False)
-        await until(lambda n=n: f"step {n - 1}" in seen(app))
-    await settle(pilot)
-    # it stands below the pane, whatever moves in that
-    assert "1 yes" in seen(app).split("jobs")[1].split("message")[0]
+    await pilot.press("tab", "1", "enter")  # you answer without leaving it
+    await until(lambda: fake.of("answer"))
 
 
 async def test_you_find_the_pane_as_you_left_it(ui):  # noqa: F811
@@ -1260,13 +1306,12 @@ async def test_you_find_the_pane_as_you_left_it(ui):  # noqa: F811
     for i in range(4):
         fake.block(**table([*JOBS, [f"mine {i}", 7]], id=f"p{i}", pane=f"tile {i}"))
     await until(lambda: len(app.pane.tiles) == 4 and "kid" in app.sessions)
-    await settle(pilot)
-    app.pane.tiles["p0"].focus()
-    await pilot.press("right", "shift+down", *"ain", "enter", "ctrl+down")
+    await into(app, pilot, "p0")
+    await pilot.press("right", "shift+down", *"ain", "tab")
     app.run_command("/agents kid")
     await until(lambda: app.current == "kid" and "tile" not in seen(app))
     fake.block("kid", **table([["other", 1]], id="k1", pane="of kid"))
-    await until(lambda: "of kid  1 row " in seen(app) and "ctrl+↓" in seen(app))
+    await until(lambda: "of kid" in seen(app))
     fake.block(**table([*JOBS, ["main", 50]], id="p0", pane="tile 0"))
     await pilot.press("left")
     await until(lambda: app.current == "main" and "3 of 5 rows  ain" in seen(app))
@@ -1274,11 +1319,9 @@ async def test_you_find_the_pane_as_you_left_it(ui):  # noqa: F811
     assert app.typing and "the conversation" not in seen(app) and "of kid" not in seen(app)
     await pilot.press("ctrl+down")
     assert first(app) == ["train-2", "main", "train"] and "esc all rows" in seen(app)
-    await pilot.press("escape")
-    assert "esc small" in seen(app)
-    await pilot.press("escape")
+    await pilot.press("escape", "escape")
     await settle(pilot)
-    assert "the conversation" in seen(app) and "tile 0  5 rows" in seen(app) and "esc back" in seen(app)
+    assert "the conversation" in seen(app) and app.typing
 
 
 async def test_a_log_is_at_its_end_when_you_come_back_and_in_any_window(ui, monkeypatch):  # noqa: F811
@@ -1290,6 +1333,7 @@ async def test_a_log_is_at_its_end_when_you_come_back_and_in_any_window(ui, monk
     fake.block(**growing(1000))
     fake.block(**table(JOBS, id="p2", pane="models"))
     await until(lambda: len(app.pane.tiles) == 3 and "kid" in app.sessions)
+    await into(app, pilot, "p1")
     laid, real = [], Screen._refresh_layout
     monkeypatch.setattr(
         Screen, "_refresh_layout", lambda self, *a, **kw: laid.append(1) or real(self, *a, **kw)
@@ -1313,9 +1357,10 @@ async def test_a_damaged_table_does_not_end_the_interface(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(kind="table", columns=["a", "b"], rows=[[1]], total=1, id="p1", pane="jobs")
     fake.block(kind="say", md="**3** of 9", id="p2", pane="progress")
-    await until(lambda: "3 of 9" in seen(app) and app.told)
+    await until(lambda: "progress" in seen(app) and app.told)
     fake.block(**table(JOBS, id="p1", pane="jobs"))
-    await until(lambda: "4 rows" in seen(app))
+    await into(app, pilot, "p1")
+    assert "4 rows" in seen(app)
 
 
 async def test_your_place_in_a_tile_is_yours(ui):  # noqa: F811
@@ -1323,16 +1368,14 @@ async def test_your_place_in_a_tile_is_yours(ui):  # noqa: F811
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     text = [f"line {i}." for i in range(100)]
     fake.block(kind="say", id="p2", pane="notes", md="\n\n".join(text), state="done")
-    await until(lambda: len(app.pane.tiles) == 2)
-    await settle(pilot)
-    app.pane.tiles["p1"].focus()
+    await into(app, pilot, "p1")
     await pilot.press("down")
     fake.block(
         **table([["new", 1], ["copy", 21], ["train", 4], ["eval", None]], id="p1", pane="jobs")
     )  # it stands elsewhere, and its number is another one
     await until(lambda: "4 rows" in seen(app) and "21" in seen(app))
     assert app.focused.table.row == ["copy", 21]
-    app.pane.tiles["p2"].focus()
+    await into(app, pilot, "p2")
     await pilot.press("pagedown", "pagedown")
     await settle(pilot)
     top = re.search(r"line \d+\.", seen(app))[0]
@@ -1347,60 +1390,29 @@ async def test_your_place_in_a_tile_is_yours(ui):  # noqa: F811
     assert top != "line 0." and re.search(r"(line|before) \d+\.", seen(app))[0] == top
 
 
-async def test_what_was_shown_last_stays_in_sight(ui):  # noqa: F811
-    """Also when those above it grow, until you look at something else."""
-    fake, app, pilot = await ui(size=(130, 30))
-    fake.block(id="p4", pane="run", **curves(log(50), "loss"))
-    for id, name in (("p1", "results"), ("p2", "more"), ("p3", "summary")):
-        fake.block(**table(JOBS[:1], id=id, pane=name), closed=False)
-    await until(lambda: "summary" in seen(app))
-    for n in range(2, 40, 12):
-        for id, name in (("p1", "results"), ("p2", "more")):
-            fake.block(**table([[f"job {i}", i] for i in range(n)], id=id, pane=name))
-        await until(lambda n=n: app.pane.tiles["p2"].table.total == n)
-        await settle(pilot)
-        assert "summary" in seen(app)
-    app.query_one("#right").scroll_home(animate=False), app.pane.sight.clear()  # as with the wheel
-    await settle(pilot)
-    assert "summary" not in seen(app)
-
-
-async def test_only_what_is_shown_moves_the_pane(ui):  # noqa: F811
+async def test_nothing_moves_by_itself(ui):  # noqa: F811
+    """What is shown or changes only says so in its line; ctrl+down opens what was shown, or where you were, last."""
     fake, app, pilot = await ui(size=(130, 24))
-    show = lambda i, n=0, lines=7, **kw: fake.block(
-        kind="say",
-        id=f"p{i}",
-        pane=f"tile {i}",
-        md=f"text {i} {n}\n\n" + "more\n\n" * lines,
-        state="done",
-        **kw,
+    show = lambda i, n=0, **kw: fake.block(
+        kind="say", id=f"p{i}", pane=f"tile {i}", md=f"text {i} {n}", state="done", **kw
     )
-    for i in range(5):
+    for i in range(4):
         show(i, closed=False)
-    await until(
-        lambda: len(app.pane.tiles) == 5 and "text 4 0" in seen(app)
-    )  # the one that came last is in sight
-    show(0, 1, lines=20)  # something in it has changed, and it takes more room
+    await until(lambda: len(app.pane.tiles) == 4)
+    assert app.typing
+    await pilot.press("ctrl+down")
+    await until(lambda: "text 3 0" in seen(app))
+    show(0, 1)  # something in it has changed
+    show(1, 1, closed=False)
     await settle(pilot, 5)
-    assert "text 4 0" in seen(app) and "text 0" not in seen(app)
-    show(0, 2, closed=False)
-    await until(lambda: "text 0 2" in seen(app))
+    assert app.focused.b["id"] == "p3" and "text 3 0" in seen(app) and app.pane.new == {"p0", "p1", "p2"}
+    await pilot.press("escape", "ctrl+down")
+    await until(lambda: "text 3 0" in seen(app))  # where you were
+    await pilot.press("escape")
+    show(1, 2, closed=False)
+    await until(lambda: app.pane.tiles["p1"].b["md"] == "text 1 2")
     await pilot.press("ctrl+down")
-    assert app.focused.b["id"] == "p0"
-    await pilot.press("ctrl+down")
-    show(3, 1), await settle(pilot, 5)
-    await pilot.press("ctrl+down")
-    assert app.focused.b["id"] == "p0"  # where you were
-    show(4, 1, closed=False), await settle(pilot, 5)
-    assert app.focused.b["id"] == "p0" and "text 0 2" in seen(app)  # you are in it, so nothing moves
-    fake.block(id="p0", pane="tile 0", state="gone")
-    await until(lambda: "p0" not in app.pane.tiles)
-    await settle(pilot)
-    assert app.focused.b["id"] == "p1"
-    await pilot.press("ctrl+down")
-    show(3, 2, closed=False), await settle(pilot, 5)
-    await pilot.press("ctrl+down")
-    assert app.focused.b["id"] == "p3"
+    await until(lambda: "text 1 2" in seen(app))
 
 
 async def test_a_job_that_updates_a_tile_does_not_open_it_again(start):  # noqa: F811

@@ -656,9 +656,24 @@ def state(fake):
     )
 
 
+async def opened(app, id):
+    await until(lambda: id in app.pane.tiles)
+    app.pane.open_tile(app.pane.tiles[id])
+
+
+async def test_an_agent_sees_a_chart_that_nobody_has_opened(drawn):
+    fake, app, pilot = await drawn()
+    fake.block(id="p1", pane="loss", **chart())
+    await until(lambda: "p1" in app.pane.tiles)
+    app.run_command("/visual look 1 loss")
+    await until(lambda: state(fake).get("rid") == "1", 15)
+    assert Path(state(fake)["picture"]).read_bytes()[:4] == b"\x89PNG" and app.typing
+
+
 async def test_a_chart_in_the_pane_is_zoomed_seen_and_copied(drawn):
     fake, app, pilot = await drawn()
     fake.block(id="p1", pane="loss", **chart())
+    await opened(app, "p1")
     await until(lambda: any("a=T,U=1" in x for x in app.sent_codes), 15)
     tile = next(iter(app.pane.tiles.values()))
     tile.focus()
@@ -726,6 +741,7 @@ async def test_a_slow_terminal_gets_the_next_picture_when_it_has_the_last(drawn)
     """And then the newest one: what tg drew in between was never on its way."""
     fake, app, pilot = await drawn()
     fake.block(id="p1", pane="loss", **chart())
+    await opened(app, "p1")
     sent = lambda: [int(re.search(r"i=(\d+)", x)[1]) for x in app.sent_codes if "a=T" in x]
     await until(sent, 15)
     tile = next(iter(app.pane.tiles.values()))
@@ -752,6 +768,7 @@ async def test_a_terminal_that_never_says_it_has_a_picture_is_waited_for_once(dr
     timer = app.set_timer
     monkeypatch.setattr(app, "set_timer", lambda s, *a, **k: timer(s / 10, *a, **k))  # it waits 5 seconds
     fake.block(id="p1", pane="loss", **chart())
+    await opened(app, "p1")
     sent = lambda: [x for x in app.sent_codes if "a=T" in x]
     await until(sent, 15)
     await until(lambda: app.confirms is False, 8)
@@ -795,6 +812,7 @@ async def test_a_chart_has_the_colours_of_the_terminal(drawn):
     )
     app.ground = ground.Ground(*dark)
     fake.block(id="p1", pane="loss", **chart())
+    await opened(app, "p1")
     await until(lambda: any("a=T,U=1" in x for x in app.sent_codes), 15)
     its, page = visuals().seen["p1"], visuals().tgs["files"]
     assert page.theme == {"scheme": "dark", "background": dark[1].hex6}
@@ -817,6 +835,7 @@ async def test_when_tg_stops_in_the_middle_of_it(drawn, monkeypatch, trouble):
     fake, app, pilot = await drawn(trouble)
     monkeypatch.setattr(sys.modules["_charts"].Charts, "LONGEST", 0.5)
     fake.block(id="p1", pane="loss", **chart())
+    await opened(app, "p1")
     if trouble == "hang":
         await until(lambda: "━ loss" in seen(app), 15)
         assert "does not answer" in str(fake.of("event"))  # the agent hears it
@@ -824,6 +843,7 @@ async def test_when_tg_stops_in_the_middle_of_it(drawn, monkeypatch, trouble):
         await until(lambda: tg.proc.returncode is not None, 15)  # it is ended
         first = tg.proc.pid
         fake.block(id="p2", pane="other", **chart())
+        await opened(app, "p2")
         await until(lambda: tg.proc.pid != first, 15)  # the next chart gets a new one
         for i in range(3):  # what hangs again with new data is not tried for ever
             fake.block(id="p1", pane="loss", **chart(charts.xy("line", LOG[: 50 + i], "loss")))
@@ -874,6 +894,7 @@ async def test_where_there_can_be_no_wall_you_are_asked(drawn, tmp_path, monkeyp
 async def test_a_tg_that_no_longer_starts_is_not_started_again_and_again(drawn, monkeypatch):
     fake, app, pilot = await drawn()
     fake.block(id="p1", pane="loss", **chart())
+    await opened(app, "p1")
     await until(lambda: app.sent_codes, 15)
     tg, starts, run = visuals().tgs["files"], [], _tg_of(app).Tg.run
     monkeypatch.setattr(_tg_of(app).Tg, "run", lambda self, cell: starts.append(1) or run(self, cell))
@@ -897,6 +918,9 @@ async def test_two_growing_charts_and_one_with_two_parts(drawn):
     )["option"]  # of beside()
     fake.block(id="a", pane="a", **chart()), fake.block(id="b", pane="b", **chart(both))
     seen_ = visuals().seen
+    for id in "a", "b":  # also one that you have left grows on
+        await opened(app, id)
+        await until(lambda i=id: i in seen_ and seen_[i].view and seen_[i].view.png, 20)
     await until(lambda: len(seen_) == 2 and all(v.view and v.view.png for v in seen_.values()), 20)
     first = {k: v.view.png for k, v in seen_.items()}
     grown = LOG + [{"step": 150, "loss": 5}]

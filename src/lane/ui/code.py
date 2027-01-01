@@ -358,6 +358,9 @@ RULES = Box(" ━━ \n    \n ━━ \n    \n ── \n    \n    \n ━━ \n")
 NUMBER = re.compile(r"[-+−~≈<>]?\s*[$€£]?\s*\d[\d.,' ]*\s*(%|[a-zA-Zµ]{1,3})?|[-–—]?")
 
 
+GRID = 3  # what stands between two columns of it
+
+
 def grid(columns: list[Text], rows: list[list[Text]], right: list[bool]) -> Table:
     """A table as lane draws it, from Text; right: for each column whether it is on the right, as numbers are."""
     t = Table(
@@ -377,7 +380,7 @@ class _Table(TableElement):
         columns = [c.content for c in self.header.row.cells] if self.header and self.header.row else []
         rows = [[c.content for c in r.cells] for r in self.body.rows] if self.body else []
         least = [
-            min(3, max(x.cell_len for x in c)) + 3 for c in zip(columns, *rows, strict=True)
+            min(3, max(x.cell_len for x in c)) + GRID for c in zip(columns, *rows, strict=True)
         ]  # with less room Rich leaves some out
         n = sum(x <= options.max_width + 1 for x in itertools.accumulate(least)) or 1
         yield grid(

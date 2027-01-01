@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 from test_cli import place  # noqa: F401
+from test_review_ui import seen
 from test_supervisor import start, until  # noqa: F401
 from test_ui import Run, say, screen
 
@@ -87,13 +88,11 @@ async def test_todo_with_its_panel(start, tmp_path):  # noqa: F811
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
-        await until(
-            lambda: (
-                "✓ write" in app.query_one("#right Static").render_line(1).text
-                if app.query("#right Static")
-                else False
-            )
-        )
+        await until(lambda: app.pane.tiles)
+        app.run_command("/show todo")
+        await until(lambda: "✓ write" in seen(app))
+        app.pane.put_away()
+        assert "there is no file" not in str(s.blocks)
         await until(lambda: app.session["status"] == "idle")
         await say(app, pilot, "/todos")
         await until(lambda: "x 1 write" in screen(app))

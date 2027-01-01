@@ -1,4 +1,4 @@
-"""The jobs of kubectl beside the conversation, failed first. ↓ and Enter show the logs; the agent is told of a new failure."""
+"""The jobs of kubectl in a line below the message box, failed first. ↓ and Enter show the logs; the agent is told of a new failure."""
 
 import asyncio
 import json
@@ -7,7 +7,7 @@ from typing import Any
 
 from rich.text import Text
 
-from lane.ui.api import app, command, dock, panel
+from lane.ui.api import app, command, dock
 
 LOOK = {"failed": ("✗", "red"), "active": ("◌", "yellow"), "waiting": ("…", "dim"), "done": ("●", "green")}
 now: dict[str, Any] = {"jobs": [], "error": ""}  # poll() fills it, the drawing functions only read it
@@ -64,19 +64,13 @@ def line(s: str, name: str) -> Text:
     return Text(f"{LOOK[s][0]} {name}", LOOK[s][1], no_wrap=True, overflow="ellipsis")
 
 
-@panel("kubectl", "right")
-def beside() -> Text:
-    if now["error"]:
-        return Text(now["error"], "red")
-    return Text("\n", no_wrap=True, overflow="ellipsis").join(
-        [Text(f"jobs {len(now['jobs'])}", "bold"), *(line(*j) for j in now["jobs"])]
-    )
-
-
 @dock("kubectl")
 def below() -> tuple[Text, list[dict[str, Any]]] | None:
+    if now["error"]:
+        return Text(now["error"], "red"), []
     rows = [{"id": n, "text": line(s, n), "do": f"/joblogs {n}"} for s, n in now["jobs"]]
-    return (Text(f"{len(rows)} jobs", "dim"), rows) if rows else None
+    says = Text("  ").join([Text(f"{len(rows)} jobs", "dim"), *(line(*j) for j in now["jobs"])])
+    return (says, rows) if rows else None
 
 
 @command("joblogs", "the logs of a job")

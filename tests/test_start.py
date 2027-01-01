@@ -42,7 +42,7 @@ def test_the_tour(tmp_path, monkeypatch):
         [],
         [(["\t"], "✓ Tab"), ([up], "✓ ↑"), (["\r"], "✓ Enter")],
         [(["\t", "Z"], "✓ Z  only"), (["Z"], "✓ Z  everything")],
-        [(["\x1b[1;5B"], "✓ Ctrl+↓"), (["\r"], "✓ Enter")],
+        [([down, "\x1b[F", up, "\r"], "✓ ↓, then Enter"), (["\x1b[27u"], "✓ Esc")],
         [([down], "✓ ↓"), (["\t", "1"], "✓ Tab 1")],
         [([down, down, "\r"], "✓ ↓, then Enter"), ([left], "✓ ←")],
         [(["\r"], "✓ Enter"), (["\x1b[27u"], "✓ Esc")],
@@ -195,7 +195,7 @@ async def test_keys_as_older_terminals_send_them(ui):  # noqa: F811
 
 
 async def test_tab_goes_round(ui):  # noqa: F811
-    """From the empty message box through the conversation and all that stands beside it; esc and letters leave you where you read."""
+    """From the empty message box into the conversation, or the tile that stands in its place, and back; esc and letters leave you where you read."""
     ui.fake.add(
         "main",
         [
@@ -204,27 +204,28 @@ async def test_tab_goes_round(ui):  # noqa: F811
         ],
     )
     fake, app, pilot = await ui((130, 30))
-    for name in ("one", "two"):
-        fake.block(kind="say", md=f"in {name}", id=name, pane=name)
-    await until(lambda: len(app.pane.tiles) == 2)
+    fake.block(kind="say", md="in one", id="one", pane="one")
+    await until(lambda: app.pane.tiles)
     await pilot.press("escape")
     assert app.typing  # and does nothing else
-    places = []
-    for _ in range(4):
-        await pilot.press("tab")
-        await settle(pilot, 1)
-        places.append("box" if app.typing else app.here().data["id"] if app.here() else app.focused.b["id"])
-    assert places == ["b29", "one", "two", "box"]
+    for key in "tab", "shift+tab":
+        for there in "b29", "one":
+            places = []
+            for _ in range(3):
+                await pilot.press(key)
+                await settle(pilot, 1)
+                places.append(
+                    "box" if app.typing else app.here().data["id"] if app.here() else app.focused.b["id"]
+                )
+            assert places == [there, "box", there]
+            if there == "b29":
+                app.pane.open_tile(app.pane.tiles["one"])
+                await settle(pilot)
+                await pilot.press("tab")
+            else:
+                app.pane.put_away()
+                await settle(pilot)
     await pilot.press("tab")
-    await until(lambda: "tab pane" in seen(app))
-    await pilot.press("tab", "shift+tab")
-    assert app.here().data["id"] == "b29"
-    back = []
-    for _ in range(4):
-        await pilot.press("shift+tab")
-        await settle(pilot, 1)
-        back.append("box" if app.typing else app.here().data["id"] if app.here() else app.focused.b["id"])
-    assert back == ["box", "two", "one", "b29"]
 
     await pilot.press("pageup", "pageup", "pageup")
     await settle(pilot)

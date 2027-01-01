@@ -63,7 +63,7 @@ from .code import fresh, settled, turns
 from .dialogs import Line, Pick
 from .lines import Growing, Lines, Page, Selecting, flat
 from .menu import Menu
-from .pane import Beside, Pane, Tile
+from .pane import Pane, Tile
 
 if TYPE_CHECKING:
     import builtins
@@ -549,6 +549,8 @@ class Dock(Aside, can_focus=True):
         ]  # these stay when there is little room
         if needs := Counter(r["needs"] for r in self.rows if r.get("needs") and r is not row):
             hint.insert(0, ("tab", "next: " + ", ".join(f"{n} {k}" for k, n in needs.items())))
+        if len({r["id"][0] for r in self.rows}) > 1:
+            hint.insert(-1, ("shift+↑↓", "next group"))
         if len(out) > room:
             hint.insert(0, (str(len(out) - room), "more"))
         self.lines = [at for at, _ in shown]
@@ -599,13 +601,27 @@ class Dock(Aside, can_focus=True):
             self.at = self.rows[self.near]["id"]
             self.draw()
 
+    def leap(self, step: int) -> None:
+        """To the first row of the next part, or back to that of this one and then of the one before, as from message to message."""
+        firsts = [n for n, r in enumerate(self.rows) if not n or r["id"][0] != self.rows[n - 1]["id"][0]]
+        if step > 0:
+            to = next((n for n in firsts if n > self.near), None)
+        else:
+            to = next((n for n in reversed(firsts) if n < self.near), -1)
+        if to is not None:
+            self.move(to - self.near)
+
     async def on_key(self, event: Key) -> None:
         if await self.app.late(self, event):
             return
         k, row = event.key, self.row or {}
         keys = row.get("keys", {})
+        if k == "backspace" and k not in keys:  # which is called delete on a Mac
+            k = "delete"
         if k in ("up", "down"):
             self.move(-1 if k == "up" else 1)
+        elif k in ("shift+up", "shift+down"):
+            self.leap(-1 if k == "shift+up" else 1)
         elif k in ("home", "end") and self.rows:
             self.at = self.rows[0 if k == "home" else -1]["id"]
             self.near = self.rows.index(self.row)  # ty: ignore[invalid-argument-type]
@@ -861,7 +877,7 @@ class Prompt(TextArea):
         elif k in ("ctrl+j", "shift+enter"):
             self.insert("\n")
         elif k == "tab" and not self.text:
-            self.app.call(self.app.go_in)
+            self.app.pane.step(1)
         elif k == "tab":
             self.app.menu.look(tab=True)
         elif k == "up" and self.row == 0 and self.at == len(self.past) and (names := self.app.waiting):
@@ -1063,32 +1079,23 @@ class LaneApp(ground.Grounded):
     #status, #hint { height: auto; max-height: 4; padding: 0 1; }
     #hint { color: $text-muted; display: none; }
     #menu { overlay: screen; offset-y: -100%; width: 100%; height: auto; max-height: 11; display: none; padding: 0 1; background: ansi_default; border: none; border-top: solid $surface-lighten-2; border-title-color: $text-muted; }
-    #right { width: 36; max-width: 40vw; border-left: solid $surface-lighten-2; padding: 0 1; display: none; scrollbar-size-vertical: 1; scrollbar-gutter: stable; }  /* else curves get lower beside the bar, so that it goes, and higher again without it, for ever */
-    .tiles #right { width: 45%; max-width: 45%; }
-    .tile { height: auto; max-height: 60vh; margin: 0 0 1 0; }
-    .tile > Rows, .tile > VerticalScroll { height: auto; max-height: 56vh; scrollbar-size-vertical: 1; }
+    #pane { width: 1fr; height: 1fr; padding: 0 1; display: none; }
+    .large #pane { display: block; }
+    .large #talk, .large #log { display: none; }
+    .tile { height: 1fr; display: none; }
+    .tile.large { display: block; }
+    .tile.away { display: none; }  /* of an agent that you are not with, as you left it */
+    .tile > Rows, .tile > VerticalScroll { height: 1fr; scrollbar-size-vertical: 1; }
     .tile > .head { height: 1; }
     .head > Static { width: 1fr; height: 1; }
     .head > Shut { width: 3; color: $text-muted; text-style: none; }
     .head > Shut:hover { color: $text; text-style: bold; }
     .tile:focus > .head { color: $accent; text-style: bold; }
-    .tile > .record { margin: 1 0 0 0; display: none; }
-    .large .large > .record { height: auto; max-height: 40%; }
-    .tiles #bottom { overflow-y: auto; scrollbar-size-vertical: 1; border-top: solid $surface-lighten-2; }
+    .tile > .record { height: auto; max-height: 40%; margin: 1 0 0 0; display: none; }
     #middle { height: 1fr; }
-    .below #middle { layout: vertical; }  /* the pane is one box, so nothing in it moves or loses the keys when the window gets narrow */
-    .below #right { width: 100%; max-width: 100%; height: auto; border-left: none; border-top: solid $surface-lighten-2; }
-    .below #bottom, .below #right.none { border: none; }
     Screen, Screen * { scrollbar-color: ansi_bright_black; scrollbar-color-hover: ansi_white; scrollbar-color-active: ansi_white; scrollbar-background: ansi_default; scrollbar-background-hover: ansi_default; scrollbar-background-active: ansi_default; }
-    .tiles #bottom.none { border: none; }
-    .large #talk, .large #log, .large #right > * { display: none; }
-    .large #right { width: 100%; max-width: 100%; height: 1fr; max-height: 100%; border: none; }
-    .large #right > .large { display: block; height: 1fr; max-height: 100%; margin: 0; }
-    #right > .away { display: none !important; }  /* a tile of an agent that you are not with, as you left it */
-    .below .tile > Rows, .below .tile > VerticalScroll { max-height: 36vh; }  /* until Pane.share() has seen it */
-    .large .large > Rows, .large .large > VerticalScroll { height: 1fr; max-height: 100%; }
     #top, #bottom { height: auto; max-height: 20vh; display: none; padding: 0 1; }  /* how high #bottom may be says Pane.share() */
-    #right Static, #top Static, #bottom Static, #status Static { height: auto; }
+    #pane Static, #top Static, #bottom Static, #status Static { height: auto; }
     ToastRack { dock: top; align: right top; margin: 1 0 0 0; overflow-y: auto; }  /* down along the right edge */
     Pick, Line { align: center middle; background: transparent; }  /* what is behind it stays as it is: Textual would mix it with black, and the colour of a placeholder says which picture it is */
     .dialog { width: 80; max-width: 90%; height: auto; max-height: 80%; border: round $accent; padding: 0 1; background: ansi_default; }
@@ -1219,7 +1226,7 @@ class LaneApp(ground.Grounded):
                 with Log(id="log", can_focus=False):
                     yield Static(id="earlier")
                     yield Static(id="unread", classes="block user", markup=False)
-            yield Beside(id="right")
+            yield Vertical(id="pane")
         yield Vertical(id="bottom")
         yield Static(id="hint", markup=False)
         box = Prompt()
@@ -1581,9 +1588,9 @@ class LaneApp(ground.Grounded):
             s |= {"name": put(s["name"]), "parent": put(s.get("parent"))}
         for a in self.asking.values():
             a |= {"session": put(a.get("session")), "maybe": [*map(put, a.get("maybe") or ())]}
-        self.pane.all, self.pane.new, self.pane.sight = map(
-            move, (self.pane.all, self.pane.new, self.pane.sight)
-        )
+        self.pane.all, self.pane.since = move(self.pane.all), move(self.pane.since)
+        if a := self.pane.asked:
+            self.pane.asked = a._replace(agent=put(a.agent))
         for t in self.pane.all.get(new, {}).values():
             t.agent = new
         for w in [w for w in api.watchers if w["op"] == "renamed"]:
@@ -1693,11 +1700,19 @@ class LaneApp(ground.Grounded):
 
     def got_block(self, session: str, b: BlockInfo) -> None:
         if "pane" in b:
-            mine = self.pinned.setdefault(session, {})
+            mine, new = self.pinned.setdefault(session, {}), False
             if b.get("closed") is False or b["id"] not in mine:
-                self.pane.shown(session, b["id"])
+                new = True
             mine.pop(b["id"], None) if b.get("state") == "gone" else mine.update({b["id"]: b})
             self.stale = True
+            if (
+                b.get("state") == "gone"
+                and (a := self.pane.asked)
+                and (a.agent, a.name) == (session, b["pane"])
+            ):
+                self.pane.asked = None
+            if new and b.get("state") != "gone":
+                self.pane.shown(b["id"])
             return
         mine = self.blocks.setdefault(session, {})
         old = mine.get(b["id"])
@@ -1751,7 +1766,7 @@ class LaneApp(ground.Grounded):
                     self.came.setdefault(name, self.origin())
                     self.drafts[self.current] = box.come_back(), box.began
                     box.put(*self.drafts.pop(name, ("", None)))
-                    self.pane.opened.clear()
+                    self.pane.elsewhere()
                     self.spot = 0, self.places.get(name, (None, 0)), 0
                 self.current = name
                 there()  # what you type now is for this one
@@ -2071,19 +2086,19 @@ class LaneApp(ground.Grounded):
             await turn.fill()
 
     def draw_panels(self) -> None:
-        parts: dict[str, list[Shown | Text | Widget]] = {}
-        for what, (where, x) in self.latest(api.panels, "panel", lambda p: (p["where"], p["do"]())):
+        parts: dict[str, dict[str, Shown | Text | Widget]] = {}
+        for what, (name, where, x) in self.latest(
+            api.panels, "panel", lambda p: (p["name"], p["where"], p["do"]())
+        ):
             if x is not None:
-                parts.setdefault(where, []).append(drawable(x, self, what))
-        self.pane.follow()
-        self.base.set_class(bool(self.pane.tiles), "tiles")
-        self.base.set_class(self.size.width < 100, "below")  # no room beside the conversation
-        for where in ("top", "right", "bottom", "status"):
-            box, new = self.base.query_one("#" + where), parts.get(where, [])
-            if where != "status":
-                box.display = bool(new or where == "right" and self.pane.tiles)
-            if where == "right":
-                new = [*new, *(t for tiles in self.pane.all.values() for t in tiles.values())]
+                parts.setdefault(where, {})[name] = drawable(x, self, what)
+        self.pane.follow(parts.get("pane", {}))
+        for where in ("top", "pane", "bottom", "status"):
+            box, new = self.base.query_one("#" + where), [*parts.get(where, {}).values()]
+            if where == "pane":
+                new = [t for tiles in (*self.pane.all.values(), self.pane.panels) for t in tiles.values()]
+            elif where != "status":
+                box.display = bool(new)
             olds = list(box.children)
             if len(olds) == len(new) and all(
                 p is o or type(o) in (Cell, Aside) and not isinstance(p, Widget)
@@ -2108,7 +2123,7 @@ class LaneApp(ground.Grounded):
         docks = self.latest(api.docks, "dock", lambda d: box.part(d["name"], d["do"]))
         box.fill([x for _, x in docks if x])
         below, prompt = (
-            " and ".join(name for name, _, rows, _ in box.parts if rows),
+            " and ".join(", ".join(name for name, _, rows, _ in box.parts if rows).rsplit(", ", 1)),
             self.base.query_one(Prompt),
         )
         self.show_keys()
@@ -2120,6 +2135,7 @@ class LaneApp(ground.Grounded):
         hints = [
             *[("ctrl+l", "model")] * bool(s),
             *[("alt+t", "thinking")] * (len(s.get("levels") or []) > 1),
+            *[("esc", "conversation")] * bool(self.pane.large),
             *[("←", "lanes")] * bool(self.lanes and prompt.what == EMPTY),
             *[("ctrl+end", "latest")] * self.reading,
             ("/", "commands"),
@@ -2437,7 +2453,7 @@ class LaneApp(ground.Grounded):
                 *(
                     h
                     for x in w.ancestors_with_self
-                    if hasattr(x, "hints")
+                    if hasattr(x, "hints") and not isinstance(x, Tile)
                     for h in self.safely(its, x, what="hints()", failed=())
                 ),
                 *([("tab", "next")] if len(self.pane.places()) > 1 else []),
@@ -2459,7 +2475,11 @@ class LaneApp(ground.Grounded):
             done = (event.is_printable or event.key == "enter") and await self.late(self, event)
         else:  # a widget in a panel, which did not take this key
             done = {
-                "escape": lambda: self.type(),
+                "escape": lambda: (
+                    self.pane.put_away()
+                    if self.pane.large and self.pane.large.has_focus_within
+                    else self.type()
+                ),
                 "tab": lambda: self.pane.step(1),
                 "shift+tab": lambda: self.pane.step(-1),
             }.get(event.key)
@@ -2808,6 +2828,11 @@ class LaneApp(ground.Grounded):
         self.type()
         self.base.query_one(Prompt).rewrite(text)
 
+    @property
+    def written(self) -> str:
+        """What stands in the message box."""
+        return self.base.query_one(Prompt).text
+
     def type(self) -> None:
         """To the message box. The conversation stays where you read it; at its end it goes on with what comes."""
         view, at = self.log_view, self.here()
@@ -2821,7 +2846,7 @@ class LaneApp(ground.Grounded):
                 self.left = None  # you come back to what is the last one then
 
     async def go_in(self) -> None:
-        """From the message box into the conversation, to the block you were in if you see it, or to what you see, or if there is none into the pane."""
+        """From the message box into the conversation, to the block you were in if you see it, or to what you see."""
         left = self.widget(self.left)
         if (
             w := left
@@ -2830,10 +2855,8 @@ class LaneApp(ground.Grounded):
         ):
             self.log_view.release_anchor()
             w.focus(scroll_visible=False)
-        elif self.blocks.get(self.current):
-            await self.go_last()
         else:
-            self.pane.step(1)
+            await self.go_last()
 
     def fold(self, w: Block | None = None) -> None:
         w = w or self.chosen()

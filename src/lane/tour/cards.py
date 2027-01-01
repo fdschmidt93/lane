@@ -43,9 +43,9 @@ CARDS = [
     Card("Only what was said", "In a long conversation, hide what was done. `Shift+↑` goes from message to message.", "#log",
          {"`Z`  only messages and answers": lambda: app.all_folded,
           "`Z`  everything again": lambda: "folded" in seen and not app.all_folded}),
-    Card("The pane", "What you want to keep in sight: curves, tables, files. They follow their file. The agent puts them there, or you do with `/show`.", "#right",
-         {"`Ctrl+↓`  go there": lambda: "large" in seen or app.focused in app.base.query(".tile"),
-          "`Enter`  large, and small again": lambda: app.base.has_class("large")}),
+    Card("The pane", "Curves, tables, files: each follows its file. The agent puts them there, or you do with `/show`. The line below says what there is and what is new; one that you open stands in the place of the conversation, and you can write meanwhile.", "#dock",
+         {"`↓`, then `Enter` on `loss`": lambda: app.base.has_class("large"),
+          "`Esc`  back to the conversation": lambda: "large" in seen and not app.base.has_class("large")}),
     Card("Agents and jobs", "All that is at work, in two lines. An agent can start others, and they can, too. One of them wants to run `git push`, and a small plugin asks you first.", "#dock",
          {"`↓`  open the list, from the message box": lambda: app.base.query_one(Dock).open,
           "`Tab` `1`  to the one that asks, and answer": lambda: "asks" in seen and not asks()}),
@@ -93,9 +93,7 @@ class Tour(Static):
         card = CARDS[n]
         if app.current != "main" and "main" in app.sessions:  # each begins at the same place
             await app.show_session("main")
-        for tile in app.base.query(".tile.large"):
-            app.pane.enlarge(tile, False)
-        app.type()
+        app.pane.put_away()
         seen.clear()
         for w in app.base.query(".toured"):
             w.remove_class("toured")

@@ -590,6 +590,9 @@ class Supervisor:
         self.wrong: list[str] = []  # what is wrong with the model files
         self.sessions: dict[str, Session] = {}
         self.clients: set[Client] = set()
+        self.looking: dict[
+            str, set[Client]
+        ] = {}  # {id of what is in a pane only in passing: the windows that show it}
         self.asks: dict[str, dict[str, Any]] = {}
         self.ui: dict[str, Any] = {}
         # connections that only say which windows there are, see Client.do_hold()
@@ -1419,6 +1422,8 @@ class Supervisor:
         where nothing may write to a conversation."""
         sha, pane = lambda id: hashlib.sha256(id.encode()).hexdigest()[:16], []
         for b in self._read_pane(folder.name).values():
+            if b.get("passing"):
+                continue
             id = f"{a.ids}-pane-{b['pane']}"
             with contextlib.suppress(OSError):
                 if b.get("all"):
@@ -2893,10 +2898,25 @@ class Supervisor:
                 self._note_now(s)
         self.tell_clients("block", session=s.name, block=b)
 
-    def close_pane(self, s: Session, id: str, closed: bool = True) -> None:
-        """The user has closed it, or wants it back."""
-        if (b := s.blocks.get(id)) and "pane" in b and b.get("closed", False) != closed:
-            self.block(s, {**b, "closed": closed})
+    def close_pane(self, s: Session, id: str) -> None:
+        """The user has closed it."""
+        if (b := s.blocks.get(id)) and "pane" in b and not b.get("closed"):
+            self.block(s, {**b, "closed": True})
+
+    def look(self, c: Client, id: str, passing: bool) -> None:
+        """A window shows this, in passing: it closes when the last of these windows leaves it. Or to keep it."""
+        if passing:
+            self.looking.setdefault(id, set()).add(c)
+        else:
+            self.looking.pop(id, None)
+
+    def look_away(self, c: Client, *ids: str) -> None:
+        """The user has closed these in a window, or that window is gone. What another one shows in passing stays."""
+        for id in ids or [x for x, its in self.looking.items() if c in its]:
+            its = self.looking.get(id, set())
+            its.discard(c)
+            for s in self.sessions.values():
+                its or self.close_pane(s, id)
 
     def keep_stand(self, s: Session, id: str, stand: dict[str, Any]) -> None:
         """How the user has zoomed, sorted or searched it, for the next lane; the other windows have it as they like."""
@@ -2911,6 +2931,13 @@ class Supervisor:
             b["stand"] = old["stand"]
         if old.get("closed") and "closed" not in b:
             b["closed"] = True  # only something in it has changed; what is shown again says "closed": False
+        if not b.pop("asked", False) and b.get("closed") is False:  # the agent shows it
+            self.looking.pop(b["id"], None)
+        b.pop("passing", None)
+        if (its := self.looking.get(b["id"])) is not None:
+            b["passing"] = True
+            if not its:  # you have left it before it came
+                b["closed"] = True
         name = f"pane/{hashlib.sha256(b['id'].encode()).hexdigest()[:16]}.json"
         if b.get("state") == "gone":
             s.blocks.pop(b["id"], None), s.unsaved.pop(name, None)

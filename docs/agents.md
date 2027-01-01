@@ -7,11 +7,12 @@ The line below the message box says which agents need you, have news or work. `�
 
 | Key | On an agent | On a job |
 |---|---|---|
-| `Enter` | opens it; `←` in its empty message box comes back | opens its output beside the conversation |
+| `Enter` | opens it; `←` in its empty message box comes back | opens its output in the place of the conversation; `Esc` comes back |
 | `@` | writes to it | |
 | `Delete` | stops it | stops it |
 | a digit | answers its question | |
 | `Tab` | goes to the next one that needs you | |
+| `Shift+↑` `Shift+↓` | from group to group: agents, jobs, the pane | |
 
 One press ends one agent. If more would end, with `Delete`, `/stop` or `/close`, the first press says which, and a second one within 3 seconds does it.
 

@@ -36,8 +36,13 @@ class Take:
 
     def __init__(self) -> None:
         self.captions, self.start = list[tuple[float, str]](), time.time()
-        self.height, self.mouse = 760, False  # mouse: whether it is in the picture
+        self.height, self.font = 760, 17
+        self.mouse = False  # whether it is in the picture
         self.at = WIDTH - 1, self.height - 1
+
+    def chart(self) -> None:
+        """One that stands in the conversation is seen as a whole, and with the mouse."""
+        self.height, self.font, self.mouse = 900, 15, True
 
     def say(self, caption: str) -> None:
         self.captions.append((time.time() - self.start, caption))
@@ -320,7 +325,7 @@ def live(take: Take) -> Iterator[Script | None]:
             now[:] = [[int(x) for x in row.split(",")] for row in (await p.communicate())[0].decode().splitlines()]
 
         ROW
-        @panel("gpus", "right")
+        @panel("gpus", "bottom")
         def gpus():
             return Text("\\n").join([Text("this node", "bold"), *(row(*x) for x in now)])
 
@@ -342,7 +347,7 @@ def live(take: Take) -> Iterator[Script | None]:
     }
     take.run("lane")
     yield None
-    take.ask("/skill ui the GPUs of this node, on the right", "follows the cards", 3)
+    take.ask("/skill ui the GPUs of this node, above the message box", "follows the cards", 3)
     take.ask("As bars, please, and red if one is idle.", "so it is red", 5)
 
 
@@ -369,7 +374,7 @@ def pane(take: Take) -> Iterator[Script | None]:
         "main": [
             {
                 "think": "They can train in the background, and the curves follow the file.",
-                "say": "I start all three, and put the curves beside this.",
+                "say": "I start all three. You find the curves and the results in the pane.",
                 "ipython": "import time\nbg(bash, 'python3 train.py', name='train'); time.sleep(0.5)\n"
                 "show('runs.jsonl', 'loss', y='loss', by='run')\nshow('results.json', 'results')",
             },
@@ -382,12 +387,17 @@ def pane(take: Take) -> Iterator[Script | None]:
     take.run("lane")
     yield None
     take.ask(
-        "Compare three learning rates, and show me the curves while they train.", "when they have ended", 6
+        "Compare three learning rates, and show me the curves while they train.", "when they have ended", 1
     )
+    take.press("down", "↓, Shift+↓, Enter  open what is in the pane", 0.7)
+    take.press("shift+down shift+down", "", 0.7)
+    take.press("enter", "", 4)
     take.say("point at a curve for its values")
     for x, y in (1100, 200), (1180, 220), (1260, 230):
         take.point(x, y)
     take.leave()
+    take.wait("new answer", 2, 60)
+    take.press("escape", "Esc  back to the conversation", 1)
     take.wait("two more seeds", 5, 60)
 
 
@@ -461,12 +471,12 @@ def finished() -> dict[str, str]:
 @film
 def charts(take: Take) -> Iterator[Script | None]:
     """Point at a chart, zoom, have it changed in place, and ask about what you see."""
+    take.chart()
     project("train", finished())
-    take.mouse = True
     yield {
         "main": [
-            {"ipython": "show('runs.jsonl', 'loss', y='loss', by='run')"},
-            "The three runs stand beside this. `32b` ends lowest, but something happened to it on the way.",
+            {"ipython": "show('runs.jsonl', y='loss', by='run')"},
+            "`32b` ends lowest, but something happened to it on the way.",
             {
                 "think": "The library of charts has both.",
                 "ipython": "help('visuals')",
@@ -476,7 +486,7 @@ def charts(take: Take) -> Iterator[Script | None]:
                     from visuals import line
                     loss = line('runs.jsonl', y='loss', by='run', smooth=0.8)
                     loss['yAxis']['type'] = 'log'
-                    show(loss, 'loss')
+                    show(loss)
                 """)
             },
             "Smoothed, on a log axis. The logged values are pale.",
@@ -485,7 +495,7 @@ def charts(take: Take) -> Iterator[Script | None]:
                 "ipython": code("""
                     import json
                     from visuals import state
-                    a, b = state('loss')['x']    # the steps that you have zoomed to
+                    a, b = state()['x']    # the steps that you have zoomed to
                     for run in '7b', '14b', '32b':
                         rows = [r for r in map(json.loads, open('runs.jsonl')) if r['run'] == run and a <= r['step'] <= b]
                         print(run, max((r['grad_norm'], r['step']) for r in rows))
@@ -500,18 +510,21 @@ def charts(take: Take) -> Iterator[Script | None]:
     yield None
     take.ask("Plot the loss of the three runs.", "on the way", 0)
     take.drawn()
-    take.point(1215, 400, "point  for the values", 1.5)
-    take.click("click, then the wheel  to zoom", 0.2)
+    take.point(738, 470, "point  for the values", 1.5)
+    take.leave()
+    take.ask("Smooth it, on a log axis.", "Smoothed, on a log axis.", 2)
+    take.point(738, 340, "click, then the wheel  to zoom", 0.3)
+    take.click("", 0.2)
     take.wheel("", 5, 1)
     take.press("escape", "", 0.3)
     take.leave()
-    take.ask("Smooth it, on a log axis.", "Smoothed, on a log axis.", 2)
     take.ask("What happened to 32b here?", "clip at 1.0", 1)
 
 
 @film
 def heatmap(take: Take) -> Iterator[Script | None]:
     """A sweep as a heatmap, and its scale as a filter."""
+    take.chart()
     dice, rates = random.Random(1), ["1e-5", "3e-5", "1e-4", "3e-4", "1e-3"]
     rows = ["batch,lr,ndcg"] + [
         f"{32 * 2**n},{rate},{68 - 2.2 * (m - 1.2 - n * 0.55) ** 2 - 1.2 * (n - 3) ** 2 + dice.gauss(0, 0.5):.1f}"
@@ -519,13 +532,12 @@ def heatmap(take: Take) -> Iterator[Script | None]:
         for m, rate in enumerate(rates)
     ]
     project("train", {"sweep.csv": "\n".join(rows)})
-    take.mouse = True
     yield {
         "main": [
             {
                 "ipython": code("""
                     from visuals import heatmap
-                    show(heatmap('sweep.csv', x='lr', y='batch', value='ndcg', label={'show': True}), 'nDCG@10')
+                    show(heatmap('sweep.csv', x='lr', y='batch', value='ndcg', label={'show': True}))
                 """)
             },
             "The best runs lie on a diagonal: a larger batch wants a higher learning rate.",
@@ -535,9 +547,9 @@ def heatmap(take: Take) -> Iterator[Script | None]:
     yield None
     take.ask("Show the sweep in sweep.csv as a heatmap, with the numbers in it.", "higher learning rate", 0)
     take.drawn(1.5)
-    take.point(1180, 270, "point  for the values", 1.5)
-    take.point(1523, 410, "", 0.3)
-    take.drag(1523, 262, "drag the scale  for the best", 1)
+    take.point(1043, 276, "point  for the values", 1.5)
+    take.point(1527, 417, "", 0.3)
+    take.drag(1527, 262, "drag the scale  for the best", 1)
 
 
 @film
@@ -571,14 +583,17 @@ def smooth(take: Take) -> Iterator[Script | None]:
     }
     take.run("lane")
     yield None
-    take.ask("Run train.py, and show me the reward while it trains, smoothed.", "when they have ended", 0)
+    take.ask("Run train.py, and show me the reward while it trains, smoothed.", "when they have ended", 0.5)
+    take.press("ctrl+down", "Ctrl+↓  open what was shown last", 1)
     take.drawn(4)
+    take.press("escape", "Esc  back to the conversation", 1)
     take.wait("is the best", 2, 60)
 
 
 @film
 def beside(take: Take) -> Iterator[Script | None]:
     """Two charts with one zoom."""
+    take.chart()
     dice, rows = random.Random(5), []
     for step in range(0, 8001, 10):
         cycle, at = divmod(step, 2000)
@@ -593,13 +608,12 @@ def beside(take: Take) -> Iterator[Script | None]:
             {"step": step, "loss": round(loss * dice.lognormvariate(0, 0.03), 4), "lr": round(rate, 8)}
         )
     project("train", {"log.jsonl": jsonl(rows)})
-    take.mouse = True
     yield {
         "main": [
             {
                 "ipython": code("""
                     from visuals import beside, line
-                    show(beside(line('log.jsonl', y='loss'), line('log.jsonl', y='lr')), 'loss and lr')
+                    show(beside(line('log.jsonl', y='loss'), line('log.jsonl', y='lr')))
                 """)
             },
             "The loss jumps at steps 2000, 4000 and 6000. There the schedule starts again.",
@@ -611,10 +625,9 @@ def beside(take: Take) -> Iterator[Script | None]:
         "Why does the loss in log.jsonl jump? Show it beside the learning rate.", "schedule starts again", 0
     )
     take.drawn(1.5)
-    take.press("ctrl+down", "Ctrl+↓, Enter  make it large", 0.3)
-    take.press("enter", "", 2)
     take.point(430, 300, "", 0.5)
-    take.wheel("wheel  zooms both", 4, 1)
+    take.click("click, then the wheel  zooms both", 0.2)
+    take.wheel("", 4, 1)
     take.leave()
 
 
@@ -643,6 +656,7 @@ def formulas(take: Take) -> Iterator[Script | None]:
 @film
 def page(take: Take) -> Iterator[Script | None]:
     """An HTML page that the agent writes, to point at."""
+    take.chart()
     words = "The model did not fit on the card because it was too large .".split()
     likes = {(9, 1): 5, (9, 12): 2, (7, 4): 3, (4, 1): 2, (4, 7): 4, (12, 1): 4, (12, 9): 2, (11, 12): 4}
     weights = []
@@ -670,22 +684,21 @@ def page(take: Take) -> Iterator[Script | None]:
                         return s
                     })
                     </script>'''
-                    show(HTML(page.replace('DATA', open('attention.json').read())), 'attention')
+                    show(HTML(page.replace('DATA', open('attention.json').read())))
                 """)
             },
-            "It is beside this. `it` attends to `model` most.",
+            "Point at a word. `it` attends to `model` most.",
         ]
     }
-    take.mouse = True
     take.run("lane")
     yield None
     take.ask(
         "Make a page of attention.json: when I point at a word, colour what it attends to.",
-        "It is beside this.",
+        "attends to model most",
         0,
     )
     take.drawn(1)
-    for x, y in (1324, 288), (1437, 374), (1200, 374):
+    for x, y in (1368, 156), (1024, 156), (120, 240):
         take.point(x, y, then=1.5)
 
 
@@ -711,13 +724,13 @@ def table(take: Take) -> Iterator[Script | None]:
     yield {
         "main": [
             {"ipython": "show('results.json', 'results')"},
-            "All 27 results are beside this. `32b` with `KD` is the best on each task.",
+            "All 27 results are in the pane. `32b` with `KD` is the best on each task.",
         ]
     }
     take.run("lane")
     yield None
     take.ask("Show me the results of the evaluation.", "All 27 results", 1.5)
-    take.press("ctrl+down", "Ctrl+↓  into the table", 1)
+    take.press("ctrl+down", "Ctrl+↓  open what was shown last", 1)
     take.press("right right right", "→  choose a column", 1)
     take.press("shift+down", "Shift+↓  sort by it", 2)
     take.type("fiqa", "type  to search")
@@ -755,7 +768,7 @@ def record(name: str) -> None:
             desk.open_(
                 "film", next(x.name for x in sorted(desk.WORK.iterdir(), key=lambda x: x.name == "home"))
             )
-            desk.kitty("film", "set-font-size", "17")
+            desk.kitty("film", "set-font-size", str(take.font))
             look = f"floating enable, border none, resize set {WIDTH} {take.height}, move position 0 0"
             desk.call("i3-msg", "-s", f"{desk.RUN}/i3.sock", look)
             next(play)

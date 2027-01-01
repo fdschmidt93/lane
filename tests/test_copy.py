@@ -190,7 +190,7 @@ async def test_returns_and_colours_in_output(ui):  # noqa: F811
     fake, app, pilot = await ui()
     output = "\x1b[31mone\x1b[0m\r\ntwo\r\n10%\r99%\r\n\x1b7\x1b[1mbold\x1b(B\x1b[m plain\x1b8\n"
     fake.block(kind="tool", tool="bash", args={"script": "cat dos.txt"}, output=output, state="done")
-    await until(lambda: app.items())
+    await until(lambda: "cat dos.txt" in seen(app))
     await pilot.press("tab", "enter")
     await until(lambda: "99%" in seen(app))
     lines = [x.strip(" █") for x in seen(app).splitlines()]
@@ -327,12 +327,17 @@ async def test_the_pane_and_the_status_line_are_copied_by_themselves(ui):  # noq
     log = "first line\nCUDA out of memory\nlast line"
     fake.block(id="p", kind="file", pane="log", path="train.log", code=log, line=1, state="done")
     fake.block(kind="text", md="charlie one two three", state="done")
-    await until(lambda: "CUDA" in seen(app) and "charlie" in seen(app))
-    await settle(pilot)
-    for text in "CUDA out of memory", "main idle":
+    await until(lambda: app.pane.tiles and "charlie" in seen(app))
+    for text in "main idle", "CUDA out of memory":
         x, y = find(app, text)
         await pull(app, pilot, (x, y), (x + len(text) - 1, y))
         assert app.clipboard == text
+        if not app.pane.large:
+            app.pane.enter()
+            await until(lambda: "CUDA" in seen(app))
+            await settle(pilot)
+    app.pane.put_away()
+    await settle(pilot)
     await pull(app, pilot, at(app, "charlie"), (60, app.size.height - 1))
     assert app.clipboard == "charlie one two three"
 

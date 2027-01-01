@@ -65,7 +65,7 @@ opens it, `/close btw` ends it. It has what was said, not the variables.
 
 | Key | |
 |---|---|
-| `Tab` | from the empty message box into the conversation, then into the pane, and back |
+| `Tab` | from the empty message box into the conversation, or [what stands in its place](pane.md), and back |
 | `↑` `↓` | from block to block |
 | `Shift+↑` `Shift+↓` | from message to message, yours and the last answer to each; also from the message box |
 | `Enter` | opens a block |

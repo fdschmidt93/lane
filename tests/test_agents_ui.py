@@ -247,7 +247,7 @@ async def test_a_paused_conversation_says_so_until_you_write(start):  # noqa: F8
 
 
 async def test_jobs_open_and_stop(start):  # noqa: F811
-    """The output of one opens beside the conversation and follows, until you close it. What has ended stays with how it ended, until the agent
+    """The output of one opens in the place of the conversation and follows, until you close it. What has ended stays with how it ended, until the agent
     hears from you."""
     code = f"a = bg(bash, 'echo started; {WAIT}; echo further; sleep 50', name='train')\nb = bg(bash, 'echo 1 failed; exit 3', name='tests')\nc = bg(bash, 'echo quietly')\nc.wait()"
     sup = await start({"main": [{"python": code}, "ok", "ok", "ok", "ok"]})
@@ -261,9 +261,15 @@ async def test_jobs_open_and_stop(start):  # noqa: F811
         await select(app, pilot, ("main", "train"))
         assert "[ -e go ]" in dock(app)
         await pilot.press("enter")
-        await until(lambda: "started" in beside())
-        await pilot.press("ctrl+down", "delete")
+        await until(lambda: "started" in beside() and app.focused is app.pane.large)
+        await pilot.press("delete")
         await until(lambda: "job train" not in seen(app))
+        await select(app, pilot, ("main", "train"))
+        await pilot.press("enter")
+        await until(lambda: "started" in beside() and app.focused is app.pane.large)
+        assert "pane" not in dock(app)  # it is in the list of jobs already
+        await pilot.press("escape")
+        await until(lambda: "job train" not in seen(app) and not app.pane.tiles)
         (sup.root / "go").touch()
         await until(lambda: "further" in dock(app))
         await settle(pilot, 5)
@@ -271,14 +277,25 @@ async def test_jobs_open_and_stop(start):  # noqa: F811
         await select(app, pilot, ("main", "train"))
         await pilot.press("enter")
         await until(lambda: "further" in beside())
-        assert app.query_one(Dock).open and "job train  ended" not in seen(app)
+        assert "job train  ended" not in seen(app)
+        app.type()
+        await select(app, pilot, ("main", "train"))
         await pilot.press("delete")
         await until(lambda: "■ train" in dock(app))
         assert "delete" not in dock(app)
         await until(lambda: "job train  ended" in seen(app))
-        await pilot.press("escape")
+        app.pane.put_away()
         await say(app, pilot, "thanks")
         await until(lambda: dock(app) == "")
+
+
+async def opened(app, name):
+    """The user opens what is called so in the pane, and goes on writing."""
+    tile = lambda: next((t for t in app.pane.tiles.values() if t.b.get("pane") == name), None)
+    await until(tile)
+    app.pane.open_tile(tile())
+    await until(lambda: app.focused is tile())
+    app.type()
 
 
 async def test_the_newest_lines_of_each_output_are_in_sight(ui):  # noqa: F811
@@ -287,11 +304,13 @@ async def test_the_newest_lines_of_each_output_are_in_sight(ui):  # noqa: F811
         md = "```\n" + "\n".join(f"{name} {i}" for i in range(n)) + "\n```"
         fake.block(kind="say", md=md, end=True, pane=name, follows=f"{name}.txt")
         add(fake, f"agent-{name}")
-    for last in ("down", "escape"):  # with the list open there is less room
-        await until(lambda: all(x in seen(app) for x in ("short 0", "short 2", "long 89", "longer 89")))
-        await pilot.press(last)
-        await settle(pilot, 5)
-    await until(lambda: all(x in seen(app) for x in ("short 0", "short 2", "long 89", "longer 89")))
+    for name, lines in ("short", ("short 0", "short 2")), ("long", ("long 89",)), ("longer", ("longer 89",)):
+        await opened(app, name)
+        for last in ("down", "escape"):  # with the list open there is less room
+            await until(lambda: all(x in seen(app) for x in lines))
+            await pilot.press(last)
+            await settle(pilot, 5)
+        await until(lambda: all(x in seen(app) for x in lines))
 
 
 async def test_a_job_that_you_open_comes_into_sight(ui, tmp_path):  # noqa: F811
@@ -305,6 +324,7 @@ async def test_a_job_that_you_open_comes_into_sight(ui, tmp_path):  # noqa: F811
         md = "```\n" + "\n".join(f"line {i} of {n}" for i in range(50)) + "\n```"
         fake.block(kind="say", md=md, end=True, pane=f"job {j['name']}", follows=j["path"])
         await until(lambda n=n: f"line 49 of {n}" in seen(app))
+        app.type()
 
 
 async def test_jobs_of_agents_below_and_without_a_name(ui, tmp_path):  # noqa: F811
@@ -1579,6 +1599,31 @@ async def test_the_way_to_the_jobs(ui):  # noqa: F811
         assert app.typing and box.text == "half a message"
 
 
+async def test_from_group_to_group(ui):  # noqa: F811
+    """In the list, with shift, as from message to message in the conversation."""
+    ui.fake.sessions["main"]["jobs"] = [
+        job("train", "make", "/x/train.txt"),
+        job("eval", "make", "/x/eval.txt"),
+    ]
+    for i in range(5):
+        add(ui.fake, f"agent{i}", status="working")
+    fake, app, pilot = await ui((130, 40))
+    for name in "loss", "results":
+        fake.block(kind="say", md=name, pane=name)
+    await until(lambda: len(app.pane.tiles) == 2)
+    box = app.query_one(Dock)
+    await pilot.press("down", "home")
+    group = lambda: (box.at[0], [r["id"] for r in box.rows if r["id"][0] == box.at[0]].index(box.at))
+    seen_ = []
+    for key in "shift+down", "shift+down", "shift+down", "end", "shift+up", "shift+up", "shift+up":
+        await pilot.press(key)
+        seen_.append(group())
+    jobs, pane = ("jobs", 0), ("pane", 0)
+    assert seen_ == [jobs, pane, pane, ("pane", 1), pane, jobs, ("agents", 0)]
+    await pilot.press("shift+up")
+    assert app.typing
+
+
 def whole(app):
     """Nothing is below the edge of the window."""
     return not app.base.max_scroll_y and app.base.query_one(Dock).region.bottom <= app.size.height
@@ -1599,12 +1644,14 @@ async def test_the_list_beside_a_pane_in_a_low_window(ui, tmp_path):  # noqa: F8
     fake, app, pilot = await ui((80, 24))
     lines = "\n".join(f"line {i}" for i in range(50))
     fake.block(kind="say", md=f"```\n{lines}\n```", end=True, pane="log")
+    await opened(app, "log")
     for size in (80, 24), (40, 12):
         await pilot.resize_terminal(*size)
         await until(lambda size=size: app.size == size and "line 49" in seen(app))
         await pilot.press("down")
         for row in app.query_one(Dock).rows:
-            name = row["id"][1].split("#")[-1] if isinstance(row["id"][1], str) else row["id"][1][1]
+            part, its = row["id"]
+            name = "log" if part == "pane" else its.split("#")[-1] if isinstance(its, str) else its[1]
             await until(lambda name=name: re.search(rf"▌.*{name}", seen(app)))
             await settle(pilot, 1)
             assert whole(app) and "esc back" in seen(app), name
@@ -1636,6 +1683,7 @@ async def test_all_choices_of_a_question(ui):  # noqa: F811
     await until(lambda: "America" not in seen(app) and "all of it: /answer" in seen(app) and whole(app))
     fake.send("asked", id="q")
     fake.block(kind="say", md="```\n" + "a line\n" * 50 + "```", end=True, pane="log")
+    await opened(app, "log")
     for words in "How shall I migrate the table?", "The migration touches 14 tables. " * 12:
         await pilot.resize_terminal(80, 24)
         fake.ask("q", words, OPTIONS)

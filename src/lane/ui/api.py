@@ -130,10 +130,11 @@ def key(
     )
 
 
-def panel(name: str, where: str = "right") -> Callable[[Callable], Callable]:
-    """@panel("name", "right" | "top" | "bottom" | "status") def f(): return a renderable, or None to hide it."""
-    if where not in ("right", "top", "bottom", "status"):
-        raise ValueError(f"there is no place {where!r} for a panel; there are right, top, bottom and status")
+def panel(name: str, where: str = "pane") -> Callable[[Callable], Callable]:
+    """@panel("name", "pane" | "top" | "bottom" | "status") def f(): return a renderable, or None to hide it."""
+    where = "pane" if where == "right" else where  # as it was called when the pane was a column
+    if where not in ("pane", "top", "bottom", "status"):
+        raise ValueError(f"there is no place {where!r} for a panel; there are pane, top, bottom and status")
     return lambda fn: _put(panels, ("name",), name=name, where=where, do=fn)
 
 

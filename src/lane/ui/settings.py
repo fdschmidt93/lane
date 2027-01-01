@@ -285,7 +285,7 @@ BOX = {
     "enter": "send it; once more, and the agent reads it at once: it stops thinking, and what runs moves to the background",
     "alt+enter": "send it, also a command, for when the agent has finished",
     "ctrl+j": "a new line, or shift+enter",
-    "tab": "complete commands, names and paths; in an empty box: into the conversation, and on into the pane",
+    "tab": "complete commands, names and paths; in an empty box: into the conversation, or the pane if it is open",
     "@": "a file; at the beginning the agent you write to",
     "!command": "run it yourself, in the agent's shell",
     ">python": "run it yourself, in the agent's interpreter; > and a space is a quote",
@@ -296,23 +296,24 @@ BOX = {
     "ctrl+d": "twice to quit, if the message is empty",
 }
 PANEL = {
-    "↑↓": "choose an agent or a job",
-    "enter": "go to the agent; show what the job prints",
+    "↑↓": "choose an agent, a job, or what is in the pane",
+    "shift+↑↓": "from group to group",
+    "enter": "go to the agent; show what the job prints; open what is in the pane",
     "@": "write to it",
-    "delete": "stop it, on a Mac fn+delete",
+    "delete": "stop it; backspace, too",
     "ctrl+x": "copy the last answer, or the output of the job",
     "tab": "the next one that needs you",
     "1 2 3": "answer its question",
 }
 PANE = {
-    "enter": "large, or small again",
     "↑↓": "scroll, or choose a row",
     "letters": "search in a table",
     "←→": "choose a column",
     "shift+↑↓": "sort the table by the column",
     "ctrl+x": "copy it",
-    "tab": "the next one, or the message box",
-    "delete": "close it, on a Mac fn+delete",
+    "tab": "write a message, and back",
+    "esc": "back to the conversation",
+    "delete": "close it; backspace, too, but in a table that searches",
 }
 PAST = {
     "ctrl+r": "the message before; or type to search",
@@ -373,7 +374,7 @@ class Help(Rows):
                     ],
                 ),
                 ("In the list below the message (↓)", PANEL.items()),
-                ("In the pane beside the conversation (ctrl+↓)", PANE.items()),
+                ("In the pane, in the place of the conversation (↓, enter)", PANE.items()),
                 ("In the history (ctrl+r)", PAST.items()),
                 (
                     "Commands",

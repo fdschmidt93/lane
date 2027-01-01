@@ -38,9 +38,9 @@ New here? `lane tour` explains the interface in a made-up project, in three minu
 
 ![A panel with the GPUs of the node appears, and turns into bars](docs/films/live.gif)
 
-**Runs stand beside the conversation.** Curves and tables follow their files. Point at a curve for its values. There is [more to charts](#charts).
+**Watch your runs.** Curves and tables follow their files. `↓` and `Enter` open one in the place of the conversation. Point at a curve for its values. There is [more to charts](#charts).
 
-![Curves of three runs grow while they train, with a table below them](docs/films/pane.gif)
+![The list below the message box opens; the curves of three runs stand in the place of the conversation and grow while they train](docs/films/pane.gif)
 
 **All projects in one window.** `lanes` shows what runs on this computer and who waits for you.
 
@@ -69,7 +69,7 @@ The agent writes lines like these. You can type them yourself, after a `>`:
 from visuals import line, heatmap
 loss = line("runs.jsonl", y="loss", by="run", smooth=0.8)               # a curve for each run, and pale behind it what was logged
 loss["yAxis"]["type"] = "log"
-show(loss, "loss")                                                      # beside the conversation; the same name again changes it
+show(loss, "loss")                                                      # listed below the message box; the same name again changes it
 show(heatmap("sweep.csv", x="lr", y="batch", value="ndcg"), "sweep")
 ```
 
@@ -145,7 +145,7 @@ print(lane.run("How many tests are skipped?", returns=int).data)
 |---|---|
 | [Using lane](docs/using.md) | keys, history, several projects, your terminal |
 | [Agents](docs/agents.md) | many at once, and how to steer them |
-| [Tables, charts and the pane](docs/pane.md) | what stands beside the conversation |
+| [Tables, charts and the pane](docs/pane.md) | what you and your agents show |
 | [Models](docs/models.md) | keys, own servers, a spending cap |
 | [Extending](docs/extending.md) | plugins, skills, instructions, packages |
 | [Safety](docs/safety.md) | sandbox, and what a project may bring |

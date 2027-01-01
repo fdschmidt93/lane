@@ -1,16 +1,18 @@
-"""The pane beside the conversation: what an agent shows under a name stays there and follows. One tile each, reached with ctrl+down."""
+"""The pane: what an agent shows under a name, and what plugins show, stays there and follows. One tile each, listed below the message box; the one you open
+stands in the place of the conversation."""
 
 from __future__ import annotations
 
 import csv
 import io
+import itertools
 import json
 import os
 import re
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console, ConsoleOptions
@@ -18,7 +20,6 @@ from rich.table import Table as Lines
 from rich.text import Text
 from textual import events
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.css.scalar import Scalar
 from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static
@@ -29,18 +30,15 @@ from ..core.wire import BlockInfo
 from ..live.tables import damaged
 from . import api
 from .choices import Choices, cut, letter
-from .code import grid
+from .code import GRID, grid
 from .find import Texts, marks
-from .images import Picture
 from .lines import Lines as Drawn
 from .lines import Page, flat
 
 if TYPE_CHECKING:
-    from lane.ui.app import LaneApp
+    from lane.ui.app import LaneApp, Shown
 
 GAP = 2
-PLOT = 14  # rows of a chart, at least, unless the pane is lower
-LEAST = 10  # rows of a log or a table that is longer, however many there are
 Loaded = tuple[list[list[Any]], list[bool], Texts]  # what prepared() makes of the rows of a table
 
 
@@ -89,11 +87,11 @@ def widths(columns: Sequence[str], rows: Sequence[Sequence[object]], room: int) 
     return [min(w, most) for w in want]
 
 
-def fitting(wide: Sequence[int], room: int) -> int:
+def fitting(wide: Sequence[int], room: int, gap: int = GAP) -> int:
     """How many of these columns have room, one at least."""
     n = 0
     while n < len(wide) and room >= wide[n]:
-        room -= wide[n] + GAP
+        room -= wide[n] + gap
         n += 1
     return max(1, n)
 
@@ -107,7 +105,7 @@ class Few:
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> Iterator[Lines | Text]:
         columns = [words(c) for c in self.b["columns"]]
         n = fitting(
-            [min(w, 14) for w in widths(columns, self.rows, 10**6)], options.max_width
+            [min(w, 14) for w in widths(columns, self.rows, 10**6)], options.max_width, GRID
         )  # a wide one may be folded
         yield grid(
             [Text(c) for c in columns[:n]],
@@ -279,21 +277,6 @@ class Rows(Choices):
         self.app.pane.keep(self.parent.b, {"search": self.query_, "sort": sort})
 
 
-class Beside(VerticalScroll, can_focus=False):
-    """The pane: a column beside the conversation, in a narrow window below it."""
-
-    if TYPE_CHECKING:
-        app: LaneApp
-
-    def on_resize(self) -> None:
-        self.app.pane.share()
-
-    def on_mouse_scroll_down(self) -> None:
-        self.app.pane.sight.pop(self.app.current, None)  # you look at something else now
-
-    on_mouse_scroll_up = on_mouse_scroll_down
-
-
 class Scrolled(VerticalScroll, can_focus=False):
     """What is no table."""
 
@@ -311,9 +294,9 @@ class Scrolled(VerticalScroll, can_focus=False):
             self.anchor()
 
 
-def own(x: object) -> str:
-    """The name of its class if it is a widget that knows how to stand in a tile: it is not made anew each time."""
-    return type(x).__name__ if isinstance(x, Widget) and hasattr(x, "room") else ""
+def own(x: object, panel: bool = False) -> str:
+    """The name of its class if it is a widget that is not made anew each time: one that knows how to stand in a tile, or that of a panel."""
+    return type(x).__name__ if isinstance(x, Widget) and (panel or hasattr(x, "room")) else ""
 
 
 class Shut(Static):
@@ -341,6 +324,7 @@ class Tile(Vertical, can_focus=True):
     room: tuple[int | None, bool] = (None, False)  # the lines it may take, and whether it takes them all
     live: Any = None  # the widget of a plugin that it shows
     over = ""  # why it does not change any more
+    more = Text()  # what the title says besides the name
 
     def __init__(self, app: LaneApp, b: BlockInfo) -> None:
         super().__init__(classes="tile")
@@ -369,11 +353,17 @@ class Tile(Vertical, can_focus=True):
     def fill(self, b: BlockInfo) -> bool:
         """Show this now. False: it is of another kind, or something else draws it by now, and it needs another tile."""
         table = b["kind"] == "table"
-        looks = None if table else api.app.look(b)
+        looks = None if table else (None, b["panel"]) if "panel" in b else api.app.look(b)
         if self.b and (
             (self.b["kind"] == "table") != table
             or looks
-            and (own(looks[1]) != own(self.live) or self.live and self.b["kind"] != b["kind"])
+            and (
+                own(looks[1], "panel" in b) != own(self.live, "panel" in b)
+                or self.live
+                and self.b["kind"] != b["kind"]
+            )
+            or isinstance(w := b.get("panel"), Widget)
+            and w is not self.live
         ):
             return False
         back, follows = self.back, self.b.get("follows")
@@ -404,7 +394,7 @@ class Tile(Vertical, can_focus=True):
         )
         if self.plot:
             self.plot.room = self.room
-        if own(inner):
+        if own(inner, "panel" in self.b):
             self.live, self.body = inner, self.body or Scrolled()
             return
         now = (
@@ -480,26 +470,19 @@ class Tile(Vertical, can_focus=True):
 
     def hints(self) -> list[tuple[str, str]]:
         """What keys do here, for the line above the message box."""
+        if getattr(self.live, "typed", False):
+            return [*self.live.hints(), ("esc", self.out()[0])]
         search = [("type", "search"), ("←→", "column"), ("shift+↑↓", "sort")] if self.table else []
         search += self.live.hints() if hasattr(self.live, "hints") else []
-        more = [("tab", "next")] * (len(self.app.pane.places()) > 1)
-        return [
-            ("enter", "small" if self.has_class("large") else "large"),
-            *search,
-            ("ctrl+x", "copy"),
-            ("delete", "close"),
-            *more,
-            ("esc", self.out()[0]),
-        ]
+        to = "answer" if self.app.question(self.app.current) else "write"
+        return [*search, ("ctrl+x", "copy"), ("delete", "close"), ("tab", to), ("esc", self.out()[0])]
 
     def out(self) -> tuple[str, Callable[[], object]]:
         """(what the next Escape does, the function that does it)"""
         t, pane = self.table, self.app.pane
         if t and t.query_:
             return "all rows", lambda: t.search("")
-        if self.b["id"] in pane.opened:
-            return "back", lambda: pane.close(self)
-        return ("small", lambda: pane.enlarge(self)) if self.has_class("large") else ("back", self.app.type)
+        return "back", lambda: pane.close(self) if self.b["id"] in pane.opened else pane.put_away()
 
     def ended(self) -> str:
         """What the title says of a file that nobody reads any more: the output of a job that has ended, or any while its agent has no process."""
@@ -538,8 +521,7 @@ class Tile(Vertical, can_focus=True):
             more.append("  new lines below", "not bold dim")
         if self.size and name == self.b.get("follows"):
             name = cut(name, max(20, self.size.width - more.cell_len - 3), end=True)  # 3: the ×
-        if not self.has_focus and self is self.app.pane.goal:
-            more.append("  ctrl+↓", "not bold dim")
+        self.more = more
         self.head.update(Text(name, "bold", no_wrap=True, overflow="ellipsis").append_text(more))
         r = t and self.has_class("large") and t.rows and t.rows[t.at]
         self.full.display = bool(r)
@@ -555,10 +537,8 @@ class Tile(Vertical, can_focus=True):
                 self.full.scroll_home(animate=False)
 
     def on_focus(self) -> None:
-        pane = self.app.pane
-        pane.times[self.b["id"]], pane.sight[self.agent] = time.time(), self.b["id"]  # also when you leave it
+        self.app.pane.times[self.b["id"]] = time.time()  # also when you leave it
         self.name_it()
-        pane.point()
         self.body.refresh()
 
     on_blur = on_focus
@@ -568,47 +548,54 @@ class Tile(Vertical, can_focus=True):
         self.app.pane.share()
 
     def on_click(self) -> None:
-        self.focus()
+        if not self.has_focus_within:  # a widget of a plugin has it
+            self.focus()
+
+    def page(self, n: int) -> None:
+        """A screen further down; -1: up."""
+        t, page = self.table, max(1, self.body.size.height - 2)
+        if (
+            t
+            and self.full.display
+            and (self.full.scroll_y > 0 if n < 0 else self.full.scroll_y < self.full.max_scroll_y)
+        ):
+            self.full.scroll_relative(y=max(1, self.full.size.height - 1) * n, animate=False)
+        elif t:
+            t.move(page * n)
+        else:
+            self.body.scroll_relative(y=page * n, animate=False)
 
     async def on_key(self, event: events.Key) -> None:
+        if (
+            self.has_focus_within and not self.has_focus
+        ):  # a widget in it has left this key to LaneApp.on_key()
+            return
         if await self.app.late(self, event):
             return
         t, k, pane = self.table, event.key, self.app.pane
         if self.live and hasattr(self.live, "press") and self.live.press(event):
             event.stop(), event.prevent_default()
             return
-        page = max(1, self.body.size.height - 2)
-        moves = {"up": -1, "down": 1, "pageup": -page, "pagedown": page, "home": -(10**9), "end": 10**9}
-        if k == "enter":
-            pane.enlarge(self)
-        elif k in ("tab", "shift+tab"):
+        moves = {"up": -1, "down": 1, "home": -(10**9), "end": 10**9}
+        if k in ("tab", "shift+tab"):
             pane.step(1 if k == "tab" else -1)
-        elif k == "delete":
+        elif k == "delete" or k == "backspace" and not t:  # which is called delete on a Mac
             pane.close(self)
         elif k == "escape":
             self.out()[1]()
         elif k == "ctrl+x":
-            self.app.copy_to_clipboard(self.text(), "copied")
+            self.copy()
+        elif k in ("pageup", "pagedown"):
+            self.page(1 if k == "pagedown" else -1)
         elif k in moves:
-            if (
-                t
-                and k in ("pageup", "pagedown")
-                and self.full.display
-                and (self.full.scroll_y > 0 if k == "pageup" else self.full.scroll_y < self.full.max_scroll_y)
-            ):
-                self.full.scroll_relative(
-                    y=max(1, self.full.size.height - 1) * (1 if k == "pagedown" else -1), animate=False
-                )
-            elif t:
+            if t:
                 t.move(moves[k])
             else:
                 self.body.scroll_relative(y=max(-(10**6), min(moves[k], 10**6)), animate=False)
         elif k == "Y" and not t:
             self.app.call(self.app.copy_picture, self.app.picture_of(self))
         elif k in ("y", "q") and not t:
-            self.app.copy_to_clipboard(self.text(), "copied") if k == "y" else self.app.cite(
-                self.app.words_of(self, quote=True)
-            )
+            self.copy() if k == "y" else self.app.cite(self.app.words_of(self, quote=True))
         elif t and k in ("left", "right"):
             t.column = (t.column + (1 if k == "right" else -1)) % len(t.columns)
             t.refresh()
@@ -626,10 +613,23 @@ class Tile(Vertical, can_focus=True):
         self.name_it()
         self.app.show_keys()
 
+    def copy(self) -> None:
+        if text := self.text():
+            self.app.copy_to_clipboard(text, "copied")
+        else:
+            self.app.notify("there is no text in it")
+
     def text(self) -> str:
         """What you copy: the rows you see as CSV, or the text."""
         if not self.table:
-            text = self.app.words_of(self) if self.live else self.app.text_of(self.inside.data)  # ty: ignore[invalid-argument-type]
+            if self.live:
+                text = self.app.words_of(self)
+            elif "panel" in self.b:
+                x: Any = self.b["panel"]
+                text = x.plain if isinstance(x, Text) else "".join(s.text for s in self.app.console.render(x))
+
+            else:
+                text = self.app.text_of(self.inside.data)  # ty: ignore[invalid-argument-type]
             m = re.fullmatch(r"(`{3,})\n(.*)\n\1", text, re.DOTALL)  # a log or an output as a whole
             return m[2] if m and m[1] not in m[2] else text
         out = io.StringIO()
@@ -637,233 +637,248 @@ class Tile(Vertical, can_focus=True):
         return out.getvalue()
 
 
+class Asked(NamedTuple):
+    """A tile that you want to see."""
+
+    agent: str
+    name: str
+    text: str  # what was in the message box
+    passing: bool
+
+
 class Pane:
-    """The tiles of the agent on screen, below the panels of plugins. Your place in a tile is yours, whatever changes in it, and also while you are
-    with another agent. Only what somebody shows moves the pane, and only while you are not in it; coming back you are in what was shown since
-    you left, else in the tile you left."""
+    """The tiles of the agent on screen and the panels of plugins: one is open, in the place of the conversation, or none. Your place in a tile is
+    yours, whatever changes in it, and also while you are with another agent. None opens by itself: the line below the message box says what is new."""
 
     def __init__(self, app: LaneApp) -> None:
         self.app = app
         self.all: dict[
             str, dict[str, Tile]
         ] = {}  # {agent: {id: Tile}}, those of the agents you were with, too
+        self.panels: dict[str, Tile] = {}  # {id: Tile} of plugins
+        self.shut: set[str] = set()  # the panels that you have closed
         self.opened: dict[str, BlockInfo] = {}
         self.times: dict[str, float] = {}  # {id: when you were in it last, or it was shown}
-        self.goal: Tile | None = None  # the tile to which ctrl+down goes
-        self.new: dict[str, str] = {}  # {agent: id}: what was shown while you were not in the pane
-        self.sight: dict[str, str] = {}  # {agent: id}: what stays in sight when others grow
-        # the tiles, how high they can be and how high they are
-        self.shared: list[tuple[Tile, Scalar | None, int]] = []
+        self.new: set[str] = set()  # the ids of those that were shown and that you have not seen yet
+        self.asked: Asked | None = None  # one that you want to see, and that comes soon
+        self.since: dict[str, float] = {}  # {agent: when its conversation was covered}
 
     @property
     def tiles(self) -> dict[str, Tile]:
-        return self.all.get(self.app.current, {})
+        """Those that are listed."""
+        its = {id: t for id, t in self.panels.items() if id not in self.shut}
+        return {**self.all.get(self.app.current, {}), **its}
 
-    def shown(self, session: str, id: str) -> None:
+    @property
+    def large(self) -> Tile | None:
+        """The open one."""
+        return next((t for t in self.tiles.values() if t.has_class("large")), None)
+
+    @property
+    def listed(self) -> dict[str, Tile]:
+        """Without what you see only in passing: a table of the conversation, or the output of a job, which has a list of its own."""
+        return {id: t for id, t in self.tiles.items() if id not in self.opened and not t.b.get("passing")}
+
+    @property
+    def answered(self) -> bool:
+        """Whether the agent has finished a turn that you do not see behind the open tile."""
+        return bool(self.large) and ((self.app.session or {}).get("done_at") or 0) > self.since.get(
+            self.app.current, 0
+        )
+
+    def shown(self, id: str) -> None:
         self.times[id] = time.time()
-        if session != self.app.current or not isinstance(self.app.focused, Tile):
-            self.new[session] = id
+        if not ((t := self.large) and t.b["id"] == id):
+            self.new.add(id)
 
-    def follow(self) -> None:
-        """The tiles as they should be now."""
+    def follow(self, panels: Mapping[str, Shown | Text | Widget]) -> None:
+        """The tiles as they should be now. panels: {name: what it shows} of plugins."""
         app, name = self.app, self.app.current
         self.all = {k: v for k, v in self.all.items() if k == name or k in app.sessions}
-        tiles, here = self.all.setdefault(name, {}), app.blocks.get(name, {})
+        here = app.blocks.get(name, {})
         self.opened = {id: b for id, b in self.opened.items() if id in here}
-        now = {**self.opened, **{id: b for id, b in app.pinned.get(name, {}).items() if not b.get("closed")}}
-        for id in [x for x in tiles if x not in now]:
-            t, near = tiles[id], self.near(tiles[id])
-            del tiles[id]
-            if t.has_class("large"):
-                self.enlarge(t, False)
-            if t.has_focus:
-                app.base.set_focus(near) if near else app.type()
-        for id, b in now.items():
-            app.safely(self.lay, id, b, what=f"pane {b.get('pane') or id}")
-            if (t := tiles.get(id)) and t.over != (over := t.ended()):
-                t.over = over
-                t.name_it()
-        self.all[name] = tiles = {id: tiles[id] for id in now if id in tiles}
+        pinned = {id: b for id, b in app.pinned.get(name, {}).items() if not b.get("closed")}
+        self.lay(self.all.setdefault(name, {}), {**self.opened, **pinned})
+        its = {
+            f"panel-{n}": {"id": f"panel-{n}", "kind": "panel", "pane": n, "panel": x}
+            for n, x in panels.items()
+        }
+        for id in its.keys() - self.panels.keys():
+            self.shown(id)
+        self.shut &= its.keys()  # one that comes again is shown again
+        self.lay(self.panels, its)  # ty: ignore[invalid-argument-type]
         for agent, those in self.all.items():
             for t in those.values():
                 t.set_class(agent != name, "away")
-        app.base.set_class(any(t.has_class("large") for t in tiles.values()), "large")
-        if t := tiles.get(self.new.pop(name, None)):
-            self.sight[name] = t.b["id"]
-            if app.base.has_class("large"):
-                self.enlarge(t, False)
-            app.call_after_refresh(t.scroll_visible, animate=False)
-        self.point()
+        app.base.set_class(bool(self.large), "large")
+        if (a := self.asked) and a.agent == name:
+            if t := next((t for t in self.tiles.values() if t.b.get("pane") == a.name), None):
+                self.asked = None
+                # if you write by now, it does not take the keys
+                app.call_after_refresh(self.open_tile, t, app.written == a.text)
 
-    def point(self) -> None:
-        """The title of the tile to which ctrl+down goes says so."""
-        old, self.goal = self.goal, max(reversed(self.tiles.values()), key=self.when, default=None)
-        if old is not self.goal:
-            for t in filter(None, (old, self.goal)):
+    def lay(self, tiles: dict[str, Tile], now: Mapping[str, BlockInfo]) -> None:
+        """Have a tile for each of these blocks, in this order."""
+        for id in [x for x in tiles if x not in now]:
+            self.drop(tiles.pop(id))
+        for id, b in now.items():
+            self.app.safely(self.fill, tiles, id, b, what=f"pane {b.get('pane') or id}")
+            if (t := tiles.get(id)) and t.over != (over := t.ended()):
+                t.over = over
                 t.name_it()
+        there = {id: tiles[id] for id in now if id in tiles}
+        tiles.clear()
+        tiles.update(there)
 
-    def when(self, w: Widget) -> float:
-        return self.times.get(w.b["id"], 1) if isinstance(w, Tile) else 0
+    def drop(self, t: Tile) -> None:
+        """It is not listed any more; if you were in it, the conversation is back."""
+        t.remove_class("large")
+        if t.has_focus_within:
+            self.app.type()
 
-    def near(self, tile: Tile) -> Tile | None:
-        """The one after it, or before it if it is the last."""
-        there = [*self.tiles.values()]
-        at = there.index(tile)
-        return next(iter(there[at + 1 :] or there[:at][-1:]), None)
-
-    def lay(self, id: str, b: BlockInfo) -> None:
+    def fill(self, tiles: dict[str, Tile], id: str, b: BlockInfo) -> None:
         """Show a block in its tile, or in a new one."""
-        t = self.tiles.get(id)
+        t = tiles.get(id)
         if t is None or t.b is not b and not t.fill(b):
-            self.tiles[id] = new = Tile(self.app, b)
+            tiles[id] = new = Tile(self.app, b)
             if t and t.has_class("large"):
-                self.enlarge(new, True)
+                new.add_class("large")
             if t and t.has_focus:
                 self.app.call_after_refresh(new.focus)
 
     def share(self) -> None:
-        """Logs and tables get along with the room there is, so that all are in sight: small ones have the height they need, the others the
-        same part of the rest. What makes no sense in part keeps its height; only curves are never higher than all of the room, and fill it when large.
-        Below the conversation the pane gets at most as much as that, see LaneApp.lines_left(), and there no tile is higher than the pane."""
-        app, tiles = self.app, [t for t in self.tiles.values() if t.is_attached]
+        """The open tile has all the room; what plugins show above the message box gets a fifth, and a question what it needs."""
+        app = self.app
         if not app.is_running:  # closing
             return
-        bottom, box = app.base.query_one("#bottom"), app.base.query_one("#right")
-        large, below, high = (
-            app.base.has_class("large"),
-            app.base.has_class("below"),
-            lambda w: w.outer_size.height + w.styles.margin.height,
+        box, most = app.base.query_one("#bottom"), max(0, app.lines_left("#dock") - 1)
+        need = sum(w.outer_size.height + w.styles.margin.height for w in box.children)
+        room = (
+            min(most, need)
+            if app.question(app.current)
+            else min(app.size.height // 5, most - 2 if most > 4 else 0)
         )
-
-        def limit(box: Widget, room: int) -> None:
-            box.styles.max_height = room
-            box.set_class(room == 0, "none")
-
-        most = max(0, app.lines_left("#dock") - 1)  # without the line of your message at the top
-        need, room = sum(map(high, bottom.children)) + bool(tiles and not below), most - 2 if most > 4 else 0
-        limit(
-            bottom, some := min(most, need) if app.question(app.current) else min(app.size.height // 5, room)
-        )  # a question says itself how long it is
-        most -= min(some, need)
-        if large or not below:
-            if box.styles.has_rule(
-                "max_height"
-            ):  # without it Textual lays out the whole screen again, each time
-                box.styles.max_height = None
-            box.remove_class("none")
-        else:
-            limit(box, room := min(max(3, most // 2), most - 2 if most > 4 else 0))  # 3: a title and a line
-
-        def fit(t: Tile, h: int) -> None:
-            t.styles.max_height, t.body.styles.max_height = (
-                h - 1,
-                h - 2,
-            )  # without its title and the empty line below it
-
-        for t in tiles:
-            some = t.table or t.plot and not isinstance(t.plot, Picture) or t.b.get("end")
-            if t.styles.has_rule("max_height") and (t.has_class("large") or not below and not some):
-                t.styles.max_height = t.body.styles.max_height = None
-            if t.has_class("large") and t.plot and t.body.size.height:
-                t.plot_in(t.body.size.height, True)
-        if not tiles or large:
-            return
-        whole = max(3, room - 1) if below else box.size.height
-        room = whole - sum(high(w) for w in box.children if not isinstance(w, Tile))
-        plots = [t for t in tiles if t.plot and not isinstance(t.plot, Picture)]
-        need = {
-            t: 2 + (len(t.table.rows) + 1 if t.table else t.body.virtual_size.height)
-            for t in tiles
-            if t.table or t.b.get("end") and t.body.virtual_size.height
-        }
-        for t in tiles if below else ():
-            if t not in need and not t.plot:
-                fit(t, whole)
-        room -= sum(high(t) for t in tiles if t not in need and t not in plots)
-        for n, t in enumerate(plots):  # they fill what the others leave, and none is too low to read
-            fit(
-                t,
-                h := min(
-                    max(PLOT, (room - sum(min(x, LEAST) for x in need.values())) // (len(plots) - n)),
-                    max(3, whole),
-                ),
-            )
-            t.plot_in(h - 2)
-            room -= h
-        for n, t in enumerate(sorted(need, key=lambda t: need[t])):
-            h = max(
-                LEAST, room // (len(need) - n)
-            )  # one that needs less may grow so far, and then this is asked again
-            room -= min(h, need[t])
-            fit(t, min(h, whole) if below else h)
-        if (now := [(t, t.styles.max_height, t.size.height) for t in tiles]) != self.shared:
-            self.shared = now
-            if t := self.tiles.get(self.sight.get(app.current)):
-                app.call_after_refresh(t.scroll_visible, animate=False)
+        box.styles.max_height = room
+        if (t := self.large) and t.plot and t.body.size.height:
+            t.plot_in(t.body.size.height, True)
 
     def places(self) -> list[Widget]:
-        """All that can have the keys: tiles, and what plugins have put into a panel."""
-        boxes = [self.app.base.query_one(x) for x in ("#top", "#right", "#bottom")]
+        """All on the screen that can have the keys: the open tile, and what plugins have put into a panel."""
+        boxes = [self.app.base.query_one(x) for x in ("#top", "#pane", "#bottom")]
         return [w for box in boxes for w in box.query("*") if w.can_focus and w.is_on_screen]
 
     def enter(self) -> None:
-        """Into the pane, or if there is none into the list below the message; from there back to the message."""
+        """Into the tile that was shown or that you were in last, or if there is none into the list below the message; from there back to the message."""
         places, dock = self.places(), self.app.base.query_one("#dock")
-        if self.app.focused in (places or [dock]):
+        if self.app.focused in places or self.app.focused is dock and not self.listed:
             self.app.type()
+        elif self.large or self.listed:
+            self.open_tile(
+                self.large or max(self.listed.values(), key=lambda t: self.times.get(t.b["id"], 0))
+            )
         elif places:
-            max(enumerate(places), key=lambda x: (self.when(x[1]), x[0] * isinstance(x[1], Tile)))[
-                1
-            ].focus()  # among widgets the first
+            places[0].focus()
         elif dock.rows:  # ty: ignore[missing-attribute]
             dock.enter()  # ty: ignore[missing-attribute]
         else:
             self.app.notify("there is no pane, agent or job to go to; /show FILE opens a pane")
 
     def step(self, n: int) -> None:
-        """To the next place: from the conversation into the pane, through all that is in it, and to the message box; -1: back. And round again."""
-        prompt, talk = (
-            self.app.base.query_one("#prompt"),
-            [None] * bool(self.app.blocks.get(self.app.current)),
-        )
+        """To the next place: from the conversation, or the tile that stands there, to the message box; -1: back. And round again."""
+        prompt = self.app.base.query_one("#prompt")
+        talk = [None] * (bool(self.app.blocks.get(self.app.current)) and not self.large)
         places = [*talk, *self.places(), prompt]
         at = places.index(self.app.focused) if self.app.focused in places else 0
         to = places[(at + n) % len(places)]
         self.app.type() if to is prompt else to.focus() if to else self.app.call(self.app.go_in)
 
     def open(self, b: BlockInfo) -> None:
-        """A table of the conversation, large; leaving it closes it."""
+        """A table of the conversation; leaving it closes it."""
         self.opened[b["id"]], self.from_ = b, self.app.top()
         self.app.draw_panels()
-        tile = self.tiles[b["id"]]
-        self.enlarge(tile, True)
-        self.app.call_after_refresh(tile.focus)
+        self.open_tile(self.tiles[b["id"]])
+
+    def open_tile(self, tile: Tile, enter: bool = True) -> None:
+        """In the place of the conversation, or of the one that was open. enter: it has the keys, or the first widget in it that takes some."""
+        self.forget()
+        if not (t := self.large):
+            self.since[self.app.current] = time.time()
+        elif t is not tile:
+            self.release(t)
+        self.new.discard(tile.b["id"])
+        for t in self.tiles.values():
+            t.set_class(t is tile, "large")
+        self.app.base.add_class("large")
+        tile.name_it()
+        self.app.draw_panels()
+        its = (w for w in tile.live.query("*") if w.can_focus) if tile.live else ()
+        to = tile.live if tile.live and tile.live.can_focus else next(iter(its), tile)
+        if enter:
+            self.app.call_after_refresh(lambda: self.large is tile and to.focus())
+
+    def put_away(self) -> None:
+        """The conversation again, where you were in it."""
+        self.uncover()
+        self.app.base.remove_class("large")
+        self.app.type()
+        self.app.draw_panels()
+
+    def elsewhere(self) -> None:
+        """You go to another agent: its conversation, or the tile of it that you had open."""
+        self.forget()
+        if t := self.large:
+            self.release(t)
+        for t in self.panels.values():
+            t.remove_class("large")
 
     def leave(self) -> None:
         """Back to the conversation, to another place in it: nothing covers it any more."""
-        self.opened.clear()
         self.app.spot = 0, (None, 0), 0
-        for t in self.tiles.values():
-            if t.has_class("large"):
-                self.enlarge(t, False)
+        self.uncover()
         self.app.draw_panels()
 
-    def again(self, name: str) -> None:
-        """You ask for it yourself: it comes at once, also if you have closed it."""
-        for id, b in self.app.pinned.get(self.app.current, {}).items():
+    def uncover(self) -> None:
+        self.forget()
+        if t := self.large:
+            t.remove_class("large")
+            self.release(t)
+
+    def release(self, t: Tile) -> None:
+        """You leave the open tile. What you saw only in passing is not kept."""
+        if not self.opened.pop(t.b["id"], None) and t.b.get("passing"):
+            self.unshow(t)
+
+    def unshow(self, t: Tile) -> None:
+        t.b["closed"] = True
+        t.remove_class("large")
+        self.app.send("unshow", id=t.b["id"])
+
+    def forget(self) -> None:
+        """What you have asked for need not open any more."""
+        a, self.asked = self.asked, None
+        if a and a.passing:
+            self.app.send("unshow", session=a.agent, name=a.name)
+
+    def again(self, name: str, passing: bool = False) -> None:
+        """You ask for it yourself: it opens at once, also if you have closed it, or as soon as it is there. passing: leaving closes it."""
+        self.forget()
+        self.asked = Asked(self.app.current, name, self.app.written, passing)
+        self.shut.discard(f"panel-{name}")
+        for b in self.app.pinned.get(self.app.current, {}).values():
             if b["pane"] == name:
                 b["closed"] = False
-                self.shown(self.app.current, id)
         self.app.draw_panels()
 
     def close(self, tile: Tile) -> bool | None:
         """It stays closed, also in the next lane, until somebody shows it again."""
         if self.opened.pop(id := tile.b["id"], None):  # back to where it stands in the conversation
-            self.enlarge(tile, False)
-            self.app.draw_panels()
+            self.put_away()
             return self.app.call_after_refresh(self.back, id)
-        tile.b["closed"] = True
-        self.app.send("unshow", id=id)
+        if "panel" in tile.b:
+            self.drop(tile)
+            self.shut.add(id)
+        else:
+            self.unshow(tile)
         self.app.draw_panels()
 
     def keep(self, b: BlockInfo, stand: dict[str, Any]) -> None:
@@ -880,13 +895,28 @@ class Pane:
         else:
             self.app.type()
 
-    def enlarge(self, tile: Tile, on: bool | None = None) -> None:
-        on = not tile.has_class("large") if on is None else on
-        for t in self.tiles.values():
-            t.set_class(on and t is tile, "large")
-        self.app.base.set_class(on, "large")
-        tile.name_it()
-        self.app.show_keys()
-        self.share()
-        if not on:  # there are others above it again
-            self.app.call_after_refresh(lambda: tile.has_focus and tile.scroll_visible(animate=False))
+    def line(self) -> tuple[Text, list[dict[str, Any]]] | None:
+        """For the list below the message box. What is new is marked until you have opened it."""
+        if not (tiles := [*self.listed.values()]):
+            return None
+        name = lambda t: Text(t.b.get("pane") or "", "cyan" if t.b["id"] in self.new else "")
+        line, room = Text("  ·  ", "dim").join(map(name, tiles)), self.app.base.query_one("#dock").room  # ty: ignore[missing-attribute]
+        if line.cell_len > room:
+            # those that are new first, the last one before the others, and how many there are more
+            first = sorted(tiles, key=lambda t: -self.times[t.b["id"]] if t.b["id"] in self.new else 0)
+            ends = itertools.accumulate(name(t).cell_len + 5 for t in first)
+            n = max(1, sum(end - 5 + len(f"  +{len(first)}") <= room for end in ends))
+            line = Text("  ·  ", "dim").join(map(name, first[:n])).append(f"  +{len(first) - n}", "dim")
+        rows = [
+            {
+                "id": t.b["id"],
+                "text": Text("● " if t.b["id"] in self.new else "  ", "cyan")
+                .append_text(name(t))
+                .append_text(t.more),
+                "do": lambda t=t: self.open_tile(t),
+                "stay": True,
+                "keys": {"delete": ("close", lambda t=t: self.close(t))},
+            }
+            for t in tiles
+        ]
+        return line, rows

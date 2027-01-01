@@ -22,7 +22,7 @@ from lane.client import STANDS
 from lane.core.config import LEVELS, SETTINGS
 from lane.core.wire import BlockInfo, SessionInfo
 from lane.live import charts
-from lane.ui.api import app, command, key, panel, render, renderers
+from lane.ui.api import app, command, key, panel, panels, render, renderers
 from lane.ui.choices import short, span
 from lane.ui.code import Marked, Output, coloured, highlight, settled
 from lane.ui.curves import Curves, frames
@@ -538,7 +538,9 @@ def status() -> Text:
             out.append("  @all go on: its agents, too", "dim")
         if app.lanes:
             out.append(f"  {short(str(app.root))}", "dim")
-        if works and app.typing:  # elsewhere it brings you back to the message
+        if app.pane.answered:
+            out.append("  ● new answer", "cyan")
+        if works and app.typing and not app.pane.large:  # elsewhere it brings you back to the message
             out.append("  esc stops", "dim")
     if s.get("model"):
         out.append(
@@ -585,16 +587,22 @@ def working() -> bool | str | None:
 
 @key(
     "escape",
-    "stop the agent, else decline a question; elsewhere back to the message box",
+    "back to the conversation and the message box; there stop the agent, else decline a question",
     typing=True,
     short="back",
 )
 def escape() -> None:
+    if (
+        app.pane.asked and not app.pane.asked.passing
+    ):  # it may never come, and is no reason to do nothing else
+        app.pane.forget()
     asked = app.question(app.current)
     if asked and not app.answers(asked, time.time()):  # it came just now, so you meant something else
         asked = None
     if not app.typing:
         app.type()
+    elif app.pane.large or app.pane.asked and app.pane.asked.passing:
+        app.pane.put_away()
     elif app.whole and app.whole[1].is_attached:
         app.close_whole()
     elif asked and not (
@@ -612,6 +620,8 @@ def escape() -> None:
 
 
 def scroll(n: int) -> None:
+    if app.pane.large:
+        return app.pane.large.page(n)
     page = app.log_view.size.height - 2
     if n < 0 or app.reading:  # else you are at the end and stay there
         app.log_view.scroll_relative(
@@ -623,9 +633,7 @@ key("shift+down", "next message, yours or the answer", short="message")(lambda: 
 key("shift+up", "previous message, yours or the answer; also from the message box, while the agent works")(
     lambda: app.go_message(-1)
 )
-key("tab", "into the pane, or back to the message box", short=lambda: "pane" if app.pane.places() else "")(
-    lambda: app.pane.step(1)
-)
+key("tab", "on to the message box, and from there back")(lambda: app.pane.step(1))
 key(
     "Z",
     "hide all steps: only your messages and the last answer to each; again: everything",
@@ -667,7 +675,7 @@ key("alt+q", "quote the selected text in your message", typing=True)(lambda: app
 key("alt+t", "think more: the next thinking level, after the highest the lowest", typing=True)(
     lambda: level_step()
 )
-key("shift+tab", "back to the place before: the message box, the pane, the conversation", typing=True)(
+key("shift+tab", "back to the place before: the message box, or what stands above it", typing=True)(
     lambda: app.pane.step(-1)
 )
 key("ctrl+l", "choose a model")(lambda: app.run_command("/model"))
@@ -680,7 +688,7 @@ key(
 key("ctrl+z", "suspend lane; `fg` brings it back")(lambda: app.press_z())
 key(
     "ctrl+down",
-    "into the pane beside the conversation, or without one into the list below the message box; and back",
+    "open what was shown last in the pane, or without that the list below the message box; and back",
     typing=True,
 )(lambda: app.pane.enter())
 key("ctrl+minus", "undo in the message box")(lambda: app.base.query_one("#prompt").action_undo())
@@ -944,7 +952,7 @@ def fold(args: str) -> Coroutine[None, None, None] | None:
     app.fold_kind(args or "tool")
 
 
-@command("show", "a file in the pane, as a table if it is one: /show results.json")
+@command("show", "open a file, as a table if it is one, or what is in the pane: /show results.json")
 def show(args: str) -> None:
     if not args:
         app.begin("/show ")
@@ -952,7 +960,11 @@ def show(args: str) -> None:
     with contextlib.suppress(ValueError):  # an apostrophe
         args = word[0] if len(word := shlex.split(args)) == 1 else args  # in quotes, as @ writes it
     app.pane.again(args)
-    app.send("show", path=args)
+    if any(p["name"] == args for p in panels):
+        if f"panel-{args}" not in app.pane.panels:
+            app.notify(f"the panel {args} is empty; it opens when it shows something")
+    else:  # the agent knows all others, also by their names
+        app.send("show", path=args)
 
 
 @command("tour", "the interface, explained in a made-up project; then you are back here")

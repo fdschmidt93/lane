@@ -6,23 +6,23 @@ The Python in them is real: the agent runs it in its session, and you can type i
 
 - Charts: [ask about what you see](#ask-about-what-you-see) · [a sweep](#a-sweep-as-a-heatmap) · [noisy runs](#noisy-runs-while-they-train) ·
   [one zoom](#two-charts-with-one-zoom) · [a page](#a-page-to-point-at) · [formulas](#formulas-and-diagrams) · [tables](#a-table-to-sort-and-search)
-- lane: [the pane](#runs-beside-the-conversation) · [agents](#four-agents-side-by-side) · [a team](#a-team-of-agents) ·
+- lane: [the pane](#runs-that-you-watch) · [agents](#four-agents-side-by-side) · [a team](#a-team-of-agents) ·
   [the interface](#the-interface-changes-while-you-look) · [all projects](#all-projects-in-one-window)
 
 Charts as pictures need kitty or Ghostty (herdr in them is fine), and tgk, which lane downloads once if you say yes. [Tables, charts and the pane](../pane.md) has all keys.
 
 ## Ask about what you see
 
-Point at a curve, zoom to its spike, and have the chart smoothed: it changes in place and keeps the zoom. The agent then reads which steps you see.
+Point at a curve, have the chart smoothed, and zoom to the spike. The agent then reads which steps you see.
 
-![Three loss curves; one has a spike. It is zoomed to, smoothed on a log axis, and the agent says what happened there](charts.gif)
+![Three loss curves; one has a spike. They are smoothed on a log axis, the spike is zoomed to, and the agent says what happened there](charts.gif)
 
 ```python
 from visuals import line, state
 loss = line("runs.jsonl", y="loss", by="run", smooth=0.8)
 loss["yAxis"]["type"] = "log"
-show(loss, "loss")
-state("loss")["x"]    # the steps that the user has zoomed to
+show(loss)
+state()["x"]    # the steps that the user has zoomed to
 ```
 
 ## A sweep as a heatmap
@@ -33,12 +33,12 @@ Two columns are the axes, a third is the colour. Drag an end of the scale, and o
 
 ```python
 from visuals import heatmap
-show(heatmap("sweep.csv", x="lr", y="batch", value="ndcg", label={"show": True}), "nDCG@10")
+show(heatmap("sweep.csv", x="lr", y="batch", value="ndcg", label={"show": True}))
 ```
 
 ## Noisy runs, while they train
 
-`smooth` draws the exponential mean, as TensorBoard does, and pale behind it what was logged. The curves follow the file.
+`smooth` draws the exponential mean, as TensorBoard does, and pale behind it what was logged. With a name the curves are in the pane and follow the file.
 
 ![Three noisy reward curves grow while they train, each with its smoothed line](smooth.gif)
 
@@ -50,13 +50,13 @@ show(line("runs.jsonl", y="reward", by="run", smooth=0.95), "reward")
 
 ## Two charts with one zoom
 
-Zoom or point at one, and the other shows the same steps. `Enter` makes them large.
+Zoom or point at one, and the other shows the same steps.
 
-![Loss and learning rate side by side, made large and zoomed together to where the schedule starts again](beside.gif)
+![Loss and learning rate side by side, zoomed together to where the schedule starts again](beside.gif)
 
 ```python
 from visuals import beside, line
-show(beside(line("log.jsonl", y="loss"), line("log.jsonl", y="lr")), "loss and lr")
+show(beside(line("log.jsonl", y="loss"), line("log.jsonl", y="lr")))
 ```
 
 ## A page to point at
@@ -67,8 +67,8 @@ When no chart fits, the agent writes HTML. Its scripts run, and the mouse works 
 
 ```python
 from IPython.display import HTML
-show(HTML(page), "attention")    # page: the text of the page, with the data in it
-show("report.html", "report")    # a file works, too
+show(HTML(page))         # page: the text of the page, with the data in it
+show("report.html")      # a file works, too
 ```
 
 ## Formulas and diagrams
@@ -91,7 +91,7 @@ $$
 
 ## A table to sort and search
 
-`Ctrl+↓` goes into it, `←` `→` choose a column, `Shift+↓` sorts by it, and letters search. This works in every terminal.
+`↓` and `Enter` open it, `←` `→` choose a column, `Shift+↓` sorts by it, and letters search. This works in every terminal.
 
 ![A table of 27 results is sorted by nDCG and narrowed to one task](table.gif)
 
@@ -99,11 +99,11 @@ $$
 show("results.json", "results")
 ```
 
-## Runs beside the conversation
+## Runs that you watch
 
-Curves and a table follow their files, while the agent waits for the end of the runs.
+Curves and a table follow their files, while the agent waits for the end of the runs. `↓` and `Enter` open one in the place of the conversation.
 
-![Curves of three runs grow while they train, with a table below them](pane.gif)
+![The list below the message box opens; the curves of three runs stand in the place of the conversation and grow while they train](pane.gif)
 
 ```python
 bg(bash, "python3 train.py", name="train")

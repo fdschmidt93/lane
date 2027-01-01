@@ -1056,11 +1056,12 @@ async def test_a_text_in_a_panel(ui):  # noqa: F811
         fake.root / ".lane/ui",
         "a",
         USE
-        + "app.log_ = Text('a-long-name-' * 6, no_wrap=True, overflow='ellipsis')\n@panel('p')\ndef p(): return app.log_\n",
+        + "app.log_ = Text('a-long-name-' * 12, no_wrap=True, overflow='ellipsis')\n@panel('p')\ndef p(): return app.log_\n",
     )
     app.tick()
+    app.run_command("/show p")
     await until(lambda: "a-long" in seen(app) and "…" in seen(app))
-    assert seen(app).count("a-long-") < 6
+    assert seen(app).count("a-long-") < 12
     app.log_.append("\nMORE")
     app.draw_panels()
     await until(lambda: "MORE" in seen(app))

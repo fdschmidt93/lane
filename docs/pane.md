@@ -1,6 +1,7 @@
 # Tables, charts and the pane
 
-What you or an agent show stands in the pane beside the conversation, and follows its file.
+What you or an agent show with a name is kept in the pane, and follows its file. The line `pane` below the message box lists it, in colour and first what you have not seen yet.
+`↓` and `Enter` open it in the place of the conversation, and you can write meanwhile. What an agent shows without a name stands in the conversation.
 
 | You write | |
 |---|---|
@@ -11,27 +12,31 @@ What you or an agent show stands in the pane beside the conversation, and follow
 
 | An agent writes | |
 |---|---|
-| `show("results.json", "results")` | the file, as the tile `results` |
+| `show("results.json", "results")` | the file, in the pane as `results` |
 | `show(rows, "jobs")` | a DataFrame or a list of dicts; the same name replaces it |
 | `show(rows)` | in the conversation instead. `Enter` on it opens it in the pane |
 | `show("runs.jsonl", "loss", y="loss", by="run")` | curves that follow the file |
 
 ## Keys
 
-`Ctrl+↓` goes into the pane and back, `Tab` to the next tile. A click on the `×` of a tile or `Delete` closes it until it is shown again.
+| | |
+|---|---|
+| `↓`, then `Enter` | opens what you choose in the line `pane`. `Shift+↓` jumps there past agents and jobs. `Ctrl+↓` opens what was shown last |
+| `Esc` | brings the conversation back, and so does a message that you send. `● new answer` below says that the agent has finished behind it |
+| `Tab` | from what is open to the message box, and back if that is empty |
+| `Delete` or backspace, there or in the list, `/close` or the `×` | closes it until it is shown again |
 
 | In a table | |
 |---|---|
 | letters | search |
 | `←` `→` | choose a column; `Shift+↑` `Shift+↓` sort by it |
-| `Enter` | makes it large, and shows all of a row. What you send makes it small again |
+| `↑` `↓` | choose a row, which stands below in full |
 | `Ctrl+X` | copies what you see as CSV |
 
 | In a chart | |
 |---|---|
 | the mouse | shows the values of a point |
 | a click, then the wheel or `+` `-` | zooms; dragging or `←` `→` move, `0` shows all |
-| `Enter` | makes it large |
 | `Y`, `y`, `q` | copies the picture; the numbers; quotes them in your message |
 
 Of long tables you see the first 10,000 rows and 200 columns, and the agent that shows one reads the first 50 rows.

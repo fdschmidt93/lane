@@ -298,7 +298,7 @@ Blocks are dicts `{"id", "kind", "time", …}`; a later block with the same id r
 `md` says the same as Markdown, for clients that do not draw a kind themselves. `all` is the name of a file in the folder `tables/` of the
 session with up to 10,000 rows, a JSON list, or with the option of a chart that has all points; only the terminal reads it. `stamp` is another one when these rows are.
 
-A block with `pane`, a name, comes from `show(value, name)` and stands beside the conversation. It can be of any kind, and its id is always
+A block with `pane`, a name, comes from `show(value, name)` and is listed below the message box instead of standing in the conversation. It can be of any kind, and its id is always
 the same for a name, `<ids>-pane-<name>`. Each time it comes it replaces the earlier one as a whole, also by another kind. With
 `state: "gone"` it is to be removed, with `closed: true` the user has closed it (`unshow {session, id}`); it stays so while only its file changes, and opens when it is shown again, which says `closed: false`. `stand` is how the user has it: `{zoom, hidden}` of a chart, `{search, sort: [column, down?]}` of a table. `follows` is the file it shows; it comes
 again when that changes, at most once a second, and with `trouble`, a text for the title, if the file is gone or stays unreadable: the rest is then what was read last. `of`

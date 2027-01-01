@@ -169,8 +169,8 @@ def show(
     x: str | None = None,
     by: str | None = None,
 ) -> None:
-    r"""Show something to the user, and print it for you as well. It stands in the conversation. With a `name` it stays in the pane beside it and follows
-    changes of a file: for what runs for long.
+    r"""Show something to the user, and print it for you as well. It stands in the conversation. With a `name` it is kept in the pane instead, which the user
+    opens, and follows changes of a file: for what runs for long.
 
     Examples:
         show(rows); show("results.json")  # tables: list[dict], DataFrame, json, jsonl, csv, parquet

@@ -12,15 +12,15 @@ it keeps in plain variables stays. Which folder decides where it counts:
 
 # How to go about it
 
-1. For something that watches a command, a service or files, begin with a copy of [monitor.py](monitor.py): it has a panel, a list
-   below the message box, a command and a message to you, and polls without blocking.
+1. For something that watches a command, a service or files, begin with a copy of [monitor.py](monitor.py): it has a line
+   below the message box that opens as a list, a command and a message to you, and polls without blocking.
 2. Save it: `write(me.folder / "ui/jobs.py", source)`.
 3. Look at it: `from lane.api import ui; print(ui.look())` gives the user's screen as text, after your last save. None: you are not on screen.
 4. If something fails, the default is used and you are told the line. "not loaded" means that the project is not trusted (the user
    types /trust) or that the sandbox is on: then only `~/.config/lane/ui` counts.
 
-A table, a text or a file that the user should keep in view needs no plugin: `show("results.json", "name")` puts it into the pane
-and follows the file, `show(rows, "name")` replaces it there. The user can sort, search, enlarge and copy it.
+A table, a text or a file that the user comes back to needs no plugin: `show("results.json", "name")` puts it into the pane
+and follows the file, `show(rows, "name")` replaces it there. The user can sort, search and copy it.
 
 You need not read lane's source for this. To change something that is there already, copy its function from `ui/defaults.py` or, for
 agents and jobs, `ui/agents.py`, for the history `ui/history.py`, in lane's folder: the newest entry for a kind, key, panel, dock or command wins.
@@ -38,8 +38,8 @@ agents and jobs, `ui/agents.py`, for the history `ui/history.py`, in lane's fold
     def dot(code):                          # None: as code. app.draw_anew(code) asks again, such as when a picture is ready
         return app.state.get(code)
 
-    @panel("todo", "right")                 # right, top, bottom or status
-    def todo():                             # None hides it
+    @panel("todo", "bottom")                # always there: top, bottom (above the message box) or status
+    def todo():                             # None hides it. Without a place it is in the pane, see below
         return app.state.get("todo")        # what you shared: ui.set("todo", …)
 
     @key("ctrl+t", "run the tests")
@@ -64,7 +64,7 @@ A renderer returns text, anything from Rich (Text, Markdown, Syntax, Table, Grou
 `None, None` the block is hidden. A panel does too; make its widget once, keep it in a variable and return the same one each time.
 
 A widget can be composed of others, all of Textual's work: `Horizontal`, `Vertical`, `Grid` for tiles side by side,
-`TabbedContent`, `DataTable`, `Tree`, `Sparkline`, `ProgressBar`. The user goes into a panel with ctrl+down, on with tab, and back with escape.
+`TabbedContent`, `DataTable`, `Tree`, `Sparkline`, `ProgressBar`. The user goes into a panel with ctrl+down and back with escape.
 While it is there, the line above the message shows the keys: those of `def hints(self): return [("enter", "open")]` of your widget, and those of a
 `@key("w", "wrap long lines", short="wrap")` in the conversation.
 
@@ -90,8 +90,8 @@ While it is there, the line above the message shows the keys: those of `def hint
   `asyncio.create_subprocess_exec(…)`. It ends when its line or file changes or goes. `app.call(f)` runs it once, now.
 - Keys, commands and `@on` functions may be `async`, too. What blocks for 8 seconds has the interface started again without
   your plugin, until its file changes.
-- `right` is 36 columns wide, 33 of them for text, and above the message box while the window has fewer than 100: use short lines with
-  `Text(…, no_wrap=True, overflow="ellipsis")`, or change the width: `css("#right { width: 50; }")`. A dock is always visible.
+- `@panel("name")` puts it into the pane: listed below the message box, and when the user opens it in the place of the conversation, so there is room for much.
+  What should always be in sight is a panel at the `bottom` or a dock, in few lines: `Text(…, no_wrap=True, overflow="ellipsis")`.
 - `app.notify(text, title="", severity="information", timeout=5)` tells the user; severity is information, warning or error.
 - `app.wake(text)` tells the agent on screen and starts its turn: only for what it should act on, and once.
 

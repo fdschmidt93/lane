@@ -166,7 +166,7 @@ def _show(value: Any, name: str | None) -> None:
     # what is updated in a loop or by a timer: once is enough
     again = name is not None and known is not None and (not out or known in (out, YOU))
     # also what you have closed: it is shown anew
-    opens = {"closed": False} if name is not None and (not again or known == YOU) else {}
+    opens = {"closed": False} if name is not None and not again else {}
     if name is not None:
         _printed[where["id"]] = out or True
     if there and (
@@ -225,6 +225,7 @@ def beside(path: str, name: str | None = None) -> None:
         _resume(p)
     else:
         block("notice", text=f"there is no file {path}", level="error")
+        block("", state="gone", id=id, pane=name)
 
 
 def _for_agent(kind: str, fields: dict[str, Any]) -> str:

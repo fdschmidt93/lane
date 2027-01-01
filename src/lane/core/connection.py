@@ -60,6 +60,7 @@ class Client:
 
     def close(self) -> None:
         self.sup.clients.discard(self), self.sup.holders.discard(self)
+        self.sup.look_away(self)
         if s := self.sup.sessions.get(self.shows):
             self.sup.changed(s)
         for s in self.sup.sessions.values():
@@ -224,11 +225,16 @@ class Client:
 
     def do_show(self, m: Request) -> None:
         s = self.session(m)
-        self.sup.close_pane(s, f"{s.ids}-pane-{m.get('name') or m['path']}", closed=False)
+        b = s.blocks.get(id := f"{s.ids}-pane-{m.get('name') or m['path']}")
+        # from the list of jobs you look at it in passing, unless it is in the pane already
+        kept = b and not b.get("closed") and not b.get("passing")
+        self.sup.look(self, id, bool(m.get("passing")) and not kept)
+        if b:
+            self.sup.block(s, {**b, "closed": False, "asked": True})
         self.sup.reach(s, "show", path=m["path"], name=m.get("name"))
 
     def do_unshow(self, m: Request) -> None:
-        self.sup.close_pane(self.session(m), m["id"])
+        self.sup.look_away(self, m.get("id") or f"{self.session(m).ids}-pane-{m['name']}")
 
     def do_stand(self, m: Request) -> None:
         self.sup.keep_stand(self.session(m), m["id"], m["stand"])

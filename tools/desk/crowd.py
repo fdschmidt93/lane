@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lane's interface with hundreds of agents that are made up: teams, agents below agents, questions, failures and long names, all at work at once.
+"""lane's interface with hundreds of agents that are made up: teams, agents below agents, questions, failures, long names, jobs and what they show, all at work at once.
 No model, no sessions, no tokens; everything that you do in it reaches only this program.
 
     uv run tools/desk/crowd.py [N] [--rate 10] [--seconds 60]
@@ -44,6 +44,8 @@ class Crowd:
         self.sessions: dict[str, SessionInfo] = {}
         self.blocks: dict[str, list[BlockInfo]] = {}
         self.asks: dict[str, asyncio.Event] = {}
+        self.works: dict[str, asyncio.Task[None]] = {}
+        self.closed: set[str] = set()  # the ids of what the user has closed in the pane
         self.root.mkdir(), (self.root / ".lane").mkdir()
         self.add("main", None, "Review the training code, then fix what stands.", status="working")
         self.add("main-2", None, "Why is the loss nan after step 4,000?", status="idle")
@@ -79,12 +81,13 @@ class Crowd:
             "name": name,
             "status": status,
             "parent": parent,
+            "since": time.time(),
             "task": task,
             "model": "lab/some-model-4.1",
             "thinking": "high",
             "levels": ["off", "high", "max"],
             "tags": [*tags],
-            "usage": {"input": 0, "cached": 0, "output": 0, "cost": 0.0},
+            "usage": {"input": 0, "cached": 0, "written": 0, "output": 0, "cost": 0.0},
             "context": 9000,
             "window": 128000,
             "root": str(self.root),
@@ -92,11 +95,34 @@ class Crowd:
             "jobs": [],
             "timers": 0,
             "unread": [],
+            "earlier": dict.fromkeys(("input", "cached", "written", "output", "cost"), 0),
+            "alone": True,
+            "screens": 1,
+            "ended": [],
+            "heard": 0,
+            "rests": True,
+            "change": None,
+            "hit": None,
+            "input": ["text"],
+            "alive": True,
+            "ids": name,
+            "was": [],
+            "report": "",
+            "began": None,
+            "folder": name,
+            "done_at": None,
+            "seen": 0,
         }
         self.sessions[name], self.blocks[name] = s, [{"id": f"{name}-task", "kind": "user", "text": task}]
         if parent:
             self.blocks[parent].append({"id": f"{name}-card", "kind": "agent", "name": name, "task": task})
         return name
+
+    def family(self, name: str) -> list[str]:
+        out = [name]
+        for n in out:
+            out += [x for x, s in self.sessions.items() if s["parent"] == n]
+        return out
 
     async def client(self, r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
         self.w = w
@@ -117,6 +143,35 @@ class Crowd:
             elif m["op"] == "answer":
                 self.send("asked", id=m["id"])
                 self.asks.pop(m["id"]).set()
+            elif m["op"] in ("agent.stop", "end"):
+                its = self.family(m["session"])
+                for n in reversed(its):
+                    for x in (n, f"{n} shows"):
+                        self.works.pop(x).cancel() if x in self.works else None
+                    self.sessions[n]["jobs"] = []
+                    if m["op"] == "agent.stop":
+                        self.sessions[n]["alive"] = False
+                        self.status(n, "stopped" if self.sessions[n]["parent"] else "idle")
+                    else:
+                        del self.sessions[n], self.blocks[n]
+                        self.send("gone", name=n, spent=0.0)
+                new = (
+                    {}
+                    if any(not s["parent"] for s in self.sessions.values())
+                    else {"new": self.add("main", None, "", "idle")}
+                )
+                if new:
+                    self.send("blocks", session="main", blocks=[])
+                    self.send("session", session=self.sessions["main"])
+                self.send("answer", rid=m["rid"], agents=len(its) - 1, jobs=0, **new)
+            elif m["op"] == "unshow":
+                self.closed.add(m.get("id") or f"{m['session']}-pane-{m['name']}")
+            elif m["op"] == "show" and m.get("passing"):  # the output of a job
+                id = f"{m['session']}-pane-{m['name']}"
+                self.closed.discard(id)
+                end = "```\n" + Path(m["path"]).read_text()[-5000:] + "\n```"
+                it = {"kind": "say", "md": end, "end": True, "closed": False, "passing": True}
+                self.block(m["session"], id=id, pane=m["name"], **it)
             elif m["op"] == "user":
                 self.block(m.get("session", "main"), kind="user", text=m["text"])
             elif m.get("rid"):
@@ -135,17 +190,66 @@ class Crowd:
     def status(self, name: str, status: str, **kw: object) -> None:
         s = self.sessions[name]
         s.update(kw, status=status)
-        s.setdefault("began", time.time())
+        s["began"] = s["began"] or time.time()
         if status in ("done", "failed"):
             s["done_at"] = time.time()
         self.send("session", session=s)
 
+    def job(self, name: str, job: str) -> Path:
+        """A job of this agent, and the file it writes."""
+        log = self.root / f"{name}-{job}.log"
+        log.write_text("")
+        self.sessions[name]["jobs"].append(
+            {
+                "name": job,
+                "kind": "shell",
+                "title": f"python {job}.py",
+                "since": time.time(),
+                "path": str(log),
+                "ended": None,
+                "how": None,
+            }
+        )
+        return log
+
+    async def show(self, name: str) -> None:
+        """Curves, a table and a log that grow, and the jobs that write them."""
+        logs = [self.job(name, job) for job in ("train", "eval")]
+        runs: dict[str, list[list[float]]] = {"1e-4": [], "3e-4": [], "1e-3": []}
+        for step in range(10**6):
+            for n, points in enumerate(runs.values()):
+                points.append([step, 6 / (1 + step / (9 + 20 * n)) + random.random() / 5])
+            lines = [{"name": run, "points": points[-500:]} for run, points in runs.items()]
+            rows = [[run, step, round(points[-1][1], 3)] for run, points in runs.items()]
+            for log in logs:
+                with log.open("a") as f:
+                    f.write(f"step {step}  loss {rows[0][2]}\n")
+            end = "```\n" + "\n".join(logs[0].read_text().splitlines()[-200:]) + "\n```"
+            its: dict[str, dict[str, object]] = {
+                "loss": {"kind": "curves", "lines": lines, "x": "step", "ends": None, "md": "the loss"},
+                "results": {
+                    "kind": "table",
+                    "columns": ["run", "step", "loss"],
+                    "rows": rows,
+                    "total": 3,
+                    "md": "",
+                },
+                "log": {"kind": "say", "md": end, "end": True},
+            }
+            for pane, b in its.items():
+                id = f"{name}-pane-{pane}"
+                self.block(name, id=id, pane=pane, **b, **({"closed": True} if id in self.closed else {}))
+            self.send("session", session=self.sessions[name])
+            await asyncio.sleep(1)
+
     async def go(self) -> None:
         names = [n for n, s in self.sessions.items() if s["parent"]]
         async with asyncio.TaskGroup() as g:
+            for n in ["main", *names[::10]]:
+                self.works[f"{n} shows"] = g.create_task(self.show(n))
             places = asyncio.Semaphore(max(4, len(names) * 2 // 3))
             for n in ["main", *names]:
-                g.create_task(self.work(n, places))
+                self.works[n] = g.create_task(self.work(n, places))
             while True:
                 await self.w.drain()
                 await asyncio.sleep(0.1)

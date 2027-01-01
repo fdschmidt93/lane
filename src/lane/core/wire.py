@@ -147,6 +147,8 @@ class BlockInfo(TypedDict, total=False):
     # in the pane
     pane: str
     closed: bool
+    asked: bool  # the user has asked for it, not the agent
+    passing: bool  # only as long as a window shows it
     stand: dict[str, Any]
     follows: str
     of: dict[str, Any] | None

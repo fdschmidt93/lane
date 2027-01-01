@@ -782,7 +782,7 @@ async def test_small_terminal(ui):
         "from lane.ui.api import panel\n@panel('p')\ndef p(): return 'side\\n' * 40\n@panel('t', 'top')\ndef t(): return 'top\\n' * 40\n@panel('b', 'bottom')\ndef b(): return 'bottom\\n' * 40\n"
     )
     fake.block(kind="say", md="| a | b |\n|---|---|\n| " + "x" * 80 + " | y |\n\nthe last line")
-    await until(lambda: "bottom" in seen(app), 4)  # that at the side has no room here
+    await until(lambda: "bottom" in seen(app), 4)
     await settle(pilot)
     app.query_one(Prompt).text = "\n".join("abc")
     await settle(pilot)
@@ -872,7 +872,9 @@ css('#status { display: none; }')
     await until(lambda: "MY LINE" in seen(app) and "MINE hello" in seen(app))  # by itself
     await until(lambda: "main idle" not in seen(app))
     fake.send("ui.set", session="main", name="todo", value="write tests")
+    app.run_command("/show todo")
     await until(lambda: "write tests" in seen(app))
+    app.pane.put_away()
     await pilot.press("f5")
     app.submit("/help"), app.submit("/shout yes")
     fake.send("notify", session="main", text="[/x]", title="[/x]")
@@ -993,8 +995,9 @@ async def test_the_example_in_the_documentation(ui):
     await until(lambda: "count()" in seen(app) and "✓" not in seen(app))  # as it draws it, folded
     assert "THE OUTPUT" not in seen(app)
     fake.send("ui.set", session="main", name="todo", value=["write tests", "sleep"])
+    app.run_command("/show todo")
     await until(lambda: "write tests" in seen(app))
-    await pilot.press("ctrl+t")
+    await pilot.press("escape", "ctrl+t")
     app.submit("/open a.py")
     await until(lambda: fake.of("user") and opened)
     fake.status("main", "working")
@@ -1595,16 +1598,19 @@ async def test_opening_and_hiding_all_keeps_your_place(ui):
 
 
 async def test_another_width_keeps_your_place(ui):
-    """In the middle of a long answer, whether it is the window or the pane beside it."""
+    """In the middle of a long answer, also while a tile covers it."""
     fake, app, pilot = await ui((140, 40))
     fake.block(kind="text", state="done", md="\n\n".join(f"P{i} " + "word " * 70 for i in range(60)))
     await until(lambda: "P59" in seen(app))
     await pilot.press("pageup", "pageup", "pageup")
     await settle(pilot)
     parts = lambda: [x.split()[0] for x in log(app) if x.strip().startswith("P")]
-    before, width = parts(), app.log_view.size.width
+    before = parts()
     fake.block(kind="table", pane="results", columns=["a"], rows=[[1]], total=1, title="results")
-    await until(lambda: app.log_view.size.width < width)
+    await until(lambda: app.pane.tiles)
+    app.pane.enter()
+    await settle(pilot)
+    app.pane.put_away()
     await settle(pilot)
     await until(lambda: set(before[:2]) & set(parts()))
     for width in 80, 50, 140:

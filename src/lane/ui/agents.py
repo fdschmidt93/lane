@@ -1011,11 +1011,17 @@ def copy_output(j: dict[str, Any]) -> None:
         app.copy_to_clipboard(settled(f.read()), "copied")
 
 
+@dock("pane")
+def pane_line() -> tuple[Text, list[dict[str, Any]]] | None:
+    """What agents and plugins show; enter opens it in the place of the conversation."""
+    return app.pane.line()
+
+
 def beside(s: SessionInfo, j: dict[str, Any]) -> None:
-    """The output of a job of this agent in the pane, where it follows."""
+    """The output of a job of this agent, which it follows until you leave it."""
     whose = "" if s["name"] == app.current else f"{s['name']}: "
-    app.pane.again(name := f"job {whose}{first(j['name'])}")
-    app.send("show", path=j["path"], name=name)
+    app.pane.again(name := f"job {whose}{first(j['name'])}", passing=True)
+    app.send("show", path=j["path"], name=name, passing=True)
 
 
 # -- a question of the agent on screen --------------------------------------------------------------------------------
@@ -1351,16 +1357,19 @@ def who(args: str, own: bool = True) -> list[str]:
 
 @command(
     "close",
-    "end one of your conversations and its agents: /close [name]; it stays in the history",
+    "close what is open from the pane, else end one of your conversations and its agents: /close [name]; it stays in the history",
     words=lambda _: {s["name"]: s["status"] for s in own()},
 )
 async def close(args: str) -> None:
+    if not args and app.pane.large:  # what you see
+        return app.pane.close(app.pane.large)
     name, mine = args.lstrip("@") or app.current, [s["name"] for s in own()]
     if name not in mine:
         raise RuntimeError(
             f"{name} is not a conversation of your own; there are {', '.join(mine)}. /stop ends subagents"
         )
-    if len(mine) > 1 and not await sure([name], name, f"/close {args}".strip()):
+    jobs = [first(j["name"]) for n in (name, *more([name])) for j in app.sessions[n].get("jobs") or []]
+    if not await sure([name], name, f"/close {args}".strip(), jobs):
         return
     if app.origin() == name and (to := app.before(name)):
         await app.show_session(to)
@@ -1403,12 +1412,16 @@ def once_more(what: str, names: Sequence[str], line: str) -> None:
         app.base.query_one("#prompt").select_all()
 
 
-async def sure(names: Sequence[str], asked: str, line: str = "") -> bool:
-    """Whether to end these and all below them. One press ends one agent; if it is about more, it says whom, and a second one for what was `asked` does it."""
+async def sure(names: Sequence[str], asked: str, line: str = "", jobs: Sequence[str] = ()) -> bool:
+    """Whether to end these and all below them. One press ends one agent; if it is about more, or about jobs, it says so, and a second one for
+    what was `asked` does it."""
     gone = [*names, *more(names)]
     top = client.origin(names[0], app.sessions)
-    if len(gone) < 2 or await app.again.pressed(("end", app.origin(), asked)):
+    if len(gone) < 2 and not jobs or await app.again.pressed(("end", app.origin(), asked)):
         return True
+    if len(gone) < 2:
+        once_more(f"to end {names[0]} and its job{'s' * (len(jobs) > 1)}", jobs, line)
+        return False
     every = {s["name"] for s in below(top) if s["status"] not in ENDED}
     whose = f"{top} and all its {len(every)} agents" if top in gone else f"all {len(gone)} agents of {top}"
     once_more(f"to stop {whose if every <= {*gone} else f'{len(gone)} agents'}", gone, line)

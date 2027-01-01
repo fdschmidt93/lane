@@ -454,6 +454,11 @@ class Live(Widget):
     def large(self) -> bool:
         return self.room[1]
 
+    @property
+    def typed(self) -> bool:
+        """Whether all keys are for it, as in an open page."""
+        return self.large and not self.v.chart and not self.v.drawing
+
     def wanted(self, cols: int) -> int:
         return self.room[0] - 1 if self.room[0] else max(12, min(24, cols // 4))
 
@@ -564,7 +569,7 @@ class Live(Widget):
             [("+-", "zoom"), ("←→", "move"), ("Y", "picture")]
             if self.v.chart
             else [("Y", "picture")]
-            if not self.large
+            if not self.typed
             else [("type", "in the page")]
         )
 
@@ -591,7 +596,7 @@ class Live(Widget):
                     x, y = (0, b - a) if x < 0 else (100 - (b - a), 100) if y > 100 else (x, y)
                 self.zoom(max(0, x), min(100, y))
             return bool(by)
-        if not self.large or k in ("escape", "ctrl+down", "ctrl+c"):
+        if not self.typed or k in ("escape", "ctrl+down", "ctrl+c"):
             return False
         *held, key = k.split("+")
         v.used = time.monotonic()
@@ -830,6 +835,9 @@ async def visual(args: str) -> None:
         while (
             drawable(b) and not (b["id"] in seen and seen[b["id"]].view) and time.monotonic() < until
         ):  # it was shown just now
+            if (new := seen.get(b["id"])) and new.seat and not new.seat.size.width:
+                # its tile is closed, so nobody has drawn it: as large as it is when it opens
+                new.fit(min(app.size.width - 2, len(images.MARKS)), max(12, app.size.height - 10))
             await asyncio.sleep(0.05)
         v = seen.get(b["id"])
         if b["kind"] in KINDS:
