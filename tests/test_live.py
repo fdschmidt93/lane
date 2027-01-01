@@ -499,8 +499,8 @@ def test_a_failed_edit_leaves_what_others_did_meanwhile(lib):
     """Another thread that changes data and registers something, and a file that loads for the first time."""
     text = "import sys, time, liverules\nrows, n = [], 0\ndef add():\n    global n\n    n += 1\n    rows.append(n)\ndef total(): return len(rows)\n"
     m, helper = lib.new(text), lib.write("import liverules\nliverules.add('helper')\n")
-    bad = f"x = total()\nimport {helper}\nliverules.add('half')\ntime.sleep(0.1)\n1/0\n"
-    during(lib, m, text + bad, lambda: m.add() or lib.rules or lib.rules.add({"what": "theirs"}))
+    bad, theirs = f"x = total()\nimport {helper}\nliverules.add('half')\ntime.sleep(0.1)\n1/0\n", []
+    during(lib, m, text + bad, lambda: m.add() or theirs or theirs.append(lib.rules.add({"what": "theirs"})))
     assert m.n and m.rows == list(range(1, m.n + 1))
     assert sorted(r["what"] for r in lib.rules) == ["helper", "theirs"]
     lib.edit(m, text + "y = 1\n")

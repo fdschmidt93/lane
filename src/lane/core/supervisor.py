@@ -298,6 +298,7 @@ class Session:
         )
         # numbers of the last request that may start a turn, and of the last one that `status` has the outcome of
         self.told = self.heard = 0
+        self.moved = 0  # the number of the last request that gave it an agent of another one
         self.launching: asyncio.Task | None = None  # the task that runs the process
         self.unfit = 0  # how often its answer did not fit returns=
         self.data: str | None = None  # the last that did, as JSON
@@ -486,7 +487,8 @@ class Session:
         """How much will still begin a turn by itself."""
         # a command of the interface, and what comes after it, waits for a window
         due = itertools.takewhile(lambda p: not p.kw.get("window"), self.queue)
-        return self.wakes + (len([*due]) if self.alive and not self.halt else 0)
+        unheard = self.alive and self.moved > self.heard  # it does not count that agent yet
+        return self.wakes + unheard + (len([*due]) if self.alive and not self.halt else 0)
 
     @property
     def stands(self) -> str:
@@ -3165,18 +3167,20 @@ class Supervisor:
         self._note(c, **{k: v for k, v in its.items() if k not in ("name", "news", "told")})
         c.send("parent", name=up.name)
         up.send("agent", known=True, **self._news(c))
+        up.moved = up.told
+        if again := bool(up.parent and up.reported):  # it has work again
+            self._again(up)
+            if above := self.sessions.get(up.parent):
+                above.send("agent", name=up.name, status="working")
         if c.reported:
             self._note(c, status=c.reported, report=c.report, data=c.data)
             self.post(up, "agent", c.report or "", by_user=False, **self._news(c))
-        elif up.parent and up.reported:  # it has work again
-            self._again(up)
+        elif again:
             self._reopen(up)
             up.halt = False
             self._needed(up)
             if up.alive:
                 self._status(up, "idle", waiting=up.wakes or 1)
-            if above := self.sessions.get(up.parent):
-                above.send("agent", name=up.name, status="working")
         self.changed(c)
 
     def on_agent_parent(self, s: Session, m: Request) -> dict[str, Any]:

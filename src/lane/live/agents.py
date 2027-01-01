@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import io
 import itertools
@@ -14,8 +15,7 @@ import time
 import types
 import typing
 import weakref
-from collections.abc import Iterable, Iterator, Mapping
-from contextlib import suppress
+from collections.abc import Generator, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -172,7 +172,11 @@ class Agent:
 
     @parent.setter
     def parent(self, to: Agent) -> None:
-        state.call("agent.parent", name=self.name, parent=to.name)
+        if self._now()["parent"] == to.name:
+            return
+        new = (a := agents.mine(to.name)) and a.done.is_set()
+        with _at_work(a) if new else contextlib.nullcontext():
+            state.call("agent.parent", name=self.name, parent=to.name)
         if to.name != state.id:
             left(self.name)  # lane says so, too, but that may come after the answer
 
@@ -496,7 +500,7 @@ def _inherit(full: Agent | bool | None) -> dict[str, str]:
         # one that waits for a place may still need that of an earlier run
         snap = state.dir / "fork" / f"{state.run}.{next(_n)}"
         snap.mkdir(parents=True)
-        with suppress(RuntimeError):
+        with contextlib.suppress(RuntimeError):
             state.call("agent.list", own=True)  # by its answer, all that was said is in the file
         # all of it goes along, also what was shortened away; the reset says what stands now
         said = [m for m in past.read(state.dir / "messages.jsonl") if "role" in m or "reset" in m]
@@ -552,15 +556,25 @@ def tell(name: str, text: str) -> str | None:
         return show(text)
     if not (a := agents.mine(name)):
         return state.call("tell", name=name, text=str(text))["result"]
+    a.sent += 1
+    try:
+        with _at_work(a):
+            return state.call("tell", name=name, text=str(text))["result"]
+    except BaseException:
+        a.sent -= 1
+        raise
+
+
+@contextlib.contextmanager
+def _at_work(a: Agent) -> Generator[None]:
+    """What is asked of lane here gives `a` new work, unless it fails. That counts at once: lane's news of it may come after the answer."""
     finished, before = a.done.is_set(), a._status
     if finished:
         a._status = "working"
-    a.sent += 1
     a.again()
     try:
-        return state.call("tell", name=name, text=str(text))["result"]
+        yield
     except BaseException:
-        a.sent -= 1
         if finished:
             a._status = before
             a.done.set()
