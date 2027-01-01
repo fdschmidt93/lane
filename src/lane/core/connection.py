@@ -89,6 +89,8 @@ class Client:
                 for k in ("text", "line", "task"):  # another kind would break the conversation for ever
                     if not isinstance(m.get(k), str | None):
                         raise TypeError(f"{k} has to be a string")
+                if op in ("user", "command", "python", "bash"):
+                    self._here()
                 out = handler(m)
                 if asyncio.iscoroutine(out):
                     sup.spawn_task(self._later(rid, out))
@@ -123,7 +125,9 @@ class Client:
         self.id = m.get("window") or self.id
         # it goes on with what was left running, and with what has had no window yet
         for s in self.open(with_nobody=True) if self.window else ():
-            s.windows, s.editor = {self.id}, False
+            s.editor = False
+            if s.closing != "asleep":
+                s.windows = {self.id}
         self.send(
             "state",
             root=str(sup.root),
@@ -266,15 +270,21 @@ class Client:
         for x in (sup.sessions.get(before), sup.sessions.get(self.shows)):
             # on how many screens it is
             before != self.shows and x and sup.changed(x)
-        if (s := sup.sessions.get(self.shows)) and sup.top(s) in sup._yours() and sup.top(s).name != sup.seen:
-            sup.seen = sup.top(s).name
-            if sup._touched(sup.top(s)):
-                sup._note_open()
+        self._here()
+        s = sup.sessions.get(self.shows)
         if s and s.ended and s.seen < s.ended:
             sup.changed(s)
         if s and self.window:
             self.do_open(m)
         s and sup.flow(s)  # a command may wait for a window that shows it
+
+    def _here(self) -> None:
+        """The user is in this window now: what it shows was on the screen last."""
+        sup, s = self.sup, self.sup.sessions.get(self.shows)
+        if s and sup.top(s) in sup._yours() and sup.top(s).name != sup.seen:
+            sup.seen = sup.top(s).name
+            if sup._touched(sup.top(s)):
+                sup._note_open()
 
     def do_seen(self, m: Request) -> None:
         """The user has seen in a list how an agent stands that has ended at this time."""

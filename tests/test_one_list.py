@@ -490,3 +490,72 @@ async def test_stopping_a_paused_agent_wakes_nobody(start):  # noqa: F811
     assert kid.status == "paused"
     await ui.ask("agent.stop", session="kid")
     assert kid.status == "stopped" and not main.running
+
+
+async def test_the_last_one_is_the_one_you_were_in(start):  # noqa: F811
+    """Not one in which a message still waits, nor the one that another window has changed to since."""
+    sup = await start({"main": ["ok"] * 3, "two": ["ok", LOOP]})
+    sup.new("main"), sup.new("two")
+    a, b = await Ui.open(sup, kind="ui", window="a"), await Ui.open(sup, kind="ui", window="b")
+    a.send("shows", session="main"), b.send("shows", session="two")
+    for name in ("main", "two"):
+        await talk(a, sup, name, "go")
+    b.send("user", session="two", text="work")
+    await until(lambda: sup.sessions["two"].status == "working")
+    b.send("user", session="two", text="and then this", later=True)
+    await until(lambda: sup.sessions["two"].unread)
+    assert sup.seen == "two"
+    await talk(a, sup, "main", "in here")
+    assert sup.seen == "main"
+    await sup.close()
+    for _ in range(2):  # also if it is only opened and left
+        sup = await start({})
+        assert sup.reopen() == "main" and sup._called(sup.talks.last()) == "main"
+        await sup.close()
+
+
+async def test_quit_ends_only_what_was_open_in_this_window(start):  # noqa: F811
+    """Not what another one has woken since, and left with /detach."""
+    sup = await start({"main": ["ok"], "two": ["ok"]})
+    ui = await Ui.open(sup)
+    for name in ("main", "two"):
+        sup.new(name)
+        await talk(ui, sup, name, "go")
+    await sup.close()
+    sup = await start({"main": [LOOP], "two": ["ok"]})
+    sup.reopen()
+    a = await Ui.open(sup, kind="ui", window="a")
+    a.send("shows", session="two")
+    b = await Ui.open(sup, kind="ui", window="b")
+    b.send("shows", session="main"), b.send("user", session="main", text="work")
+    await until(lambda: sup.sessions["main"].status == "working")
+    b.w.close()
+    await until(lambda: len(sup.clients) == 1)
+    assert (await a.ask("leave"))["stays"] == ["main"]
+    assert sup.sessions["main"].status == "working"
+
+
+async def test_delete_closes_one_whose_agent_was_paused(start):  # noqa: F811
+    sup = await start({"main": ["hi"], "side": [{"python": "agent('go', name='kid')"}, "ok"], "kid": [LOOP]})
+    sup.new(), sup.new("side")
+    ui = await Ui.open(sup)
+    await talk(ui, sup, "main", "go")
+    ui.send("user", session="side", text="go")
+    await until(lambda: "kid" in sup.sessions and sup.sessions["kid"].status == "working")
+    await ui.ask("stop", session="kid", hold=True)
+    await until(lambda: sup.sessions["kid"].status == "paused")
+    await ui.ask("agent.stop", session="side")
+    async with Run(sup) as (app, pilot):
+        await say(app, pilot, "/agents")
+        box = app.base.query_one("#dock")
+        keys = lambda: [r["keys"].get("delete", [""])[0] for r in box.rows if "side" in str(r["id"])]
+        await until(keys)
+        assert keys() == ["close"]
+
+
+async def test_one_without_a_word_leaves_no_folder(start):  # noqa: F811
+    sup = await start({"main": ["hi"]})
+    s = sup.new()
+    await until(lambda: s.status == "idle" and s.begun)
+    await sup.close()
+    assert not s.dir.exists()

@@ -844,7 +844,9 @@ class Supervisor:
 
     def _clear(self, s: Session) -> None:
         """A conversation of the user in which nobody has done anything leaves no folder."""
-        if not (s.parent or s.host or s.begun or self._touched(s)):
+        if not (
+            s.parent or s.host or self._touched(s) or any(b["kind"] != "notice" for b in s.blocks.values())
+        ):
             shutil.rmtree(s.dir, ignore_errors=True)
 
     def _release(self, s: Session) -> bool:
@@ -1226,8 +1228,8 @@ class Supervisor:
                     self.new(f, resume=True, asked=wake and f == last, asleep=not (wake and f == last))
                 except Exception as e:  # open in another program, or damaged: the others open all the same
                     self.notes.append(f"the conversation {all_[f]['name']} is not open again: {e}")
-        if last and (s := self._session(last)):
-            self.seen = s.name
+            if last and (s := self._session(last)):  # before this is written down again
+                self.seen = s.name
         if wake and not self._yours():
             self.new()
         return s.name if (s := self._latest()) else None

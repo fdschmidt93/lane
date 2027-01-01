@@ -50,11 +50,11 @@ class Ui:
     """A client on the socket."""
 
     @classmethod
-    async def open(cls, sup, answers=True):
+    async def open(cls, sup, answers=True, **hello):
         self = cls()
         self.r, self.w = await asyncio.open_unix_connection(str(sup.socket), limit=2**26)
         self.got, self.auto, self.n = [], None, 0
-        self.send("hello", answers=answers)
+        self.send("hello", answers=answers, **hello)
         self.task = asyncio.create_task(self.read())
         await until(lambda: self.of("state"))
         return self

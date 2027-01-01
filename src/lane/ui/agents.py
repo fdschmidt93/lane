@@ -86,8 +86,13 @@ def under(rows: Rows) -> Counter[str | None]:
     """{agent: how many it started, and those started in turn, that have not ended}; rows as from tree()."""
     out: Counter[str | None] = Counter()
     for s, _ in reversed(rows):  # children come before their parents
-        out[s.get("parent")] += out[s["name"]] + (s["status"] not in ENDED)
+        out[s.get("parent")] += out[s["name"]] + goes_on(s)
     return out
+
+
+def goes_on(s: SessionInfo) -> bool:
+    """Has it not ended? One that was paused and whose process has ended with its conversation does nothing until somebody writes to it."""
+    return s["status"] not in ENDED and not (s["status"] == "paused" and s.get("alive") is False)
 
 
 def asks(s: SessionInfo) -> Request | None:
@@ -643,7 +648,7 @@ def row(
 
 def busy(s: SessionInfo) -> bool:
     """Would something end if it was stopped?"""
-    return s["status"] not in (*ENDED, "idle") or bool(s.get("jobs"))
+    return goes_on(s) and s["status"] != "idle" or bool(s.get("jobs"))
 
 
 def alike(team: Sequence[SessionInfo]) -> bool:
@@ -678,7 +683,7 @@ def head(
             lambda: end(active, key),
         )
     else:
-        keys["delete"] = f"close all {len(team)}", lambda: shut(*(s["name"] for s in team))
+        keys["delete"] = f"close all {len(team)}", lambda: shut_all([s["name"] for s in team])
     facts = (
         [f"{len(team)} agents" + (f" and {more} below them" if more else "")]
         + ([model(team[0]).plain] if alike(team) else [])
@@ -726,7 +731,7 @@ def finished(key: str, those: Sequence[SessionInfo], depth: int) -> dict[str, An
         ),
         "do": turn,
         "stay": True,
-        "keys": {"delete": (f"close all {len(those)}", lambda: shut(*(s["name"] for s in those)))},
+        "keys": {"delete": (f"close all {len(those)}", lambda: shut_all([s["name"] for s in those]))},
         "more": lambda: [Text("  " + ", ".join(names), "dim")],
     }
 
@@ -1427,7 +1432,7 @@ async def close(args: str) -> None:
 
 
 async def shut_all(names: Sequence[str]) -> None:
-    """Close conversations that sleep, which a second press confirms."""
+    """Close several that have ended, or sleep, which a second press confirms."""
     if await app.again.pressed(("close", *names)):
         return await shut(*names)
     once_more(f"to close all {len(names)}", names, "")
@@ -1481,7 +1486,7 @@ async def name(args: str) -> None:
 
 def more(names: Sequence[str]) -> list[str]:
     """What has not finished below these."""
-    return [s["name"] for s in below(*names) if s["status"] not in ENDED and s["name"] not in names]
+    return [s["name"] for s in below(*names) if goes_on(s) and s["name"] not in names]
 
 
 def once_more(what: str, names: Sequence[str], line: str) -> None:
@@ -1510,13 +1515,17 @@ async def sure(names: Sequence[str], asked: str, line: str = "") -> bool:
         what = [f"{n} conversations", *([f"{len(jobs)} job{'s' * (len(jobs) > 1)}"] if jobs else [])]
         once_more(f"to end {' and '.join(what)}", gone, line)
         return False
-    every = {s["name"] for s in below(top) if s["status"] not in ENDED}
+    every = {s["name"] for s in below(top) if goes_on(s)}
     whose = (
         f"{top} and all its {len(every)} agents".replace(" 1 agents", " agent")
         if top in gone
         else f"all {len(gone)} agents of {top}"
     )
-    once_more(f"to stop {whose if every <= {*gone} else f'{len(gone)} agents'}", gone, line)
+    once_more(
+        f"to {'close' if line.startswith('/close') else 'stop'} {whose if every <= {*gone} else f'{len(gone)} agents'}",
+        gone,
+        line,
+    )
     return False
 
 
