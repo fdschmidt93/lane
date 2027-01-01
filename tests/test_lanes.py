@@ -17,12 +17,15 @@ import time
 from pathlib import Path
 
 import pytest
+from textual.color import Color
 
 from lane import cli, lanes
 from lane.client import Client, find, running
 from lane.core import procs
+from lane.ui.ground import Ground
 
 pytestmark = pytest.mark.filterwarnings("ignore:.*multi-threaded")
+BASH = shutil.which("bash")  # dash, the sh of many, neither ends its jobs when it is ended nor takes the terminal back as it was
 LIST, HERE = "close, all go on", "? keys"  # what is on the screen in the list, and in a lane
 
 
@@ -369,6 +372,15 @@ def test_before_you_stop_one_you_see_that_it_waits_for_a_timer(desk):
     assert desk.runs("alpha")
 
 
+def test_an_agent_that_is_new_and_already_through():
+    """It is only noted: nothing was seen of its work."""
+    told = []
+    lane = lanes.Lane("/x", "", lambda *a: told.append(a))
+    lane.take({"op": "state", "sessions": [], "asks": [], "blocks": {}})
+    lane.take({"op": "session", "session": {"name": "main", "status": "idle", "rests": True}})
+    assert not told and "main" in lane.sessions
+
+
 def test_delete_within_what_is_typed(desk):
     desk.lane("alpha")
     w = desk.open()
@@ -438,7 +450,7 @@ def test_killing_it_with_a_word(desk, shown):
 
 def test_jobs_of_your_shell(desk):
     """They end with it, so it takes a second press."""
-    w = desk.open(SHELL="/bin/sh")
+    w = desk.open(SHELL=BASH)
     w.type("!"), w.until("$ "), w.type("sleep 300 & echo $! > ~/pid\r"), until((desk.home / "pid").exists), time.sleep(0.3)
     pid = int((desk.home / "pid").read_text())
     w.type(f"{sys.executable} -P -m lane.cli @nobody hello\r"), w.until("$ ")  # opens nothing
@@ -462,7 +474,7 @@ def test_a_name_that_is_no_text(desk):
 @pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGHUP])
 def test_no_window_is_left_without_the_list(desk, sig):
     """The terminal belongs to the shell again, also if `lanes` had no time to say goodbye."""
-    w = desk.open("/bin/sh", cwd=desk.home)
+    w = desk.open(BASH, "--norc", cwd=desk.home)
     w.type(f"{sys.executable} -P -m lane.lanes\r"), w.until(LIST), w.go("alpha")
     here = [p for p in desk.interfaces() if b"lane.lanes" in Path(f"/proc/{p}/cmdline").read_bytes()]
     os.kill(here[0], sig)
@@ -479,6 +491,21 @@ def test_one_that_is_frozen_does_not_hold_up_the_list(desk):
     os.kill(pid, signal.SIGSTOP)
     w.delete(), w.type("zzz"), w.until("Nothing found", 3)
     os.kill(pid, signal.SIGCONT)
+
+
+def test_the_terminal_turns_light(desk):
+    """The list goes along at once, and a lane that slept meanwhile when you come back to it."""
+    w, says = desk.open(COLORTERM="truecolor"), "\x1b]10;rgb:3c3c/3838/3636\x1b\\\x1b]11;rgb:fbfb/f1f1/c7c7\x1b\\"
+    grey = "38;2;{};{};{}".format(*Ground(Color(60, 56, 54), Color(251, 241, 199)).grey.rgb)
+    w.go("alpha"), w.back()
+    w.type("\x1b[?997;2n"), until(lambda: "\x1b]11;?" in w.out, 5)
+    w.type(says[:30]), time.sleep(0.02), w.type(says[30:])
+    until(lambda: grey in w.out, 5)
+    assert "rgb" not in w.text
+    w.type("alpha\r"), until(lambda: "\x1b]11;?" in w.out, 5)
+    w.type(says), until(lambda: grey in w.out, 5)
+    w.type("mine"), w.until("mine")
+    assert "rgb" not in w.text
 
 
 def test_quitting_in_a_lane_ends_that_one(desk):

@@ -110,7 +110,8 @@ def open_(name, folder="project"):
     if kept:
         old = json.loads(kept)
         mine.write_text(json.dumps({**json.loads(mine.read_text()), **{k: v for k, v in old.items() if not k.startswith("default")}}))  # what was changed in /settings stays
-    (h.home / "bin/lane").write_text(f'#!/bin/sh\nexec {sys.executable} -P -m lane.cli "$@"\n'), (h.home / "bin/lane").chmod(0o755)
+    for command, module in ("lane", "lane.cli"), ("lanes", "lane.lanes"):
+        (h.home / "bin" / command).write_text(f'#!/bin/sh\nexec {sys.executable} -P -m {module} "$@"\n'), (h.home / "bin" / command).chmod(0o755)
     cmd = h.behind([sys.executable, "-P", "/run/inside.py", "bash", "-c", "export PATH=$HOME/bin:/opt/bin:$PATH; exec bash --norc -i"],
                    {ROOT / x: f"/opt/{x}" for x in ("tools", "tests")} | ({DESK / "bin": "/opt/bin"} if (DESK / "bin").is_dir() else {}))
     cmd.remove("--new-session")  # it needs a terminal of its own

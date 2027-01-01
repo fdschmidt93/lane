@@ -30,7 +30,6 @@ from rich.text import Text
 from rich.theme import Theme
 from textual._ansi_sequences import ANSI_SEQUENCES_KEYS
 from textual.actions import SkipAction
-from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
@@ -805,7 +804,7 @@ class Main(Selecting, Screen):
         super()._watch__select_state(state)
 
 
-class LaneApp(App):
+class LaneApp(ground.Grounded):
     CSS = """
     Screen { background: ansi_default; }
     #log { height: 1fr; scrollbar-size-vertical: 1; scrollbar-gutter: stable; padding: 0 1; }
@@ -861,9 +860,7 @@ class LaneApp(App):
 
     def __init__(self, socket, plugins=True, beat=None, kept=None, faults=(), choose=None, terminal=None, driver=None, window=None, lanes=False):
         super().__init__(ansi_color=True, driver_class=driver)
-        terminal = terminal or ground.Ground()
-        self.register_theme(terminal.theme)
-        self._filters += terminal.filters()
+        self.stand_on(terminal or ground.Ground())
         self.theme = "terminal"
         # as terminals without kitty's protocol send them; Textual itself waits whether more follows, and takes keys that come quickly for others
         for c in set(ascii_letters + digits) - {"O"}:  # with that others begin

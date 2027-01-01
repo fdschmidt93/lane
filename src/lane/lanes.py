@@ -18,7 +18,6 @@ from pathlib import Path
 
 from rich.cells import cell_len
 from rich.text import Text
-from textual.app import App
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Input, Static
 
@@ -600,7 +599,7 @@ def pause():
         termios.tcsetattr(0, termios.TCSANOW, was)
 
 
-class Lanes(App):
+class Lanes(ground.Grounded):
     CSS = """
     Screen { background: ansi_default; }
     Input > .input--cursor { color: ansi_default; background: ansi_default; text-style: reverse; }
@@ -610,8 +609,7 @@ class Lanes(App):
 
     def __init__(self, terminal, typed):
         super().__init__(ansi_color=True, driver_class=type("Terminal", (ground.Terminal,), {"typed": typed}))
-        self.register_theme(terminal.theme)
-        self._filters += terminal.filters()
+        self.stand_on(terminal)
         self.theme = "terminal"
 
     def on_mount(self):

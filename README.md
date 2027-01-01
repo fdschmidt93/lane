@@ -63,7 +63,7 @@ it waits until the agent has finished, also a command. The agent then reads all 
 `↑` `↓` go from block to block, `Shift+↑` `Shift+↓` from message to message, yours and the last answer to each; `Shift+↑` also goes there from the first line
 of the message box. `Enter` opens a block, `Z` shows only the messages, the answers and what went wrong, `y` copies, `q` quotes, `Esc` returns to the message box and leaves the conversation where you read it, `Ctrl+End` goes to its end.
 `Ctrl+X` copies what you are in: a block, the last answer of an agent in the list, the output of a job, a table.
-`Alt+T` changes how much the model thinks, `Ctrl+P` takes the next model; `/thinking high!` and `/model NAME!` also make it the default, and `/theme NAME!` keeps the colours.
+`Alt+T` changes how much the model thinks, `Ctrl+P` takes the next model; `/thinking high!` and `/model NAME!` also make it the default, and `/theme NAME!` keeps the colours. lane goes along when your terminal turns light or dark.
 `Ctrl+O` opens the last tool call, then all, then none, `Ctrl+T` does so with the thinking. `Ctrl+B` sends a running call to the
 background, `Ctrl+G` opens the prompt in your editor. `↓` goes to the agents and jobs below the message, always to the agent
 you are in, whose tokens stand there, `Ctrl+↓` into a pane from everywhere. The line above the message shows the keys of where you are; `?` or `/help` has all, also those of plugins, and typing searches them.

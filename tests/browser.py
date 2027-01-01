@@ -36,10 +36,11 @@ class Browser:
                 self.news.notify_all()
 
     def do(self, method, session=None, **params):
+        """It has long for that, as its first start on a busy computer takes more than half a minute."""
         id = next(self.ids)
         self.writer.write(json.dumps({"id": id, "method": method, "params": params, **({"sessionId": session} if session else {})}).encode() + b"\0")
         with self.news:
-            assert self.news.wait_for(lambda: id in self.answers, 30), f"no answer to {method}"
+            assert self.news.wait_for(lambda: id in self.answers, 120), f"no answer to {method}"
             m = self.answers.pop(id)
         assert "error" not in m, (method, m)
         return m["result"]

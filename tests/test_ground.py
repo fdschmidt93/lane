@@ -10,7 +10,7 @@ from test_review_ui import seen, ui  # noqa: F401
 from test_supervisor import until
 from textual.color import Color
 
-from lane.ui import ground
+from lane.ui import api, ground
 
 DARK, LIGHT = (Color(235, 219, 178), Color(40, 40, 40)), (Color(60, 56, 54), Color(251, 241, 199))
 
@@ -73,3 +73,18 @@ async def test_grey_text_on_a_light_terminal(ui):  # noqa: F811
 async def test_a_dark_terminal_draws_it_itself(ui, colours):  # noqa: F811
     parts = await drawn(ui, *colours)
     assert all(next(p.style.dim for p in parts if word in p.text) for word in ("thought: a thought", "3 steps"))
+
+
+async def test_the_terminal_gets_other_colours(ui):  # noqa: F811
+    """All that is on the screen goes along, both ways, and a theme that you chose stays."""
+    await drawn(ui, *DARK)
+    app = api._App.now
+    styles = lambda: [s.style for line in app.screen._compositor.render_strips() for s in line if s.text.strip() and s.style]
+    app.post_message(ground.Colours(*LIGHT))
+    await until(lambda: not any(s.dim for s in styles()))
+    app.post_message(ground.Colours(*DARK))
+    await until(lambda: any(s.dim for s in styles()))
+    app.theme = "nord"
+    app.post_message(ground.Colours(*LIGHT))
+    await until(lambda: not any(s.dim for s in styles()))
+    assert app.theme == "nord"

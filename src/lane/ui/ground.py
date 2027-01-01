@@ -13,12 +13,29 @@ from functools import lru_cache
 from rich.segment import Segment
 from rich.style import Style
 from textual._xterm_parser import XTermParser
+from textual.app import App
 from textual.color import Color
 from textual.drivers.linux_driver import LinuxDriver
 from textual.filter import LineFilter
+from textual.message import Message
 from textual.theme import BUILTIN_THEMES
 
 READABLE = 4.5  # what WCAG asks of running text
+ASK = "\x1b]10;?\x1b\\\x1b]11;?\x1b\\"
+TOLD = re.compile(r"\x1b\](1[01]);rgba?:([\da-fA-F]+)/([\da-fA-F]+)/([\da-fA-F]+)[^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[\?997;\dn")  # a colour, or that they are others now
+BEGUN = re.compile(r"\x1b(\]1[01]?(;[^\x07\x1b]*\x1b?)?|\[\?9[\d;]*)\Z")  # the rest of it comes next
+
+
+class Colours(Message):
+    """The terminal has others now."""
+
+    def __init__(self, text, back):
+        super().__init__()
+        self.text, self.back = text, back
+
+
+def colour(*rgb):
+    return Color(*(round(int(x, 16) / (16 ** len(x) - 1) * 255) for x in rgb))
 
 
 def ask(fd=0, out=1, wait=1):
@@ -30,7 +47,7 @@ def ask(fd=0, out=1, wait=1):
     got, end = b"", time.monotonic() + wait
     try:
         tty.setcbreak(fd, termios.TCSANOW)
-        os.write(out, b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b[c")  # each terminal answers the last one, so nobody waits for one that knows no colours
+        os.write(out, ASK.encode() + b"\x1b[c")  # each terminal answers the last one, so nobody waits for one that knows no colours
         while not (done := re.search(rb"\x1b\[\?[\d;]*c", got)) and select.select([fd], [], [], max(0, end - time.monotonic()))[0]:
             if not (more := os.read(fd, 4096)):
                 break
@@ -39,20 +56,35 @@ def ask(fd=0, out=1, wait=1):
         termios.tcsetattr(fd, termios.TCSANOW, was)
     told = {}
     for n, *rgb in re.findall(rb"\x1b\](1[01]);rgba?:([\da-fA-F]+)/([\da-fA-F]+)/([\da-fA-F]+)", got):
-        told[n] = Color(*(round(int(x, 16) / (16 ** len(x) - 1) * 255) for x in rgb))
+        told[n] = colour(*rgb)
     typed = re.sub(rb"\x1b\]1[01];[^\x07\x1b]*(\x07|\x1b\\)", b"", got.replace(done[0], b"", 1) if done else got)
     return told.get(b"10"), told.get(b"11"), typed
 
 
 class Terminal(LinuxDriver):
     """Textual's own, but it gives the terminal back at once: that one looks ten times a second whether it is to stop reading, and then waits once more.
-    `typed` is what was typed before it was there."""
+    `typed` is what was typed before it was there. And it has the terminal say when its colours change, as many do that go with the time of day."""
 
-    typed = b""
+    typed, been = b"", False
 
     def start_application_mode(self):
         self.bell = os.pipe()
         super().start_application_mode()
+        self.write("\x1b[?2031h" + ASK * self.been)  # while another program had the terminal nobody told us
+        self.been = True
+
+    def stop_application_mode(self):
+        self.write("\x1b[?2031l")
+        super().stop_application_mode()
+
+    def told(self, m):
+        if not m[1]:
+            self.write(ASK), self.flush()
+        elif m[1] == "10":
+            self.text = colour(*m.groups()[1:])
+        else:
+            self.process_message(Colours(getattr(self, "text", None), colour(*m.groups()[1:])))
+        return ""
 
     def disable_input(self):
         if self._key_thread and self._key_thread.is_alive():
@@ -65,8 +97,12 @@ class Terminal(LinuxDriver):
         text, self.typed = self.typed.decode(errors="ignore"), b""
         for event in XTermParser().feed(text) if text else ():
             self.process_message(event)
+        rest = ""
         while bell not in (there := select.select([self.fileno, bell], [], [], 0.1)[0]):
-            for event in parser.feed(text) if there and (text := decode(os.read(self.fileno, 4096))) else ():
+            text, rest = TOLD.sub(self.told, rest + (decode(os.read(self.fileno, 4096)) if there else "")), ""
+            if there and (m := BEGUN.search(text)):
+                text, rest = text[:m.start()], m[0]
+            for event in parser.feed(text) if text else ():
                 self.process_message(event)
             for event in parser.tick():
                 self.process_message(event)
@@ -107,6 +143,7 @@ class Ground:
     """The colours of this terminal. On a dark one, or one that says nothing, all is as Textual and the terminal have it."""
 
     def __init__(self, text=None, back=None):
+        self.colours = text, back
         self.light = bool(back) and contrast(back, Color(0, 0, 0)) > contrast(back, Color(255, 255, 255))
         self.theme = replace(BUILTIN_THEMES["textual-dark"], name="terminal")
         if self.light:
@@ -134,3 +171,20 @@ class Grey(LineFilter):
 
     def apply(self, segments, background):
         return [Segment(x.text, clear(x.style, self.colour), x.control) if x.style and x.style.dim else x for x in segments]
+
+
+class Grounded(App):
+    """An app that draws on the background of the terminal, and goes along when that changes."""
+
+    def stand_on(self, ground):
+        self.ground = ground
+        self.register_theme(ground.theme)
+        self._filters = [f for f in self._filters if not isinstance(f, Grey)] + ground.filters()
+
+    def on_colours(self, event):
+        if (event.text, event.back) != self.ground.colours:
+            self.stand_on(Ground(event.text, event.back))
+            self.mutate_reactive(App.theme)
+            for screen in self.screen_stack:
+                for w in screen.walk_children(with_self=True):
+                    w.refresh()

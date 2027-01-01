@@ -25,7 +25,7 @@ from lane.client import find, run_dir, running, source  # noqa: F401
 from lane.core import box, config, procs
 from lane.core.box import KINDS, open_own
 
-RESET = "\x1b[?1049l\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1015l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[0m"
+RESET = "\x1b[?1049l\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1015l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?2031l\x1b[<u\x1b[0m"
 LARGEST = 2 * 10**6  # bytes of stdin that `lane run` takes
 HUNG = 8  # seconds without a sign of life from the interface
 BESIDE = 5  # seconds in which another lane that started here at the same moment has to listen

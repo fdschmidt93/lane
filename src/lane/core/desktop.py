@@ -9,7 +9,9 @@ import sys
 
 def news(old, s, said):
     """What you are told about an agent that was `old` and is now `s`: (title, text) or None. said: gives its last words."""
-    if "error" in s and old and "error" not in old:
+    if old is None:
+        return None
+    if "error" in s and "error" not in old:
         return f"{s['name']} failed", s.get("error") or ""
     if not s.get("parent") and s["status"] == "idle" and s.get("rests") and not old.get("rests") and (old.get("status") == "working" or old.get("waiting")):
         return f"{s['name']} has finished", said()  # all of its work is done
