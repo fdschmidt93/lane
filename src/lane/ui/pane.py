@@ -813,8 +813,9 @@ class Pane:
         self.app.draw_panels()
         its = (w for w in tile.live.query("*") if w.can_focus) if tile.live else ()
         to = tile.live if tile.live and tile.live.can_focus else next(iter(its), tile)
-        if enter:
-            self.app.call_after_refresh(lambda: self.large is tile and to.focus())
+        if enter:  # at once, so that it has the next key, however fast that comes: what was hidden takes none before it has its styles
+            self.app.stylesheet.update(self.app.base)
+            self.app.base.set_focus(to)
 
     def put_away(self) -> None:
         """The conversation again, where you were in it."""

@@ -9,6 +9,7 @@ from test_pane import JOBS, into, table
 from test_review_ui import seen, settle, ui, until  # noqa: F401
 from test_supervisor import Ui, start  # noqa: F401
 from test_ui import Run, say
+from textual import events
 
 from lane.ui.agents import beside
 
@@ -246,3 +247,19 @@ async def test_a_file_that_is_not_there_is_waited_for_no_longer(start):  # noqa:
         await say(app, pilot, "/show losss")
         await until(lambda: "there is no file losss" in seen(app))
         await until(lambda: not app.pane.asked)
+
+
+async def test_keys_that_come_right_after_it_opened_are_for_it(ui):  # noqa: F811
+    """A slow computer or line must not lose them, or give them to the message box."""
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(**table(JOBS, id="p1", pane="jobs"))
+    await until(lambda: "p1" in app.pane.tiles)
+    await settle(pilot)
+    tile = app.pane.tiles["p1"]
+    for _ in range(3):
+        app.pane.open_tile(tile)
+        assert app.focused and tile in app.focused.ancestors_with_self
+        app.pane.put_away()
+    app.pane.open_tile(tile)
+    await app.on_event(events.Key("escape", None))
+    await until(lambda: not app.pane.large)
