@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from lane.core import past
+from lane.core.conversations import Conversations
 from lane.core.wire import ChatMessage
 
 Step = str | dict[str, Any] | list[Any]  # of a script, see reply()
@@ -163,7 +164,7 @@ def whole(messages: list[ChatMessage], log: Path | None = None) -> list[ChatMess
     digest, before = plain(messages[at]), []
     with contextlib.suppress(OSError, TypeError):
         root = re.search(r"^You are .* working in (.*) with Python", plain(messages[0]), re.M)[1]
-        log = log or Path(root, ".lane/s", str(past.name_in(messages)), "messages.jsonl")
+        log = log or Conversations(Path(root, ".lane/s")).path(str(past.name_in(messages))) / "messages.jsonl"
         for m in past.read(log):
             stay = next(
                 (
@@ -490,12 +491,13 @@ def event(data: Mapping[str, Any]) -> bytes:
 def replay(folder: Path | str) -> dict[str, list[Any]]:
     """The conversations in a .lane/s folder as a script: {agent: its replies}. The calls run again, so what they give may differ."""
     out: dict[str, list[Any]] = {}
-    for f in Path(folder).glob("*/messages.jsonl"):
+    for d, name in Conversations(Path(folder)).names().items():
+        f = Path(folder, d, "messages.jsonl")
         its = next(past.read(f.with_name("state.json")), {}).get("ids")  # what its blocks begin with
-        rows, said = [*past.read(f), {}], out.setdefault(f.parent.name, [])
+        rows, said = [*past.read(f), {}], out.setdefault(name, [])
         for m, then in pairwise(rows):
             if m.get("role") == "assistant" and all(
-                b.rsplit("-", 2)[0] == (its or f.parent.name) for b in m.get("blocks") or []
+                b.rsplit("-", 2)[0] == (its or d) for b in m.get("blocks") or []
             ):  # a copy has those of its original, too
                 step = {
                     "message": {

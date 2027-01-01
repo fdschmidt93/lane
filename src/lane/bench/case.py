@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
+from lane.core.conversations import Conversations
 from lane.core.wire import BlockInfo
 
 if TYPE_CHECKING:
@@ -87,6 +88,11 @@ def until(true: Callable[[], object], seconds: float = 40) -> object:
     while not (is_so := true()) and time.monotonic() < end and not INTERRUPTED.wait(0.1):
         pass
     return is_so
+
+
+def of_main(folder: Path | str) -> str:
+    """Where in a project the files of the conversation `main` are."""
+    return f".lane/s/{Conversations(Path(folder, '.lane/s')).path('main').name}"
 
 
 def text(folder: Path | str, name: str) -> str:
@@ -385,10 +391,11 @@ class Run:
 
     def screen(self) -> list[BlockInfo]:
         """The blocks that the user of lane saw besides their messages and the tool calls: answers, and what show() gave, also in the pane."""
-        pane = sorted(p.name for p in (self.folder / ".lane/s/main/pane").glob("*.json"))  # ty: ignore[unsupported-operator]
+        its = of_main(self.folder)  # ty: ignore[invalid-argument-type]
+        pane = sorted(p.name for p in Path(self.folder, its, "pane").glob("*.json"))  # ty: ignore[invalid-argument-type]
         rows = [
-            *self.text(".lane/s/main/blocks.jsonl").splitlines(),
-            *filter(None, (self.text(f".lane/s/main/pane/{n}") for n in pane)),
+            *self.text(f"{its}/blocks.jsonl").splitlines(),
+            *filter(None, (self.text(f"{its}/pane/{n}") for n in pane)),
         ]
         return [b for b in map(json.loads, rows) if b.get("kind", "tool") not in ("tool", "user")]
 

@@ -713,9 +713,7 @@ class Pane:
         app.base.set_class(bool(self.large), "large")
         if (a := self.asked) and a.agent == name:
             if t := next((t for t in self.tiles.values() if t.b.get("pane") == a.name), None):
-                self.asked = None
-                # if you write by now, it does not take the keys
-                app.call_after_refresh(self.open_tile, t, app.written == a.text)
+                app.call_after_refresh(self.come, a, t)
 
     def lay(self, tiles: dict[str, Tile], now: Mapping[str, BlockInfo]) -> None:
         """Have a tile for each of these blocks, in this order."""
@@ -797,6 +795,13 @@ class Pane:
         self.opened[b["id"]], self.from_ = b, self.app.top()
         self.app.draw_panels()
         self.open_tile(self.tiles[b["id"]])
+
+    def come(self, asked: Asked, tile: Tile) -> None:
+        """What you have asked for is there. If you have gone on meanwhile, as with esc, it does not open."""
+        if self.asked and self.asked.name == asked.name and tile.is_attached:
+            self.asked = None
+            # if you write by now, it does not take the keys
+            self.open_tile(tile, self.app.written == asked.text)
 
     def open_tile(self, tile: Tile, enter: bool = True) -> None:
         """In the place of the conversation, or of the one that was open. enter: it has the keys, or the first widget in it that takes some."""

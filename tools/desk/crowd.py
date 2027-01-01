@@ -105,6 +105,7 @@ class Crowd:
             "hit": None,
             "input": ["text"],
             "alive": True,
+            "variables": False,
             "ids": name,
             "was": [],
             "report": "",

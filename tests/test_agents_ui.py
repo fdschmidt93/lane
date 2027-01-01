@@ -183,8 +183,6 @@ async def test_stop_for_good_tells_the_parent(start):  # noqa: F811
         assert "ok1" not in texts(main)  # you have stopped it, so that starts nothing
         await say(app, pilot, "go on without it")
         await until(lambda: "ok1" in texts(main) and "stopped by the user" in log(main))
-        await say(app, pilot, "/stop")
-        await until(lambda: any("/stop all ends its agents" in x for x in told(app)))
         await say(app, pilot, "/stop all")
         await until(lambda: app.sessions["db"]["status"] == "stopped" and app.sessions["main"]["rests"])
         assert "ok2" not in texts(main)
@@ -450,7 +448,7 @@ async def test_a_failure_says_why_and_stays_until_you_look(start):  # noqa: F811
         await until(lambda: "✗" not in dock(app))  # you have seen it
         await select(app, pilot, "team main ✓")
         await pilot.press("enter", "down")
-        await until(lambda: "▌  ✗ review" in dock(app))
+        await until(lambda: "▌    ✗ review" in dock(app))
         await pilot.press("@", *"go on", "enter")
         await until(lambda: app.sessions["review"]["status"] == "done" and "better now" in dock(app))
 
@@ -1282,8 +1280,9 @@ async def test_a_question_that_may_be_from_several(ui, at_once):  # noqa: F811
     await until(lambda: "? kim" in dock(app) and "? max" in dock(app) and "(for max)" in dock(app))
     await pilot.press("delete")
     await until(lambda: len(app.asking) == 1 and "▌" in dock(app))
+    await until(lambda: time.monotonic() - app.again.last.time > app.again.HELD)  # else it is a key held down
     await pilot.press("delete")
-    await until(lambda: not app.asking)
+    await until(lambda: not app.asking and len(fake.of("answer")) == 3)
     assert [(m["id"], m["answer"]) for m in fake.of("answer")[1:]] == [("q", "decline"), ("p", "decline")]
 
 
@@ -1332,9 +1331,6 @@ async def test_several_conversations_of_your_own(start):  # noqa: F811
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "fix the parser")
         await until(lambda: "the first" in screen(app))
-        await say(app, pilot, "/close")
-        told = lambda: " ".join(n.message for n in app._notifications)
-        await until(lambda: "your only conversation" in told())
         await say(app, pilot, "/new side")
         await until(lambda: app.current == "side" and "main  side" in dock(app))
         await say(app, pilot, "go")
@@ -1344,12 +1340,9 @@ async def test_several_conversations_of_your_own(start):  # noqa: F811
             "main",
             "side",
         ]  # yours first, then the agents
-        await say(app, pilot, "/close review")
-        await until(lambda: "not a conversation of your own" in told())
         await pilot.press("down")
         await until(lambda: "esc back" in dock(app) and "fix the parser" in dock(app))
         assert re.search(r"side +go +\S", dock(app))  # how it began, also while it has something else to say
-        assert "delete" not in dock(app)  # a conversation of your own ends only with /close
         pid = sup.sessions["review"].proc.pid
         await pilot.press("escape")
         await twice(app, pilot, "/close")
@@ -1384,12 +1377,10 @@ async def test_two_windows_close_two_conversations(start):  # noqa: F811
     other = await Ui.open(sup)
     async with Run(sup) as (app, pilot):
         await app.show_session("side")
-        ended = asyncio.create_task(other.ask("end", session="main", others=True))
+        ended = asyncio.create_task(other.ask("end", session="main", another=True))
         await say(app, pilot, "/close")
         await until(lambda: ended.done() and len(sup.sessions) == 1 and [*app.sessions] == [*sup.sessions])
-        assert "only conversation" in str(ended.result().get("error")) + "".join(
-            n.message for n in app._notifications
-        )
+        await until(lambda: app.current in app.sessions)  # an empty one has begun
 
 
 async def test_the_tag_is_the_team(ui):  # noqa: F811

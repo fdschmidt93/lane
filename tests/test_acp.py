@@ -21,6 +21,7 @@ if __name__ == "__main__":
 import acp
 import pytest
 from acp import schema as sc
+from conftest import folder_of
 from test_mcp import RAW
 from test_pictures import png
 from test_supervisor import start
@@ -487,7 +488,7 @@ async def test_real_resume_close_and_delete(real, model):
     await e.conn.delete_session(session_id=e.name)
     await e.conn.delete_session(session_id=e.name)
     assert e.name not in str(listed(await e.conn.list_sessions()))
-    assert list(Path(e.root, ".lane/s").glob(f"{e.name}.*/messages.jsonl"))  # set aside
+    assert (folder_of(e.root, e.name) / "messages.jsonl").exists()  # the history still has it
 
 
 async def test_real_picture(real, model):
@@ -498,8 +499,8 @@ async def test_real_picture(real, model):
         session_id=e.name,
         prompt=[sc.TextContentBlock(text="what is"), sc.ImageContentBlock(data=data, mime_type="image/png")],
     )
-    [f] = Path(e.root, ".lane/s", e.name, "images").iterdir()
-    assert f.read_bytes() == png() and f"what is @.lane/s/{e.name}/images/{f.name}" in model.text()
+    [f] = (folder_of(e.root, e.name) / "images").iterdir()
+    assert f.read_bytes() == png() and f"what is @{f.relative_to(e.root)}" in model.text()
     for kind, what, wrong in ("image/tiff", data, "not image/tiff"), ("image/png", "?", "damaged"):
         with pytest.raises(acp.RequestError, match=wrong):
             await e.conn.prompt(session_id=e.name, prompt=[sc.ImageContentBlock(data=what, mime_type=kind)])
@@ -710,7 +711,7 @@ async def test_real_stop(real, model):
     await e.say("go")
     await e.conn.load_session(cwd=e.root, session_id="kid", mcp_servers=[])
     await until(lambda: any(u.title == "sleep 30" for u in e.of("tool_call")), 10)
-    work, waits = asyncio.create_task(e.say("faster", "kid")), Path(e.root, ".lane/s/kid/unread.json")
+    work, waits = asyncio.create_task(e.say("faster", "kid")), folder_of(e.root, "kid") / "unread.json"
     await until(lambda: waits.exists() and "faster" in waits.read_text(), 10)
     await e.conn.cancel(session_id="kid")  # an agent of an agent is only paused
     assert (await work).stop_reason == "cancelled" and "still busy" not in e.text()

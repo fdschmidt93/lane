@@ -8,6 +8,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from conftest import folder_of, listed
 from test_agents_ui import dock
 from test_history import sent
 from test_history import talk as says
@@ -42,7 +43,7 @@ def mine(sup):
 
 
 def written(sup):
-    return json.loads((sup.home / "s/open.json").read_text())["open"]
+    return {*listed(sup.root)[0]}
 
 
 async def test_all_that_was_open(start):  # noqa: F811
@@ -55,9 +56,9 @@ async def test_all_that_was_open(start):  # noqa: F811
     for n in ("exp", "old"):
         await ui.ask("new", name=n)
         await talk(ui, sup.sessions[n], f"hello {n}")
-    assert written(sup) == ["main", "exp", "old"]
+    assert written(sup) == {"main", "exp", "old"}
     await ui.ask("end", session="old")
-    assert written(sup) == ["main", "exp"]
+    assert written(sup) == {"main", "exp"}
     await talk(ui, main, "and you")
     await talk(ui, sup.sessions["exp"], "last")
     await sup.close()
@@ -78,13 +79,9 @@ async def test_all_that_was_open(start):  # noqa: F811
     for looks_at, back_in in (("kid", "main"), ("exp", "exp")):
         ui.send("shows", session=looks_at)
         await until(lambda n=back_in: sup.seen == n)
-        assert (
-            (await ui.ask("reopen"))["name"]
-            == back_in
-            == json.loads((sup.home / "s/open.json").read_text())["last"]
-        )
+        assert (await ui.ask("reopen"))["name"] == back_in == listed(sup.root)[1]
     await ui.ask("end", session="exp")
-    assert (await ui.ask("reopen"))["name"] == "main" and written(sup) == ["main"]
+    assert (await ui.ask("reopen"))["name"] == "main" and written(sup) == {"main"}
 
 
 async def test_a_lane_that_was_only_opened_changes_nothing(start):  # noqa: F811
@@ -95,42 +92,19 @@ async def test_a_lane_that_was_only_opened_changes_nothing(start):  # noqa: F811
     await talk(ui, sup.sessions["exp"], "second")
     await sup.close()
 
-    sup = await start(scripts())  # lane without -c
+    sup = await start(scripts())  # lane with a task of its own, which is not given
+    sup.reopen(wake=False)
     s = sup.new()
+    assert s.name == "main-2" and not any(x.running for x in sup.sessions.values() if x is not s)
     await until(lambda: s.status == "idle")
     await asyncio.sleep(0.3)
-    assert written(sup) == ["main", "exp"]
+    assert written(sup) == {"main", "exp"}
     await sup.close()
 
     sup = await start(scripts())
     assert sup.reopen() == "exp" and mine(sup) == ["main", "exp"]
     assert any(b.get("text") == "first" for b in sup.sessions["main"].blocks.values())
     await sup.close()
-
-    sup = await start(scripts())  # it still runs when lane -c comes
-    sup.new()
-    async with Run(sup) as (app, pilot):  # another terminal shows it, with a message half written
-        await pilot.press(*"half")
-        ui = await Ui.open(sup)
-        assert (await ui.ask("reopen"))["name"] == "exp" and mine(sup) == ["main", "exp"]
-        await until(
-            lambda: (
-                [*app.sessions] == ["main", "exp"]
-                and any(b.get("text") == "first" for b in app.blocks["main"].values())
-            )
-        )
-        assert (app.current, app.query_one(Prompt).text) == ("main", "half")
-    await talk(ui, sup.sessions["exp"], "go on with the work")
-    assert "second" in texts(sup.sessions["exp"], "user") and written(sup) == ["main", "exp"]
-    await sup.close()
-
-    sup = await start(scripts())  # lane, and something is said: that counts from now on
-    s, ui = sup.new(), await Ui.open(sup)
-    await talk(ui, s, "anew")
-    await sup.close()
-    sup = await start(scripts())
-    assert sup.reopen() == "main" and mine(sup) == ["main"]
-    assert not any(b.get("text") == "first" for b in sup.sessions["main"].blocks.values())
 
 
 async def test_a_copy_an_agent_and_an_editor(start):  # noqa: F811
@@ -158,28 +132,31 @@ async def test_a_copy_an_agent_and_an_editor(start):  # noqa: F811
     await talk(editor, sup.sessions["mail"], "from the editor")
     await ui.ask("new", name="old", own=True)
     await talk(ui, sup.sessions["old"], "from a program")
-    assert written(sup) == ["main", copy, "exp"] and sup.reopen() == "exp"
+    assert written(sup) == {"main", copy, "exp"} and sup.reopen() == "exp"
     await editor.ask("end", session="mail")
-    assert written(sup) == ["main", copy, "exp"]
+    assert written(sup) == {"main", copy, "exp"}
     await sup.close()
 
     sup = await start(scripts())
     editor = await Ui.open(sup)
     editor.send("hello", kind="acp")
     await editor.ask("new", name="main", resume=True)
-    assert sup.reopen() == "exp" and mine(sup) == ["main", copy, "exp"]
+    assert sup.reopen() == "exp" and {*mine(sup)} == {"main", copy, "exp"}
 
 
-async def test_with_an_odd_file(start):  # noqa: F811
+async def test_with_a_list_that_is_damaged(start):  # noqa: F811
+    """lane starts all the same, and the history still has what was said."""
     sup = await start(scripts())
     main, ui = sup.new(), await Ui.open(sup)
     await talk(ui, main, "hello")
     await sup.close()
-    for text in "{", '{"open": 3}', '{"open": ["../x", "gone", "", 4], "last": ["x"]}':
-        (sup.home / "s/open.json").write_text(text)
+    for text in "{", '{"conversations": 3}', '{"last": ["x"], "conversations": {"../x": {"listed": true}}}':
+        (sup.home / "s/conversations.json").write_text(text)
         sup = await start(scripts())
-        assert sup.reopen() == "main" and mine(sup) == ["main"], text
-        assert any(b.get("text") == "hello" for b in sup.sessions["main"].blocks.values())
+        name = sup.reopen()
+        assert mine(sup) == [name] and not texts(sup.sessions[name]), text
+        old = next(c for c in sup.history() if "hello" in str(c["blocks"]))
+        assert "hello" in str(sup.sessions[sup.bring(old["folder"])].blocks)
         await sup.close()
 
 
@@ -192,25 +169,23 @@ async def test_one_that_is_open_elsewhere(start):  # noqa: F811
     await ui.ask("new", name="exp")
     await talk(ui, sup.sessions["exp"], "hello")
     await sup.close()
-    held = _lock(sup.home / "s/exp")
+    held = _lock(folder_of(sup.root, "exp"))
     assert held is not None
     sup = await start(scripts())
-    assert (
-        sup.reopen() == "main" and mine(sup) == ["main"] and "exp" in sup.notes[-1] and sup.missed == ["exp"]
-    )
+    assert sup.reopen() == "main" and mine(sup) == ["main"] and "exp" in sup.notes[-1]
     ui = await Ui.open(sup)
     assert (await ui.ask("reopen"))["missing"] == "exp"  # a message meant for it goes to no other
     await talk(ui, sup.sessions["main"], "meanwhile")
-    assert written(sup) == ["main", "exp"]  # it is not forgotten
+    assert written(sup) == {"main", "exp"}  # it is not forgotten
     r = await ui.ask("reopen")
     assert (r["name"], r["missing"]) == ("main", None)  # by now main is the one used last
     os.close(held)
-    assert await ui.ask("reopen") and sup.missed == [] and mine(sup) == ["main", "exp"]
+    assert await ui.ask("reopen") and mine(sup) == ["main", "exp"]
 
 
 # -- what was there is there ------------------------------------------------------------------------------------------
 
-LEFT = "lane was ended before it had finished; a message makes it go on"
+LEFT = "it was ended before it had finished; a message makes it go on"
 
 
 def now(s):
@@ -297,7 +272,7 @@ async def test_jobs_that_ended_with_lane_are_named(start, how):  # noqa: F811
     await end(sup, s, how)
     ended = "train, watch" + ", `nohup sleep 61 > /dev/null 2>&1 &`" * (how == "ended")
     for n in range(2):  # until the agent has read it
-        sup = await start({"main": [sent([]), sent([])]})
+        sup = await start({"main": [sent([]), sent([])], "kid": [sent([])]})
         s = sup.new(resume=True)
         told = texts(s, "notice")
         assert len(told) == 1 and f"Ended with the old one: {ended}." in told[0]
@@ -305,15 +280,19 @@ async def test_jobs_that_ended_with_lane_are_named(start, how):  # noqa: F811
         await until(lambda s=s: s.status == "idle")
         if not n:
             await sup.close()
-    assert "Ended with the old one: tests." in texts(sup.sessions["kid"], "notice")[-1]
     await asyncio.sleep(0.3)
     assert texts(s)[-1] == "started" and s.status == "idle"
     ui = await Ui.open(sup)
     await says(ui, s, "is train done?")
     assert f"[ended with the old one: {ended}]" in (s.dir / "messages.jsonl").read_text()
+    ui.send("user", session="kid", text="go on")  # an agent says it when it goes on
+    await until(
+        lambda: any("Ended with the old one: tests." in t for t in texts(sup.sessions["kid"], "notice"))
+    )
+    told = [t for t in texts(s, "notice") if "train" in t]
     await sup.close()
     sup = await start()
-    assert "train" not in texts(sup.new(resume=True), "notice")[-1]
+    assert [t for t in texts(sup.new(resume=True), "notice") if "train" in t] == told  # not once more
 
 
 async def on_screen(sup):
@@ -365,7 +344,7 @@ async def test_one_that_you_went_back_in_to_the_beginning_is_still_open(start): 
 
 
 async def test_a_window_whose_conversation_is_gone_says_where_you_can_go(start):  # noqa: F811
-    """`lane -c` in another window ends one in which nobody has done anything."""
+    """Another window takes out one in which nobody has done anything."""
     sup = await start(scripts())
     main, ui = sup.new("exp"), await Ui.open(sup)
     await talk(ui, main, "one")
@@ -376,6 +355,7 @@ async def test_a_window_whose_conversation_is_gone_says_where_you_can_go(start):
         app.query_one(Prompt).text = "a draft"
         other = await Ui.open(sup)
         await other.ask("reopen")
+        await other.ask("end", session="main")
         await until(
             lambda: (
                 list(app.sessions) == ["exp"]

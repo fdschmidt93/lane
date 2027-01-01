@@ -717,7 +717,7 @@ def sessions(root: Path, own: bool = False) -> list[str]:
 
 
 def sandbox(root: Path, *kind: str | None) -> str | None:
-    """The sandbox that the command line of the last lane here had asked for, for `lane -c`; with a `kind`: from now on this one, None for none.
+    """The sandbox that a command line has asked for here last, which counts until another one does; with a `kind`: from now on this one, None for none.
     It is kept with your settings, where no agent in a sandbox can write."""
     f, me = user_dir() / "sandbox.json", str(Path(root).resolve())
     try:

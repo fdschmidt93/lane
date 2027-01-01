@@ -2,6 +2,7 @@
 
 import asyncio
 
+from conftest import listed
 from test_agents_ui import Run
 from test_queue import WORK, send, working
 from test_supervisor import Ui, start, texts, until  # noqa: F401
@@ -57,8 +58,9 @@ async def test_a_window_beside_another_one_ends_only_its_own(start):  # noqa: F8
         app.exit = lambda *a, **kw: left.append(kw)
         await send(app, pilot, "/quit", "enter")
         await until(lambda: left)
-        assert [*sup.sessions] == ["main"] and s.status == "working" and not sup.over.is_set()
-        assert (await beside.ask("reopen"))["name"] == "other"  # as `lane -c` does
+        await until(lambda: other.closing == "asleep" and not other.running)
+        assert s.status == "working" and not sup.over.is_set()
+        assert not sup.sessions["other"].running  # it sleeps, and is still listed
         assert "go" in texts(sup.sessions["other"], "user")
 
 
@@ -182,7 +184,7 @@ async def test_going_on_waits_until_what_ends_has_ended_and_forgets_what_was_clo
     d = await Ui.open(sup)
     assert (await d.ask("reopen"))["name"] == "other" and "hi" in texts(sup.sessions["other"])
     await d.ask("end", session="other")
-    assert sup.missed == []
+    assert "other" not in listed(sup.root)[0]
     await d.ask("reopen")
     assert "other" not in sup.sessions
 
@@ -201,7 +203,7 @@ async def test_an_editor_that_does_nothing_does_not_keep_what_a_lost_window_had(
     b = await Ui.open(sup)
     await until(lambda: sup.sessions["main"].windows and len(sup.clients) == 2)
     await b.ask("leave")
-    assert [*sup.sessions] == ["chat"]
+    assert {*sup.sessions} == {"chat", "main"} and not sup.sessions["main"].running
 
 
 async def test_what_you_type_before_the_interface_is_there_goes_where_it_should(start):  # noqa: F811

@@ -200,6 +200,8 @@ def test_there_and_back(desk, model):
     w.until("done"), w.type("/quit\r"), w.until(LIST)
     until(lambda: not desk.runs("alpha"))
     assert desk.runs("bravo")
+    until(lambda: "○ main  work" in w.text)  # the folder is still listed, and its conversation beside it
+    w.type("\r"), w.until("the long answer")
 
 
 def test_what_happens_elsewhere(desk, model):
@@ -384,16 +386,15 @@ def test_stopping_one(desk, model):
 
 
 def test_the_chosen_one_stays_the_one_you_meant(desk):
-    """Also when others come and go; after one was stopped it is the next."""
+    """Also when others come and go. One that was stopped is still listed as a folder; the next delete closes that."""
     other = desk.lane("bravo")
     w = desk.open()
     w.until("bravo"), desk.lane("alpha"), desk.lane("carol"), w.until("carol")
     w.delete()
     until(lambda: not desk.runs("bravo"))
     assert other.ended() is not None and desk.runs("alpha")
-    time.sleep(0.5), w.delete()
-    until(lambda: not desk.runs("carol"))
-    assert desk.runs("alpha")
+    time.sleep(0.5), w.type("\x1b[3~"), w.until("closed until you use lane there")
+    assert desk.runs("alpha") and desk.runs("carol")
 
 
 def test_a_conversation_that_has_another_name():

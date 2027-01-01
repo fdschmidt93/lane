@@ -739,7 +739,7 @@ async def test_a_plugin_that_an_agent_writes_counts_for_later_agents(start, tmp_
     s, c = sup.new(), await Ui.open(sup)
     c.send("user", text="go")
     await until(lambda: "kid" in sup.sessions and "ok" in texts(sup.sessions["kid"]) and s.status == "idle")
-    assert (root / "loaded-kid").exists()
+    assert list(root.glob("loaded-*-kid"))
     assert "/restart" in (await c.ask("trust", yes=False))["result"]  # until then its plugins go on
     assert not config.trusted(root) and not sup.trusts(root)
 

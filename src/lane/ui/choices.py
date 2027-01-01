@@ -29,12 +29,13 @@ class Again:
         self.what: object = None
         self.when = 0.0
         self.last: Key | None = None
-        self.held = False
+        self.held = self.soon = False  # the same key came just before
 
     def key(self, event: Key) -> None:
         """Every key that is pressed, and each time that one repeats itself while it is held down."""
         last, self.last = self.last, event
-        self.held = last is not None and last.key == event.key and event.time - last.time < self.HELD
+        since = event.time - last.time if last is not None and last.key == event.key else 9
+        self.held, self.soon = since < self.HELD, since < 1
 
     def __call__(self, what: object) -> bool:
         """Is this the second time?"""
@@ -42,6 +43,14 @@ class Again:
         if second := before == what and self.when - when < self.SECONDS:
             self.what = None  # the next one is a first again
         return second
+
+    async def one(self) -> bool:
+        """Is this a press of its own? While a key is held down, it comes again after a while, and then faster than anybody presses it."""
+        if last := not self.held and self.last:
+            if not self.soon:
+                return True
+            await asyncio.sleep(self.HELD)
+        return bool(last) and (self.last is last or self.last.key != last.key)
 
     async def pressed(self, what: object) -> bool:
         """Is this the second press? A key that is held down is one: it comes again and again, the first time only after a while."""

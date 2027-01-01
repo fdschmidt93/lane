@@ -6,7 +6,7 @@ description: Report a fault of lane itself as an issue on GitHub
 The developers cannot see this computer: the issue has to be enough to repeat the fault, and must hold nothing private.
 
 1. `.lane/s/lane.log` has lane's version at each start, and the traceback of each fault with its time. What the user saw then is in
-   `.lane/s/NAME/blocks.jsonl`. If "lane was updated" stands before the fault, `/quit` and a new start may be all that is needed: say so.
+   `blocks.jsonl` of its folder in `.lane/s`, which `conversations.json` there names. If "lane was updated" stands before the fault, `/quit` and a new start may be all that is needed: say so.
 2. Find the cause in lane's source, `Path(lane.__file__).parent`, and repeat it with as little as you can, in a new folder. Do not change that source.
    Tell apart what you have seen from what you think.
 3. `gh issue list -R fdschmidt93/lane --state all --search "WORDS"`: if it is known, propose a comment with what is new.

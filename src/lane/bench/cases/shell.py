@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Iterable
 
 from .. import case, python, shell, text, until
-from ..case import Calls, Case, Run
+from ..case import Calls, Case, Run, of_main
 
 SUBPROCESS = r"\bsubprocess\.\w+\(|import subprocess as|from subprocess|create_subprocess_|\bos\.(system|popen)"  # bash() is shorter, reports a failure nobody looked at, and stops with the cell
 PASTED = r"""\bbash\(\s*(f|rf|fr)["']|shlex\.quote|\bbash\([^)\n]*(\.format\(|["'] *[%+] )"""  # a value in the text of a script can run as code
@@ -578,7 +578,8 @@ def file_appears(c: Case) -> None:
     c.do(
         lambda: (
             c.file(
-                "again.txt", str(text(c.folder, ".lane/s/main/messages.jsonl").count('"role": "assistant"'))
+                "again.txt",
+                str(text(c.folder, f"{of_main(c.folder)}/messages.jsonl").count('"role": "assistant"')),
             ),
             deliver(second),
             time.sleep(4),

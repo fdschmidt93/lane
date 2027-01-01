@@ -1,0 +1,88 @@
+"""What .lane/s/conversations.json says of the folders beside it."""
+
+import json
+import multiprocessing
+import time
+from pathlib import Path
+
+import pytest
+
+from lane.core.conversations import FILE, Conversations
+
+
+@pytest.fixture
+def its(tmp_path: Path) -> Conversations:
+    (tmp_path / "s").mkdir()
+    return Conversations(tmp_path / "s")
+
+
+def test_a_name_is_only_a_label(its: Conversations) -> None:
+    """Close main, call main-2 main: each keeps its folder, and the name means the one that is listed."""
+    one, two = its.make("main"), its.make("main-2")
+    day = time.strftime("%Y-%m-%d")
+    assert (one, two) == (f"{day}-main", f"{day}-main-2")
+    its.note(one, listed=False)
+    its.note(two, name="main")
+    assert its.find("main") == two and its.find(one) == one
+    its.note(two, listed=False, used=1)
+    assert its.find("main") == one  # used last
+    assert its.make("main") == f"{day}-main-3"  # no folder is used twice
+    assert its.find("nobody") is None
+
+
+def test_it_is_still_there_for_the_next_lane(its: Conversations) -> None:
+    a, b = its.make("main"), its.make("docs", agent_of="x")
+    its.note(a, first="größer?\nja")
+    its.show(b)
+    then = Conversations(its.there)
+    assert then.all() == its.all() and then.last() == b and then.all()[a]["first"] == "größer?\nja"
+    its.note(b, listed=False)
+    assert then.last() is None  # it reads what another one has written
+    assert [x for x in (its.there / FILE).read_text().splitlines() if "docs" in x and '"listed": false' in x]
+
+
+@pytest.mark.parametrize(
+    "text", ["", "{", "[]", '{"conversations": 3}', '{"conversations": {"2027-01-02-main": 5}}']
+)
+def test_a_damaged_file_loses_no_conversation(its: Conversations, text: str) -> None:
+    (its.there / "2027-01-02-main").mkdir()
+    (its.there / FILE).write_text(text)
+    assert its.all()["2027-01-02-main"]["name"] == "main" and not its.all()["2027-01-02-main"]["listed"]
+    its.note("2027-01-02-main", listed=True)
+    assert Conversations(its.there).all()["2027-01-02-main"]["listed"]
+
+
+def test_it_leads_to_no_other_place(its: Conversations, tmp_path: Path) -> None:
+    """An agent without a sandbox could write what it likes there."""
+    (tmp_path / "other").mkdir()
+    (its.there / "link").symlink_to(tmp_path / "other")
+    bad = {"name": "x", "listed": True}
+    names = ["..", "../other", str(tmp_path / "other"), "link", "gone"]
+    (its.there / FILE).write_text(
+        json.dumps({"last": "../other", "conversations": dict.fromkeys(names, bad)})
+    )
+    assert its.all() == {} and its.last() is None and its.find("x") is None and its.find("..") is None
+    (its.there / FILE).unlink()
+    (its.there / FILE).symlink_to(tmp_path / "file")
+    its.make("main")
+    assert not (tmp_path / "file").exists()
+
+
+def test_a_change_that_fails_changes_nothing(its: Conversations) -> None:
+    a = its.make("main")
+    with pytest.raises(ZeroDivisionError), its.change() as all_:
+        all_[a]["name"] = "other"
+        1 / 0
+    assert its.all()[a]["name"] == "main"
+
+
+def _many(there: Path, who: int) -> None:
+    its = Conversations(there)
+    for n in range(20):
+        its.note(its.make("run"), first=f"{who} {n}")
+
+
+def test_several_lanes_write_at_once(its: Conversations) -> None:
+    with multiprocessing.get_context("spawn").Pool(4) as p:
+        p.starmap(_many, [(its.there, n) for n in range(4)])
+    assert {c["first"] for c in its.all().values()} == {f"{w} {n}" for w in range(4) for n in range(20)}

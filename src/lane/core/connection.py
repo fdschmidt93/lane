@@ -163,11 +163,9 @@ class Client:
         self.sup.ran(self.session(m), lambda p: p.id == m["id"], m.get("again", False))
 
     async def do_agent_stop(self, m: Request) -> None:
-        """End an agent that another one started, and those it started itself."""
+        """Stop an agent and those it started. It stays listed: a message to it goes on with it."""
         s = self.session(m)
-        if not s.parent:
-            raise ValueError(f"{s.name} is your own conversation: /stop all ends its agents, /close ends it")
-        await self.sup.stop_agent(s, "by the user")
+        await (self.sup.stop_agent(s, "by the user") if s.parent else self.sup.sleep([s], by_user=True))
 
     async def do_stop(self, m: Request) -> dict[str, int]:
         """maybe: only if it is at work, or is about to be."""
@@ -270,7 +268,7 @@ class Client:
             before != self.shows and x and sup.changed(x)
         if (s := sup.sessions.get(self.shows)) and sup.top(s) in sup._yours() and sup.top(s).name != sup.seen:
             sup.seen = sup.top(s).name
-            if sup._touched(sup.top(s)) and not sup.wanted:  # else the user may still want that one
+            if sup._touched(sup.top(s)):
                 sup._note_open()
         if s and s.ended and s.seen < s.ended:
             sup.changed(s)
@@ -345,20 +343,12 @@ class Client:
     async def do_reopen(self, m: Request) -> dict[str, str | None]:
         sup = self.sup
         async with sup.reopening:  # what ends with its window has ended by then
-            old: list[str] = []
-            # a plain `lane` in which nobody has done anything yet does not count
-            if not any(map(sup._touched, sup._yours())) and sup._were_open()[0]:
-                for s in sup._yours():
-                    old += [s.name] * bool(s.windows & self.others())
-                    await sup.drop(s)
             before = {*sup.sessions}
-            name = sup.reopen()
-        for n in old:
-            sup.note("`lane -c` in another window has opened the earlier conversations again", n)
+            last, name = sup.talks.last(), sup.reopen()
         for s in sup.sessions.values():
             if s.name not in before:
                 self._show_again(s)
-        return {"name": name, "missing": sup.wanted}
+        return {"name": name, "missing": None if not last or sup._session(last) else sup._called(last)}
 
     def _show_again(self, s: Session) -> None:
         """One that was closed is open again."""
@@ -374,22 +364,30 @@ class Client:
         if fut and not fut.done():
             fut.set_result({"raised": m["raised"]} if m.get("raised") else {"value": m.get("value")})
 
-    async def do_end(self, m: Request) -> dict[str, int]:
-        """others: only if there are others, as two windows may each close one."""
-        s, yours = self.session(m), self.sup._yours()
-        if m.get("others") and s in yours and not any(x is not s and not x.closing for x in yours):
-            raise RuntimeError("this is your only conversation: /new opens another one, /quit leaves")
-        self.sup.missed = [n for n in self.sup.missed if n != s.name]
+    async def do_end(self, m: Request) -> dict[str, Any]:
+        """Close a conversation, with the agents below it: it is in the list no more. another: if the user has no other one, an empty one begins."""
+        s = self.session(m)
         its = self.sup.family(s)
         ended = {
             "agents": sum(not x.reported for x in its[1:]),
             "jobs": sum(len(self.sup.beside(x)) for x in its),
         }
         await self.sup.drop(s)
+        if m.get("another") and not self.sup._yours():
+            (new := self.sup.new()).windows.add(self.id)
+            ended["new"] = new.name
         return ended
 
+    def do_bring(self, m: Request) -> dict[str, str]:
+        """List one again that was closed."""
+        name = self.sup.bring(m["name"])
+        for x in self.sup.family(self.sup.sessions[name]):
+            self._show_again(x)
+        self.sup._note_open()
+        return {"name": name}
+
     async def do_delete(self, m: Request) -> None:
-        """End a conversation, if it is open, and set its folder aside, where no list shows it. `new` with `resume` would bring it back."""
+        """End a conversation, if it is open. No list shows it any more, also not that of an editor; the history does."""
         await self.sup.delete(m["name"])
 
     async def do_models(self, m: Request) -> dict[str, Any]:
@@ -607,13 +605,20 @@ class Client:
             s.windows.discard(self.id)
             # it is the user's now, who has it in a window
             s.editor = s.editor and not s.windows & self.others(terminals=True)
-        alone = lambda: not there and not sup.clients - {self}
-        if alone() and len(its) == sum(not s.parent for s in sup.sessions.values()):
+        if (
+            not there
+            and not sup.anybody(self)
+            and len(its) == sum(not s.parent for s in sup.sessions.values())
+        ):
             sup.spawn_task(sup.close())
             return {"lane": True}
         sup.clients.discard(self)  # it need not hear how they go
-        await sup.quit(its)
+        rest = [s for s in its if not sup._counts(s)]  # nobody has done anything in them
+        await asyncio.gather(
+            sup.sleep([s for s in its if s not in rest]), *(sup.drop(s, "closed") for s in rest)
+        )
         asyncio.get_running_loop().call_soon(self.close)  # after the answer
-        if not sup.sessions and not sup.clients and not sup.holders:  # another one has left meanwhile
+        awake = any(s.closing != "asleep" for s in sup.sessions.values())
+        if not awake and not sup.anybody():  # another one has left meanwhile
             sup.spawn_task(sup.close())
         return {"stays": stays}

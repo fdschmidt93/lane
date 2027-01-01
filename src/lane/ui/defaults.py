@@ -18,7 +18,7 @@ from rich.padding import Padding
 from rich.syntax import Syntax
 from rich.text import Text
 
-from lane.client import STANDS
+from lane.client import STANDS, asleep
 from lane.core.config import LEVELS, SETTINGS
 from lane.core.wire import BlockInfo, SessionInfo
 from lane.live import charts
@@ -520,7 +520,7 @@ def status() -> Text:
     works, began, what = (
         s["status"] == "working",
         s["since"],
-        waits(s) if s["status"] == "background" else s["status"],
+        waits(s) if s["status"] == "background" else "asleep" if asleep(s) else s["status"],
     )
     if not works and (b := at_work()):
         works, began, what = True, b.get("time"), "working"
@@ -867,7 +867,7 @@ async def cap(args: str) -> None:
     )
 
 
-@command("new", "another conversation of your own beside this one: /new [name]; /close ends one")
+@command("new", "another conversation in this folder: /new [name]")
 async def new(args: str) -> None:
     with app.coming():
         name = (await app.ask("new", name=args or "main"))["name"]
@@ -984,6 +984,6 @@ def detach(args: str) -> None:
     )  # `lanes` lists it
 
 
-@command("quit", "leave, and end what no other window has open; `lane -c` goes on with it")
+@command("quit", "leave, and end what runs here; the conversations stay listed, `lane` goes on with them")
 async def quit_(args: str) -> None:
     await app.quit()

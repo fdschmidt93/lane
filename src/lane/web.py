@@ -73,6 +73,7 @@ from starlette.routing import Route
 from . import embed
 from .core import config, past
 from .core.box import open_own
+from .core.conversations import Conversations
 from .core.wire import BlockInfo, Request, SessionInfo, valid
 
 if TYPE_CHECKING:
@@ -494,7 +495,7 @@ class Web:
 
     def _past(self, name: str) -> builtins.list[BlockInfo]:
         """The blocks of a conversation on disk. The agent could have written there."""
-        out, folder = {}, past.folder((self.root / ".lane/s").resolve(), name)
+        out, folder = {}, Conversations((self.root / ".lane/s").resolve()).path(name)
         for path in (folder / "blocks.jsonl", *sorted((folder / "pane").glob("*.json"))):
             with contextlib.suppress(OSError), open_own(path, "rb", folder) as f:
                 f.seek(max(0, os.fstat(f.fileno()).st_size - 2**24))  # the newest part is what counts
@@ -573,7 +574,7 @@ class Web:
         self.family[chat.id] = chat  # before it is made, to hear everything about it
         try:
             await self.connect()
-            begun = (self.root / ".lane/s" / chat.id / "messages.jsonl").exists()
+            begun = (Conversations(self.root / ".lane/s").path(chat.id) / "messages.jsonl").exists()
             await self.client.ask("new", name=chat.id, resume=begun, cap=left, **self.new)
         except BaseException as e:
             self._ended(chat)

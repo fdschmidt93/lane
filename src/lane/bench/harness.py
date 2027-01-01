@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
 from lane.core import past
+from lane.core.conversations import Conversations
 from lane.core.wire import BlockInfo, Request, SessionInfo, arguments
 
 from .case import Call, Case, Note, Run
@@ -245,16 +246,13 @@ def lane_runs(folder: Path | str) -> list[Run]:
     folder = Path(folder)
     runs: dict[str, Run] = {}
     below: set[str] = set()
-    old = {
-        d.readlink().name for d in folder.glob("*") if d.is_symlink()
-    }  # one that is open under another name than that of its folder
-    for d in sorted(
-        (p.parent for p in folder.glob("*/messages.jsonl") if p.parent.name not in old),
-        key=lambda d: (len(d.name), d.name),
-    ):
-        runs[d.name] = lane_run(d)
+    names = Conversations(folder).names()
+    for d in sorted(names, key=lambda d: (len(d), d)):
+        if (folder / d / "messages.jsonl").exists():
+            runs[d] = lane_run(folder / d)
+            runs[d].name = names[d]
     for name in runs:
-        its = {b["name"]: b for b in rows(folder / name / "blocks.jsonl") if b.get("kind") == "agent"}
+        its: dict[str, Any] = {}
         for a in rows(folder / name / "agents.jsonl"):
             if a.get("moved"):  # it has another parent now, whose file goes on
                 its.pop(a["name"], None)

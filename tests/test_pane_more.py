@@ -168,15 +168,15 @@ async def test_the_output_of_a_job_in_several_windows(start):  # noqa: F811
     s = sup.new()
     sup.steer(s, "go")
     await until(lambda: s.status == "idle" and s.jobs, 15)
-    b = lambda: s.blocks.get("main-pane-job train") or {}
+    b = lambda: s.blocks.get(f"{s.ids}-pane-job train") or {}
     shown = lambda: bool(b()) and not b().get("closed")
     one, two = await Ui.open(sup), await Ui.open(sup)
     look = lambda c: c.send("show", session="main", path=s.jobs[0]["path"], name="job train", passing=True)
     look(one), look(two)
-    await until(lambda: shown() and len(sup.looking["main-pane-job train"]) == 2)
+    await until(lambda: shown() and len(sup.looking[f"{s.ids}-pane-job train"]) == 2)
     assert b()["passing"]
-    one.send("unshow", session="main", id="main-pane-job train")
-    await until(lambda: len(sup.looking["main-pane-job train"]) == 1)
+    one.send("unshow", session="main", id=f"{s.ids}-pane-job train")
+    await until(lambda: len(sup.looking[f"{s.ids}-pane-job train"]) == 1)
     assert shown()
     two.w.close()  # its window is gone
     await until(lambda: not shown(), 15)
@@ -263,3 +263,7 @@ async def test_keys_that_come_right_after_it_opened_are_for_it(ui):  # noqa: F81
     app.pane.open_tile(tile)
     await app.on_event(events.Key("escape", None))
     await until(lambda: not app.pane.large)
+    app.pane.again("jobs")  # it opens with the next frame, if you have not gone on by then
+    app.pane.put_away()
+    await settle(pilot)
+    assert not app.pane.large

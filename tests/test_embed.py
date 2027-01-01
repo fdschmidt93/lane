@@ -23,6 +23,7 @@ from pydantic import BaseModel
 import lane
 from lane import cli, embed
 from lane.core import config
+from lane.core.conversations import Conversations
 
 boxed = pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
 
@@ -770,7 +771,7 @@ async def test_many_at_once_share_a_lane(model, project, tmp_path):
         await a.close()
     assert lanes() == one and await agents[0].ask("go on") == "ok"  # this one goes on without the others
     assert not any((d / ".lane").exists() for d in folders) and {
-        p.name for p in (home / ".lane/s").iterdir() if (p / "messages.jsonl").exists()
+        c["name"] for c in Conversations(home / ".lane/s").all().values()
     } == {a.session for a in agents}
     await agents[0].close()
     assert not lanes()

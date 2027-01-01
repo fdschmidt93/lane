@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import faulthandler
+import functools
 import hashlib
 import inspect
 import json
@@ -52,7 +53,7 @@ from textual.worker import WorkerCancelled, WorkerFailed
 
 from lane import client
 from lane.client import Client, choice, numbered
-from lane.core import desktop, packages, past
+from lane.core import desktop, packages
 from lane.core.box import argv, open_own
 from lane.core.live import FAULTS, LANE
 from lane.core.wire import BlockInfo, Request, SessionInfo
@@ -415,7 +416,7 @@ class Dock(Aside, can_focus=True):
         self.open, self.fresh = False, False
         self.view: dict[str, Any] = {}  # what plugins remember while it is open
         self.part_: str | None = None  # the part whose line you clicked
-        self.mine: tuple[str, object] | None = None  # the row whose key you have just pressed
+        self.mine: tuple[str, object] | None = None  # the row whose key you have pressed, until that is done
 
     @property
     def row(self) -> dict[str, Any] | None:
@@ -592,6 +593,19 @@ class Dock(Aside, can_focus=True):
         if not stay:  # after it, so that what you type next is for the agent it goes to
             self.app.type()
 
+    async def act(self, do: Callable[[], object] | str, key: str) -> None:
+        """What a key of this row does. If the row goes with that, the next one is chosen."""
+        if key == "delete" and not await self.app.again.one():  # it ends one thing, however long you press it
+            return
+        self.mine = at = self.at
+        try:
+            if inspect.isawaitable(out := self.app.run_command(do) if isinstance(do, str) else do()):
+                await out
+            self.app.draw_panels()
+        finally:
+            if self.mine == at:
+                self.mine = None
+
     def move(self, step: int) -> None:
         i = self.near + step if self.at is not None else self.near - (step < 0)
         if i < 0:
@@ -636,9 +650,7 @@ class Dock(Aside, can_focus=True):
         elif k == "enter":
             self.run(row.get("do"), stay=row.get("stay") or not row)
         elif k in keys or event.character in keys:
-            self.mine = self.at
-            self.run((keys.get(k) or keys[event.character])[1], stay=True)
-            self.mine = None
+            self.run(functools.partial(self.act, (keys.get(k) or keys[event.character])[1], k), stay=True)
         elif k == "question_mark":
             self.app.press(k)
         elif "+" in k or k.startswith("page") or re.fullmatch(r"f\d+", k):
@@ -1139,6 +1151,7 @@ class LaneApp(ground.Grounded):
         self.blocks: dict[str, dict[str, BlockInfo]] = {}
         self.values: dict[str, Any] = {}
         self.settings: dict[str, Any] = {}
+        self.closing: set[str] = set()  # what you are closing in this window
         self.choose = choose  # lane -r: words to search a conversation with, until you have seen the list
         # blocks beside the conversation: {agent: {id: block}}
         self.pinned: dict[str, dict[str, BlockInfo]] = {}
@@ -1390,11 +1403,12 @@ class LaneApp(ground.Grounded):
             for b in bs.values()
             if b.get("unsaved")
         ]
-        what = (
-            "lane has ended"
-            if self.client and self.client.ending
-            else "lane has ended unexpectedly; `lane -c` goes on with its conversations"
-        )
+        ended = bool(self.client and self.client.ending)
+        mine = sum(not s.get("parent") and bool(self.blocks.get(n)) for n, s in self.sessions.items())
+        its = f"{mine} conversations" if mine > 1 else "conversation" if mine else "conversations"
+        what = "lane has ended" + " unexpectedly" * (not ended)
+        if mine or not ended:  # it may have gone before this window knew of any
+            what += f"; `lane` goes on with its {its}"
         under = self.lanes and not self.quitting  # not what you have asked for yourself
         if under and self.client and self.client.ending:
             what += ": it was stopped, as with `lane stop`"
@@ -1433,6 +1447,9 @@ class LaneApp(ground.Grounded):
                 self.current = name  # what you have typed by now is for this one
             self.home = self.root / ".lane"
             self.load_plugins()
+            choosing, self.choose = self.choose, None
+            if choosing is not None:  # first, so that what you type goes there
+                self.run_command(f"/history --all {choosing}")
             box = self.base.query_one(Prompt)
             if all(isinstance(t, Unsent) for t in box.past):
                 sent = [t for b in self.blocks.get(name, {}).values() if (t := typed(b))]
@@ -1451,7 +1468,7 @@ class LaneApp(ground.Grounded):
             else:
                 await self.show_session(name)
             if not (
-                here or self.sessions or self.choose is not None
+                here or self.sessions or choosing is not None
             ):  # the last ones have just ended with another window
                 self.send("new", name="main")
             if not here:
@@ -1468,9 +1485,6 @@ class LaneApp(ground.Grounded):
             for n in m["notes"]:
                 self.notify(n, timeout=10, markup=False)
             self.run_worker(self.catch_up())
-            if self.choose is not None:
-                words, self.choose = self.choose, None
-                self.run_command(f"/history --all {words}")
         elif op == "session":
             s, self.spent = m["session"], m.get("spent", self.spent)
             old = self.sessions.get(s["name"], {})
@@ -1494,8 +1508,8 @@ class LaneApp(ground.Grounded):
             if m["name"] == self.current:
                 self.over()  # it stays on the screen until you go elsewhere
             self.forget()
-            self.stale = True
-            self.asked_now()
+            self.stale = True  # drawn once, however many go together
+            self.asking and self.asked_now()
         elif op == "block":
             self.got_block(m["session"], m["block"])
         elif op == "blocks":  # it went back to an earlier place, or is a copy of another one
@@ -1725,7 +1739,7 @@ class LaneApp(ground.Grounded):
 
     def over(self) -> None:
         """What is on screen has gone, closed in another window or with the script that began it: it stays, with what you are writing, until you go elsewhere."""
-        if self.sessions and self.current not in self.sessions:
+        if self.sessions and self.current not in self.sessions and self.current not in self.closing:
             self.heading()
             self.notify(f"{self.current} is closed; you see it until you go to another one", timeout=20)
 
@@ -1753,8 +1767,9 @@ class LaneApp(ground.Grounded):
         )
         self.show_keys()
 
-    async def show_session(self, name: str) -> None:
-        """Look at another agent. What you were writing stays with the agent it was for, and so does the place where you were reading."""
+    async def show_session(self, name: str, stay: bool = False) -> None:
+        """Look at another agent. What you were writing stays with the agent it was for, and so does the place where you were reading.
+        stay: the keys are still for the list below the message box."""
         with self.coming() as there:
             async with self.building:
                 box, view = self.base.query_one(Prompt), self.log_view
@@ -1773,7 +1788,8 @@ class LaneApp(ground.Grounded):
                 self.forget()
                 self.draw_panels()
                 self.send("shows")
-                self.type()  # not at the end: what follows takes a while, and you may have gone on to the list
+                if not stay:
+                    self.type()  # not at the end: what follows takes a while, and you may have gone on to the list
                 self.heading()
                 if self.load_plugins():
                     fresh()
@@ -2269,7 +2285,7 @@ class LaneApp(ground.Grounded):
 
     def folder(self, agent: str) -> Path:
         """Where its files are."""
-        return past.folder(self.home / "s", agent)
+        return self.home / "s" / self.sessions.get(agent, {}).get("folder", "none")  # it may be closed by now
 
     def load_plugins(self) -> bool:
         """Import plugin files that are new; changed files follow by themselves; other agents' plugins leave."""

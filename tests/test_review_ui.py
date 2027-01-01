@@ -74,6 +74,7 @@ class Fake:
             "input": ["text"],
             "since": time.time(),
             "alive": True,
+            "variables": False,
             "ids": name,
             "was": [],
             "tags": [],
@@ -1402,7 +1403,7 @@ async def test_lane_has_ended_before_the_interface_is_there(tmp_path):
     async with app.run_test():
         await until(lambda: told, 5)
     assert told == [
-        "lane has ended unexpectedly; `lane -c` goes on with its conversations; you were writing:\nhalf a thought"
+        "lane has ended unexpectedly; `lane` goes on with its conversations; you were writing:\nhalf a thought"
     ]
 
 

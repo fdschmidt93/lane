@@ -109,7 +109,7 @@ async def test_files_of_the_user_are_not_there(start, tmp_path):
         assert (sup.root / "new.txt").exists() and not os.path.exists("/tmp/mine")
         assert (sup.home / "s.1/old/messages.jsonl").exists()
         aside = tries("os.listdir('.lane/s.1')", "os.listdir('.lane/s')", "open('.lane/s.1/x', 'w') and None")
-        assert json.loads(await run(aside)) == ["[]", "['main']", "None"]
+        assert json.loads(await run(aside)) == ["[]", f"['{s.dir.name}']", "None"]
         assert not (sup.home / "s.1/x").exists()
 
 
@@ -219,9 +219,7 @@ async def test_mounts_cannot_be_undone(start, tmp_path):
     )
     out = await run(script, "bash")
     assert "end" in out and "s3cret" not in out, out
-    assert (
-        home.is_dir() and (home / "s/main").is_dir() and (other.dir / "private.txt").read_text() == "s3cret"
-    )
+    assert home.is_dir() and s.dir.is_dir() and (other.dir / "private.txt").read_text() == "s3cret"
     assert (sup.root / ".git/config").read_text() == "[core]\n" and not (sup.root / ".git/hooks").exists()
     assert (
         not (home / "settings.json").exists()
@@ -466,13 +464,13 @@ async def test_embedded_agents_are_strangers_to_each_other(start, tmp_path):
             "a": ["ok"],
             "b": [
                 {
-                    "python": "agent('x', name='kid').wait(20)\nprint(open(me.folder.parent / 'b/messages.jsonl').read()[:20])"
+                    "python": "agent('x', name='kid').wait(20)\nprint(open(me.folder / 'messages.jsonl').read()[:20])"
                 },
                 "ok",
             ],
             "kid": [
                 {
-                    "python": "from lane.live import agents, state\nprint(bool((me.folder.parent / 'b/messages.jsonl').read_text()), (me.folder.parent / 'a').exists(), [x['name'] for x in state.call('agent.list')['agents']])\nagents.tell('a', 'hi')"
+                    "python": "from lane.live import agents, state\nprint(*[bool([*me.folder.parent.glob(f'*-{n}/messages.jsonl')]) for n in 'ba'], [x['name'] for x in state.call('agent.list')['agents']])\nagents.tell('a', 'hi')"
                 },
                 "ok",
             ],
@@ -538,7 +536,7 @@ async def test_the_weaker_sandbox_keeps_agents_in_the_project(start, tmp_path):
             f"agent('x', cwd={str(tmp_path / 'outside')!r})",
             f"open({str(tmp_path / 'outside/x')!r}, 'w')",
             f"os.rename({str(sup.home)!r}, 'x')",
-            f"os.mkdir({str(sup.home / 's/kid')!r})",
+            f"os.mkdir({str(sup.home / 's/2027-01-01-kid')!r})",
             "agent('x', name='kid').wait(20)",
         ),
     )

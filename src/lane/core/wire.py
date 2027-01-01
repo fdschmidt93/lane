@@ -23,7 +23,7 @@ class SessionInfo(TypedDict, total=False):
     parent: str | None
     task: str
     root: str
-    folder: str  # in .lane/s, which has its first name
+    folder: str  # in .lane/s, for good
     model: str | None
     alone: bool  # no other provider has this model
     thinking: str | None
@@ -53,6 +53,7 @@ class SessionInfo(TypedDict, total=False):
     done_at: float | None
     seen: float
     alive: bool
+    variables: bool  # code has run in its process, which ends with it
     error: str  # these two if its turn has failed
     trouble: str | None
 

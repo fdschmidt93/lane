@@ -143,10 +143,7 @@ class Agent:
     @property
     def folder(self) -> Path:
         """Its folder: kit.py, lib/, live/ and ui/ are in it."""
-        try:
-            return state.home / "s" / self._now()["folder"]
-        except RuntimeError:  # its conversation is not open any more
-            return past.folder(state.home / "s", self.name)
+        return state.home / "s" / self._now()["folder"]
 
     model = property(lambda self: self._now()["model"])
     thinking = property(lambda self: self._now()["thinking"])

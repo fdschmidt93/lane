@@ -53,6 +53,11 @@ def fresh(s: SessionInfo) -> bool:
     return (s.get("done_at") or 0) > s.get("seen", 0)
 
 
+def asleep(s: SessionInfo) -> bool:
+    """A conversation of your own in which nothing runs: writing to it goes on with it."""
+    return not s.get("parent") and not s.get("alive") and s["status"] in ("idle", "stopped")
+
+
 def numbered(a: Request) -> bool:
     """Whether the choices of a question have numbers: not if one is a number itself, as nobody could tell which is meant."""
     return not any(str(o).strip().isdecimal() for o in a.get("options") or [])

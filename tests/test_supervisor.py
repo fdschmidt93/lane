@@ -513,7 +513,7 @@ low = agent('look', name='low')
 lead = agent('lead it', name='lead', tags=['x'], agents=[low])
 lead.wait(20)
 print(type(lead).__mro__[0] in type(me).__mro__, me.agents['main'] is me, lead.parent is me, low.parent.name, [a.name for a in lead.agents], [a.name for a in me.agents])
-print(lead.messages[-1]['content'], '|', len(low.history), low.cells, low.folder == me.folder.parent / 'low', low.model == me.model, low.context >= 0, low.jobs, low.cost is not None)
+print(lead.messages[-1]['content'], '|', len(low.history), low.cells, low.folder.name.endswith('-low'), low.model == me.model, low.context >= 0, low.jobs, low.cost is not None)
 print(me.name, me.status, me.running, repr(me.report), me.tags, me.root == lead.root)
 for f in (me.wait, me.stop, lambda: setattr(low, 'model', 'x'), lambda: setattr(me, 'modle', 'x'), lambda: setattr(me, 'cost', 1), lambda: setattr(me, 'parent', low)):
     try: print('no error', f())
@@ -1242,7 +1242,7 @@ async def test_a_conversation_that_is_open_is_not_opened_again(start):
     await until(lambda: "hello" in texts(s) and s.status == "idle")
     await sup.close()
     sup = await start()
-    s, ui = sup.new(), await Ui.open(sup)  # nothing was said here yet
+    s, ui = sup.sessions[sup.reopen()], await Ui.open(sup)
     await until(lambda: s.status == "idle")
     there = s.dir.stat().st_ino
     given = {"ask_model": sup.fake_model, "socket": sup.root / "o.sock", "private": True}

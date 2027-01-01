@@ -28,8 +28,9 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from lane.client import GONE, Client, choice, find, nobody, recipients, run_dir, running, source  # noqa: F401
-from lane.core import config, past, procs
+from lane.core import config, procs
 from lane.core.box import open_own
+from lane.core.conversations import Conversations
 from lane.core.wire import BlockInfo
 
 RESET = "\x1b[?1049l\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1015l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?2031l\x1b[<u\x1b[0m"
@@ -38,7 +39,8 @@ HUNG = 8  # seconds without a sign of life from the interface
 BESIDE = 5  # seconds in which another lane that started here at the same moment has to listen
 HELP = """lane [message]         work with an agent; a lane that runs here is joined
 lane @name message     write to an agent that runs here; stdin goes along
-lane -c, lane -r       go on with what was open last, or choose from the history
+lane -c "task"         give it to the conversation that you used last
+lane -r                choose from the history
 lane run "task"        do the task, print the answer, end; stdin is material
 lane ls, lane stop     which lanes are running; end the one here
 lane models [text]     models you have a key for, or all with this in the name
@@ -93,8 +95,8 @@ def visible(path: Path) -> str:
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(path))
 
 
-def start(root: Path, given: Mapping[str, str | float], resume: bool | None = False, late: float = 0) -> str:
-    """Start the background process and return its socket once it listens."""
+def start(root: Path, given: Mapping[str, str | float], resume: bool = True, late: float = 0) -> str:
+    """Start the background process and return its socket once it listens. resume: go on with the last conversation, or begin one; else they are only listed."""
     notes, began = config.sessions(root), time.monotonic()
     r, w = os.pipe()
     with open_own(
@@ -143,7 +145,7 @@ ALONE = 600  # seconds after which a lane ends that nobody has open and that has
 async def serve(root: Path, opts: dict[str, Any]) -> None:
     from lane.core.supervisor import Supervisor
 
-    if opts["resume"] and (kind := config.sandbox(root)):
+    if kind := config.sandbox(root):  # that of the last time
         opts["given"] = {"sandbox": kind, **opts["given"]}
     sup = await Supervisor(root, opts["given"]).start()
     if "sandbox" in opts["given"]:  # also if nothing is done in this lane
@@ -157,10 +159,7 @@ async def serve(root: Path, opts: dict[str, Any]) -> None:
         except Exception:
             await sup.close()
             raise
-    if opts["resume"] is not None:
-        sup.reopen() if opts["resume"] else sup.new()
-    else:
-        sup.keep_open()
+    sup.reopen(wake=opts["resume"])
     entry = sup.socket.with_suffix(".json")
     about = json.dumps(
         {
@@ -190,7 +189,7 @@ async def serve(root: Path, opts: dict[str, Any]) -> None:
                     entry.write_text(about)
             # without its folder nobody can return to it
             stays = root.exists() and any(sup.in_use(s) for s in sup.sessions.values())
-            used = sup.clients or sup.holders or stays
+            used = sup.anybody() or stays
             alone = time.time() if used else alone
             if time.time() - alone > ALONE:
                 await sup.close()
@@ -349,7 +348,7 @@ def interface(socket: str, plain: bool = False, choose: str | None = None, lanes
                     + (
                         "The agents go on; `lane` returns to them."
                         if goes_on
-                        else "`lane -c` goes on with the conversations."
+                        else "`lane` goes on with the conversations."
                     )
                 )
             return 130 if ui.returncode == -signal.SIGINT else ui.returncode
@@ -514,12 +513,15 @@ def step(b: BlockInfo) -> str:
 
 
 def last_run(root: Path) -> str | None:
+    """The folder of the last conversation that `lane run` has begun."""
+    its = Conversations(root / ".lane/s")
+    began = lambda f: (its.there / f / "messages.jsonl").stat().st_mtime
     runs = [
         f
-        for f in (root / ".lane" / "s").glob("run*/messages.jsonl")
-        if re.fullmatch(r"run(-\d+)?", past.called(f.parent))
+        for f, c in its.all().items()
+        if re.fullmatch(r"run(-\d+)?", c["name"]) and (its.there / f / "messages.jsonl").exists()
     ]
-    return past.called(max(runs, key=lambda f: f.stat().st_mtime).parent) if runs else None
+    return max(runs, key=began, default=None)
 
 
 def material(end: float) -> str | None:
@@ -952,7 +954,7 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
     if not (what or a.resume or a.choose) and (text := addressed(words)):
         to = text[1:].split()[0].rstrip(",:")
         if not socket and not Path(to).exists():
-            fail(f"no lane runs in {here}, so there is no {to}; `lane -c` goes on with what was open last")
+            fail(f"no lane runs in {here}, so {to} cannot hear you; `lane` opens its conversations")
         try:
             if socket and (done := asyncio.run(write(socket, text, material(math.inf) or None))):
                 print(done)
@@ -961,10 +963,9 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
             fail(str(e) or "lane is just ending here")
     if what != "acp" and not (sys.stdin and sys.stdin.isatty()):
         fail('the interface needs a terminal; without one use `lane run "task"`', 2)
-    asked = a.sandbox or (a.resume or a.choose) and config.sandbox(root)
-    if socket and asked and asyncio.run(sandbox_of(socket)) != asked:
+    if socket and a.sandbox and asyncio.run(sandbox_of(socket)) != a.sandbox:
         fail(
-            f"the lane that runs in {here} does not have the sandbox `{asked}`{'' if a.sandbox else ', which it had when you left'}; end it with `lane stop`, then start again",
+            f"the lane that runs in {here} does not have the sandbox `{a.sandbox}`; end it with `lane stop`, then start again",
             2,
         )
     if socket and a.cap:
@@ -976,7 +977,7 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
         "defaultModel": a.model,
         "defaultThinkingLevel": a.thinking,
         "spendingCap": a.cap,
-        "sandbox": a.sandbox or (a.choose and config.sandbox(root) or None),
+        "sandbox": a.sandbox,
     }
     if a.model:
         given["defaultProvider"], given["defaultModel"] = (
@@ -1004,7 +1005,7 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
             """The lane here. It may have ended meanwhile: with /quit in a terminal, or because nobody used it."""
             nonlocal mine
             if not (socket := find(root)):
-                socket = mine = start(root, given, None)
+                socket = mine = start(root, given, False)
             return socket
 
         async def work() -> None:
@@ -1045,7 +1046,7 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
         given["trusted"] = False
     with ahead():
         for _ in range(3):
-            joined, socket = socket, socket or start(root, given, None if a.choose else a.resume)
+            socket = socket or start(root, given, not a.choose and (a.resume or not words))
             if held := hold(socket):  # noqa: F841 - as long as we are here
                 break
             socket = None  # it was just ending
@@ -1054,8 +1055,8 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
         if a.choose:
             return interface(socket, a.plain, choose=" ".join(words), lanes=a.lanes and os.getppid())
         try:
-            if joined or words or a.resume or chosen:
-                asyncio.run(first(socket, " ".join(words), a.resume, chosen, bool(joined)))
+            if words or chosen:
+                asyncio.run(first(socket, " ".join(words), a.resume, chosen))
         except (RuntimeError, StopAsyncIteration) as e:  # it is just ending
             fail(str(e) or "lane has just ended here; start it again")
         return interface(socket, a.plain, lanes=a.lanes and os.getppid())
@@ -1208,14 +1209,14 @@ async def write(socket: str, text: str, input: str | None = None) -> str:
         await c.close()
 
 
-async def first(
-    socket: str, text: str, resume: bool, chosen: dict[str, str] | None = None, joined: bool = False
-) -> None:
-    """Give `text` to a conversation: in a lane that ran already (joined) to a new one, and with `resume` to the last one, after those of the last time
-    are open again. chosen: with this model and level."""
+async def first(socket: str, text: str, resume: bool, chosen: dict[str, str] | None = None) -> None:
+    """Give `text` to a new conversation, or with `resume` to the last one. chosen: with this model and level, which without a text count for the last one."""
     c = await Client.open(socket)
-    name = (await anext(c))["last"]
-    if resume:
+    await anext(c)
+    if text and not resume:
+        name = (await c.ask("new"))["name"]
+        c.send("shows", session=name)  # the window that comes now begins there
+    else:
         try:
             r = await c.ask("reopen")
         except RuntimeError as e:
@@ -1225,12 +1226,7 @@ async def first(
                 f"the conversation used last, {r['missing']}, could not be opened, so your message was not sent; `lane` shows the others"
             )
         name = r["name"]
-    if (
-        not name or joined and text and not resume
-    ):  # an editor has started this lane, or somebody else may be at work in that one
-        name = (await c.ask("new"))["name"]
-        c.send("shows", session=name)  # the window that comes now begins there
-    if chosen:  # also in a lane that ran already
+    if chosen:
         await c.ask("set", session=name, **chosen)
     if text:
         await c.ask("user", session=name, text=text)

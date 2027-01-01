@@ -34,14 +34,15 @@ def entry(
     cut: bool = False,
     open: bool = True,
     agent: bool = False,
-    ids: str | None = None,
+    folder: str | None = None,
 ) -> Row:
-    """One thing that was said. "open": its conversation is; "cut": it is no longer in it; "ids": see whose()."""
+    """One thing that was said. "open": its conversation is; "cut": it is no longer in it; "folder": of the conversation, whatever it is called."""
     text = str((b.get("text") if b["kind"] == "user" else b.get("md")) or "")
     old = re.search(r"-(\d{13})[.-]", str(b["id"]))  # of a log without times: when that lane was started
     when = b["time"] if isinstance(b.get("time"), (int, float)) else int(old[1]) / 1000 if old else 0
+    folder = folder or app.sessions.get(name, {}).get("folder") or name
     return {
-        "at": (name, b["id"]),
+        "at": (folder, b["id"]),
         "name": name,
         "id": b["id"],
         "mine": b["kind"] == "user",
@@ -50,7 +51,7 @@ def entry(
         "cut": cut,
         "open": open,
         "agent": agent,
-        "ids": ids or known(name),
+        "folder": folder,
     }
 
 
@@ -63,11 +64,6 @@ def said(name: str, blocks: Iterable[BlockInfo], **more: Any) -> list[Row]:
         and b.get("text" if b["kind"] == "user" else "md")
         and b.get("state") not in ("running", "withdrawn")
     ]
-
-
-def known(name: str) -> str:
-    """What a conversation was called before it was set aside as NAME.DATE."""
-    return name.partition(".")[0]
 
 
 def count(text: str, words: Iterable[str]) -> int:
@@ -148,11 +144,13 @@ class History(Search):
     def __init__(self, query: str = "", everywhere: bool = False) -> None:
         super().__init__()
         self.words, self.everywhere, self.list = query, False, Found(self.one, id="rows")
+        self.choosing = everywhere  # a conversation, as with lane -r, not a message to take
         self.left: dict[bool, tuple[str, str] | None] = {}  # everywhere → at: what was chosen there
         self.titles: dict[
             tuple[str, str], str
         ] = {}  # at → how its conversation began: without words there is one row for each of all conversations
         self.coming = False  # whether those of all conversations are still to come
+        self.waits: str | None = None  # a key that was pressed before they came
         # of this conversation; True: of all. The texts to search in have the last one first
         self.rows: dict[bool, list[Row]] = {}
         self.texts: dict[bool, Texts] = {}
@@ -170,7 +168,7 @@ class History(Search):
     def have(self, everywhere: bool, rows: list[Row]) -> None:
         self.rows[everywhere], self.texts[everywhere] = (
             rows,
-            Texts(f"{known(r['name'])} {r['text']}" if everywhere else r["text"] for r in reversed(rows)),
+            Texts(f"{r['name']} {r['text']}" if everywhere else r["text"] for r in reversed(rows)),
         )  # in the list of all it begins with that
 
     def compose(self) -> Iterator[Widget]:
@@ -196,7 +194,9 @@ class History(Search):
             return
         all_, best = (
             [
-                said(c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name, ids=c.get("ids"))
+                said(
+                    c["name"], c["blocks"], open=c["open"], agent=c["agent"] and not name, folder=c["folder"]
+                )
                 for c in got
             ],
             {},
@@ -208,7 +208,7 @@ class History(Search):
                 r["cut"],
                 r["name"] != app.current,
                 not r["open"],
-                whose(r["id"]) != known(r["ids"]),
+                whose(r["id"]) != r["folder"],
             ),
         ):
             r["again"] = best.setdefault(r["id"], r) is not r
@@ -222,6 +222,8 @@ class History(Search):
         if not name or any(r["cut"] for r in rows):
             self.have(not name, rows)
             self.find(self.words, stay=True)
+        if self.waits and not self.coming:
+            self.action_do(self.waits)
 
     # -- choosing
     @property
@@ -253,12 +255,12 @@ class History(Search):
         if self.everywhere and not query.strip():
             mine = [r for r in hits if r["mine"]]
             left = {
-                r["name"] for r in mine if not r["cut"]
+                r["folder"] for r in mine if not r["cut"]
             }  # one that went back to before its first message has a row, too
-            mine = [r for r in mine if r["name"] not in left or not r["cut"]]
-            last, begin = {r["name"]: r for r in mine}, {r["name"]: r["text"] for r in reversed(mine)}
+            mine = [r for r in mine if r["folder"] not in left or not r["cut"]]
+            last, begin = {r["folder"]: r for r in mine}, {r["folder"]: r["text"] for r in reversed(mine)}
             hits, self.titles = (
-                [r for r in mine if last[r["name"]] is r],
+                [r for r in mine if last[r["folder"]] is r],
                 {r["at"]: begin[n] for n, r in last.items()},
             )
         self.list.show(
@@ -287,7 +289,7 @@ class History(Search):
         self.query_one("#preview").scroll_relative(y=n, animate=False)
 
     def action_everywhere(self) -> None:
-        if self.everywhere and not app.sessions:  # lane -r: there is no other list
+        if self.everywhere and not app.sessions:  # there is no other list
             return
         self.left[self.everywhere] = self.at
         self.everywhere = not self.everywhere
@@ -303,6 +305,9 @@ class History(Search):
             app.call(self.load, what="history")
 
     def action_do(self, key: str) -> None:
+        if self.coming and not self.row:
+            self.waits = key
+            return
         if do := next((do for k, do, _ in self.keys() if k == key and do), None):
             app.call(self.leave, do, {**self.row, "whole": self.at in self.titles}, what="history")  # ty: ignore[invalid-argument-type]
 
@@ -329,7 +334,7 @@ class History(Search):
             return out
         whole = r["at"] in self.titles
         there = [] if r["cut"] and not whole else [("go", "go there")] if r["open"] else [("open", "open it")]
-        take = not whole and app.sessions  # with lane -r there is no message yet to take it into
+        take = not whole and not self.choosing
         first = (
             [("enter", "take", "take it"), *(("ctrl+g", *x) for x in there)]
             if take
@@ -370,7 +375,7 @@ class History(Search):
             .append(f"{span(time.time() - r['when']) if r['when'] else '':>4} ", "dim")
         )
         if self.everywhere:
-            out.append(f"{known(r['name'])[:10]:<10} ", "" if r["open"] else "dim")
+            out.append(f"{r['name'][:10]:<10} ", "" if r["open"] else "dim")
         out.append("› " if r["mine"] else "    ", "cyan")
         text = line(self.titles.get(r["at"], r["text"]), words)
         first = min((a for a, _ in marks(text, words)), default=0)
@@ -391,7 +396,7 @@ class History(Search):
 
     def pair(self, r: Row) -> tuple[Row | None, Row | None]:
         """What stands above and below a message in the preview: the question of an answer, the last answer to a question."""
-        rows = [x for x in self.rows[self.everywhere] if x["name"] == r["name"]]
+        rows = [x for x in self.rows[self.everywhere] if x["folder"] == r["folder"]]
         i = rows.index(r)
         if not r["mine"]:
             return next((x for x in reversed(rows[:i]) if x["mine"]), None), None
@@ -448,7 +453,7 @@ def renamed(m: Request) -> None:
         if isinstance(s, History):
             for r in {id(r): r for rows in s.rows.values() for r in rows}.values():
                 if r["name"] == m["old"]:
-                    r |= {"name": m["new"], "at": (m["new"], r["id"])}
+                    r["name"] = m["new"]
             s.find(s.words, stay=True)
 
 
@@ -471,7 +476,7 @@ def open_(args: str) -> None:
     def then(did: tuple[str, Row, list[str]] | None) -> None:
         if did:
             app.call(act, *did, what="history")
-        elif not app.sessions:  # lane -r, and you have chosen none
+        elif not app.sessions:  # lane -r in a folder that lists none
             app.run_command("/new")
 
     if not isinstance(app.screen, ModalScreen):
@@ -514,10 +519,15 @@ async def act(do: str, r: Row, words: list[str]) -> bool | None:
         app.bring(name, text := "\n".join([r["text"]] * r["mine"] + queued))  # at once
         got = (await wait_for("going back …", "back", session=name, block=r["id"]))["text"]
         return got != text and app.bring(name, got, instead=text)  # several messages came as one
-    if do == "open" and not r["agent"] and re.fullmatch(r"[\w-]+", name):
-        name = (await app.ask("new", name=name, resume=True))["name"]
-    elif do != "go":  # also the conversation of a subagent, and one whose name another has now
-        got = await wait_for("forking …", "fork", session=name, block=None if do == "open" else r["id"])
+    if do == "open":
+        name = (await app.ask("bring", name=r["folder"]))["name"]
+    elif do != "go":
+        got = await wait_for(
+            "forking …",
+            "fork",
+            session=name if name in app.sessions and r["open"] else r["folder"],
+            block=r["id"],
+        )
         name = got["name"]
         app.bring(name, got["text"])
     if where() != here:

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from lane.core.conversations import Conversations
 from lane.fake import Fake, reply
 
 SRC = Path(__file__).parent.parent / "src" / "lane"
@@ -260,3 +261,15 @@ def faults(request, caplog):
 
 
 __all__ = ["linux", "queue"]
+
+
+def folder_of(root, name="main"):
+    """The folder of a conversation of this project."""
+    return Conversations(Path(root, ".lane/s")).path(name)
+
+
+def listed(root):
+    """What the project lists of conversations, in the order in which they were used, and the one on the screen last."""
+    its = Conversations(Path(root, ".lane/s"))
+    rows = sorted((c for c in its.all().values() if c["listed"]), key=lambda c: c["used"])
+    return [c["name"] for c in rows], its.last() and its.all()[its.last()]["name"]

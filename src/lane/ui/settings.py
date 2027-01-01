@@ -300,7 +300,7 @@ PANEL = {
     "shift+↑↓": "from group to group",
     "enter": "go to the agent; show what the job prints; open what is in the pane",
     "@": "write to it",
-    "delete": "stop it; backspace, too",
+    "delete": "stop it; once it is stopped, close it; backspace, too",
     "ctrl+x": "copy the last answer, or the output of the job",
     "tab": "the next one that needs you",
     "1 2 3": "answer its question",
