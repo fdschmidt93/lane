@@ -296,6 +296,7 @@ class Session:
         self.words: dict[str, dict[str, dict[str, str]]] = {}
         # what an interface or lane asked of an agent while it had no process: sent once, never again
         self.once: list[tuple[str, dict[str, Any]]] = []
+        self.over: asyncio.Future[None] | None = None  # while it is closed or falls asleep: that is done
         self.pending: list[Sent] = []  # sent, but not in the conversation yet, see keep()
         if task:
             self.keep("user", task, **({"sender": parent} if parent else {}))
@@ -573,7 +574,6 @@ class Supervisor:
         # connections that only say which windows there are, see Client.do_hold()
         self.holders: set[Client] = set()
         self.updated = False  # whether lane's files are others than those that run
-        self.reopening = asyncio.Lock()
         # block ids start with it, also those that are on disk already
         self.run_id = str(time.time_ns() // 10**6)
         self.spent, self.reserved = 0.0, 0.0
@@ -748,6 +748,8 @@ class Supervisor:
         for a in list(self.asks.values()):
             if not a["session"] and not a["answer"].done():  # of an MCP server; those of agents end with them
                 a["answer"].set_result(None)
+        if going := {s.over for s in self.sessions.values() if s.over}:
+            await asyncio.wait(going)  # what you have stopped or closed just now is so in the next lane, too
         self._closed(self.sessions.values())
         await asyncio.gather(
             *(self.end(s, "closed") for s in list(self.sessions.values())), return_exceptions=True
@@ -781,15 +783,32 @@ class Supervisor:
     async def sleep(self, its: Sequence[Session], by_user: bool = False) -> None:
         """End what runs in these conversations, also their agents. They stay listed, without a process, until somebody writes in them, which may be
         before all has ended. by_user: they have stopped it, so it was not cut off."""
-        async with self.reopening:
-            all_ = [x for s in its for x in self.family(s)]
-            held = {x for x in all_ if x.stopped}
+        all_ = [x for s in its for x in self.family(s)]
+        with self._until_over(all_):
+            held, before = {x for x in all_ if x.stopped}, {p.id for x in all_ for p in x.pending}
             for x in all_:
-                x.halt, x.stopped = True, x.stopped or by_user  # what has come by now waits until then, too
+                # what has come by now waits until then, too
+                x.closing, x.halt, x.stopped = "asleep", True, x.stopped or by_user
             await asyncio.gather(*(self.end(x, "asleep") for x in all_))
             for x in all_:
                 if x.closing == "asleep" and self.sessions.get(x.name) is x:
                     self._rest(x, x in held, by_user)
+                    # what you have run by hand since then; for a message it has woken already
+                    if x.once or any(p.op in ("bash", "python") and p.id not in before for p in x.pending):
+                        self._wake(x)
+
+    @contextlib.contextmanager
+    def _until_over(self, its: Sequence[Session]) -> Generator[None]:
+        """These are being closed, or fall asleep: see Session.over."""
+        over = asyncio.get_running_loop().create_future()
+        for x in its:
+            x.over = over
+        try:
+            yield
+        finally:
+            over.set_result(None)
+            for x in its:
+                x.over = None if x.over is over else x.over
 
     def _rest(self, s: Session, held: bool, by_user: bool) -> None:
         """How a conversation stands whose process was ended with others, and not because it had finished."""
@@ -804,6 +823,7 @@ class Supervisor:
             self._cut_off(s)
         s.halt = bool(s.stopped) or any(p.op == "user" and not p.task for p in s.pending)
         s.variables = False
+        self._answer(s, "stopped", None, True)
         self._outputs_gone(s)
         self.changed(s)
 
@@ -1118,7 +1138,9 @@ class Supervisor:
     @staticmethod
     def at_it(s: Session) -> bool:
         """Would something of its work be cut off if it ended now?"""
-        return s.status == "working" or bool(s.timers or s.calls_for and not s.halt)
+        return s.closing != "asleep" and (
+            s.status == "working" or bool(s.timers or s.calls_for and not s.halt)
+        )
 
     def _counts(self, s: Session) -> bool:
         """Is this a conversation of the user, or an agent of one, in which they have done something?"""
@@ -1545,9 +1567,10 @@ class Supervisor:
         self.changed(a)
 
     def _tell_later(self, s: Session, a: Session, **report: str) -> None:
-        """`s`, which has no process now, reads how its agent stands when it works again."""
+        """`s` reads with its next step how its agent stands. That starts neither a turn nor its process."""
         news = {**self._news(a), **report}
         s.keep("agent", news["report"], by_user=True, **news)
+        s.send("agent", **s.pending[-1].kw)
         self._note_pending(s)
 
     def _note(self, a: Session, **fields: Any) -> None:
@@ -2181,13 +2204,18 @@ class Supervisor:
         self._fill()
 
     async def drop(self, s: Session, why: str = "stopped") -> None:
-        """End an agent and those below it, and forget them. The conversation stays on disk."""
+        """End an agent and those below it, and forget them. The conversation stays on disk, and in the list if only a program has let go of it."""
+        with self._until_over(self.family(s)):
+            await self._drop(s, why)
+
+    async def _drop(self, s: Session, why: str) -> None:
         used, host = self._counts(s), self.top(s).host
         await (self.stop_agent(s, "by the user", True) if s.parent in self.sessions else self.end(s, why))
         while back := [x for x in self.family(s) if x.running]:  # somebody wrote to one in the meantime
             await asyncio.gather(*(self.end(x, why) for x in back))
         self._note(s, closed=True)
-        self._remember(s.dir.name, listed=False)
+        if not host and why != "closed":
+            self._remember(s.dir.name, listed=False)
         for x in reversed(self.family(s)):  # so that nobody takes one below it for a conversation of its own
             self._save(x)
             self._clear(x)
@@ -2272,6 +2300,7 @@ class Supervisor:
             s.away = (not s.parent and s.away) or {
                 "stopped": "it was stopped",
                 "failed": "it had failed",
+                "paused": "it was paused",
             }.get(s.status, "it had finished and went to sleep")
             self._say_anew(s)
         s.closing, s.status, s.busy = None, "waiting", False
@@ -2489,7 +2518,9 @@ class Supervisor:
         by_user, s.by_user = s.by_user, False
         if parent and known:
             parent.send("agent", known=True, **self._news(s))
-        elif parent and (parent.closing is None or parent.closing == "asleep" and not parent.halt):
+        elif parent and (
+            parent.closing is None or parent.closing == "asleep" and not (parent.halt or by_user)
+        ):
             news = self._news(s)
             self.post(parent, "agent", news["report"], by_user=by_user, **news)
         elif parent:

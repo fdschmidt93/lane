@@ -1740,3 +1740,23 @@ async def test_the_sum_does_not_fall_when_a_script_has_ended(ui):  # noqa: F811
     await until(lambda: "run" not in app.sessions)
     await settle(pilot, 1)
     assert "$1.25" in seen(app)
+
+
+async def test_a_low_window_keeps_what_you_can_do(ui):  # noqa: F811
+    """With more rows than fit, the last line you see is no title without a row, and the keys of the row stay."""
+    ui.fake.sessions["main"]["jobs"] = [job(f"b{n}", f"make {n}", "/none") for n in range(3)]
+    for n in range(6):
+        add(ui.fake, f"a{n}", "working")
+    fake, app, pilot = await ui(size=(80, 24))
+    rows = [["a", 1], ["b", 2]]
+    fake.block(id="p1", kind="table", columns=["x", "y"], rows=rows, total=2, md="| x | y |", pane="loss")
+    await until(lambda: app.pane.tiles)
+    await settle(pilot)
+    app.query_one("#dock").enter()
+    await settle(pilot)
+    for _ in range(10):
+        *shown, keys = [x.strip() for x in dock(app).splitlines()]
+        assert all(k in keys for k in ("delete", "enter", "esc")), keys
+        assert shown[-4] not in ("agents", "jobs", "pane"), shown
+        await pilot.press("down")
+        await settle(pilot)

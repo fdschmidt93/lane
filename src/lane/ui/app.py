@@ -534,6 +534,9 @@ class Dock(Aside, can_focus=True):
         cursor = next((i for i, (at, _) in enumerate(out) if at == near and at), 0)
         start = max(0, min(cursor - room // 2, len(out) - room))
         shown = out[start : start + room]
+        if len(out) > start + room and shown[-1][0] is None:  # a title without a row below it
+            shown.pop()
+        hidden = len(out) - len(shown)
         more = (
             self.app.safely(lambda: [*row["more"]()], what="dock", failed=[])
             if row and row.get("more")
@@ -543,17 +546,19 @@ class Dock(Aside, can_focus=True):
             shown.append((None, x := drawable(str(x) if isinstance(x, Widget) else x, self.app)))
             if isinstance(x, Text):
                 x.no_wrap, x.overflow = True, "ellipsis"
+        keys = {k: what for k, (what, _) in (row["keys"] if row else {}).items()}
         hint = [
-            *((k, what) for k, (what, _) in (row or {"keys": {}})["keys"].items()),
+            *([("delete", keys.pop("delete"))] if "delete" in keys else []),
+            *keys.items(),
             *([("↑↓", "choose")] if not row else [("enter", "open")] if row.get("do") else []),
             ("esc", "back"),
-        ]  # these stay when there is little room
+        ]  # the first and the last two stay when there is little room
         if needs := Counter(r["needs"] for r in self.rows if r.get("needs") and r is not row):
             hint.insert(0, ("tab", "next: " + ", ".join(f"{n} {k}" for k, n in needs.items())))
         if len({r["id"][0] for r in self.rows}) > 1:
-            hint.insert(-1, ("shift+↑↓", "next group"))
-        if len(out) > room:
-            hint.insert(0, (str(len(out) - room), "more"))
+            hint.insert(-2, ("shift+↑↓", "next group"))
+        if hidden:
+            hint.insert(0, ("", f"{hidden} more"))
         self.lines = [at for at, _ in shown]
         self.update(Group(*(t for _, t in shown), fitted(hint, self.app.size.width - 2)))
 
@@ -1153,6 +1158,7 @@ class LaneApp(ground.Grounded):
         self.settings: dict[str, Any] = {}
         self.closing: set[str] = set()  # what you are closing in this window
         self.choose = choose  # lane -r: words to search a conversation with, until you have seen the list
+        self.listing = contextlib.ExitStack()  # with lane -r the keys wait in it for that list
         # blocks beside the conversation: {agent: {id: block}}
         self.pinned: dict[str, dict[str, BlockInfo]] = {}
         self.pane = Pane(self)
@@ -1253,6 +1259,8 @@ class LaneApp(ground.Grounded):
         self.log_view.anchor()
         self.query_one(Prompt).focus()
         self.take_up()  # before the first key
+        if self.choose is not None:
+            self.listing.enter_context(self.coming())
         self.watch(self.base, "focused", self.show_keys, init=False)
         self.app_resume_signal.subscribe(
             self, lambda _: self.refresh()
@@ -1450,6 +1458,7 @@ class LaneApp(ground.Grounded):
             choosing, self.choose = self.choose, None
             if choosing is not None:  # first, so that what you type goes there
                 self.run_command(f"/history --all {choosing}")
+                self.listing.close()
             box = self.base.query_one(Prompt)
             if all(isinstance(t, Unsent) for t in box.past):
                 sent = [t for b in self.blocks.get(name, {}).values() if (t := typed(b))]

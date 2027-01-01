@@ -65,7 +65,10 @@ class Conversations:
 
     def names(self) -> dict[Folder, str]:
         """What each is called: its name, or the folder if that means another one."""
-        return {f: c["name"] if self.find(c["name"]) == f else f for f, c in self.all().items()}
+        all_, its = self.all(), {}
+        for f, c in sorted(all_.items(), key=lambda x: (x[1]["listed"], x[1]["used"], x[0])):
+            its[c["name"]] = f  # as find() has it
+        return {f: c["name"] if its[c["name"]] == f and c["name"] not in all_ else f for f, c in all_.items()}
 
     def make(self, name: str, agent_of: Folder | None = None, listed: bool = True) -> Folder:
         """A new folder for a conversation that begins today. If there is no room to write it down, the folder still says what it is."""
@@ -123,11 +126,15 @@ class Conversations:
 
     def _load(self) -> tuple[dict[Folder, Conversation], Folder | None]:
         kept, self.damaged = {}, False
-        with contextlib.suppress(FileNotFoundError), open_own(self.there / FILE, "r") as f:
-            try:
+        try:
+            with open_own(self.there / FILE, "r") as f:
                 kept = json.load(f)
-            except ValueError:
-                self.damaged = True
+        except (ValueError, RecursionError):
+            self.damaged = True
+        except OSError as e:
+            self.damaged = e.errno in (None, errno.ELOOP, errno.EISDIR)  # a link, or no file at all
+            if not self.damaged and e.errno != errno.ENOENT:
+                raise
         if not isinstance(kept, dict):
             kept, self.damaged = {}, True
         known = kept.get("conversations")

@@ -1445,14 +1445,18 @@ async def shut(*names: str) -> None:
     if app.current in gone and (to := to or app.before(app.origin())):
         await app.show_session(to, stay=box.has_focus)
     under_ = {s["name"] for s in below(*names)}
-    got = await asyncio.gather(*(app.ask("end", session=n, another=True) for n in names if n not in under_))
-    if new := next((r["new"] for r in got if r.get("new")), None):
-        await app.show_session(new, stay=box.has_focus)
+    try:
+        got = await asyncio.gather(
+            *(app.ask("end", session=n, another=True) for n in names if n not in under_)
+        )
+        if new := next((r["new"] for r in got if r.get("new")), None):
+            await app.show_session(new, stay=box.has_focus)
+    finally:
+        app.closing -= gone
     ended = " and ".join(
         f"{n} {x}{'s' * (n != 1)}" for x in ("agent", "job") if (n := sum(r.get(f"{x}s", 0) for r in got))
     )
     what = names[0] if len(names) == 1 else f"{len(names)} agents"
-    app.closing -= gone
     found = "; the history (ctrl+r, tab) has " if top else "; search the history (ctrl+r, tab) for "
     app.notify(
         f"{what} {'is' if len(names) == 1 else 'are'} closed{f', and {ended} ended' if ended else ''}"
@@ -1496,10 +1500,15 @@ async def sure(names: Sequence[str], asked: str, line: str = "") -> bool:
     gone = [*names, *more(names)]
     jobs = [first(j["name"]) for n in gone for j in app.sessions[n].get("jobs") or []]
     top = client.origin(names[0], app.sessions)
-    if len(gone) < 2 and not jobs or await app.again.pressed(("end", app.origin(), asked)):
+    few = len(gone) < 2 or {*gone} <= {*re.findall(r"[\w-]+", line)}  # you have typed each of them
+    if few and not jobs or await app.again.pressed(("end", app.origin(), asked)):
         return True
     if len(gone) < 2:
         once_more(f"to end {names[0]} and its job{'s' * (len(jobs) > 1)}", jobs, line)
+        return False
+    if (n := len({client.origin(x, app.sessions) for x in names})) > 1:
+        what = [f"{n} conversations", *([f"{len(jobs)} job{'s' * (len(jobs) > 1)}"] if jobs else [])]
+        once_more(f"to end {' and '.join(what)}", gone, line)
         return False
     every = {s["name"] for s in below(top) if s["status"] not in ENDED}
     whose = (

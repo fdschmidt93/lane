@@ -697,6 +697,13 @@ def sessions(root: Path, own: bool = False) -> list[str]:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)  # several lanes may start here at once
         if (not own or s.is_symlink()) and foreign(root):
+            with contextlib.suppress(FileNotFoundError), open_own(s / ".lock", "r") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError(
+                        f"a lane of another user, or with another home, runs in {root}; end it there first"
+                    ) from None
             n = next(n for n in range(1, 10**6) if not os.path.lexists(f"{s}.{n}"))
             s.rename(f"{s}.{n}")
             notes.append(

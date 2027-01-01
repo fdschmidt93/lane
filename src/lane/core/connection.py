@@ -342,9 +342,8 @@ class Client:
 
     async def do_reopen(self, m: Request) -> dict[str, str | None]:
         sup = self.sup
-        async with sup.reopening:  # what ends with its window has ended by then
-            before = {*sup.sessions}
-            last, name = sup.talks.last(), sup.reopen()
+        before = {*sup.sessions}
+        last, name = sup.talks.last(), sup.reopen()
         for s in sup.sessions.values():
             if s.name not in before:
                 self._show_again(s)
@@ -378,8 +377,10 @@ class Client:
             ended["new"] = new.name
         return ended
 
-    def do_bring(self, m: Request) -> dict[str, str]:
+    async def do_bring(self, m: Request) -> dict[str, str]:
         """List one again that was closed."""
+        if (s := self.sup._session(m["name"])) and s.over and s.closing != "asleep":
+            await asyncio.wait({s.over})  # it is being closed just now
         name = self.sup.bring(m["name"])
         for x in self.sup.family(self.sup.sessions[name]):
             self._show_again(x)

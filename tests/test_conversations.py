@@ -1,5 +1,6 @@
 """What .lane/s/conversations.json says of the folders beside it."""
 
+import fcntl
 import json
 import multiprocessing
 import time
@@ -7,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from lane.core import config
 from lane.core.conversations import FILE, Conversations
 
 
@@ -52,6 +54,16 @@ def test_a_damaged_file_loses_no_conversation(its: Conversations, text: str) -> 
     assert Conversations(its.there).all()["2027-01-02-main"]["listed"]
 
 
+@pytest.mark.parametrize("link", [True, False])
+def test_what_is_no_file_loses_no_conversation(its: Conversations, tmp_path: Path, link: bool) -> None:
+    folder = its.make("main")
+    (its.there / FILE).unlink()
+    (its.there / FILE).symlink_to(tmp_path) if link else (its.there / FILE).mkdir()
+    assert its.all()[folder]["name"] == "main"
+    its.note(folder, first="hello")
+    assert Conversations(its.there).all()[folder]["first"] == "hello"
+
+
 def test_it_leads_to_no_other_place(its: Conversations, tmp_path: Path) -> None:
     """An agent without a sandbox could write what it likes there."""
     (tmp_path / "other").mkdir()
@@ -86,3 +98,20 @@ def test_several_lanes_write_at_once(its: Conversations) -> None:
     with multiprocessing.get_context("spawn").Pool(4) as p:
         p.starmap(_many, [(its.there, n) for n in range(4)])
     assert {c["first"] for c in its.all().values()} == {f"{w} {n}" for w in range(4) for n in range(20)}
+
+
+def test_they_are_not_moved_away_from_a_lane_that_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As one with another home does, in a container with the same project: to it they are not its own."""
+    monkeypatch.setenv("LANE_HOME", str(tmp_path / "one"))
+    config.sessions(tmp_path)
+    there = tmp_path / ".lane/s"
+    with open(there / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        monkeypatch.setenv("LANE_HOME", str(tmp_path / "two"))
+        with pytest.raises(RuntimeError, match="another home"):
+            config.sessions(tmp_path)
+        assert not [*there.parent.glob("s.*")]
+    config.sessions(tmp_path)
+    assert [*there.parent.glob("s.*")]

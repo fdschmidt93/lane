@@ -107,6 +107,7 @@ def plan(s: Path) -> tuple[dict[str, str], dict[str, Any]]:
             "first": there[d]["first"],
             "used": there[d]["used"],
             "listed": d in open_,
+            "deleted": first_name(d).startswith("chat-") and bool(ASIDE.fullmatch(d)),  # in an editor
         }
         for d in sorted(there, key=to.__getitem__)
     }
@@ -170,6 +171,16 @@ def port(root: Path, do: bool) -> None:
             sys.exit(
                 f"an earlier try did not get to its end. {kept} has all as it was: put it in the place of {s}, then start again"
             )
+        for d in s.iterdir():  # one that a program has open, as `lane run` does
+            if d.is_dir() and not d.is_symlink():
+                with contextlib.suppress(OSError):
+                    fd = os.open(d, os.O_RDONLY)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        sys.exit(f"a program goes on with the conversation {d.name}; end it first")
+                    finally:
+                        os.close(fd)
         to, talks = plan(s)
         if all(old == new for old, new in to.items()):
             sys.exit("these conversations have their new folders already")

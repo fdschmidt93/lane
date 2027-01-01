@@ -267,3 +267,24 @@ async def test_keys_that_come_right_after_it_opened_are_for_it(ui):  # noqa: F81
     app.pane.put_away()
     await settle(pilot)
     assert not app.pane.large
+
+
+async def test_backspace_closes_a_table_that_you_do_not_search(ui):  # noqa: F811
+    """As it does any other panel. The one that takes the last letter of a search does not, and not the next few of a quick hand."""
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(**table(JOBS, id="p1", pane="jobs"))
+    await until(lambda: "p1" in app.pane.tiles)
+    await settle(pilot)
+    text = next(part[1] for part in app.query_one("#dock").parts if "jobs" in str(part[1]))
+    app.run_command(
+        next(s.style.meta["@click"] for s in text.spans if getattr(s.style, "meta", None))[
+            len("app.command('") : -2
+        ]
+    )
+    await until(lambda: app.pane.large)
+    for key in ("a", "backspace", "backspace", "backspace"):
+        await pilot.press(key)
+    assert app.pane.large
+    app.again.last = None  # a while later
+    await pilot.press("backspace")
+    await until(lambda: not app.pane.large)

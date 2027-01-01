@@ -383,3 +383,110 @@ async def test_a_damaged_list_is_kept(start):  # noqa: F811
     assert any("damaged" in n for n in sup.notes)
     assert (sup.home / "s/conversations.json.damaged").read_text() == '{"last": "2027'
     assert any("hello" in str(c["blocks"]) for c in sup.history())
+
+
+SLOW = {"python": "import atexit, time; _ = atexit.register(time.sleep, 2)"}
+
+
+async def test_while_one_ends_slowly(start):  # noqa: F811
+    """What you do meanwhile counts: a message to another one that you have stopped, a command, bringing back what you have just closed."""
+    sup = await start(
+        {"main": [SLOW, "ok"], "side": ["ok", "back"], "third": [SLOW, "ok"], "fourth": [SLOW, "ok"]}
+    )
+    ui = await Ui.open(sup)
+    main, side, third, fourth = (sup.new(n) for n in ("main", "side", "third", "fourth"))
+    await asyncio.gather(*(talk(ui, sup, n, "go") for n in ("main", "side", "third", "fourth")))
+    ends = [asyncio.create_task(ui.ask("agent.stop", session=n)) for n in ("main", "side", "third")]
+    ends.append(asyncio.create_task(ui.ask("end", session="fourth")))
+    await until(lambda: not side.running and third.closing == "asleep" and fourth.closing == "stopped")
+    assert main.proc.returncode is None
+    ui.send("user", session="side", text="one more thing")
+    ui.send("bash", session="third", text="echo here")
+    assert (await ui.ask("bring", name=fourth.dir.name))["name"] == "fourth"
+    await asyncio.gather(*ends)
+    await until(lambda: "back" in texts(side))
+    await until(
+        lambda: any("here" in str(b.get("output")) for b in third.blocks.values() if b["kind"] == "tool")
+    )
+    assert names(sup) == {"main", "side", "third", "fourth"} == {*sup.sessions}
+    assert not main.running and sup.sessions["fourth"].closing == "asleep"
+
+
+async def test_who_waits_for_what_falls_asleep(start):  # noqa: F811
+    """An agent that had asked it hears so, and one that was written to meanwhile does not wait for the agents that ended."""
+    ask = {"python": "me.agents['side'].ask('well?').wait(60)"}
+    sup = await start(
+        {
+            "main": [{"python": "agent('go', name='kid')"}, "ok", "back", "more"],
+            "kid": [SLOW, LOOP],
+            "side": [LOOP],
+            "asks": [ask, "answered"],
+        }
+    )
+    ui = await Ui.open(sup)
+    main, side, asks = (sup.new(n) for n in ("main", "side", "asks"))
+    ui.send("user", session="side", text="go"), ui.send("user", session="main", text="go")
+    await until(
+        lambda: (
+            "ok" in texts(main)
+            and side.status == "working"
+            and any(b.get("tool") == "bash" for b in sup.sessions["kid"].blocks.values())
+        )
+    )
+    ui.send("user", session="asks", text="ask it")
+    await until(lambda: side.questions)
+    stop = asyncio.create_task(ui.ask("agent.stop", session="main"))
+    await until(lambda: main.closing == "asleep" and not main.alive)
+    ui.send("user", session="main", text="still there?")
+    await asyncio.gather(stop, ui.ask("agent.stop", session="side"))
+    await until(lambda: "answered" in texts(asks))
+    await until(lambda: "back" in texts(main) and main.stands != "background")
+    await ui.ask("agent.stop", session="main")
+    assert not (await ui.ask("leave", dry=True))["agents"]
+
+
+async def test_lane_ends_while_you_stop_one(start):  # noqa: F811
+    """The next lane knows that you had stopped it."""
+    sup = await start({"main": [SLOW, {"python": "agent('go', name='kid')"}, "ok"], "kid": [LOOP]})
+    main, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", session="main", text="go")
+    await until(
+        lambda: "ok" in texts(main) and "kid" in sup.sessions and sup.sessions["kid"].status == "working"
+    )
+    ui.send("agent.stop", session="main")
+    await until(lambda: main.closing == "asleep" and not sup.sessions["kid"].running)
+    await sup.close()
+    sup = await start({})
+    sup.reopen()
+    assert sup.sessions["kid"].status == "stopped"
+
+
+async def test_a_program_goes_on_with_one_of_yours(start):  # noqa: F811
+    """It is still in your list when the program has ended."""
+    sup = await start({"main": ["hi"] * 3})
+    sup.new()
+    await talk(await Ui.open(sup), sup, "main", "hello")
+    await sup.close()
+    sup = await start({"main": ["hi"] * 3})
+    program = await Ui.open(sup, answers=False)
+    await program.ask("new", name="main", resume=True, own=True)
+    await talk(program, sup, "main", "again")
+    program.w.close()
+    await until(lambda: not sup.sessions)
+    assert names(sup) == {"main"}
+
+
+async def test_stopping_a_paused_agent_wakes_nobody(start):  # noqa: F811
+    sup = await start({"main": [{"python": "agent('go', name='kid')"}, "ok"], "kid": [LOOP, "later"]})
+    main, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", session="main", text="go")
+    await until(
+        lambda: "ok" in texts(main) and "kid" in sup.sessions and sup.sessions["kid"].status == "working"
+    )
+    kid = sup.sessions["kid"]
+    await ui.ask("stop", session="kid", hold=True)
+    await until(lambda: kid.status == "paused")
+    await ui.ask("agent.stop", session="main")
+    assert kid.status == "paused"
+    await ui.ask("agent.stop", session="kid")
+    assert kid.status == "stopped" and not main.running

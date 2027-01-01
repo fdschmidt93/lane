@@ -579,7 +579,8 @@ class Tile(Vertical, can_focus=True):
         moves = {"up": -1, "down": 1, "home": -(10**9), "end": 10**9}
         if k in ("tab", "shift+tab"):
             pane.step(1 if k == "tab" else -1)
-        elif k == "delete" or k == "backspace" and not t:  # which is called delete on a Mac
+        # which is called delete on a Mac; the last of several that empty the search does not close it
+        elif k == "delete" or k == "backspace" and not (t and (t.query_ or self.app.again.soon)):
             pane.close(self)
         elif k == "escape":
             self.out()[1]()
@@ -906,13 +907,14 @@ class Pane:
         if not (tiles := [*self.listed.values()]):
             return None
         name = lambda t: Text(t.b.get("pane") or "", "cyan" if t.b["id"] in self.new else "")
-        line, room = Text("  ·  ", "dim").join(map(name, tiles)), self.app.base.query_one("#dock").room  # ty: ignore[missing-attribute]
+        open_ = lambda t: api.link(name(t), f"/show {t.b.get('pane')}")
+        line, room = Text("  ·  ", "dim").join(map(open_, tiles)), self.app.base.query_one("#dock").room  # ty: ignore[missing-attribute]
         if line.cell_len > room:
             # those that are new first, the last one before the others, and how many there are more
             first = sorted(tiles, key=lambda t: -self.times[t.b["id"]] if t.b["id"] in self.new else 0)
             ends = itertools.accumulate(name(t).cell_len + 5 for t in first)
             n = max(1, sum(end - 5 + len(f"  +{len(first)}") <= room for end in ends))
-            line = Text("  ·  ", "dim").join(map(name, first[:n])).append(f"  +{len(first) - n}", "dim")
+            line = Text("  ·  ", "dim").join(map(open_, first[:n])).append(f"  +{len(first) - n}", "dim")
         rows = [
             {
                 "id": t.b["id"],

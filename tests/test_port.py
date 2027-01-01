@@ -1,6 +1,8 @@
 """The script that gives conversations of an older lane their new folders."""
 
+import fcntl
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -49,3 +51,17 @@ async def test_older_conversations_get_their_new_folders(start):  # noqa: F811
     assert "hello" in texts(sup.sessions["plans"], "user") and "where is it?" in texts(
         sup.sessions[s.name], "user"
     )
+
+
+def test_what_an_editor_or_a_program_has(tmp_path):
+    """What was deleted in an editor is not in its list again, and nothing is moved while a program goes on with a conversation."""
+    for name in ("chat-1227-101010.20261228-101010", "run"):
+        (d := tmp_path / ".lane/s" / name).mkdir(parents=True)
+        (d / "messages.jsonl").write_text('{"role": "user", "content": "x"}\n')
+    held = os.open(d, os.O_RDONLY)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    assert "run" in port(tmp_path, "--do").stderr and d.exists()
+    os.close(held)
+    assert not port(tmp_path, "--do").returncode
+    its = json.loads((tmp_path / ".lane/s/conversations.json").read_text())["conversations"]
+    assert {c["name"]: c["deleted"] for c in its.values()} == {"chat-1227-101010": True, "run": False}

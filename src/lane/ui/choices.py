@@ -171,7 +171,9 @@ def safe(text: object) -> str:
 
 def keys_line(keys: Iterable[tuple[str, str]], gap: int = 3, style: str = "dim") -> Text:
     """[(key, what it does)] in one line."""
-    return Text(" " * gap).join(Text.assemble((k, "bold"), " ", (str(what), style)) for k, what in keys)
+    return Text(" " * gap).join(
+        Text.assemble((f"{k} " if k else "", "bold"), (str(what), style)) for k, what in keys
+    )
 
 
 def cut(text: str, width: int, end: bool = False) -> str:

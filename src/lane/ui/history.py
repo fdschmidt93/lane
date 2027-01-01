@@ -149,7 +149,7 @@ class History(Search):
         self.titles: dict[
             tuple[str, str], str
         ] = {}  # at → how its conversation began: without words there is one row for each of all conversations
-        self.coming = False  # whether those of all conversations are still to come
+        self.coming = everywhere  # whether those of all conversations are still to come
         self.waits: str | None = None  # a key that was pressed before they came
         # of this conversation; True: of all. The texts to search in have the last one first
         self.rows: dict[bool, list[Row]] = {}
@@ -305,7 +305,7 @@ class History(Search):
             app.call(self.load, what="history")
 
     def action_do(self, key: str) -> None:
-        if self.coming and not self.row:
+        if self.coming and (self.choosing or not self.row):
             self.waits = key
             return
         if do := next((do for k, do, _ in self.keys() if k == key and do), None):

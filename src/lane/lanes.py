@@ -27,7 +27,7 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Input, Static
 
 from lane import cli
-from lane.client import STANDS, Client, fresh, origin, run_dir, running
+from lane.client import STANDS, Client, asleep, fresh, origin, run_dir, running
 from lane.core import config, desktop, procs
 from lane.core.conversations import Conversation, Conversations
 from lane.core.wire import BlockInfo, Request, SessionInfo
@@ -782,7 +782,8 @@ class Board(Search):
         for how, name in each[:room]:
             sign, colour = STANDS[how]
             out.append(f"  {sign} ", colour).append(
-                f"{name} {'has finished' if how == 'done' else how}\n", "dim"
+                f"{name} {'has finished' if how == 'done' else 'asleep' if how == 'idle' and asleep(lane.sessions[name]) else how}\n",
+                "dim",
             )
         if len(each) > room:
             out.append(f"  and {len(each) - room} more\n", "dim")
