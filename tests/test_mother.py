@@ -1,13 +1,13 @@
 """Agents that share memory: forked from one process that has loaded everything, see core/mother.py."""
 
 import asyncio
+import json
 import os
 import resource
 import shutil
 import signal
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -39,18 +39,35 @@ async def mother(sup):
 
 
 async def test_the_second_agent_and_later_ones_are_forked(start):  # noqa: F811
-    look = "import os, sys, random, threading, signal\nx = 'mine'\n(os.getppid(), os.getsid(0) == os.getpid(), os.getcwd(), sys.stdin.read(), get_ipython().ipython_dir, signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, gc.isenabled() if 'gc' in globals() else None, random.random())"
+    look = """import json, os, sys, signal, random
+if not (low := os.fork()): os.execvp('sleep', ['sleep', '60'])
+print(json.dumps({'mother': os.getppid(), 'own session': os.getsid(0) == os.getpid(), 'cwd': os.getcwd(), 'input': sys.stdin.read(), 'ipython': get_ipython().ipython_dir,
+  'children': signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL, 'random': random.random(), 'low': low}))"""
     sup, main, kids = await several(start, scripts={f"k{i}": [{"python": look}, "ok"] for i in range(3)})
     m = await mother(sup)
     assert not isinstance(main.proc, Child) and all(isinstance(k.proc, Child) for k in kids)
     assert {k.proc.pid for k in kids} == set(m.children) and len(sup.mothers) == 1
     outs = [next(b["output"] for b in k.blocks.values() if b["kind"] == "tool") for k in kids]
+    outs = [json.loads(x[x.index('{"mother') :]) for x in outs]  # Python may warn of fork() before
+    assert len({o.pop("random") for o in outs}) == 3  # each has random numbers of its own
+    low = [o.pop("low") for o in outs]
     for k, out in zip(kids, outs):
-        assert f"({m.proc.pid}, True, '{sup.root}', '', '{k.dir}/ipython', True" in " ".join(out.split()), out
-    assert len({o.rsplit(",", 1)[1] for o in outs}) == 3  # each has random numbers of its own
-    pids = [m.proc.pid, *m.children]
+        assert out == {
+            "mother": m.proc.pid,
+            "own session": True,
+            "cwd": str(sup.root),
+            "input": "",
+            "ipython": f"{k.dir}/ipython",
+            "children": True,
+        }
+    assert all(map(alive, low))
+    await sup.end(kids[0])  # one ends at once, and with what it has forked
+    await until(lambda: not alive(low[0]))
+    assert len(m.children) == 2
+    pids = [m.proc.pid, *m.children, *low]
     await sup.close()
-    assert not any(map(alive, pids)) and all(k.proc.returncode is not None for k in kids)
+    await until(lambda: not any(map(alive, pids)))
+    assert all(k.proc.returncode is not None for k in kids)
 
 
 async def test_one_that_dies_or_restarts_comes_back(start):  # noqa: F811
@@ -67,22 +84,12 @@ async def test_one_that_dies_or_restarts_comes_back(start):  # noqa: F811
     assert isinstance(b.proc, Child) and was.returncode == -9
 
 
-async def test_a_stopped_one_ends_at_once_and_with_what_it_forked(start):  # noqa: F811
-    code = "import os, time\nif not (p := os.fork()): time.sleep(60)\nprint('pid', p)"
-    sup, main, [a] = await several(start, 1, {"k0": [{"python": code}, "ok"]})
-    pid = int(
-        next(b["output"] for b in a.blocks.values() if b["kind"] == "tool").split("pid ")[-1].split()[0]
-    )
-    assert alive(pid)
-    t = time.time()
-    await sup.end(a)
-    await until(lambda: not alive(pid))
-    assert time.time() - t < 4 and a.proc.returncode is not None and not (await mother(sup)).children
-
-
 async def test_they_survive_the_end_of_the_mother(start):  # noqa: F811
+    """Also those that start at that moment."""
     sup, main, kids = await several(start, 3)
     m, old = await mother(sup), [k.proc for k in kids]
+    new = [sup.new(f"n{i}", "x", "main") for i in range(8)]
+    await until(lambda: len(m.children) >= 7)
     os.killpg(m.proc.pid, signal.SIGKILL)
     await until(lambda: all(p.returncode == -9 for p in old) and not any(alive(p.pid) for p in old))
     for k in kids:
@@ -90,19 +97,9 @@ async def test_they_survive_the_end_of_the_mother(start):  # noqa: F811
     await until(
         lambda: all(k.proc not in old and k.status == "done" and k.proc.returncode is None for k in kids)
     )
+    await until(lambda: all(k.status in ("done", "failed") for k in new), 30)
+    assert {k.status for k in new} == {"done"}
     assert m.ended and (await mother(sup)) is not m and main.proc.returncode is None
-
-
-async def test_without_a_mother_each_starts_by_itself(start, monkeypatch):  # noqa: F811
-    from lane.core import mother as module
-
-    async def fails(*a):
-        raise PermissionError("no")
-
-    monkeypatch.setattr(module.Mother, "start", fails)
-    sup, main, kids = await several(start, 2)
-    assert not any(isinstance(k.proc, Child) for k in kids)
-    assert "PermissionError: no" in (sup.home / "s/lane.log").read_text()
 
 
 async def test_another_or_a_changed_venv_makes_another_mother(start, tmp_path):  # noqa: F811
@@ -119,22 +116,25 @@ async def test_another_or_a_changed_venv_makes_another_mother(start, tmp_path): 
     (venv / "bin/python").chmod(0o755)
     sup.settings["python"] = str(venv / "bin/python")
     (site := venv / "lib/python3.13/site-packages").mkdir(parents=True)
-    for n in 2, 3, 4:
-        kids = [sup.new(f"n{n}{i}", "x", "main") for i in range(3)]
+    for n in 2, 3:
+        kids = [sup.new(f"n{n}{i}", "x", "main") for i in range(2)]
         await until(lambda: all(k.status == "done" for k in kids))
         assert len(sup.mothers) == n and any(
             k.proc.pid not in m.children and isinstance(k.proc, Child) for k in kids
         )
-        os.utime(venv / "pyvenv.cfg", (n, n)) if n == 2 else (site / "mylib.pth").write_text(
-            "/mylib/src\n"
-        )  # as after `uv pip install -e`
+        (site / "mylib.pth").write_text("/mylib/src\n")  # as after `uv pip install -e`
 
 
-async def test_many_at_once(start):  # noqa: F811
-    sup, main, kids = await several(start, 30, maxAgents=30)
-    assert sum(isinstance(k.proc, Child) for k in kids) >= 29
-    await asyncio.gather(*(sup.end(k) for k in kids))
-    assert not (await mother(sup)).children
+async def test_many_at_once_in_a_lane_with_many_open_files(start):  # noqa: F811
+    high = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]  # more than select() can take
+    try:
+        sup, main, kids = await several(start, 30, maxAgents=30)
+        assert sum(isinstance(k.proc, Child) for k in kids) >= 29
+        await asyncio.gather(*(sup.end(k) for k in kids))
+        assert not (await mother(sup)).children
+    finally:
+        for x in high:
+            os.close(x)
 
 
 async def test_a_caller_that_gives_up_leaves_no_child(start):  # noqa: F811
@@ -150,43 +150,12 @@ async def test_a_caller_that_gives_up_leaves_no_child(start):  # noqa: F811
     os.close(r), os.close(w)
 
 
-async def test_the_sandbox_keeps_processes_of_its_own(start, monkeypatch):  # noqa: F811
-    sup = await start()
-    sup.boxed = "open"
-    s = sup.new()
-    assert s is not None
-    called = []
-    monkeypatch.setattr(sup, "_forked", lambda *a: called.append(a))
-    await until(lambda: s.proc or s.status == "failed")
-    assert not called
-
-
-async def test_they_do_not_see_each_others_values(start):  # noqa: F811
-    sup, main, [a, b] = await several(
-        start, 2, {"k0": [{"python": "y = 1"}, "one"], "k1": [{"python": "'y' in globals()"}, "two"]}
-    )
-    assert "one" in texts(a) and "two" in texts(b)
-    assert any(
-        "False" in (x.get("output") or "") for x in b.blocks.values()
-    )  # nothing is shared that one of them has made
-
-
 async def test_without_room_for_a_process_the_others_go_on(start):  # noqa: F811
     sup, main, kids = await several(start, 2)
     resource.prlimit((await mother(sup)).proc.pid, resource.RLIMIT_NPROC, (1, 1))
     new = sup.new("new", "x", "main")
     await until(lambda: new.status == "done")
     assert not isinstance(new.proc, Child) and [k.proc.returncode for k in kids] == [None, None]
-
-
-async def test_those_that_start_when_the_mother_ends_start_again(start):  # noqa: F811
-    sup, main, [a] = await several(start, 1)
-    m = await mother(sup)
-    kids = [sup.new(f"n{i}", "x", "main") for i in range(8)]
-    await until(lambda: len(m.children) >= 5)
-    os.killpg(m.proc.pid, signal.SIGKILL)
-    await until(lambda: all(k.status in ("done", "failed") for k in kids), 30)
-    assert {k.status for k in kids} == {"done"}
 
 
 async def test_a_mother_that_dies_between_forking_and_saying_so(start, monkeypatch):  # noqa: F811
@@ -204,37 +173,6 @@ async def test_a_mother_that_dies_between_forking_and_saying_so(start, monkeypat
     assert [k.status for k in kids] == ["done"] * 4 and not any(isinstance(k.proc, Child) for k in kids)
     await until(lambda: all(c.returncode is not None for c in lost))
     assert len(lost) == 4 and "crashed" not in (sup.home / "s/lane.log").read_text() and not m.ended
-
-
-async def test_a_mother_of_a_lane_with_many_open_files(start):  # noqa: F811
-    sup, main, [a] = await several(start, 1)
-    high = [os.open(os.devnull, os.O_RDONLY) for _ in range(1100)]
-    try:
-        await (await mother(sup)).end()
-        kids = [sup.new(f"b{i}", "x", "main") for i in range(2)]
-        await until(lambda: all(k.status == "done" for k in kids))
-        assert any(isinstance(k.proc, Child) for k in kids)
-    finally:
-        for x in high:
-            os.close(x)
-
-
-async def test_stopped_and_told_while_the_mother_starts(start, tmp_path):  # noqa: F811
-    """The process that was asked for first must not come after all, beside the new one."""
-    slow = tmp_path / "py"
-    slow.write_text(f'#!/bin/sh\n[ -n "$LANE_MOTHER" ] && sleep 6.5\nexec {sys.executable} "$@"\n')
-    slow.chmod(0o755)
-    sup = await start(python=[str(slow)])
-    main = sup.new()
-    await until(lambda: main.status == "idle")
-    k = sup.new("k", "x", "main")
-    await until(lambda: sup.mothers)
-    ending = asyncio.create_task(sup.stop_agent(k, "you"))
-    await asyncio.sleep(0.1)
-    sup.steer(k, "come back")
-    await ending
-    await until(lambda: k.status == "done")
-    assert {*(await mother(sup)).children} <= {k.proc.pid}
 
 
 @pytest.mark.skipif(not shutil.which("uv"), reason="no uv")

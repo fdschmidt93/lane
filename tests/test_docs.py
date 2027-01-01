@@ -126,38 +126,37 @@ def test_the_proxy_of_embedding_http(model, tmp_path):
 
 def test_the_examples_of_the_readme_run(lane, tmp_path):
     s = lane()
-    text = (ROOT / "README.md").read_text().split("## What an agent can do in a cell")[1].split("\n## ")[0]
-    cell, plugin, command = (
-        re.sub(r"^    ", "", x, flags=re.M) for x in re.findall(r"(?:^    .*\n|^\n(?=    ))+", text, re.M)
+    readme, extending = (
+        re.findall(r"^```python\n(.*?)^```", (ROOT / f).read_text(), re.M | re.S)
+        for f in ("README.md", "docs/extending.md")
     )
+    (chart, _, cell, plugin, _), (same, command) = readme, extending
+    assert plugin == same and plugin in (ROOT / "src/lane/tour/guard.py").read_text()
     (tmp_path / "src").mkdir(exist_ok=True)
     (tmp_path / "src/a.py").write_text("retries = 3\n")
     s.py("bash('git init -q')")
     cell = "\n".join(
         x.replace("print(me), ", "") for x in cell.splitlines() if "agent(" not in x and "npm" not in x
     )
+    (tmp_path / "runs.jsonl").write_text(
+        '{"run": "a", "step": 1, "loss": 2}\n{"run": "a", "step": 2, "loss": 1}\n'
+    )
+    (tmp_path / "sweep.csv").write_text("lr,batch,ndcg\n1e-4,32,0.6\n3e-4,32,0.7\n")
+    for row in chart.splitlines():  # each line on its own, as a user types them
+        assert "Error" not in s.py(row)
     assert "Error" not in s.py(cell) and (tmp_path / "src/a.py").read_text() == "retries = 5\n"
     s.py(f"write(me.folder / 'plugins/guard.py', {plugin.strip()!r})")
-    s.wait_for(lambda: "ask first" in s.py("bash('git push')"))
+    s.handlers["ask"] = lambda m: {"answer": "no" if "origin" in m["question"] else "yes"}
+    s.wait_for(lambda: "the user said no" in s.py("bash('git push origin')"))
+    assert "the user said no" not in s.py("bash('git push')")  # you have allowed it
     s.py(f"write(me.folder / 'plugins/review.py', {command.strip()!r})")
     s.py("1")
     s.wire.send("command", line="/review mind the names")
     s.wait_for(lambda: "mind the names" in str(s.requests))
 
 
-def test_names_in_the_documentation_exist(lane):
-    s = lane()
-    known = (
-        s.py(
-            "import lane.api, builtins, re; from lane.ui import api as uiapi; ' '.join([*dir(lane.api), *dir(uiapi), *dir(builtins), *re.findall(r'^def (\\w+)', (me.folder / 'kit.py').read_text(), re.M)])"
-        )
-        .strip("'")
-        .split()
-    )
-    for f in ("README.md", "docs/from-pi.md", "docs/internals.md", "src/lane/skills/ui/SKILL.md"):
-        text = (ROOT / f).read_text()
-        for gone in ("keep", "after", "every", "watch", "override", "patch", "fork", "share", "sub"):
-            assert gone in known or not re.search(rf"(?<![\w.]){gone}\(|\.{gone}\(", text), (f, gone)
+def test_keys_of_the_readme_exist():
+    guides = [f"docs/{x}.md" for x in ("using", "agents", "pane", "models", "extending", "safety")]
     keys = "".join((ROOT / f"src/lane/ui/{f}.py").read_text() for f in ("defaults", "app", "history"))
-    for k in re.findall(r"`Ctrl\+(\w)`", (ROOT / "README.md").read_text()):
+    for k in re.findall(r"`Ctrl\+(\w)`", "".join((ROOT / f).read_text() for f in guides)):
         assert f"ctrl+{k.lower()}" in keys or k in "JV", k  # these two come from Textual

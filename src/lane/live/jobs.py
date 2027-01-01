@@ -300,6 +300,7 @@ class Job:
         }
     )
     kind, how, minor = "job", "", False
+    away = False  # it has ended while lane was gone
     into: dict[str, list[Any]]  # what it prints and shows goes there, see cells.into()
     thread: threading.Thread | None = None
     guard: Guard | None = None
@@ -964,7 +965,9 @@ class Adopted(Shell):
         self.script, self.started = rec["script"], rec.get("since", self.started)
         out = self.path.with_suffix(".out")
         self.outfile, self.errfile = out if out.exists() else self.path, self.path.with_suffix(".err")
-        if not self._over():
+        over = self._over()
+        self.away = over and rec.get("lane") != _lane()
+        if not over:
             self._limit(rec)
         threading.Thread(target=self._watch, daemon=True).start()
 

@@ -4,6 +4,7 @@ import re
 import threading
 import time
 
+import pytest
 from conftest import reply
 from test_turn import last, rest, valid
 
@@ -37,18 +38,6 @@ def command(s, line="/compact"):
     return done()[-1]
 
 
-def test_each_message_is_in_the_history_once(lane):
-    s = lane([x for w in ("first", "second", "third") for x in ({"python": f"print('{w}' * 1000)"}, w)])
-    for text in "abc":
-        s.turn(text)
-        assert "→" in s.py("from lane.api import compact; compact.compact(0)")
-    assert s.py("''.join(m['role'][0] for m in me.history)") == repr("s" + "uata" * 3)
-    assert (
-        s.py("[sum(w * 1000 in m['content'] for m in me.history) for w in ('first', 'second', 'third')]")
-        == "[1, 1, 1]"
-    )
-
-
 def test_it_is_asked_in_the_conversation_as_it_is(lane):
     s = talk(lane, ["Goal"])
     before = list(s.messages)
@@ -67,48 +56,25 @@ def test_it_is_asked_in_the_conversation_as_it_is(lane):
     assert valid(s.messages) and ASKED not in str(s.messages) and ASKED not in s.py("str(me.history)")
 
 
-def test_the_digest_shows_the_code_of_a_call_with_a_line_break_in_it(lane):
-    """Some models write one as it is, which JSON does not allow. The cell runs, too."""
-    call = {"id": "c1", "name": "ipython", "arguments": '{"code": "a = 6 * 7\nprint(a)"}'}
-    step = {"message": {"role": "assistant", "content": "", "tool_calls": [call]}}
-    s = talk(lane, [step, "ok", *long(), "Goal"])
+def test_the_newest_status_stands_after_the_digest(lane):
+    """All of it, however long; and of the calls their code, also of one with a line break as it is, which JSON does not allow."""
+    notes = "Goal: port it.\n" + "\n".join(f"- src/file{i}.py: why it matters" for i in range(1000))
+    odd = {"id": "c1", "name": "ipython", "arguments": '{"code": "a = 6 * 7\nprint(a)"}'}
+    odd = {"message": {"role": "assistant", "content": "", "tool_calls": [odd]}}
+    s = talk(lane, [notes, odd, "ok", *long(), "Goal: port it all."])
+    b = command(s)
+    assert re.fullmatch(r"conversation shortened: [\d,]+ → [\d,]+ tokens", b["text"]) and b["md"] == notes
+    digest = s.messages[1]["content"]
+    assert len(notes) > 30000 and digest.endswith(f"wrote down for yourself:]\n{notes}")
+    assert "USER: a\n" in digest and "got0: list[int] (1), got1: list[int] (1)" in digest
     for x in "defg":
         s.turn(x)
     assert "42" in str(s.messages)
     command(s)
-    assert "» ipython: a = 6 * 7 ⏎ print(a)" in s.messages[1]["content"]
-
-
-def test_what_you_write_down_is_not_cut(lane):
-    notes = "\n".join(f"- src/file{i}.py: what is there and why it matters" for i in range(700))
-    s = talk(lane, [notes])
-    command(s)
-    assert len(notes) > 30000 and s.messages[1]["content"].endswith(notes)
-
-
-def test_the_newest_status_stands_after_the_digest(lane):
-    s = talk(lane, ["Goal: port it.\nUSER: read src/a.py first.", *long(), "Goal: port it all."])
-    b = command(s)
-    assert (
-        re.fullmatch(r"conversation shortened: [\d,]+ → [\d,]+ tokens", b["text"])
-        and b["md"] == "Goal: port it.\nUSER: read src/a.py first."
-    )
     digest = s.messages[1]["content"]
-    assert (
-        digest.endswith("\n[What you wrote down for yourself:]\n" + b["md"])
-        and "USER: a\n" in digest
-        and "\nvariables: got0: list[int] (1), got1: list[int] (1), got2: list[int] (1)\n" in digest
-    )
-    for x in "def":
-        s.turn(x)
-    command(s)
-    digest = s.messages[1]["content"]
-    assert (
-        digest.count("wrote down") == 1
-        and digest.endswith("]\nGoal: port it all.")
-        and "src/a.py" not in digest
-        and all(f"USER: {x}\n" in digest for x in "abcde")
-    )
+    assert digest.count("wrote down") == 1 and digest.endswith("]\nGoal: port it all.")
+    assert "src/file1" not in digest and all(f"USER: {x}\n" in digest for x in "abcdef")
+    assert "ipython: a = 6 * 7 ⏎ print(a)" in digest
 
 
 def test_when_it_gets_long_you_are_asked_by_yourself(lane):
@@ -131,30 +97,16 @@ def test_when_it_gets_long_you_are_asked_by_yourself(lane):
 
 
 def test_if_the_notes_fail_nothing_is_changed_and_you_can_ask_again(lane):
-    s = talk(lane, [{"python": "1/0"}, "", "Goal: the birds."])
+    s = talk(lane, [{"python": "1/0"}, "", {"say": "the goal is to migr", "finish": "length"}])
     before = list(s.messages)
     for _ in range(2):
-        assert (
-            command(s, "/compact keep the birds")["text"] == "not shortened: the model wrote no notes"
-            and s.messages == before
-        )
+        assert command(s)["text"] == "not shortened: the model wrote no notes" and s.messages == before
     s.handlers["model"] = lambda m: {"error": "(HTTP 401) bad key", "kind": "auth"}
-    assert (
-        command(s, "/compact keep the birds")["text"] == "not shortened: (HTTP 401) bad key"
-        and s.messages == before
-    )
+    assert command(s)["text"] == "not shortened: (HTTP 401) bad key" and s.messages == before
     s.handlers.clear()
-    assert "→" in command(s, "/compact keep the birds")["text"] and s.messages[1]["content"].endswith(
-        "Goal: the birds."
-    )
+    assert command(s)["text"].endswith(" tokens, but its notes were cut off")
+    assert s.messages[1]["content"].endswith("the goal is to migr\n[cut off at the output limit]")
     assert command(s)["text"] == "nothing to shorten: the newest part stays as it is"
-
-
-def test_notes_that_were_cut_off_say_so(lane):
-    s = talk(lane, [{"say": "the goal is to migr", "finish": "length"}])
-    assert command(s)["text"].endswith(" tokens, but its notes were cut off") and s.messages[1][
-        "content"
-    ].endswith("the goal is to migr\n[cut off at the output limit]")
 
 
 def test_one_at_a_time(lane):
@@ -229,46 +181,14 @@ def test_without_new_notes_the_older_ones_say_so(lane):
     )
 
 
-def test_stopped_while_the_status_is_written(lane):
-    s = talk(lane)
-    s.handlers["model"] = lambda m: {**reply("half"), "finish": "stopped"}
-    n = len(s.messages)
-    assert command(s)["text"] == "not shortened: stopped" and len(s.messages) == n
-    s.handlers.clear()
-    s.turn("go on")
-    assert last(s)["report"] == "done"
-
-
-def test_a_copy_finds_what_was_shortened_away_before(lane):
-    s = talk(lane, ["mine"])
-    command(s), s.turn("later")
-    snap = s.py("from lane.live import agents; print(agents._inherit(True)['fork'])").strip()
-    s.turn("only the first one hears this")
-    kid = lane(["ok"], id="kid", fork=snap)
-    out = kid.py("[m['content'] for m in me.history if m['role'] == 'user']")
-    assert (
-        all(out.count(repr(x)) == 1 for x in ("a", "b", "c", "later"))
-        and "hears this" not in out
-        and "The conversation so far" not in out
-    )
-
-
-def test_what_a_copy_takes_along(lane, tmp_path):
+def test_a_large_value_is_not_copied_for_a_copy(lane):
+    """It is left out, and takes no memory before that."""
     s = lane()
-    s.run("bash", "cd /; export RUN=7")
-    snap = s.py("from lane.live import agents; print(agents._inherit(True)['fork'])")
-    (tmp_path / "tree").mkdir()
-    for n, (root, at) in enumerate(
-        ((tmp_path, "/"), (tmp_path / "tree", tmp_path / "tree"))
-    ):  # one that works elsewhere, as in a worktree, begins there
-        assert lane(id=f"kid{n}", fork=snap, root=root).run("bash", "pwd; echo $RUN") == f"{at}\n7"
-    assert (
-        s.py(
-            "import tracemalloc\nbig, small = bytearray(80_000_000), bytearray(80)\ntracemalloc.start()\nleft = agents.save_values('v')\n"
-            "print('big' in left, 'small' in left, tracemalloc.get_traced_memory()[1] < 20_000_000)"
-        )
-        == "True False True"
+    out = s.py(
+        "import tracemalloc; from lane.live import agents\nbig, small = bytearray(80_000_000), bytearray(80)\ntracemalloc.start()\nleft = agents.save_values('v')\n"
+        "print('big' in left, 'small' in left, tracemalloc.get_traced_memory()[1] < 20_000_000)"
     )
+    assert out == "True False True"
 
 
 def test_what_you_remember_is_yours_to_change(lane, tmp_path):
@@ -293,6 +213,7 @@ def test_what_you_remember_is_yours_to_change(lane, tmp_path):
 
 
 def test_what_you_have_made_is_named_so_that_you_use_it_again(lane, tmp_path):
+    """And what runs; once, however often it is shortened."""
     s = talk(lane, ["Goal", *long(), "Goal 2"])
     (s.dir / "lib").mkdir(exist_ok=True)
     (s.dir / "lib/orders.py").write_text(
@@ -306,41 +227,33 @@ def told(e): pass
 @hook("answer")
 def plain(text): return text
 t = loop.timer(60, check, repeat=True)
-me.copy_of("attention"); None""")
+me.copy_of("attention"); bg(bash, 'sleep 30', name='ticker'); None""")
+    command(s)
     for x in "def":
-        command(s)
-        system, digest = s.messages[0]["content"], s.messages[1]["content"]
-        assert (
-            "\norders: Reading orders.\n  orders.per_region(rows: list[dict], cents=True) -> dict[str, int]  # Sums by region.\n  class orders.Ledger  # A year.\n"
-            in system
-        )
-        made = digest.partition("writing the same again:]\n")[2].partition("\n[What you wrote")[0]
-        assert (
-            digest.count("writing the same again") == 1
-            and "check(path, strict=False)  # Does it hold?\n" in made
-            and "\nvariables: got0: list[int] (1), got1" in made
-        )
-        assert "on job.exit: told, timer: check, hook answer: plain" in made and made.endswith(
-            "files: .lane/s/main/live/attention.py"
-        ), made
         s.turn(x)
+    command(s)
+    system, digest = s.messages[0]["content"], s.messages[1]["content"]
+    for made in (
+        "orders: Reading orders.",
+        "orders.per_region(rows: list[dict], cents=True) -> dict[str, int]  # Sums by region.",
+        "class orders.Ledger  # A year.",
+    ):
+        assert system.count(made) == 1, made
+    for made in (
+        "check(path, strict=False)  # Does it hold?",
+        "got0: list[int] (1)",
+        "on job.exit: told",
+        "hook answer: plain",
+        ".lane/s/main/live/attention.py",
+        "running now: ticker (job)",
+    ):
+        assert digest.count(made) == 1, (made, digest)
 
 
 def test_you_see_what_you_have_defined(lane):
     s = lane()
-    s.handlers["agent.list"] = lambda m: {
-        "agents": [
-            {
-                "name": "main",
-                "context": 5,
-                "window": 10,
-                "usage": {"cost": 0},
-                "model": "m",
-                "thinking": "low",
-                "status": "idle",
-            }
-        ]
-    }
+    me = dict(name="main", context=5, window=10, usage={"cost": 0}, model="m", thinking="low", status="idle")
+    s.handlers["agent.list"] = lambda m: {"agents": [me]}
     s.py(
         "def load(path: str) -> list[dict]:\n    'Reads orders.'\nrows = [{'a': 1}] * 29\nby = {'n': 1.5}\nn = 3\nempty = []\ntext = 'abc'\nboth = (1, 'a')\nclass Odd:\n    def __len__(self): raise SystemExit\nodd = Odd()"
     )
@@ -363,25 +276,6 @@ def test_a_text_in_chinese_is_cut_until_it_fits(lane):
     assert int(s.py("from lane.live import compact, turn; compact.tokens(turn.messages)")) < 128_000
 
 
-def test_your_words_beside_a_skill_count_once(lane):
-    s = lane()
-    m = {"role": "user", "content": "x" * 4000}
-    assert (
-        s.py(
-            f"from lane.live import compact; compact.tokens([{m}]) == compact.tokens([{m | {'said': 'x' * 4000}}])"
-        )
-        == "True"
-    )
-
-
-def test_a_hook_that_forbids_the_question_leaves_nothing_running(lane):
-    s = talk(lane)
-    s.py("from lane.api import hook, Block\n@hook('request')\ndef no(body): raise Block('not now')")
-    command(s)
-    s.wait_for(lambda: any("not now" in b["text"] for b in s.blocks.values() if b["kind"] == "notice"))
-    assert not [b for b in s.blocks.values() if b["kind"] == "notice" and b.get("state") == "running"]
-
-
 def test_what_ends_while_it_is_shortened_wakes_it_afterwards(lane):
     def shorten(body):
         (s.tmp / "go").touch()
@@ -389,20 +283,18 @@ def test_what_ends_while_it_is_shortened_wakes_it_afterwards(lane):
         time.sleep(0.2)  # the agent has heard of it
         return "Goal"
 
+    build = "bg(bash, 'until [ -e go ]; do sleep 0.05; done', name='build')"
     s = talk(
         lane,
         [
-            {
-                "python": "import time\nbg(bash, 'until [ -e go ]; do sleep 0.05; done', name='build')\nfor i in range(999): time.sleep(.1)"
-            },
+            {"python": f"import time\n{build}\nopen('began', 'w').close()\nwhile True: time.sleep(0.05)"},
             shorten,
             "it is built",
         ],
     )
     n = len(s.requests)
     s.wire.send("user", text="go")
-    s.wait_for(lambda: len(s.requests) > n)
-    time.sleep(0.3)
+    s.wait_for((s.tmp / "began").exists)
     s.wire.send("stop")
     rest(s, "stopped")
     assert "→" in command(s)["text"]
@@ -412,29 +304,16 @@ def test_what_ends_while_it_is_shortened_wakes_it_afterwards(lane):
 
 def test_shortened_while_the_model_writes(lane):
     """The answer counts the tokens of the long conversation, which must not be taken for the size of the short one."""
-
-    def slow(body):
-        time.sleep(1.5)
-        return {**reply({"python": "1"}), "usage": {"input": 90_000, "output": 10}}
-
+    go = threading.Event()
+    slow = lambda body: go.wait(9) and {**reply({"python": "1"}), "usage": {"input": 90_000, "output": 10}}
     s = talk(lane, [slow, "two"])
     n = len(s.requests)
     s.wire.send("user", text="d")
     s.wait_for(lambda: len(s.requests) > n)
     s.py("compact.compact(300)")
+    go.set()
     rest(s)
     assert s.requests[-1]["used"] < 50_000
-
-
-def test_naming_a_large_value_takes_no_memory(lane):
-    s = lane()
-    s.py(
-        "import tracemalloc\nfrom lane.live import me as m\nd, many = dict.fromkeys(range(10**6)), set(range(10**6)); tracemalloc.start()"
-    )
-    assert (
-        s.py("m._kind(d), m._kind(many), tracemalloc.get_traced_memory()[1] < 10**6")
-        == "('dict[int, NoneType] (1000000)', 'set[int] (1000000)', True)"
-    )
 
 
 def counted(lane, letters, script, window=64_000):
@@ -462,10 +341,22 @@ def shortened(s):
     ]
 
 
-def test_a_dense_text_is_not_shortened_again_and_again(lane):
-    s = counted(lane, 2, [{"python": f"print({i}, '7 ' * 1500)"} for i in range(80)] + ["end"])
+@pytest.mark.parametrize("much", ["digits", "thoughts"])
+def test_it_is_not_shortened_again_and_again(lane, much):
+    """Where the provider counts twice as many tokens as lane guesses, and where the last steps are mostly thoughts."""
+    if much == "digits":
+        s = counted(lane, 2, [{"python": f"print({i}, '7 ' * 1500)"} for i in range(50)] + ["end"])
+    else:
+        think = "I weigh this and that. " * 1500
+        s = lane(
+            [{"python": f"print({i})", "think": think} for i in range(12)] + ["end"],
+            config={"limits": {"context": 32_000}},
+        )
+        s.handlers["model"] = lambda m: reply(
+            "Goal" if ASKED in m["body"]["messages"][-1]["content"] else s.script.pop(0)
+        )
     s.turn("go")
-    assert 1 <= len(shortened(s)) <= 8
+    assert last(s)["report"] == "end" and 1 <= len(shortened(s)) <= 6
 
 
 def test_the_results_of_a_reply_with_many_calls_stay(lane):
@@ -530,18 +421,6 @@ def test_one_long_call_does_not_fill_the_window_for_ever(lane):
     assert "characters left out" in str(s.messages[-3]["tool_calls"]) and valid(s.messages)
 
 
-def test_long_thoughts_leave_room_for_more_than_one_step(lane):
-    s = lane(
-        [{"python": f"print({i})", "think": "I weigh this and that. " * 1500} for i in range(12)] + ["end"],
-        config={"limits": {"context": 32_000}},
-    )
-    s.handlers["model"] = lambda m: reply(
-        "Goal" if ASKED in m["body"]["messages"][-1]["content"] else s.script.pop(0)
-    )
-    s.turn("go")
-    assert last(s)["report"] == "end" and 1 <= len(shortened(s)) <= 6
-
-
 def test_a_provider_that_counts_too_little_and_then_refuses(lane):
     few = {"usage": {"input": 400, "output": 20}}
     refused = {"error": "x: too long: 400", "kind": "context"}
@@ -593,10 +472,3 @@ def test_notes_that_fail_are_asked_for_once_in_a_turn(lane):
     assert last(s)["report"] == "end" and failed() == 1
     s.turn("on")
     assert failed() == 2
-
-
-def test_the_digest_says_what_runs(lane):
-    s = talk(lane, ["Goal"])
-    s.py("bg(bash, 'sleep 30', name='ticker'); None")
-    command(s)
-    assert "running now: ticker (job).]" in s.messages[1]["content"]

@@ -35,6 +35,7 @@ from rich.segment import Segment
 from rich.text import Text
 from rich.theme import Theme
 from textual._ansi_sequences import ANSI_SEQUENCES_KEYS
+from textual._compositor import ChopsUpdate
 from textual.actions import SkipAction
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -51,14 +52,14 @@ from textual.worker import WorkerCancelled, WorkerFailed
 
 from lane import client
 from lane.client import Client, choice, numbered
-from lane.core import desktop, packages
+from lane.core import desktop, packages, past
 from lane.core.box import argv, open_own
 from lane.core.live import FAULTS, LANE
 from lane.core.wire import BlockInfo, Request, SessionInfo
 
 from . import api, ground, images
 from .choices import CONTROL, cut, keys_line, letter, safe, short
-from .code import fresh, settled
+from .code import fresh, settled, turns
 from .dialogs import Line, Pick
 from .lines import Growing, Lines, Page, Selecting, flat
 from .menu import Menu
@@ -809,6 +810,12 @@ class Prompt(TextArea):
         elif letter(event) and not event.is_printable:
             event.prevent_default(), event.stop()
             self._replace_via_keyboard(event.character, *self.selection)  # ty: ignore[invalid-argument-type]
+        elif its := self._bindings.key_to_bindings.get(event.key):
+            # at once: on its way up to the App the letters after it would overtake it
+            event.prevent_default(), event.stop()
+            for b in its:
+                if await self.app.run_action(b.action, self):
+                    break
         else:
             await super()._on_key(event)
 
@@ -1061,6 +1068,9 @@ class LaneApp(ground.Grounded):
     .tile { height: auto; max-height: 60vh; margin: 0 0 1 0; }
     .tile > Rows, .tile > VerticalScroll { height: auto; max-height: 56vh; scrollbar-size-vertical: 1; }
     .tile > .head { height: 1; }
+    .head > Static { width: 1fr; height: 1; }
+    .head > Shut { width: 3; color: $text-muted; text-style: none; }
+    .head > Shut:hover { color: $text; text-style: bold; }
     .tile:focus > .head { color: $accent; text-style: bold; }
     .tile > .record { margin: 1 0 0 0; display: none; }
     .large .large > .record { height: auto; max-height: 40%; }
@@ -1140,6 +1150,8 @@ class LaneApp(ground.Grounded):
         self.quitting = False
         self.stays: Sequence[str] = ()  # the conversations that go on although this was the last window
         self.dirty: dict[str, BlockInfo] = {}
+        self.plain: dict[str, bool] = {}  # {id of a block: see is_plain()}, where it is not as all others
+        self.all_plain = False
         self.asking: dict[str, Request] = {}
         # {agent: (what you were writing to it, since when)}
         self.drafts: dict[str, tuple[str, float | None]] = {}
@@ -1171,7 +1183,7 @@ class LaneApp(ground.Grounded):
         self.pictures: dict[tuple[str, int, int], int] | None = {} if images.drawable() else None
         # {number: what to do when the terminal has this picture}, and whether it says so
         self.given: dict[int, Callable[[], object]] = {}
-        self.confirms = False
+        self.confirms: bool | None = None  # does the terminal say when it has a picture? None: not known yet
         self.open_kinds: dict[str, str] = {}  # {kind: "last" or "all"}
         self.newest: dict[str, str] = {}  # {id: kind} of those open because they were the last
         # what you sent before the interface knew any agent, and while the connection was away
@@ -1182,7 +1194,7 @@ class LaneApp(ground.Grounded):
         # what you have sent, the last one at the end: (text, the agents it went to)
         self.sent: list[tuple[str, list[str]]] = []
         # what is on the screen of it, see draw_unread()
-        self.drawn_unread: tuple[list[dict[str, Any]], str | None, bool] | None = None
+        self.drawn_unread: tuple[list[BlockInfo], str | None, bool] | None = None
         self.kept = Kept(kept)
         self.faults = [*faults]  # what ended the interfaces before this one, see fault() in cli.py
         self.building = asyncio.Lock()  # one change of the list of blocks at a time
@@ -1325,7 +1337,7 @@ class LaneApp(ground.Grounded):
 
     @property
     def log_view(self) -> Log:
-        return self.base.query_one("#log")  # ty: ignore[invalid-explicit-return]
+        return self.base.query_one("#log", Log)
 
     async def listen(self) -> None:
         while self.client:
@@ -1423,7 +1435,7 @@ class LaneApp(ground.Grounded):
             ]:  # it has only gone on, so what is on the screen stays there
                 for id, b in old.items():
                     if b != (now := self.blocks[name][id]):
-                        b.clear(), b.update(now)
+                        b.clear(), b.update(now)  # ty: ignore[missing-attribute]
                         self.dirty[id] = b
                 self.blocks[name].update(old)
                 self.send("shows")
@@ -1690,7 +1702,8 @@ class LaneApp(ground.Grounded):
         mine = self.blocks.setdefault(session, {})
         old = mine.get(b["id"])
         if old is not None:
-            old.clear(), old.update({"kind": "", **b})  # the same dict, as what is on the screen has it
+            old.clear()  # the same dict, as what is on the screen has it  # ty: ignore[missing-attribute]
+            old.update({"kind": "", **b})
             self.dirty[b["id"]] = old
             return
         mine[b["id"]] = {"kind": "", **b}
@@ -1818,7 +1831,7 @@ class LaneApp(ground.Grounded):
             view.scroll_to(y=y + min(lines, w.region.height - 1), animate=False, immediate=True)
 
     def widget(self, block: str | None) -> Block | None:
-        return block and next((w for w in self.widgets() if w.data["id"] == block), None)  # ty: ignore[invalid-explicit-return]
+        return next((w for w in self.widgets() if w.data["id"] == block), None) if block else None
 
     async def load(self, start: int, stop: int, at: tuple[str | None, int] | None = None) -> None:
         """Have just these blocks in the list, each in its place on the screen; the widgets of those that were there stay.
@@ -1926,14 +1939,12 @@ class LaneApp(ground.Grounded):
         await self.more(1)
 
     def mark(self) -> None:
-        w = self.base.query_one("#earlier")
+        w = self.base.query_one("#earlier", Static)
         new = (
             not self.blocks.get(self.current) and not (self.session or {}).get("parent") and not self.unread()
         )
         w.display = bool(self.start or new)
-        w.update(  # ty: ignore[missing-attribute]
-            f"↑ {self.start} earlier blocks" if self.start else "\n  New here? /skill guide shows you around."
-        )
+        w.update(f"↑ {self.start} earlier blocks" if self.start else "\n  New here? /tour shows you around.")
 
     # -- drawing --------------------------------------------------------------------------------------------
     def draw_unread(self) -> None:
@@ -1944,13 +1955,13 @@ class LaneApp(ground.Grounded):
             bool(self.base.query_one(Prompt).text),
         )
         if self.drawn_unread != (new := (rows, status, writing and bool(rows))):
-            self.drawn_unread, box, out = new, self.base.query_one("#unread"), []
+            self.drawn_unread, box, out = new, self.base.query_one("#unread", Static), []
             for b in rows:
                 title, body, *_ = self.look(b)
                 out += [Text("")] * bool(out) + [
                     drawable(x, self, "render('user')", b["text"]) for x in (title, body) if x is not None
                 ]
-            box.update(Group(*out))  # ty: ignore[missing-attribute]
+            box.update(Group(*out))
             box.display = bool(rows)
             self.mark()
 
@@ -1970,6 +1981,16 @@ class LaneApp(ground.Grounded):
                 title, body, *more = out if isinstance(out, tuple) else (None, out)
                 return title, body, more[0] if more else r["fold"], more[1] if len(more) > 1 else None
         return None, Text(repr(b)), None, None
+
+    def draw_anew(self, text: str) -> None:
+        """Draw anew what has this text in it: a plugin can show more of it now."""
+        for w in self.widgets():
+            if text in self.text_of(w.data):
+                w.done.clear()
+                self.dirty[w.data["id"]] = w.data
+        for id, b in self.pinned.get(self.current, {}).items():
+            if text in self.text_of(b):
+                self.pinned[self.current][id], self.stale = b.copy(), True
 
     def flush(self) -> None:
         """Many times a second: show what has changed since the last time."""
@@ -2170,6 +2191,7 @@ class LaneApp(ground.Grounded):
             ("render", "kind", api.renderers),
             ("panel", "name", api.panels),
             ("dock", "name", api.docks),
+            ("fence", "lang", api.fences),
             ("key", "key", api.keys),
         ]
         do = {f"{kind}({x[k]!r})": x["do"] for kind, k, every in names for x in every}.get(what)
@@ -2180,7 +2202,8 @@ class LaneApp(ground.Grounded):
     def calls(e: BaseException) -> tuple[list[tuple[str, int]], list[tuple[str, int]]]:
         """The (file, line) of each call that led to an error, and of these those in plugins."""
         at = [(f.f_code.co_filename, line) for f, line in traceback.walk_tb(e.__traceback__)]
-        at += [(e.filename, e.lineno)] if isinstance(e, SyntaxError) and e.lineno else []  # ty: ignore[unsupported-operator]
+        if isinstance(e, SyntaxError) and e.filename and e.lineno:
+            at.append((e.filename, e.lineno))
         return at, LaneApp.theirs(at)
 
     @staticmethod
@@ -2191,16 +2214,15 @@ class LaneApp(ground.Grounded):
         """Tell the user and the agent once; the default is used instead. at: (file, line) in the plugin, if the error does not know it."""
         if not self.is_running:  # closing: what it would draw on is gone
             return
-        at, mine = ([at], [at]) if at else self.calls(e)  # ty: ignore[invalid-assignment]
+        calls, mine = ([at], [at]) if at else self.calls(e)
         mine = mine or self.theirs(self.defined(what))
         where = "".join(
-            f" at {Path(file).name}:{line}"
-            for file, line in (mine or at)[-1:]  # ty: ignore[not-iterable]
+            f" at {Path(file).name}:{line}" for file, line in (mine or calls)[-1:]
         )  # in the plugin, not in what it calls
         text = f"interface plugin {what} failed{where}: {type(e).__name__}: {e}"
         once = f"{what}{where}: {type(e).__name__}"  # the message may differ each time
         if once not in self.told:
-            self.say(text, once, {file for file, _ in mine or at})  # ty: ignore[not-iterable]
+            self.say(text, once, {file for file, _ in mine or calls})
             if self.client and not mine:
                 self.send("fault", text="".join(traceback.format_exception(e)))
 
@@ -2226,8 +2248,12 @@ class LaneApp(ground.Grounded):
             Path(__file__).parent.parent / "skills", *packages.folders(user, "skills")
         ) + packages.folders(user, "ui")
         if self.settings.get("projectPlugins"):
-            out += [*of(self.home / "skills"), self.home / "ui", self.home / "s" / self.current / "ui"]
+            out += [*of(self.home / "skills"), self.home / "ui", self.folder(self.current) / "ui"]
         return out
+
+    def folder(self, agent: str) -> Path:
+        """Where its files are."""
+        return past.folder(self.home / "s", agent)
 
     def load_plugins(self) -> bool:
         """Import plugin files that are new; changed files follow by themselves; other agents' plugins leave."""
@@ -2235,7 +2261,7 @@ class LaneApp(ground.Grounded):
             return False
         if (
             not self.settings.get("projectPlugins")
-            and any((self.home / "s" / self.current / "ui").glob("*.py"))
+            and any((self.folder(self.current) / "ui").glob("*.py"))
             and (its := f"{self.current}/ui/") not in self.told
         ):
             self.say(
@@ -2647,8 +2673,8 @@ class LaneApp(ground.Grounded):
         self.send("ran", session=m["session"], id=m["id"], again=elsewhere)
 
     def hint(self, text: str) -> None:
-        h = self.base.query_one("#hint")
-        h.update(text)  # ty: ignore[missing-attribute]
+        h = self.base.query_one("#hint", Static)
+        h.update(text)
         h.display = bool(text)
 
     def commands(self) -> dict[str, str]:
@@ -2823,6 +2849,29 @@ class LaneApp(ground.Grounded):
                 )
             )
 
+    def is_plain(self, b: BlockInfo) -> bool:
+        """Whether you want this block without pictures: formulas and diagrams as they were written, charts in characters."""
+        return self.plain.get(b["id"], self.all_plain)
+
+    def turns(self, w: Block | None) -> bool:
+        """Does it look different without pictures?"""
+        return w is not None and (
+            self.drawn_in(w) is not None
+            or w.data["kind"] in ("chart", "curves", "page")
+            and self.is_plain(w.data)
+            or turns(w.data.get("md") or "")
+        )
+
+    def turn_over(self, w: Block | None = None) -> None:
+        """Show this block without pictures, or with them again; without one all that there is, also in the pane."""
+        if w:
+            self.plain[w.data["id"]] = not self.is_plain(w.data)
+            w.done.clear()
+            self.dirty[w.data["id"]] = w.data
+        else:
+            self.plain, self.all_plain = {}, not self.all_plain
+            self.draw_anew("")
+
     async def fold_turn(self) -> None:
         at = self.chosen()
         if t := next((t for t in self.log_view.query(Turn) if at in t.children), None):
@@ -2844,6 +2893,8 @@ class LaneApp(ground.Grounded):
                 self.reading,
                 self.top(),
             )
+            if here and here.data["id"] != next(reversed(self.blocks[self.current]), None):
+                reading = True  # what you have chosen stays where it is
             to = not self.all_folded if to is None else to
             for n, b in enumerate(self.blocks[self.current].values()):  # also those that are not loaded
                 if not n or b["kind"] == "user":
@@ -2931,7 +2982,7 @@ class LaneApp(ground.Grounded):
         if any(b["state"] == "queued" and not b.get("sender") for b in self.unread()):
             self.send("now")
 
-    def unread(self, name: str | None = None) -> list[dict[str, Any]]:
+    def unread(self, name: str | None = None) -> list[BlockInfo]:
         """What an agent, or the one on screen, was sent and has not read yet."""
         return self.sessions.get(name or self.current, {}).get("unread") or []
 
@@ -3088,6 +3139,14 @@ class LaneApp(ground.Grounded):
         if text := self.said(name):
             self.copy_to_clipboard(text, "copied the last answer")
 
+    def _display(self, screen: Screen, renderable: rich.console.RenderableType | None) -> None:
+        if isinstance(self._driver, ground.Terminal) and renderable is not None:
+            if isinstance(renderable, ChopsUpdate):
+                renderable = ground.Changes(renderable, self._driver.there)
+            else:  # all of the screen
+                self._driver.there.clear()
+        super()._display(screen, renderable)
+
     def to_terminal(self, codes: str) -> None:
         """Past the screen, straight to the terminal."""
         if self._driver:
@@ -3178,8 +3237,7 @@ class LaneApp(ground.Grounded):
 
     def picture_file(self, agent: str, data: bytes) -> Path:
         """This PNG as a file of a conversation."""
-        f = self.home / "s" / agent
-        f = (f.with_name(os.readlink(f)) if f.is_symlink() else f) / "images"
+        f = self.folder(agent) / "images"
         f.mkdir(exist_ok=True)  # the folder of the conversation is there, or the project is gone
         f /= f"{hashlib.sha256(data).hexdigest()[:16]}.png"
         with open_own(f, "wb") as out:

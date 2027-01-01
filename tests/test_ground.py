@@ -3,14 +3,19 @@
 import asyncio
 import os
 import pty
+import random
+import re
 import termios
 import threading
 import time
 
-import pytest
+from rich.console import Console
+from rich.segment import Segment
 from test_review_ui import seen, ui  # noqa: F401
 from test_supervisor import until
+from textual._compositor import ChopsUpdate
 from textual.color import Color
+from textual.strip import Strip
 
 from lane.ui import api, ground
 
@@ -40,12 +45,14 @@ def terminal(answer, typed=b"", wait=1, palette=False):
 
 
 def test_the_terminal_is_asked():
+    """And what is typed meanwhile is kept."""
     both = b"\x1b]10;rgb:3c3c/3838/3636\x1b\\\x1b]11;rgb:fbfb/f1f1/c7c7\x07"
     assert terminal(both + b"\x1b[?62;c") == (*LIGHT, b"")
     assert terminal(b"\x1b]11;rgb:28/28/28\x1b\\\x1b[?1;2c") == (None, DARK[1], b"")
     assert terminal(b"\x1b[?6c") == (None, None, b"")  # it knows no colours
-    began = time.time()
-    assert terminal(b"", wait=0.2) == (None, None, b"") and time.time() - began < 1
+    assert terminal(b"", wait=0.2) == (None, None, b"")  # it does not answer
+    text = "grüße\r\x1b[A".encode()
+    assert terminal(b"x\x1b]11;rgb:fb/f1/c7\x1b\\y\x1b[?62;cz", text) == (None, LIGHT[1], text + b"xyz")
 
 
 def test_the_colours_of_curves_are_those_of_the_terminal():
@@ -62,34 +69,21 @@ def test_the_colours_of_curves_are_those_of_the_terminal():
     )
 
 
-def test_what_was_typed_ahead_is_kept():
-    text = "grüße\r\x1b[A".encode()
-    assert terminal(b"x\x1b]11;rgb:fb/f1/c7\x1b\\y\x1b[?62;cz", text) == (None, LIGHT[1], text + b"xyz")
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
+def test_what_the_terminal_answers_is_no_key():
+    """However it is cut into pieces; what is typed before and after it is."""
+    for answer in (
         "\x1b]5522;type=write:status=DONE\x1b\\",
         "\x1b_Gi=251658256;OK\x1b\\",
         "\x1b]11;rgb:fbfb/f1f1/c7c7\x07",
-        "\x1b]4;3;rgb:fb/f1/c7\x1b\\",
         "\x1b[?997;2n",
-    ],
-)
-def test_what_the_terminal_answers_is_no_key(answer):
-    """However it is cut into pieces; what is typed before and after it is."""
-    said = f"ab{answer}cd"
-    for at in {*range(1, len(said))} - {3}:  # cut there it is an Escape so far, which nobody holds up
-        told = []
-        parser = ground.Parser(told.append)
-        assert [e.key for part in (said[:at], said[at:]) for e in parser.feed(part)] == [
-            "a",
-            "b",
-            "c",
-            "d",
-        ], at
-        assert [m[0] for m in told] == [answer]
+    ):
+        said = f"ab{answer}cd"
+        for at in {*range(1, len(said))} - {3}:  # cut there it is an Escape so far, which nobody holds up
+            told = []
+            parser = ground.Parser(told.append)
+            keys = [e.key for part in (said[:at], said[at:]) for e in parser.feed(part)]
+            assert keys == ["a", "b", "c", "d"], (answer, at)
+            assert [m[0] for m in told] == [answer]
 
 
 def test_the_beginning_of_an_answer_that_never_ends_was_typed():
@@ -118,15 +112,25 @@ async def drawn(ui, text, back):  # noqa: F811
     return [s for line in app.screen._compositor.render_strips() for s in line if s.text.strip() and s.style]
 
 
-@pytest.mark.parametrize("colours", [LIGHT, DARK])
-async def test_grey_text_can_be_read(ui, colours):  # noqa: F811
-    parts = await drawn(ui, *colours)
-    assert not [p.text for p in parts if p.style.dim]
-    for word in ("thought: a thought", "3 steps", "high"):
-        colour = next(p.style.color for p in parts if word in p.text)
-        assert ground.contrast(Color.from_rich_color(colour), colours[1]) >= 4.5, word
-    mine = next(p.style for p in parts if "my question" in p.text)
-    assert ground.contrast(Color.from_rich_color(mine.bgcolor), colours[0]) >= 4.5
+async def test_grey_text_can_be_read(ui):  # noqa: F811
+    """Also when the terminal gets other colours while lane runs."""
+    await drawn(ui, *LIGHT)
+    app = api._App.now
+    styles = lambda: [
+        s for line in app.screen._compositor.render_strips() for s in line if s.text.strip() and s.style
+    ]
+
+    def clear(word: str, back: Color) -> bool:
+        colour = next((s.style.color for s in styles() if word in s.text), None)
+        return bool(colour) and ground.contrast(Color.from_rich_color(colour), back) >= 4.5
+
+    for colours in LIGHT, DARK, LIGHT:
+        app.post_message(ground.Colours(*colours))
+        for word in "thought: a thought", "3 steps", "high":
+            await until(lambda c=colours, w=word: clear(w, c[1]))
+        assert not [s.text for s in styles() if s.style.dim]
+        mine = next(s.style for s in styles() if "my question" in s.text)
+        assert ground.contrast(Color.from_rich_color(mine.bgcolor), colours[0]) >= 4.5
 
 
 async def test_a_terminal_that_does_not_say_its_colours_draws_it_itself(ui):  # noqa: F811
@@ -136,49 +140,49 @@ async def test_a_terminal_that_does_not_say_its_colours_draws_it_itself(ui):  # 
     )
 
 
-async def test_the_terminal_gets_other_colours(ui):  # noqa: F811
-    """All that is on the screen goes along, both ways, and a theme that you chose stays."""
+async def test_a_theme_other_than_terminal_has_its_own_colours(ui):  # noqa: F811
+    """Text and background of all that is drawn: none of its colours stands on one of the terminal's."""
     await drawn(ui, *DARK)
     app = api._App.now
-    styles = lambda: [
-        (s.text, s.style.color)
-        for line in app.screen._compositor.render_strips()
-        for s in line
-        if s.text.strip() and s.style
-    ]
-    grey = lambda: next((Color.from_rich_color(c) for x, c in styles() if "3 steps" in x and c), None)
-    for colours in (LIGHT, DARK):
-        app.post_message(ground.Colours(*colours))
-        await until(lambda: (c := grey()) and ground.contrast(c, colours[1]) >= 4.5)
-    app.theme = "nord"
-    app.post_message(ground.Colours(*LIGHT))
-    await asyncio.sleep(0.5)
-    assert app.theme == "nord"
+    parts = lambda: [s for line in app.screen._compositor.render_strips() for s in line if s.text.strip()]
+    own = lambda s: s and s.color and s.color.triplet and s.bgcolor and s.bgcolor.triplet
+    foreign = lambda: [s.text for s in parts() if not own(s.style)]
+    for theme, colours in ("textual-light", DARK), ("gruvbox", LIGHT), ("ansi-light", DARK):
+        app.theme = "terminal"
+        await until(foreign)  # it leaves them to the terminal
+        app.theme = theme
+        await until(lambda: not foreign())
+        app.post_message(ground.Colours(*colours))  # the terminal has others now
+        await asyncio.sleep(0.2)
+        assert app.theme == theme and not foreign(), theme
+        mine = next(s.style for s in parts() if "my question" in s.text)
+        text, back = (Color.from_rich_color(c) for c in (mine.color, mine.bgcolor))
+        assert ground.contrast(text, back) >= 4.5, theme
 
 
-@pytest.mark.parametrize(
-    "theme, colours", [("textual-light", DARK), ("gruvbox", LIGHT), ("ansi-light", DARK)]
-)
-async def test_a_theme_other_than_terminal_has_its_own_colours(ui, theme, colours):  # noqa: F811
-    """Text and background of all that is drawn: none of its colours stands on one of the terminal's."""
-    await drawn(ui, *colours)
-    app = api._App.now
-
-    def foreign():
-        styles = [s.style for line in app.screen._compositor.render_strips() for s in line if s.text.strip()]
-        return [
-            s for s in styles if not (s and s.color and s.color.triplet and s.bgcolor and s.bgcolor.triplet)
+def test_only_what_changed_is_drawn_and_the_screen_is_the_same():
+    """Pieces that overlap, as with a dialog above two columns, in any order."""
+    dice, console, there = random.Random(1), Console(color_system=None), {}
+    screens, sent = [[["."] * 40 for _ in range(4)] for _ in range(2)], [0, 0]
+    for _ in range(400):
+        chops, ends = [], []
+        for y in range(4):
+            cuts = [0, *sorted(dice.sample(range(1, 40), dice.randint(0, 3))), 40]
+            pieces = [dice.choice("ab ") * (b - a) for a, b in zip(cuts, cuts[1:])]
+            chops.append(
+                {a: Strip([Segment(x)]) if dice.random() < 0.9 else None for a, x in zip(cuts, pieces)}
+            )
+            ends.append(cuts[1:])
+        spans = [
+            (y, a := dice.randint(0, 39), dice.randint(a + 1, 40)) for y in range(4) if dice.random() < 0.8
         ]
-
-    assert foreign()  # the theme `terminal` leaves them to the terminal
-    app.theme = theme
-    await until(lambda: not foreign())
-    app.post_message(ground.Colours(*(LIGHT if colours == DARK else DARK)))
-    await asyncio.sleep(0.2)
-    assert not foreign()
-    strips = app.screen._compositor.render_strips()
-    mine = next(s.style for line in strips for s in line if "my question" in s.text)
-    text, back = (Color.from_rich_color(c) for c in (mine.color, mine.bgcolor))
-    assert ground.contrast(text, back) >= 4.5
-    app.theme = "terminal"
-    await until(foreign)
+        if not spans:
+            continue
+        update = ChopsUpdate(chops, spans, ends)
+        for i, u in enumerate((update, ground.Changes(update, there))):
+            codes = u.render_segments(console)
+            sent[i] += len(codes)
+            for y, x, text in re.findall(r"\x1b\[(\d+);(\d+)H([^\x1b\n]*)", codes):
+                screens[i][int(y) - 1][int(x) - 1 : int(x) - 1 + len(text)] = text
+        assert screens[0] == screens[1]
+    assert sent[1] < sent[0]

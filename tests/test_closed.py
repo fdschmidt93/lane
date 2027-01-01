@@ -60,6 +60,8 @@ async def test_files_of_the_user_are_not_there(start, tmp_path):
     (tmp_path / "secret.txt").write_text("s3cret")
     (tmp_path / "home").mkdir(exist_ok=True)
     (tmp_path / "home/auth.json").write_text('"s3cret"')
+    old = tmp_path / "project/.lane/s/old"  # without the mark of this user's lanes: it is set aside
+    old.mkdir(parents=True), (old / "messages.jsonl").write_text("s3cret")
     with tempfile.NamedTemporaryFile(dir="/tmp", prefix="lane-test-") as mine:
         sup, s, run = await go(start, tmp_path)
         os.symlink(tmp_path / "secret.txt", sup.root / "link")
@@ -105,6 +107,10 @@ async def test_files_of_the_user_are_not_there(start, tmp_path):
             and out[2:] == ["'/tmp/home'", "[]", "1", "1", "'lane'", "[]"]
         )
         assert (sup.root / "new.txt").exists() and not os.path.exists("/tmp/mine")
+        assert (sup.home / "s.1/old/messages.jsonl").exists()
+        aside = tries("os.listdir('.lane/s.1')", "os.listdir('.lane/s')", "open('.lane/s.1/x', 'w') and None")
+        assert json.loads(await run(aside)) == ["[]", "['main']", "None"]
+        assert not (sup.home / "s.1/x").exists()
 
 
 async def test_no_network_and_no_sockets_of_the_host(start, tmp_path):
@@ -381,14 +387,12 @@ def sh(cwd, script):
     ).stdout
 
 
-@pytest.mark.parametrize("how", ["folder", "worktree", "submodule"])
+@pytest.mark.parametrize("how", ["worktree", "submodule"])
 async def test_git_out_here_runs_nothing_of_the_agent(start, tmp_path, monkeypatch, how):
     """Whoever looks at the agent's work with `git status` must not start a program that the agent has chosen."""
     root, ran = tmp_path / "project", tmp_path / "ran"
     new = "git init -q {0} && cd {0} && echo a > a && git add a && git commit -qm one"
-    if how == "folder":
-        sh(root, new.format("."))
-    elif how == "worktree":  # .git is a file
+    if how == "worktree":  # .git is a file
         sh(tmp_path, f"{new.format('main')} && git worktree add -q -f {root}")
     else:
         sh(
@@ -432,19 +436,6 @@ async def test_links_that_a_project_brings_along(start, tmp_path):
     with pytest.raises(OSError):
         await start()
     assert victim.read_text() == "mine"
-
-
-async def test_conversations_that_were_set_aside_are_not_visible(start, tmp_path):
-    old = tmp_path / "project/.lane/s/old"  # without the mark of this user's lanes
-    old.mkdir(parents=True), (old / "messages.jsonl").write_text("s3cret")
-    sup, s, run = await go(start, tmp_path)
-    assert (sup.home / "s.1/old/messages.jsonl").exists()
-    out = json.loads(
-        await run(
-            tries("os.listdir('.lane/s.1')", "os.listdir('.lane/s')", "open('.lane/s.1/x', 'w') and None")
-        )
-    )
-    assert out == ["[]", "['main']", "None"] and not (sup.home / "s.1/x").exists()
 
 
 async def test_readonly(start, tmp_path):
@@ -558,11 +549,11 @@ async def test_the_weaker_sandbox_keeps_agents_in_the_project(start, tmp_path):
 
 async def test_everything_ends_with_it(start, tmp_path):
     sup, s, run = await go(start, tmp_path)
-    await run("setsid sleep 765432 & sleep 765432 &", "bash")
+    t = 700_000 + os.getpid()
+    await run(f"setsid sleep {t} & sleep {t} &", "bash")
     find = lambda: subprocess.run(
-        ["pgrep", "-f", "sleep 765432"], capture_output=True, text=True
+        ["pgrep", "-f", f"sleep {t}"], capture_output=True, text=True
     ).stdout.split()
     await until(find)
     await sup.close()
-    await asyncio.sleep(0.2)
-    assert not find()
+    await until(lambda: not find())

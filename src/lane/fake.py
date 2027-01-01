@@ -376,14 +376,15 @@ def who(body: dict[str, Any]) -> str:
 def refused(messages: list[ChatMessage]) -> str | None:
     """Why every real provider would refuse this conversation, or None."""
     calls: list[Any] = []
-    for m in [*messages, {"role": "end"}]:
+    end: ChatMessage = {"role": "end"}
+    for m in [*messages, end]:
         if m["role"] == "tool" and m["tool_call_id"] in calls:
             calls.remove(m["tool_call_id"])
         elif m["role"] == "tool" or calls:
             return f"a call without its result, or a result without its call, before: {str(m)[:200]}"
         elif (
             m["role"] == "assistant"
-            and not (calls := [c["id"] for c in m.get("tool_calls") or []])  # ty: ignore[invalid-argument-type]
+            and not (calls := [c["id"] for c in m.get("tool_calls") or []])
             and not plain(m)
         ):
             return "a message of the assistant with neither text nor calls"

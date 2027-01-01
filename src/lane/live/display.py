@@ -400,11 +400,11 @@ def _text(value: Any, out: Path) -> Made | None:
 
 
 def _table(value: Any, out: Path) -> Made | None:
-    return (t := tables.table(value)) and ("table", tables.save(t, out))  # ty: ignore[invalid-explicit-return]
+    return ("table", tables.save(t, out)) if (t := tables.table(value)) else None
 
 
 def _picture(value: Any, out: Path) -> Made | None:
-    return (p := pictures.of(value)) and ("picture", p)  # ty: ignore[invalid-explicit-return]
+    return ("picture", p) if (p := pictures.of(value)) else None
 
 
 def _markdown(value: Any, out: Path) -> Made | None:
@@ -412,7 +412,7 @@ def _markdown(value: Any, out: Path) -> Made | None:
 
 
 def _page(value: Any, out: Path) -> Made | None:
-    return (p := pictures.web(value)) and ("page", p)  # ty: ignore[invalid-explicit-return]
+    return ("page", p) if (p := pictures.web(value)) else None
 
 
 def _repr(value: Any, out: Path) -> Made:

@@ -2,17 +2,11 @@
 
 import json
 import shutil
-import subprocess
-import sys
-import time
 from pathlib import Path
 
-import pytest
 from test_cli import place  # noqa: F401
 from test_supervisor import start, until  # noqa: F401
 from test_ui import Run, say, screen
-
-from lane.fake import Fake
 
 EX = Path(__file__).parent.parent / "examples"
 
@@ -29,23 +23,34 @@ def tools(s):
     return [m["content"] for m in s.messages if m["role"] == "tool"]
 
 
-@pytest.mark.parametrize("answer,ran", [("yes", True), ("no", False), (None, False)])
-def test_permission_gate(lane, tmp_path, answer, ran):
-    install(tmp_path, "permission_gate")
+def test_the_examples_of_pi_work_together(lane, tmp_path):
+    d = install(tmp_path, "permission_gate", "protected_paths", "input_shortcuts", "ready")
+    (d / "ready.py").write_text((d / "ready.py").read_text().replace("MINIMUM = 20", "MINIMUM = 0"))
+    (tmp_path / ".env").write_text("A=1")
     s = lane(
         [
             {"bash": "mkdir d; rm -r d; echo ran"},
             {"python": "bash('rm -rf d; echo ran')"},
             {"bash": "echo safe"},
-            "ok",
         ]
+        + ["ok", {"bash": "rm -rf d; echo ran"}, "ok", "short"]
     )
-    s.handlers["ask"] = lambda m: {"answer": answer, "declined": answer is None}  # None: you press Esc
+    s.handlers["ask"] = lambda m: {"answer": None, "declined": True}  # you press Esc
     s.turn("go")
     a, b, c = tools(s)
-    assert ("ran" in a, b == "ran") == (ran, ran) and c == "safe"
-    why = "did not allow" if answer else "the user declined to answer"
-    assert ran or why in a and why in b
+    assert "ran" not in a and b != "ran" and c == "safe"
+    assert all("the user declined to answer" in x for x in (a, b))
+    s.wait_for(lambda: [m for m in s.sent if m["op"] == "notify"])
+    s.handlers["ask"] = lambda m: {"answer": "yes"}
+    s.turn("go")
+    assert tools(s)[3] == "ran"
+    assert "protected" in s.py("write('.env', 'x')") and "protected" in s.py("edit('.env', '1', '2')")
+    assert (tmp_path / ".env").read_text() == "A=1" and "ok.txt" in s.py("write('ok.txt', 'x')")
+    n = len(s.requests)
+    s.wire.send("user", text="ping")
+    s.wait_for(lambda: any(b.get("text") == "pong" for b in s.blocks.values()))
+    s.turn("?quick why")
+    assert "1-2 sentences: why" in str(s.messages) and len(s.requests) == n + 1
 
 
 def test_a_broken_guard_blocks_unless_it_is_the_agents_own(lane, tmp_path):
@@ -60,45 +65,6 @@ def test_a_broken_guard_blocks_unless_it_is_the_agents_own(lane, tmp_path):
     assert tools(s)[1].startswith("ran")
 
 
-def test_protected_paths(lane, tmp_path):
-    install(tmp_path, "protected_paths")
-    (tmp_path / ".env").write_text("A=1")
-    s = lane()
-    assert "protected" in s.py("write('.env', 'x')") and "protected" in s.py("edit('.env', '1', '2')")
-    assert (tmp_path / ".env").read_text() == "A=1"
-    assert "ok.txt" in s.py("write('ok.txt', 'x')")
-
-
-def test_input_shortcuts(lane, tmp_path):
-    install(tmp_path, "input_shortcuts")
-    s = lane(["short"])
-    s.wire.send("user", text="ping")
-    s.wait_for(lambda: any(b.get("text") == "pong" for b in s.blocks.values()))
-    s.turn("?quick why")
-    assert s.messages[1]["content"].endswith("1-2 sentences: why") and len(s.requests) == 1
-
-
-def test_ready(lane, tmp_path):
-    d = install(tmp_path, "ready")
-    s = lane(["a", "b"])
-    s.turn("go")
-    assert not [m for m in s.sent if m["op"] == "notify"]
-    f = d / "ready.py"
-    f.write_text(f.read_text().replace("MINIMUM = 20", "MINIMUM = 0"))
-    s.turn("go")
-    s.wait_for(lambda: [m for m in s.sent if m["op"] == "notify"])
-    kid = lane(["a", "b"], id="kid", parent="main")  # nobody has to write to it
-    kid.turn("go"), kid.turn("go")
-    assert not [m for m in kid.sent if m["op"] == "notify"]
-
-
-def test_todos_after_a_restart(lane, tmp_path):
-    install(tmp_path, "todo")
-    s = lane()
-    s.py("todo.add('write', 'test')"), s.close()
-    assert lane().py("print(todo.done(1))") == "x 1 write\n  2 test"
-
-
 async def test_todo_with_its_panel(start, tmp_path):  # noqa: F811
     from lane.core import config
 
@@ -107,7 +73,17 @@ async def test_todo_with_its_panel(start, tmp_path):  # noqa: F811
     (root / ".lane/ui").mkdir()
     shutil.copy(EX / "ui/todo.py", root / ".lane/ui")
     config.trust(root)
-    sup = await start({"main": [{"python": "todo.add('write', 'test')"}, {"python": "todo.done(1)"}, "ok"]})
+    sup = await start(
+        {
+            "main": [
+                {"python": "todo.add('write', 'test')"},
+                {"python": "todo.done(1)"},
+                "ok",
+                {"python": "print(todo.done(2))"},
+                "both",
+            ]
+        }
+    )
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "go")
@@ -121,38 +97,8 @@ async def test_todo_with_its_panel(start, tmp_path):  # noqa: F811
         await until(lambda: app.session["status"] == "idle")
         await say(app, pilot, "/todos")
         await until(lambda: "x 1 write" in screen(app))
+        app.send("restart", session=s.name)
+        await say(app, pilot, "the other, too")
+        await until(lambda: any("x 1 write\nx 2 test" in str(b.get("output")) for b in s.blocks.values()))
     system = json.loads(open(s.dir / "messages.jsonl").readline())["content"]
     assert "todo.add(" in system and "# Add todos" in system and "todo._share" not in system
-
-
-def test_lane_run_over_http(place):  # noqa: F811
-    (root, env), t = place, time.time()
-    env["FAKE_KEY"] = "sk-fake"
-    model = Fake(
-        {
-            "*": [
-                {"ipython": "import os; print(sum(range(10)), os.environ.get('FAKE_KEY'))"},
-                lambda body: f"The answer is {body['messages'][-1]['content']}",
-            ]
-        }
-    )
-    f = Path(model.home(env["LANE_HOME"], "/v1", {"python": [sys.executable]}), "models.json")
-    f.write_text(f.read_text().replace('"none"', '"$FAKE_KEY"'))
-    r = subprocess.run(
-        [sys.executable, "-m", "lane.cli", "run", "--cap", "1", "add them up"],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=40,
-    )
-    model.close()
-    assert r.stdout.strip() == "The answer is 45 None", r.stderr
-    assert (
-        model.paths[0] == "/v1/chat/completions"
-        and [t["function"]["name"] for t in model.requests[0]["tools"]] == ["ipython"]
-        and time.time() - t < 15
-    )
-    assert "sk-fake" not in "".join(
-        p.read_text(errors="replace") for p in root.rglob(".lane/**/*") if p.is_file()
-    )

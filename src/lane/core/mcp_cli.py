@@ -57,7 +57,7 @@ Options for add:
                           Client name sent when registering with the OAuth server
   --oauth-client-registration <mode>
                           auto (default) or dcr
-  --exposure <mode>       codemode (default), deferred, direct, or hidden
+  --exposure hidden       Agents do not get its tools (pi's other modes all mean that they do)
   --description <text>    What the server offers, shown in the system prompt
 
 Other options:
@@ -343,7 +343,7 @@ async def listing(root: Path, as_json: bool) -> int:
 def show(r: dict[str, Any]) -> None:
     """A server and how it is."""
     lines = [
-        f"{r['name']}: {r['status'].replace(' · ', ', ') if r['state'] != 'failed' else 'failed'} ({r['exposure']}, {r['scope']})",
+        f"{r['name']}: {r['status'].replace(' · ', ', ') if r['state'] != 'failed' else 'failed'}{', tools hidden' * (r['exposure'] == 'hidden')} ({r['scope']})",
         r["transport"],
     ]
     if r["override"]:
@@ -360,8 +360,7 @@ def show(r: dict[str, Any]) -> None:
         lines.append(
             "tools: "
             + ", ".join(
-                t["name"] + (f" [{t['exposure']}]" if t["exposure"] != r["exposure"] else "")
-                for t in r["tools"]
+                t["name"] + " [hidden]" * (t["exposure"] == "hidden" != r["exposure"]) for t in r["tools"]
             )
         )
     if r["resources"]:

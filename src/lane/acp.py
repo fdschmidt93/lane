@@ -316,7 +316,7 @@ class LaneAgent:
         """Open a conversation that there is. Returns its options."""
         self.check(cwd)
         await self.attach()
-        kept = self.root / ".lane" / "s" / session_id / "messages.jsonl"
+        kept = past.folder(self.root / ".lane/s", session_id) / "messages.jsonl"
         if session_id not in self.sessions and re.fullmatch(r"[\w-]+", session_id) and kept.exists():
             await self.request("new", name=session_id, resume=True, **self.chosen)
             self.begun.add(session_id)
@@ -357,7 +357,7 @@ class LaneAgent:
     def kept(self, name: str) -> Iterator[BlockInfo]:
         """The blocks of a conversation on disk."""
         with contextlib.suppress(OSError):
-            yield from past.read(self.root / ".lane" / "s" / name / "blocks.jsonl")
+            yield from past.read(past.folder(self.root / ".lane/s", name) / "blocks.jsonl")
 
     def title(self, name: str) -> str:
         """The first thing that was said in a conversation."""
@@ -507,9 +507,7 @@ class LaneAgent:
         except ValueError:
             raise problem("the picture is damaged: its data is not base64") from None
         f = (
-            self.root
-            / ".lane/s"
-            / name
+            past.folder(self.root / ".lane/s", name)
             / "images"
             / f"{hashlib.sha256(data).hexdigest()[:16]}.{PICTURES[b.mime_type]}"
         )

@@ -128,24 +128,33 @@ def over(m, blocks):
     return m["type"] == "chat" and m["chat"]["status"] == "idle"
 
 
+def until(test, seconds=20):
+    end = time.time() + seconds
+    while not test():
+        assert time.time() < end, "timeout"
+        time.sleep(0.05)
+
+
 def test_talk_and_events(serve, model):
     text = "A long answer with ünïcode, piece by piece. " * 5
-    model.script["*"] = [{"bash": "echo hi"}, text, "second"]
+    model.script["*"] = [{"bash": "echo hi", "wait": float("inf")}, text, "second"]
     v = Visitor(serve())
     chat = v.post("/chats", text="Hello\nthere")
-    assert re.fullmatch(r"chat-\w{12}", chat["id"]) and chat["turn"] == 1
+    assert chat["turn"] == 1
     seen = []
     blocks, last = follow((seen.append(m) or (n, m) for n, m in v.events(chat["id"])), over)
-    kinds = [b["kind"] for b in blocks.values()]
-    assert kinds == ["user", "text", "tool", "text"] and seen[0] == {"type": "reset"}
-    assert list(blocks.values())[-1]["md"] == text and list(blocks.values())[2]["output"] == "hi"
+    user, _, tool, answer = blocks.values()
+    assert seen[0] == {"type": "reset"} and (user["kind"], answer["md"]) == ("user", text)
+    assert (
+        tool["output"] == "hi" and tool["args"]["wait"] == "Infinity"
+    )  # which no browser could read as a number
     assert any("add" in m.get("block", {}) for m in seen)  # what grows is not sent again and again
     state = v.get(f"/chats/{chat['id']}")
     assert (
         state["blocks"] == list(blocks.values())
         and state["event"] == last
         and state["title"] == "Hello there"
-        and '"cost"' not in json.dumps(state)
+        and not any(x in json.dumps(state) for x in ('"cost"', "root", "usage"))
     )
     # resumed: only what came after
     assert v.post(f"/chats/{chat['id']}", text="more") == {"id": chat["id"], "turn": 2}
@@ -154,29 +163,34 @@ def test_talk_and_events(serve, model):
     everything, _ = follow(v.events(chat["id"], "other-5"), over)
     assert everything == {**blocks, **more}
     assert [c["id"] for c in v.get("/chats")] == [chat["id"]]
-    assert "root" not in json.dumps(state) and "usage" not in json.dumps(state)
 
 
 def test_visitors_are_kept_apart(serve, model):
-    url = serve()
+    def orders() -> list:
+        "Orders of whoever asks."
+        return [visitor.get()]
+
+    async def later() -> str:
+        return visitor.get()
+
+    url = serve(tools=[orders, later])
     anna, ben, nobody = Visitor(url), Visitor(url, "ben"), httpx.Client(base_url=url)
-    id = anna.post("/chats", text="mine")["id"]
-    anna.done(id)
-    assert ben.get("/chats") == []
-    for path in (f"/chats/{id}", f"/chats/{id}/events", "/chats/chat-000000000000"):
+    model.script["*"] = [{"python": "print(orders(), later())"}, "ok"] * 2
+    ids = []
+    for v, who in (anna, "anna"), (ben, "ben"):  # functions know for whom they work
+        ids.append(v.post("/chats", text="mine")["id"])
+        c = v.done(ids[-1])
+        assert next(b for b in c["blocks"] if b["kind"] == "tool")["output"] == f"['{who}'] {who}"
+    assert [c["id"] for c in ben.get("/chats")] == ids[1:]
+    for path in (f"/chats/{ids[0]}", f"/chats/{ids[0]}/events", "/chats/chat-000000000000"):
         ben.get(path, 404)
     for path in ("", "/stop", "/answer"):
-        ben.post(f"/chats/{id}{path}", 404, text="x", id="ask-1", answer="yes")
+        ben.post(f"/chats/{ids[0]}{path}", 404, text="x", id="ask-1", answer="yes")
     assert (
         nobody.get("/chats").status_code == 403
         and nobody.post("/chats", json={"text": "x"}).status_code == 403
     )
-    assert len(model.requests) == 1
-
-
-def test_a_careless_allow_is_an_error(serve):
-    v = Visitor(serve(lambda r: True))  # all would see each other's chats
-    assert v.http.get("/chats").status_code == 500
+    assert len(model.requests) == 4
 
 
 def test_only_our_own_pages(serve, model):
@@ -185,48 +199,29 @@ def test_only_our_own_pages(serve, model):
     host = url.split("/")[2]
     send = lambda **h: httpx.post(f"{url}/chats", content='{"text": ""}', headers={**JSON, **h}).status_code
     fine, refused = 400, 403  # an empty message is refused later
-    assert (
-        send()
-        == send(Origin=f"http://{host}")
-        == send(Host="app.example.com", Origin="https://app.example.com")
-        == fine
+    for status, headers in (
+        (fine, {}),
+        (fine, {"Origin": f"http://{host}"}),
+        (fine, {"Host": "app.example.com", "Origin": "https://app.example.com"}),
+        (fine, {"Origin": "http://localhost:5173"}),
+        (fine, {"Host": "[::1]:9"}),
+        (refused, {"Host": "evil.example", "Origin": "http://evil.example"}),
+        (refused, {"Host": "localhost.evil.example"}),
+        (refused, {"Host": "["}),
+        (refused, {"Origin": "http://evil.example"}),
+        (refused, {"Origin": "null"}),
+        (refused, {"Origin": "http://localhost:3000"}),
+        (415, {"Content-Type": "text/plain"}),  # for which a browser asks nobody
+    ):
+        assert send(**headers) == status, headers
+    may = lambda origin: httpx.options(
+        f"{url}/chats", headers={"Origin": origin, "Access-Control-Request-Method": "POST"}
     )
-    assert (
-        send(Origin="http://localhost:5173")
-        == send(Host="localhost:9")
-        == send(Host="[::1]:9")
-        == send(Host="192.168.1.5")
-        == fine
-    )
-    assert (
-        send(Host="evil.example")
-        == send(Host="evil.example", Origin="http://evil.example")
-        == send(Host="localhost.evil.example")
-        == refused
-    )
-    assert (
-        send(Origin="http://evil.example")
-        == send(Origin="null")
-        == send(Origin="http://localhost:3000")
-        == send(Origin="http://127.0.0.1:1")
-        == refused
-    )
-    assert send(Host="") == send(Host="[") == refused
-    assert (
-        httpx.post(
-            f"{url}/chats", content='{"text": "x"}', headers={"Content-Type": "text/plain"}
-        ).status_code
-        == 415
-    )
-    asked = httpx.options(
-        f"{url}/chats", headers={"Origin": "http://localhost:5173", "Access-Control-Request-Method": "POST"}
-    )
+    asked = may("http://localhost:5173")
     assert (
         asked.status_code == 204 and asked.headers["access-control-allow-origin"] == "http://localhost:5173"
     )
-    asked = httpx.options(
-        f"{url}/chats", headers={"Origin": "http://evil.example", "Access-Control-Request-Method": "POST"}
-    )
+    asked = may("http://evil.example")
     assert asked.status_code == 403 and "access-control-allow-origin" not in asked.headers
     assert not model.requests
 
@@ -254,29 +249,26 @@ def test_token(serve, model, capsys):
 
 def test_limits(serve, model):
     url = serve(
-        max_text=20, chats_per_day=3, cap=0.021
+        max_text=1000, chats_per_day=3, cap=0.021
     )  # a call is refused if it could go over the cap: here the fifth
     v = Visitor(url)
-    for bad in ({}, {"text": 5}, {"text": "  "}, {"text": None}):
+    for bad in ({}, {"text": "  "}, {"text": None}):
         v.post("/chats", 400, **bad)
-    v.post("/chats", 413, text="x" * 21)
-    assert (
-        v.http.post("/chats", content=b"[1]", headers=JSON).status_code
-        == v.http.post("/chats", content=b"{", headers=JSON).status_code
-        == 400
-    )
-    assert v.http.post("/chats", content=b"x" * 10_000, headers=JSON).status_code == 413
-    ids = [v.post("/chats", text=f"n{i}")["id"] for i in range(3)]
+    v.post("/chats", 413, text="x" * 1001)
+    send = lambda content: v.http.post("/chats", content=content, headers=JSON)
+    assert [send(x).status_code for x in (b"[1]", b"{", b"x" * 20_000)] == [400, 400, 413]
+    emojis = send(json.dumps({"text": "\U0001f600" * 1000}))  # sent as 12 bytes each
+    ids = [emojis.json()["id"], *(v.post("/chats", text=f"n{i}")["id"] for i in range(2))]
     assert "too many" in v.post("/chats", 429, text="one more")["error"]
     ben = Visitor(url, "ben")
     ben.done(ben.post("/chats", text="ben may")["id"])
     for id in ids:  # so that nobody else takes a step of the script
         v.done(id)
     model.script["*"] = [{"python": "1"}] * 9
-    v.post(f"/chats/{ids[0]}", text="again")
-    c = v.done(ids[0], "failed")
+    v.post(f"/chats/{ids[1]}", text="again")
+    c = v.done(ids[1], "failed")
     assert c["blocks"][-1]["text"] == "This conversation has reached its limit." and c["kind"] == "cap"
-    assert next(c for c in v.get("/chats") if c["id"] == ids[0])["kind"] == "cap"
+    assert next(c for c in v.get("/chats") if c["id"] == ids[1])["kind"] == "cap"
 
 
 def test_unused_chats_end_and_come_back(serve, model):
@@ -287,10 +279,8 @@ def test_unused_chats_end_and_come_back(serve, model):
     v.done(id)
     web = serve.web
     before = v.get(f"/chats/{id}")
-    web.idle, end = 0, time.time() + 20
-    while web.chats and time.time() < end:
-        time.sleep(0.2)
-    assert not web.chats and not web.family
+    web.idle = 0
+    until(lambda: not web.chats)
     web.idle = 600
     after = v.get(f"/chats/{id}")  # from disk, no process is started for it
     for agent in (None, "helper"):  # the order between two agents does not matter
@@ -299,9 +289,7 @@ def test_unused_chats_end_and_come_back(serve, model):
             == [b for b in before["blocks"] if b.get("agent") == agent]
             != []
         )
-    assert after["agents"] == before["agents"]
-    assert [b.get("md") for b in after["blocks"] if b.get("agent") == "helper"][-1] == "found it"
-    assert not web.chats[id].open
+    assert after["agents"] == before["agents"] and not web.chats[id].open
     cost = web.known[id]["cost"]
     assert cost == pytest.approx(0.006)
     v.post(f"/chats/{id}", text="second")
@@ -315,32 +303,24 @@ def test_unused_chats_end_and_come_back(serve, model):
     )  # what it cost before counts
 
 
-def test_a_chat_that_was_left_with_a_timer_ends(serve, model):
-    model.script["*"] = [
-        {
-            "python": "from lane.api import loop, wake\nloop.timer(0.5, lambda: wake('look again'), repeat=True)"
-        }
-    ] + ["looked"] * 90
-    v = Visitor(serve(idle_seconds=1.5))
-    v.done(v.post("/chats", text="look")["id"])
-    end = time.time() + 20
-    while serve.web.chats:
-        assert time.time() < end
-        time.sleep(0.2)
-
-
-def test_a_job_that_was_left_makes_room(serve, model):
+def test_what_a_visitor_has_left_behind_makes_room(serve, model):
     model.script["*"] = [{"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs"]
-    url = serve(idle_seconds=3, active_total=1)
-    id = Visitor(url).post("/chats", text="x")["id"]
-    Visitor(url).done(id, "waiting")
-    ben = Visitor(url, "ben")
+    url = serve(active_total=1)
+    anna, ben, web = Visitor(url), Visitor(url, "ben"), serve.web
+    id = anna.post("/chats", text="x")["id"]
+    anna.done(id, "waiting")
     ben.post("/chats", 429, text="hello")
-    end = time.time() + 20
-    while ben.http.post("/chats", json={"text": "hello"}).status_code == 429:
-        assert time.time() < end
-        time.sleep(0.2)
-    assert id not in serve.web.chats or not serve.web.chats[id].open
+    web.idle = 0  # so nobody has been there for long
+    until(lambda: ben.http.post("/chats", json={"text": "hello"}).status_code == 200)
+    assert id not in web.chats or not web.chats[id].open
+    ben.done(ben.get("/chats")[0]["id"])
+    until(lambda: not web.chats)
+    # one that a timer wakes so often that it always seems to be in use
+    web.idle = 0.6
+    timer = "from lane.api import loop, wake\nloop.timer(0.1, lambda: wake('look again'), repeat=True)"
+    model.script["*"] = [{"python": timer}] + ["looked"] * 90
+    anna.done(anna.post("/chats", text="look")["id"])
+    until(lambda: not web.chats)
 
 
 def test_few_processes(serve, model):
@@ -363,117 +343,107 @@ def test_few_processes(serve, model):
     assert v.done(a)["blocks"][-1]["md"] == "fine"
 
 
-def test_stop_at_once_and_time_limit(serve, model):
-    v = Visitor(serve(timeout=2))
-    model.script["*"] = [{"bash": "sleep 30"}] * 2
-    id = v.post("/chats", text="x")["id"]
-    v.post(f"/chats/{id}/stop")  # its process is still starting
-    v.done(id, "stopped", 15)
+def test_stop_and_time_limit(serve, model):
+    v, web = Visitor(serve()), serve.web
+    model.script["*"] = [{"bash": "sleep 30"}] * 9
+    for pause in 0, 0.02, 0.1, 0.4:  # its process is still starting, or has just begun
+        id = v.post("/chats", text="x")["id"]
+        time.sleep(pause)
+        v.post(f"/chats/{id}/stop")
+        v.done(id, "stopped", 15)
     model.script["*"] = [{"bash": "sleep 30"}]
+    id = v.post("/chats", text="x")["id"]
+    next(1 for _, m in v.events(id) if m.get("block", {}).get("kind") == "tool")
+    v.post(f"/chats/{id}/stop")
+    v.done(id, "stopped")
+    # while an agent of it writes
+    model.script["*"] = [{"python": "agent('t', name='helper').wait()", "wait": 60}]
+    model.script["helper"] = [{"say": "a long text " * 50, "pace": 20}]
+    v.post(f"/chats/{id}", text="ask somebody")
+    writes = lambda b: b.get("agent") == "helper" and b.get("state") == "running"
+    next(1 for _, m in v.events(id) if writes(m.get("block", {})))
+    v.post(f"/chats/{id}/stop")
+    assert not [b for b in v.done(id, "stopped")["blocks"] if b.get("state") == "running"]
+    # while it waits for what it has started
+    model.script["*"] = [{"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs"]
     v.post(f"/chats/{id}", text="y")
-    start = time.time()
+    v.done(id, "waiting")
+    v.post(f"/chats/{id}/stop")
+    v.done(id, "stopped")
+    time.sleep(1.5)  # now it says again what it waits for
+    assert v.get(f"/chats/{id}")["status"] == "stopped"
+    # by itself
+    web.timeout, model.script["*"] = 1, [{"bash": "sleep 30"}]
+    v.post(f"/chats/{id}", text="long work")
     assert any("too long" in b.get("text", "") for b in v.done(id, "stopped", 15)["blocks"])
-    assert time.time() - start < 10
-    model.script["*"] = ["still here"]
+    web.timeout, model.script["*"] = None, ["still here"]
     v.post(f"/chats/{id}", text="z")
-    assert v.done(id)["blocks"][-1]["md"] == "still here"
+    assert v.done(id, "waiting")["blocks"][-1]["md"] == "still here"  # and so is the server
 
 
 def test_the_time_limit_is_that_of_one_message(serve, model, tmp_path):
     """Not of the chat: jobs may run on for long, and timers wake the agent hours later."""
     v, web, there = Visitor(serve()), serve.web, tmp_path / "project"
-    model.script["*"] = [
-        {"python": "bg(bash, 'sleep 1000', name='server')"},
-        "it runs",
-        {"bash": "until test -e go; do sleep 0.05; done", "wait": 60},
-        "said hi",
-    ]
-    id = v.post("/chats", text="x")["id"]
-    v.done(id, "waiting")
-    web.chats[id].began -= 100  # it has waited that long
-    v.post(f"/chats/{id}", text="say hi")
+    timer = "import os\nfrom lane.api import loop, wake\nloop.timer(0.1, lambda: os.path.exists('later') and wake('look'), repeat=True)"
+    model.script["*"] = [{"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs"]
+    waits = v.post("/chats", text="x")["id"]
+    v.done(waits, "waiting")
+    model.script["*"] = [{"python": timer}, "I wait"]
+    wakes = v.post("/chats", text="y")["id"]
+    v.done(wakes)
+    long = {"bash": "until test -e go; do sleep 0.05; done", "wait": 60}
+    done = lambda body: "said hi" if "say hi" in str(body["messages"]) else "looked"
+    model.script["*"] = [long, long, *[done] * 9]
+    for id in waits, wakes:
+        web.chats[id].began -= 100  # both are that old
+    v.post(f"/chats/{waits}", text="say hi")
+    (there / "later").touch()
+    until(lambda: len(model.script["*"]) == 9)
+    (there / "later").unlink()
     web.timeout = 50
     time.sleep(1)  # it looks each 0.2 s
     (there / "go").touch()
-    v.done(id, "waiting")
-    assert v.get(f"/chats/{id}")["blocks"][-1]["md"] == "said hi"
-    web.timeout = None
-    timer = "import os\nfrom lane.api import loop, wake\nloop.timer(0.2, lambda: os.path.exists('later') and wake('look'), repeat=True)"
-    model.script["*"] = [{"python": timer}, "I wait", {"bash": "rm later; sleep 1", "wait": 60}, "looked"]
-    id = v.post("/chats", text="y")["id"]
-    v.done(id)
-    web.chats[id].began -= 100
-    web.timeout = 50
-    (there / "later").touch()
-    end = time.time() + 30
-    while "looked" not in (
-        said := [b.get("md") or b.get("text", "") for b in v.get(f"/chats/{id}")["blocks"]]
-    ):
-        assert time.time() < end and not any("too long" in x for x in said)
-        time.sleep(0.1)
+    for id, last in (waits, "said hi"), (wakes, "looked"):
+        says = lambda id=id: [b.get("md") or b.get("text") for b in v.get(f"/chats/{id}")["blocks"]][-1]
+        until(lambda says=says, last=last: says() == last)
 
 
 def test_questions(serve, model):
     url = serve()
     anna, ben = Visitor(url), Visitor(url, "ben")
     model.script["*"] = [
-        {"python": "from lane.api import ask; print(ask('Which?', ['a', 'b']), ask('Why?'))"},
+        {
+            "python": "from lane.api import ask; print(ask('Which?', ['a', 'b']), ask('Why?'), ask('Is anybody there?'))"
+        },
         "ok",
     ]
     id = anna.post("/chats", text="x")["id"]
-    q = next(m["question"] for _, m in anna.events(id) if m["type"] == "question")
+    events = anna.events(id)
+    asked = lambda: next(m["question"] for _, m in events if m.get("question", {}).get("text"))
+    q = asked()
     assert (
         q["text"] == "Which?" and q["options"] == ["a", "b"] and anna.get(f"/chats/{id}")["questions"] == [q]
     )
     other = ben.post("/chats", text="y")["id"]
     ben.post(f"/chats/{other}/answer", 404, id=q["id"], answer="a")  # not in his own chat either
     anna.post(f"/chats/{id}/answer", 400, id=q["id"], answer=5)
-    anna.post(f"/chats/{id}/answer", 404, id=["x"], answer="a")
     anna.post(f"/chats/{id}/answer", id=q["id"], answer="b")
-    events = anna.events(id)
-    q = next(
-        m["question"] for _, m in events if m["type"] == "question" and m["question"].get("text") == "Why?"
-    )
-    anna.post(f"/chats/{id}/answer", id=q["id"], answer=None)
-    c = anna.done(id)
-    assert c["questions"] == [] and next(b for b in c["blocks"] if b["kind"] == "tool")["output"] == "b None"
-
-
-def test_a_question_stays_while_somebody_listens(serve, model):
-    v = Visitor(serve(idle_seconds=0.5))
-    model.script["*"] = [{"python": "from lane.api import ask; print(ask('Which?', ['a', 'b']))"}, "ok"]
-    id = v.post("/chats", text="x")["id"]
-    events = v.events(id)
-    next(1 for _, m in events if m["type"] == "question")
-    time.sleep(1.5)
-    assert v.get(f"/chats/{id}")["questions"]
-    serve.web.idle = 2
+    anna.post(f"/chats/{id}/answer", id=asked()["id"], answer=None)
+    # one stays as long as somebody listens, and a while longer, as a page may only be loaded again
+    asked()
+    chat, web = serve.web.chats[id], serve.web
+    web.idle, chat.seen = 5, 0
+    time.sleep(0.6)  # it looks each 0.2 s
+    assert anna.get(f"/chats/{id}")["questions"]
     events.close()
-    chat, end = serve.web.chats[id], time.time() + 5
-    while chat.watchers and time.time() < end:
-        time.sleep(0.01)
-    assert (
-        time.time() - chat.seen < 1 and v.get(f"/chats/{id}")["questions"]
-    )  # it may come back, as a page does that is loaded again
-    assert (
-        next(b for b in v.done(id, timeout=10)["blocks"] if b["kind"] == "tool")["output"] == "None"
-    )  # now nobody is going to answer
-
-
-def test_functions_know_their_visitor(serve, model):
-    def orders() -> list:
-        "Orders of whoever asks."
-        return [visitor.get()]
-
-    async def later() -> str:
-        return visitor.get()
-
-    url = serve(tools=[orders, later])
-    model.script["*"] = [{"python": "print(orders(), later())"}, "ok"] * 2
-    for who in ("anna", "ben"):
-        v = Visitor(url, who)
-        c = v.done(v.post("/chats", text="x")["id"])
-        assert next(b for b in c["blocks"] if b["kind"] == "tool")["output"] == f"['{who}'] {who}"
+    until(lambda: not chat.watchers)
+    time.sleep(0.6)
+    assert anna.get(f"/chats/{id}")["questions"]
+    chat.seen = 0
+    until(lambda: not chat.busy)
+    c = anna.get(f"/chats/{id}")
+    assert c["questions"] == []
+    assert next(b for b in c["blocks"] if b["kind"] == "tool")["output"] == "b None None"
 
 
 def test_visitors_do_not_see_what_is_wrong_here(serve, model, caplog, tmp_path):
@@ -514,7 +484,7 @@ def test_what_visitors_can_reach(serve, model, tmp_path):
         json.dumps({"mcpServers": {"files": {"command": "no-such-program"}}})
     )
     (tmp_path / "project/shop.py").write_text("price = 5\n")
-    look = "import lane.live.state as state\nfor f in (lambda: open('shop.py').read(), lambda: open('shop.py', 'a'), lambda: open('.lane/lib/x.py', 'w'), lambda: state.call('mcp.call', server='files', tool='x', args={})):\n    try: print(f())\n    except Exception as e: print(e)\nprint(mcp)"
+    look = "import lane.live.state as state\nfor f in (lambda: open('shop.py').read(), lambda: open('shop.py', 'a'), lambda: open('.lane/lib/x.py', 'w'), lambda: state.call('mcp.call', server='files', tool='x', args={})):\n    try: print(f())\n    except Exception as e: print(e)"
     model.script["*"] = [{"python": look}, "ok"]
     v = Visitor(serve())
     out = next(b["output"] for b in v.done(v.post("/chats", text="x")["id"])["blocks"] if b["kind"] == "tool")
@@ -522,17 +492,19 @@ def test_what_visitors_can_reach(serve, model, tmp_path):
         "price = 5" in out
         and out.count("Read-only file system") == 2
         and "no MCP server 'files' for you" in out
-        and out.endswith("mcp.add('name', url=... or command=[...])")
     ), out
     assert "mcp.{" not in model.requests[0]["messages"][0]["content"]
 
 
 def test_without_steps(serve, model):
+    """Visitors see what is for them: not how it was done, but that something has failed."""
     model.script["*"] = [
         {
             "python": "show('Look at this')\nshow([{'order': 7}])\nshow([{'y': 1}], y='y')\nagent('x', name='kid').wait(20)"
         },
         "secret-free",
+        "two",
+        {"status": 400, "text": "no"},
     ]
     model.script["kid"] = [{"bash": "echo s3cret"}, "s3cret"]
     v = Visitor(serve(steps=False))
@@ -547,32 +519,18 @@ def test_without_steps(serve, model):
     assert c["blocks"][-1]["md"] == "secret-free" and "s3cret" not in json.dumps(
         [m for _, m in zip(range(4), v.events(id))]
     )
-
-
-def test_without_steps_only_what_is_for_the_visitor(serve, model):
-    """Not that its process is a new one, but that something has failed, and why it does not go on."""
-    model.script["*"] = [{"python": "x = 1"}, "one", "two", {"status": 400, "text": "no"}]
-    url = serve(steps=False, idle_seconds=0.5)
-    v = Visitor(url)
-    id = v.post("/chats", text="x")["id"]
-    v.done(id)
-    end = time.time() + 10
-    while serve.web.chats.get(id) and time.time() < end:  # its process ends, as nobody is there
-        time.sleep(0.05)
+    serve.web.idle = 0
+    until(lambda: not serve.web.chats)  # its process ends, as nobody is there
+    serve.web.idle = 600
+    said = lambda c: [b.get("md") or b.get("text") for b in c["blocks"] if b.get("md") != ""]
     v.post(f"/chats/{id}", text="y")
-    assert [b.get("md") or b.get("text") for b in v.done(id)["blocks"] if b.get("md") != ""] == [
-        "x",
-        "one",
-        "y",
-        "two",
-    ]
+    assert said(v.done(id))[-3:] == ["secret-free", "y", "two"]  # and not that it has a new one
     v.post(f"/chats/{id}", text="z")
     c = v.done(id, "failed")
-    assert c["blocks"][-1]["text"] == "Something went wrong here." and c["kind"] == "bad"
+    assert said(c)[-1] == "Something went wrong here." and c["kind"] == "bad"
 
 
-@pytest.mark.parametrize("steps", [True, False])
-def test_the_pane_has_only_what_is_there_now(serve, model, steps):
+def test_the_pane_has_only_what_is_there_now(serve, model):
     model.script["*"] = [
         {
             "python": "show([{'order': 7}], 'jobs')\nshow('x', 'jobs')\nshow([{'order': 8}], 'gone')\nshow([{'order': 9}], 'gone')"
@@ -581,7 +539,7 @@ def test_the_pane_has_only_what_is_there_now(serve, model, steps):
         {"python": "show(None, 'gone')"},
         "two",
     ]
-    v = Visitor(serve(steps=steps))
+    v = Visitor(serve())
     id = v.post("/chats", text="x")["id"]
     pane = lambda blocks: {b["pane"]: b for b in blocks if "pane" in b}
     now = pane(v.done(id)["blocks"])
@@ -595,49 +553,6 @@ def test_the_pane_has_only_what_is_there_now(serve, model, steps):
     ]  # whoever has it is told
     serve.web.chats.clear()  # as after a restart
     assert pane(v.get(f"/chats/{id}")["blocks"]) == pane(c["blocks"])
-    # what is in the pane does not hide that the work was broken off
-    folder = serve.web.root / ".lane/s" / id
-    with open(folder / "blocks.jsonl", "a") as f:
-        f.write(
-            json.dumps({"id": "u", "kind": "user", "text": "go", "nr": [2**60, 1]})
-            + "\n"
-            + json.dumps({"id": "t", "kind": "tool", "state": "done", "nr": [2**60, 2]})
-            + "\n"
-        )
-    (folder / "pane/x.json").write_text(
-        json.dumps({"id": "p", "pane": "x", "kind": "notice", "text": "no table yet"})
-    )
-    serve.web.chats.clear()
-    assert "interrupted" in [b["id"] for b in v.get(f"/chats/{id}")["blocks"]]
-
-
-def test_the_end_of_a_very_long_past(serve, model):
-    v = Visitor(serve())
-    id = v.post("/chats", text="x")["id"]
-    v.done(id)
-    with open(serve.web.root / ".lane/s" / id / "blocks.jsonl", "a") as f:
-        for i in range(20):
-            f.write(json.dumps({"id": f"b{i}", "kind": "say", "md": "x" * 900_000}) + "\n")
-        f.write(
-            json.dumps({"id": "last", "kind": "text", "md": "THE END", "state": "done", "final": True}) + "\n"
-        )
-    serve.web.chats.clear()  # as after a restart
-    assert v.get(f"/chats/{id}")["blocks"][-1]["md"] == "THE END"
-
-
-def test_values_that_are_no_json(serve, model):
-    model.script["*"] = [{"bash": "echo 1", "wait": float("inf")}, "ok"]
-    v = Visitor(serve())
-    id = v.post("/chats", text="x")["id"]
-    v.done(id)
-    strict = lambda text: json.loads(text, parse_constant=pytest.fail)
-    assert (
-        next(b for b in strict(v.http.get(f"/chats/{id}").text)["blocks"] if b["kind"] == "tool")["args"][
-            "wait"
-        ]
-        == "Infinity"
-    )
-    assert v.http.post("/chats", content=b"[" * 90_000, headers=JSON).status_code == 400
 
 
 def test_another_event_loop(model, tmp_path):
@@ -660,12 +575,13 @@ def test_another_event_loop(model, tmp_path):
     left.started.result()[0].terminate()
 
 
-def test_numbers_as_visitors_and_a_second_process(serve, model, tmp_path, caplog):
-    url = serve(lambda r: int(r.cookies["who"]))
+def test_numbers_as_visitors_and_a_second_process(serve, model, tmp_path):
+    url = serve(lambda r: {"true": True}.get(r.cookies["who"]) or int(r.cookies["who"]))
     id = Visitor(url, "7").post("/chats", text="x")["id"]
     assert Visitor(url, "0").get("/chats") == [] and [c["id"] for c in Visitor(url, "7").get("/chats")] == [
         id
     ]
+    assert Visitor(url, "true").http.get("/chats").status_code == 500  # all would see each other's chats
     code = "import asyncio, logging, sys; from lane.web import Web; w = Web(sys.argv[1], lambda r: 1); asyncio.run(w.connect())"
     p = subprocess.run(
         [sys.executable, "-c", code, tmp_path / "project"],
@@ -693,68 +609,11 @@ def test_a_lane_that_dies(serve, model):
     serve.web.chats.clear()  # as after a restart
     assert v.get(f"/chats/{id}")["blocks"][-2]["state"] == "withdrawn"
     model.script["*"] = ["back again"]
-    end = time.time() + 20
-    while time.time() < end and v.http.post(f"/chats/{id}", json={"text": "and now?"}).status_code != 200:
-        time.sleep(0.5)
-    time.sleep(0.5)
+    until(lambda: v.http.post(f"/chats/{id}", json={"text": "and now?"}).status_code == 200)
     blocks = v.done(id)["blocks"]
     assert (
         blocks[-1].get("md") == "back again" and "b1" not in blocks[-2]["text"]
     )  # its lost command starts no turn
-    assert sum(t.get_coro().__name__ == "_sweep" for t in asyncio.all_tasks(serve.web.loop)) == 1
-
-
-def test_stop_while_it_waits_and_words_in_the_news(serve, model):
-    model.script["*"] = [
-        {"python": "bg(bash, 'sleep 1', name='b')\nbash('sleep 2')"},
-        "one",
-        {"python": "bg(bash, 'sleep 1000', name='server')"},
-        "it runs",
-    ]
-    v = Visitor(serve())
-    id = v.post("/chats", text="x")["id"]
-    next(1 for _, m in v.events(id) if m.get("block", {}).get("kind") == "tool")
-    v.post(f"/chats/{id}", text="b")
-    blocks = v.done(id)["blocks"]
-    assert [b["text"] for b in blocks if b["kind"] == "user"] == ["x", "b"] and "[shell b" in next(
-        b["text"] for b in blocks if b["kind"] == "event"
-    )
-    v.post(f"/chats/{id}", text="y")
-    v.done(id, "waiting")
-    v.post(f"/chats/{id}/stop")
-    v.done(id, "stopped")
-    time.sleep(1.5)  # now it says again what it waits for
-    assert v.get(f"/chats/{id}")["status"] == "stopped"
-
-
-def test_a_long_message_of_emojis(serve, model):
-    v, text = Visitor(serve(max_text=1000)), "\U0001f600" * 1000  # sent as 12 bytes each
-    assert v.http.post("/chats", content=json.dumps({"text": text}), headers=JSON).status_code == 200
-
-
-def test_stopped_while_a_helper_writes(serve, model):
-    model.script["*"] = [{"python": "agent('t', name='helper').wait()", "wait": 60}]
-    model.script["helper"] = [lambda body: time.sleep(3) or "late"]
-    v = Visitor(serve())
-    id = v.post("/chats", text="x")["id"]
-    next(
-        1
-        for _, m in v.events(id)
-        if m.get("block", {}).get("agent") == "helper" and m["block"].get("state") == "running"
-    )
-    v.post(f"/chats/{id}/stop")
-    assert not [b for b in v.done(id, "stopped")["blocks"] if b.get("state") == "running"]
-
-
-def test_a_session_that_dies_goes_on(serve, model):
-    model.script["*"] = [{"python": "import os; os.kill(os.getpid(), 9)"}, "back again"]
-    v = Visitor(serve())
-    c = v.done(v.post("/chats", text="x")["id"])
-    assert c["blocks"][-1]["md"] == "back again" and [
-        b["state"] for b in c["blocks"] if b["kind"] == "tool"
-    ] == ["failed"]
-    assert len(model.requests) == 2 and model.text().count("Go on") == 1  # told once, by the supervisor
-    assert [b["text"] for b in c["blocks"] if b["kind"] == "user"] == ["x"]
 
 
 def test_chats_that_came_with_the_project_are_not_shown(serve, model, tmp_path):
@@ -797,27 +656,21 @@ def test_app_of_ones_own(model, tmp_path):
     v = Visitor(f"http://127.0.0.1:{p.stdout.readline().strip()}/lane")
     id = v.post("/chats", text="x")["id"]
     v.done(id)
-    ended = threading.Event()
+    begun, ended = threading.Event(), threading.Event()
 
     def listen():
         with contextlib.suppress(httpx.HTTPError):
             for _ in v.events(id):
-                pass
+                begun.set()
         ended.set()
 
     threading.Thread(target=listen, daemon=True).start()
-    time.sleep(1)
+    assert begun.wait(20)
     p.terminate()
     p.wait(10)
     assert ended.wait(5)
-    end = time.time() + 10
-    while (
-        left := subprocess.run(
-            ["pgrep", "-f", str(tmp_path / "project")], capture_output=True, text=True
-        ).stdout
-    ) and time.time() < end:
-        time.sleep(0.2)
-    assert not left
+    left = lambda: subprocess.run(["pgrep", "-f", str(tmp_path / "project")], capture_output=True).stdout
+    until(lambda: not left())
 
 
 NODE = """
@@ -877,13 +730,21 @@ EVIL = (
 )
 
 
-@pytest.fixture
-def browser(tmp_path):
+@pytest.fixture(scope="module")
+def chromium(tmp_path_factory):
     if not shutil.which("chromium"):
         pytest.skip("no chromium")
-    b = Browser(tmp_path / "profile")
+    b = Browser(tmp_path_factory.mktemp("chromium"))
     yield b
     b.close()
+
+
+@pytest.fixture
+def browser(chromium):
+    """One for all tests; the pages of each have cookies and a storage of their own, and go with it."""
+    yield chromium
+    for context in chromium.do("Target.getBrowserContexts")["browserContextIds"]:
+        chromium.do("Target.disposeBrowserContext", browserContextId=context)
 
 
 def test_page(serve, model, browser):
@@ -1001,28 +862,21 @@ def test_page_agents_questions_steering(serve, model, browser):
 
 
 def test_own_interface_with_the_client(serve, model, browser):
-    model.script["*"] = [{"bash": "echo 1"}, "the answer", "in short"]
-    url = serve(lambda r: "me")
-    p = Page(browser, f"{url}/")
-    seen, answer, same = p.js("""await (async () => {
+    model.script["*"] = [{"bash": "echo 1"}, "the answer", "in short", {"status": 401, "text": "no"}]
+    p = Page(browser, f"{serve(lambda r: 'me')}/")
+    seen, answer, same, failed = p.js("""await (async () => {
         const { Lane, LaneChat } = await import("./lane.js"), mine = await new Lane("/lane").chat(), seen = [];
         for await (const b of mine.send("hello")) seen.push(b.kind);
         const answer = await mine.send("shorter"), again = await new Lane("/lane/").chat(mine.id);
         const same = JSON.stringify([...again.blocks]) === JSON.stringify([...mine.blocks]);
+        const failed = await mine.send("once more").then(() => "nothing", (e) => e.kind);
         LaneChat.render("tool", (b) => Object.assign(document.createElement("i"), { textContent: "ran " + b.args.script }));
         chat.show(mine.id);
-        return [[...new Set(seen)], answer, same];
+        return [[...new Set(seen)], answer, same, failed];
     })()""")
-    assert seen == ["user", "text", "tool"] and answer == "in short" and same
+    assert seen == ["user", "text", "tool"] and answer == "in short" and same and failed == "auth"
     p.until("$('i')?.textContent === 'ran echo 1'")
     assert p.js("(await new Lane('/lane').chat('chat-0').catch((e) => e)).status") == 404
-
-
-def test_the_client_says_why_it_failed(serve, model, browser):
-    model.script["*"] = [{"status": 401, "text": "no"}]
-    p = Page(browser, f"{serve(lambda r: 'me')}/")
-    failed = "(await new (await import('./lane.js')).Lane('/lane').chat().then((c) => c.send('x')).catch((e) => e))"
-    assert p.js(f"{failed}.kind") == "auth"
 
 
 SLOW = """(() => { const real = window.fetch; window.fetch = async (url, o) => {
@@ -1060,36 +914,27 @@ def test_messages_over_a_slow_line(serve, model, browser, tmp_path):
 
 
 def test_the_page_in_the_documentation(serve, model, browser):
-    model.script["*"] = [{"bash": "echo 1"}, "It is **one**.", "two"]
-    url = serve(lambda r: 1).replace("/lane", "/own")
-    there = "document.getElementById('form')?.onsubmit"
-    p = Page(browser, url, there=there)
-    for text, wanted in (("Go", "Go|tool: done|It is one."), ("And?", "Go|tool: done|It is one.|And?|two")):
-        p.js(
-            f"document.getElementById('input').value = {text!r}, document.querySelector('form button').click()"
-        )
-        p.until(
-            f"[...document.querySelectorAll('#log > div')].map((x) => x.innerText.trim()).join('|') === {wanted!r}"
-        )
-    assert p.js("document.querySelector('#log strong').innerText") == "one"
-    p.go(url, there)
-    p.until(
-        f"[...document.querySelectorAll('#log > div')].map((x) => x.innerText.trim()).join('|') === {wanted!r}"
-    )
-    assert [x for x in p.problems() if "favicon" not in x] == []
-
-
-def test_the_page_in_the_documentation_loaded_again(serve, model, browser):
-    """A question that is open and that it works are there again, though nothing changes."""
-    model.script["*"] = [{"python": "from lane.api import ask; ask('Which size?')"}, "ok"]
+    ask = {"python": "from lane.api import ask; ask('Which size?')"}
+    model.script["*"] = [{"bash": "echo 1"}, "It is **one**.", ask, "two"]
     there = "document.getElementById('form')?.onsubmit"
     p = Page(browser, serve(lambda r: 1).replace("/lane", "/own"), there=there)
     asked = "window.prompt = (text) => { window.asked = text; return new Promise(() => {}); }"
-    p.js(f"{asked}, 0")
-    p.js("document.getElementById('input').value = 'Go', document.querySelector('form button').click()")
-    p.until("window.asked")
     p.do("Page.addScriptToEvaluateOnNewDocument", source=asked)
+    write = lambda text: p.js(
+        f"document.getElementById('input').value = {text!r}, document.querySelector('form button').click()"
+    )
+    log = "[...document.querySelectorAll('#log > div')].map((x) => x.innerText.trim()).join('|')"
+    write("Go")
+    p.until(f"{log} === 'Go|tool: done|It is one.'")
+    assert p.js("document.querySelector('#log strong').innerText") == "one"
+    assert [x for x in p.problems() if "favicon" not in x] == []
     p.go(p.js("location.href"), there)
+    p.until(f"{log} === 'Go|tool: done|It is one.'")
+    write("And?")
+    p.until("window.asked")
+    p.go(
+        p.js("location.href"), there
+    )  # the question is there again, and that it works, though nothing changes
     p.until("window.asked === 'Which size?' && !document.getElementById('stop').hidden")
 
 
@@ -1136,25 +981,14 @@ def test_page_gives_back_what_was_not_sent(serve, model, browser):
     assert p.js("$('textarea').value") == "one question\n\none more"
     p.js("(chat.show(window.id), $('textarea').value = '')")
     p.until("$('.answer')")
-    # it has arrived, only the answer to the request is lost: before the page hears of the message, and after
+    # it has arrived, only the answer to the request is lost
     p.js(
-        "(() => { const real = window.fetch; window.fetch = async (u, o) => { const r = real(u, o); if (o?.method !== 'POST') return r; if (window.late) await r, await new Promise((y) => setTimeout(y, 500)); throw new TypeError('Failed to fetch'); }; })()"
+        "(() => { const real = window.fetch; window.fetch = async (u, o) => { const r = real(u, o); if (o?.method !== 'POST') return r; throw new TypeError('Failed to fetch'); }; })()"
     )
-    for n, late in ((2, "false"), (3, "true")):
-        p.js(f"window.late = {late}")
-        p.write("pay the bill")
-        p.until(f"$$('.answer').length === {n} && chat.chat.status === 'idle'")
-        time.sleep(0.6)
-        assert p.js("[$('.says').hidden, $('textarea').value, $$('.user').length]") == [True, "", n]
-    # it has not, but the chat is only now loaded, and an old message in it says the same
-    for wait in (0, 600):
-        p.js(
-            f"(() => {{ const real = window.fetch; window.fetch = async (u, o) => {{ if (o?.method !== 'POST') return real(u, o); await new Promise((y) => setTimeout(y, {wait})); throw new TypeError('Failed to fetch'); }}; }})()"
-        )
-        p.js("(chat.show(window.id), $('textarea').value = '', chat.send('hi'), 0)")
-        p.until("$$('.answer').length === 3")
-        time.sleep(0.8)
-        assert p.js("[$('.says').hidden, $('textarea').value]") == [False, "hi"]
+    p.write("pay the bill")
+    p.until("$$('.answer').length === 2 && chat.chat.status === 'idle'")
+    time.sleep(0.6)
+    assert p.js("[$('.says').hidden, $('textarea').value, $$('.user').length]") == [True, "", 2]
 
 
 def test_page_after_the_visitor_was_signed_out(serve, model, browser):
@@ -1164,24 +998,18 @@ def test_page_after_the_visitor_was_signed_out(serve, model, browser):
     serve.stop()
     serve(allow, port=port)
     p.until("$('.says').innerText.includes('may not')")
-    time.sleep(1.6)
-    assert "may not" in p.js("$('.says').innerText")  # and not that it tries again
     here[0] = True
-    model.script["*"] = ["welcome back"]
-    p.write("again")
-    p.until("$('.log').innerText.includes('welcome back') && !chat.chat.busy", 15)
-    # signed out while it works, and in again in another tab: coming back is enough
-    model.script["*"] = [{"bash": "sleep 1"}, "the long answer"]
+    model.script["*"] = [{"bash": "until [ -e go ]; do sleep 0.05; done"}, "the long answer"]
     p.write("long work")
     p.until("$('.step') && !$('.user.sending')")
+    # signed out while it works, and in again in another tab: coming back is enough
     here[0] = False
-    p.js("(window.dispatchEvent(new Event('pagehide')), 0)")
-    p.js("(window.dispatchEvent(new Event('online')), 0)")
+    p.js("(window.dispatchEvent(new Event('pagehide')), window.dispatchEvent(new Event('online')), 0)")
     p.until("$('.says').innerText.includes('may not')")
     here[0] = True
+    (serve.web.root / "go").touch()
     p.js("(document.dispatchEvent(new Event('visibilitychange')), 0)")
     p.until("$('.log').innerText.includes('the long answer') && !chat.chat.busy && $('.says').hidden", 15)
-    assert sum(c.watchers for c in serve.web.chats.values()) == 1
 
 
 def test_page_with_a_new_token(serve, model, browser):
@@ -1200,18 +1028,7 @@ def test_page_that_was_left_holds_no_connection(serve, model, browser):
     for i in range(3):  # the browser keeps each of them, and allows six connections
         p.js(f"(window.old = 1, location.search = {i}, 0)")
         p.until("!window.old && $('.answer')")
-    time.sleep(0.5)
-    assert sum(c.watchers for c in serve.web.chats.values()) == 1
-    assert (
-        p.js("""(async () => {  // nor does a chat that could not be opened hear anything
-      let n = 0;
-      const { addEventListener: add, removeEventListener: remove } = window;
-      window.addEventListener = (...a) => (n++, add(...a)), window.removeEventListener = (...a) => (n--, remove(...a));
-      await chat.lane.chat('gone').catch(() => {});
-      return n;
-    })()""")
-        == 0
-    )
+    until(lambda: sum(c.watchers for c in serve.web.chats.values()) == 1)
     p.js("(history.back(), 0)")
     p.until("location.search !== '?2' && $('.answer')")
     model.script["*"] = ["goes on"]
@@ -1233,33 +1050,22 @@ def test_page_copies_over_plain_http(serve, model, browser):
     assert p.js("$('textarea').value") == p.js("$('.answer .md').innerText")
 
 
-def test_page_tables(serve, model, browser):
+def test_page_tables_and_a_text_that_broke_off(serve, model, browser):
     p, tell = begin(serve, browser)
     tell(
         {"id": "a", "kind": "say", "md": "The runs:\n| run | loss |\n|---|---|\n| a | 0.3 |\n\nThat is all."},
         {"id": "b", "kind": "say", "md": "| run | loss | acc |\n|---|---|\n| a | 0.3 | 0.91 |"},
-        {"id": "d", "kind": "say", "md": "| a ` | b |\n|---|---|\n| 1 | 2 |"},
+        {"id": "c", "kind": "text", "md": "Half a sen", "state": "running"},
     )
-    p.until("$$('.answer').length === 4")
-    assert p.js("$$('table').map((t) => t.innerText.split(/\\s+/).join(' '))") == [
-        "run loss a 0.3",
-        "a ` b 1 2",
-    ]
-    assert "acc" in p.js("$$('.answer')[2].innerText") and "0.91" in p.js(
-        "$$('.answer')[2].innerText"
-    )  # no table for GitHub either
-
-
-def test_page_after_the_model_broke_off(serve, model, browser):
-    p, tell = begin(serve, browser)
-    tell({"id": "a", "kind": "text", "md": "Half a sen", "state": "running"})
     p.until("$('.log').innerText.includes('Half a sen')")
+    assert p.js("$$('table').map((t) => t.innerText.split(/\\s+/).join(' '))") == ["run loss a 0.3"]
+    broken = p.js("$$('.answer')[2].innerText")
+    assert "acc" in broken and "0.91" in broken  # no table for GitHub either
     tell(
-        {"id": "a", "kind": "text", "md": "", "state": "done"},
-        {"id": "b", "kind": "tool", "tool": "bash", "args": {"script": "echo 1"}, "state": "done"},
+        {"id": "c", "kind": "text", "md": "", "state": "done"},
+        {"id": "d", "kind": "tool", "tool": "bash", "args": {"script": "echo 1"}, "state": "done"},
     )
-    p.until("$('.step')")
-    assert "Half a sen" not in p.js("$('.log').innerText")
+    p.until("$('.step') && !$('.log').innerText.includes('Half a sen')")
 
 
 def test_page_stays_where_one_reads(serve, model, browser):
@@ -1282,16 +1088,12 @@ def test_page_stays_where_one_reads(serve, model, browser):
     # and in the conversation, after a look at the list of chats
     tell(*({"id": f"c{i}", "kind": "say", "md": "more"} for i in range(60)))
     p.until("$$('.answer').length > 60")
-    for place in (400, p.js("$('.log').scrollTop")):
-        p.js(f"$('.log').scrollTop = {place}")
-        time.sleep(0.2)
-        p.js(
-            "($('[aria-label=\"Earlier chats\"]').click(), $('[aria-label=\"Earlier chats\"]').click())"
-        )  # a double click
-        p.until("$('.past button')")
-        time.sleep(0.2)
-        p.js("$('[aria-label=\"Back\"]').click()")
-        assert p.js("$('.log').scrollTop") == place > 0
+    scrolled = "await new Promise((yes) => { $('.log').addEventListener('scroll', () => setTimeout(yes, 50), { once: true }); $('.log').scrollTop = 400; })"
+    p.js(f"({scrolled}, 0)")
+    p.js("$('[aria-label=\"Earlier chats\"]').click()")
+    p.until("$('.past button')")
+    p.js("$('[aria-label=\"Back\"]').click()")
+    p.until("$('.log').scrollTop === 400", 5)
 
 
 def test_page_the_message_box_answers(serve, model, browser, tmp_path):

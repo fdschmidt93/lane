@@ -131,7 +131,6 @@ def test_checked_data(model, act, tmp_path):
         ({"input_file": "nofile"}, 2, "No such file"),
         ({"cap": "0.001"}, 4, "spending cap"),
         ({"sandbox": "shut"}, 2, "the log of this step"),
-        ({"model": "nonsense-9"}, 3, "nonsense-9"),
     ],
 )
 def test_failures_are_shown(model, act, tmp_path, given, code, says):

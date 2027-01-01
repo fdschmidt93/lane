@@ -37,7 +37,7 @@ as do later changes there. `/mcp login NAME`, and `logout`, `reconnect`, `enable
 |---|---|
 | `~/.config/lane/mcp.json` | your servers, in all projects |
 | `.mcp.json` | the project's, as Claude Code and others have it. if you trust the project, else lane asks before it connects one |
-| `.lane/mcp.json` | the project's own for lane, only if you trust the project, see [Safety](../README.md#safety) |
+| `.lane/mcp.json` | the project's own for lane, only if you trust the project, see [Safety](safety.md#what-a-project-brings) |
 
 If two have a server of the same name, the lower one in this table counts. An entry in `.lane/mcp.json` without `command`,
 `url` and `type` changes only `enabled`, `exposure` and `toolExposure` of the server above it:

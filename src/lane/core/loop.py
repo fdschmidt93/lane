@@ -45,6 +45,7 @@ class Event(dict):
     _given = False  # have all rules got it, and the agent what it says?
     _job: Any = None  # the job that ended; a new one may have its name by now
     _id: str | None = None  # of what lane keeps until the agent has read of this
+    _calm = False  # the user has stopped the turn in which it came: it is read with the next
 
     def __getattr__(self, k: str) -> Any:
         if k == "job" and self._job is not None:
@@ -268,8 +269,9 @@ def aside(fn: Callable[[], Any], late: threading.Event | None = None) -> Any:
 
     def end() -> None:
         for _ in range(4):
+            pids = procs.below(thread.native_id, False)  # before, as a thread that has ended names none
             force.interrupt(thread.ident, lambda: guard.active)  # ty: ignore[invalid-argument-type]
-            for pid in procs.below(thread.native_id, False):
+            for pid in {*pids, *procs.below(thread.native_id, False)}:
                 with contextlib.suppress(OSError):
                     os.kill(pid, signal.SIGTERM)
             if done.wait(0.3):
@@ -312,7 +314,7 @@ class Patient:
             self.since = now
         elif now - self.since > self.seconds:
             with self.loop.telling:
-                if self in self.loop.waits:
+                if self in self.loop.waits and self.thread.is_alive():  # a Stop can hit __exit__()
                     self.seconds = 1 if self.tell(self.thread) is False else math.inf
                     self.since = now
 

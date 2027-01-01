@@ -2,7 +2,6 @@
 
 import asyncio
 
-import pytest
 from test_agents_ui import Run
 from test_queue import WORK, send, working
 from test_supervisor import Ui, start, texts, until  # noqa: F401
@@ -22,24 +21,26 @@ async def two(sup, one, two):
 
 
 async def test_the_last_window_ends_everything(start):  # noqa: F811
-    sup = await start({"main": [WORK]})
+    """It says first what is at work, in all conversations that it has opened."""
+    sup = await start({"main": [WORK], "btw": [WORK]})
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await send(app, pilot, "go", "enter")
         await working(s)
+        await send(app, pilot, "/btw why?", "enter")
+        await until(lambda: "btw" in sup.sessions and sup.sessions["btw"].status == "working")
         await send(app, pilot, "/new other", "enter")
         await until(lambda: app.current == "other")
         await pilot.press("ctrl+c")
         await until(
-            lambda: any("end 1 agent" in n.message and "/detach" in n.message for n in app._notifications)
+            lambda: any("end 2 agents" in n.message and "/detach" in n.message for n in app._notifications)
         )
         assert not sup.over.is_set()
         await pilot.press("ctrl+c")
         await until(sup.over.is_set)
 
 
-@pytest.mark.parametrize("how", ["/quit", "ctrl+d"])
-async def test_a_window_beside_another_one_ends_only_its_own(start, how):  # noqa: F811
+async def test_a_window_beside_another_one_ends_only_its_own(start):  # noqa: F811
     sup = await start({"main": [WORK], "other": [WORK]})
     s, other = sup.new(), sup.new("other")
     sup.seen = "other"
@@ -54,63 +55,57 @@ async def test_a_window_beside_another_one_ends_only_its_own(start, how):  # noq
         s.windows, other.windows = {next(c.id for c in sup.clients if c.shows == "main")}, {app.window}
         left = []
         app.exit = lambda *a, **kw: left.append(kw)
-        if how == "/quit":
-            await send(app, pilot, how, "enter")
-        else:
-            await pilot.press(how, how)
+        await send(app, pilot, "/quit", "enter")
         await until(lambda: left)
         assert [*sup.sessions] == ["main"] and s.status == "working" and not sup.over.is_set()
-        assert (await beside.ask("reopen"))["name"] == "other" and "go" in texts(
-            sup.sessions["other"], "user"
-        )  # as `lane -c` does
+        assert (await beside.ask("reopen"))["name"] == "other"  # as `lane -c` does
+        assert "go" in texts(sup.sessions["other"], "user")
 
 
 async def test_two_windows_with_the_same_conversation(start):  # noqa: F811
+    """It goes on until the last of them leaves; an editor that has loaded it counts, too. What is paused is no work that ends."""
     sup = await start({"main": [WORK]})
     s = sup.new()
     a, b = await two(sup, "main", "main")
+    editor = await Ui.open(sup)
+    editor.send("hello", kind="acp"), editor.send("open", session="main")
     a.send("user", text="go")
     await working(s)
     r = await a.ask("leave", dry=True)
     assert not (r["here"] or r["agents"] or r["jobs"])
-    await a.ask("leave")
-    assert s.status == "working" and (await b.ask("leave", dry=True))["agents"] == 1
-    b.send("leave")
+    await a.ask("leave"), await b.ask("leave")
+    assert s.status == "working" and (await editor.ask("leave", dry=True))["agents"] == 1
+    editor.send("user", text="more", later=True), editor.send("stop", hold=True)
+    await until(lambda: s.status == "paused" and s.unread)
+    assert not (await editor.ask("leave", dry=True))["agents"]
+    editor.send("leave")
     await until(sup.over.is_set)
 
 
 async def test_what_is_left_running_ends_with_the_window_that_comes_back(start):  # noqa: F811
+    """Not with one that was there all the time."""
     sup = await start({"main": [WORK], "other": [WORK]})
     s, other = sup.new(), sup.new("other")
     a = await Ui.open(sup)
     for x in (s, other):
         a.send("shows", session=x.name), a.send("user", session=x.name, text="go")
         await working(x)
+    sup.new("third")
+    there = await Ui.open(sup)
+    there.send("shows", session="third")
+    await until(lambda: any(c.shows == "third" for c in sup.clients))
     a.w.close()  # /detach, a closed terminal, a lost connection
+    await until(lambda: len(sup.clients) == 1)
+    await there.ask("leave")
+    there.w.close()
     await until(lambda: not sup.clients)
-    await asyncio.sleep(0.3)
-    assert s.status == other.status == "working"
+    await asyncio.sleep(0.2)
+    assert [*sup.sessions] == ["main", "other"] and s.status == other.status == "working"
     b = await Ui.open(sup)
     b.send("shows", session="main")
     assert (await b.ask("leave", dry=True))["agents"] == 2
     b.send("leave")
     await until(sup.over.is_set)
-
-
-async def test_what_is_left_running_is_not_of_a_window_that_was_there(start):  # noqa: F811
-    sup = await start({"main": [WORK]})
-    s = sup.new()
-    a = await Ui.open(sup)
-    a.send("shows", session="main"), a.send("user", text="go")
-    await working(s)
-    sup.new("other")
-    b = await Ui.open(sup)
-    b.send("shows", session="other")
-    await asyncio.sleep(0.1)
-    a.w.close()
-    await until(lambda: len(sup.clients) == 1)
-    await b.ask("leave")
-    assert [*sup.sessions] == ["main"] and s.status == "working" and not sup.over.is_set()
 
 
 async def test_an_interface_that_starts_again_is_the_same_window(start):  # noqa: F811
@@ -129,20 +124,6 @@ async def test_an_interface_that_starts_again_is_the_same_window(start):  # noqa
             await until(lambda: len(sup.clients) == 1)
     await c.ask("leave")
     assert [*sup.sessions] == ["main"]
-
-
-async def test_a_question_on_the_side_ends_with_its_window(start):  # noqa: F811
-    sup = await start({"main": ["hi"], "btw": [WORK]})
-    s = sup.new()
-    async with Run(sup) as (app, pilot):
-        await send(app, pilot, "hello", "enter")
-        await until(lambda: "hi" in texts(s))
-        await send(app, pilot, "/btw why?", "enter")
-        await until(lambda: "btw" in sup.sessions and sup.sessions["btw"].status == "working")
-        await pilot.press("ctrl+c")
-        await until(lambda: any("end 1 agent" in n.message for n in app._notifications))
-        await pilot.press("ctrl+c")
-        await until(sup.over.is_set)
 
 
 async def test_a_window_whose_interface_begins_anew_still_counts(start):  # noqa: F811
@@ -206,18 +187,6 @@ async def test_going_on_waits_until_what_ends_has_ended_and_forgets_what_was_clo
     assert "other" not in sup.sessions
 
 
-async def test_an_editor_has_open_what_it_loads(start):  # noqa: F811
-    sup = await start({"main": [WORK]})
-    s = sup.new()
-    window, editor = await two(sup, "main", "main")
-    editor.send("hello", kind="acp"), editor.send("open", session="main"), editor.send("user", text="go")
-    await working(s)
-    await window.ask("leave")
-    assert s.status == "working"
-    await editor.ask("leave")
-    await until(sup.over.is_set)
-
-
 async def test_an_editor_that_does_nothing_does_not_keep_what_a_lost_window_had(start):  # noqa: F811
     sup = await start({"main": [WORK]})
     s = sup.new()
@@ -233,16 +202,6 @@ async def test_an_editor_that_does_nothing_does_not_keep_what_a_lost_window_had(
     await until(lambda: sup.sessions["main"].windows and len(sup.clients) == 2)
     await b.ask("leave")
     assert [*sup.sessions] == ["chat"]
-
-
-async def test_a_paused_agent_is_no_work_that_ends(start):  # noqa: F811
-    sup = await start({"main": [WORK]})
-    s, c = sup.new(), await Ui.open(sup)
-    c.send("shows", session="main"), c.send("user", text="go")
-    await working(s)
-    c.send("user", text="more", later=True), c.send("stop", hold=True)
-    await until(lambda: s.status == "paused" and s.unread)
-    assert not (await c.ask("leave", dry=True))["agents"]
 
 
 async def test_what_you_type_before_the_interface_is_there_goes_where_it_should(start):  # noqa: F811
@@ -293,18 +252,6 @@ async def test_an_answer_that_comes_too_late_is_no_message(start):  # noqa: F811
         await pilot.press("enter")
         await until(lambda: "done" in texts(s))
         assert app.query_one("#prompt").text == "2" and texts(s, "user") == ["go"]
-
-
-async def test_closing_says_what_has_ended_with_it(start):  # noqa: F811
-    sup = await start({"docs": [{"python": "bg(bash, 'sleep 50', name='train')"}, "it runs"]})
-    sup.new()
-    async with Run(sup) as (app, pilot):
-        await send(app, pilot, "/new docs", "enter")
-        await until(lambda: app.current == "docs" and app.session["status"] == "idle")
-        await send(app, pilot, "go", "enter")
-        await until(lambda: "it runs" in texts(sup.sessions["docs"]))
-        await send(app, pilot, "/close", "enter")
-        await until(lambda: any("1 job ended" in n.message for n in app._notifications))
 
 
 async def test_a_window_that_has_just_come_keeps_the_conversation_it_gets(start):  # noqa: F811

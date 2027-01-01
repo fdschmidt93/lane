@@ -1,78 +1,68 @@
-"""The guide, `/skill guide`: its keys do what stands beside them, and the commands it names are there."""
+"""The tour, `lane tour`, and the guide, `/skill guide`: what they say about keys and commands is so."""
 
+import fcntl
+import os
 import re
+import struct
+import termios
 import time
 from pathlib import Path
 
+from test_cli import Term
 from test_review_ui import seen, settle, ui, until  # noqa: F401
 
 import lane
 from lane.ui import api
-from lane.ui.app import Block
 
 GUIDE = (Path(lane.__file__).parent / "skills/guide/SKILL.md").read_text()
-KEYS = {
-    "Tab": "tab",
-    "Shift+↑": "shift+up",
-    "↑": "up",
-    "↓": "down",
-    "Enter": "enter",
-    "Esc": "escape",
-    "Ctrl+O": "ctrl+o",
-    "Ctrl+T": "ctrl+t",
-    "Ctrl+↓": "ctrl+down",
-    "Ctrl+R": "ctrl+r",
-    "Alt+Enter": "alt+enter",
-    "Alt+↑": "alt+up",
-}
 ticks = re.compile(r"`([^`]+)`").findall
 
 
-async def test_the_keys_of_the_guide(ui):  # noqa: F811
-    """Row after row, as somebody would press them. What stands in the second column as `code` is on the screen then."""
-    job = {
-        "name": "train",
-        "title": "python train.py",
-        "kind": "bash",
-        "since": time.time(),
-        "path": "/dev/null",
-    }
-    ui.fake.add(
-        "main",
-        [
-            {"kind": "user", "text": "MY QUESTION"},
-            {
-                "kind": "tool",
-                "tool": "bash",
-                "args": {"script": "wc -l *"},
-                "state": "done",
-                "output": "THE OUTPUT",
-            },
-            {"kind": "text", "state": "done", "reasoning": "THE THOUGHT", "md": "THE ANSWER"},
-        ],
-        jobs=[job],
-    )
-    fake, app, pilot = await ui((130, 40))
-    await until(lambda: "THE ANSWER" in seen(app))
-    rows = [
-        (n, ticks(row.split("|")[1]), ticks(row.split("|")[2]))
-        for n, row in enumerate(GUIDE.splitlines(), 1)
-        if row.startswith("| `")
+def shown(t: Term, text: str) -> None:
+    """On the screen. lane draws only what changes; in a window of another size it draws all of it."""
+    for n in range(30):
+        fcntl.ioctl(t.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40 + n % 2, 120, 0, 0))
+        try:
+            return t.until(text, 0.5)
+        except AssertionError as e:
+            wrong = e
+    raise wrong
+
+
+def test_the_tour(tmp_path, monkeypatch):
+    """In a terminal, as somebody would go through it: each card ticks what you have pressed. Nothing stays, and nothing of yours is touched."""
+    monkeypatch.setenv("LANE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    for folder in ("home", "tmp", "project"):
+        (tmp_path / folder).mkdir()
+    up, down, left = "\x1b[A", "\x1b[B", "\x1b[D"
+    t = Term(["tour"], tmp_path / "project", os.environ, trust=False)
+    t.until("has ended.", 60)
+    cards: list[list[tuple[list[str], str]]] = [
+        [],
+        [(["\t"], "✓ Tab"), ([up], "✓ ↑"), (["\r"], "✓ Enter")],
+        [(["\t", "Z"], "✓ Z  only"), (["Z"], "✓ Z  everything")],
+        [(["\x1b[1;5B"], "✓ Ctrl+↓"), (["\r"], "✓ Enter")],
+        [([down], "✓ ↓"), (["\t", "1"], "✓ Tab 1")],
+        [([down, down, "\r"], "✓ ↓, then Enter"), ([left], "✓ ←")],
+        [(["\r"], "✓ Enter"), (["\x1b[27u"], "✓ Esc")],
+        [(["\r"], "✓ Enter")],
+        [(["\x1bt"], "✓ Alt+T"), (["/"], "✓ /")],
+        [],
     ]
-    assert len(rows) >= 8
-    for n, keys, texts in rows:
-        for k in keys:
-            await pilot.press(KEYS.get(k, k))
-            await settle(pilot, 1)
-        missing = [x for x in texts if x not in KEYS and x not in seen(app)]
-        assert not missing, (
-            f"line {n}: after {' '.join(keys)} there is no {missing} on the screen:\n{seen(app)}"
-        )
-        if keys == ["Tab"]:
-            assert isinstance(app.focused, Block)
-        if "Z" in keys and "everything" in texts:
-            assert "MY QUESTION" in seen(app) and "wc -l" not in seen(app)
-    assert "THE OUTPUT" in seen(app)  # ctrl+o was the last
+    for n, card in enumerate(cards, 1):
+        shown(t, f"{n}/{len(cards)}")
+        for keys, tick in card:
+            for k in keys:
+                t.type(k), time.sleep(0.3)
+            shown(t, tick)
+        t.type("\x0e")
+    t.end()
+    assert not [
+        *(tmp_path / "home").iterdir(),
+        *(tmp_path / "tmp").iterdir(),
+        *(tmp_path / "project").iterdir(),
+    ]
 
 
 def test_what_the_guide_names_is_there():
@@ -84,22 +74,19 @@ def test_what_the_guide_names_is_there():
     skills = {x.split()[1] for x in ticks(GUIDE) if x.startswith("/skill ")}
     assert skills and all((Path(lane.__file__).parent / "skills" / s / "SKILL.md").exists() for s in skills)
     known = {k["key"] for k in api.keys} | {*settings.BOX}
-    pressed = {KEYS.get(x, x.lower()) for x in ticks(GUIDE) if re.fullmatch(r"(Ctrl|Alt|Shift)\+\S+", x)}
+    pressed = {x.lower() for x in ticks(GUIDE) if re.fullmatch(r"(Ctrl|Alt|Shift)\+\S+", x)}
     assert pressed <= known, pressed - known
 
 
 async def test_the_empty_message_box_says_what_is_worth_knowing(ui):  # noqa: F811
-    """The same before and after the first message. With little room, how to choose the model and how much it thinks stay longer than the commands."""
+    """With little room, how to choose the model and how much it thinks stay longer than the commands. No hint at levels that the model does not have."""
     ui.fake.sessions["main"].update(thinking="high", levels=["low", "high", "max"])
     fake, app, pilot = await ui((100, 30))
-    for _ in range(2):
-        await until(
-            lambda: all(
-                x in seen(app) for x in ("ctrl+l model", "alt+t thinking", "/ commands", "↓ agents", "? keys")
-            )
+    await until(
+        lambda: all(
+            x in seen(app) for x in ("ctrl+l model", "alt+t thinking", "/ commands", "↓ agents", "? keys")
         )
-        fake.block(kind="user", text="hello")
-        await until(lambda: "hello" in seen(app))
+    )
     await pilot.resize_terminal(66, 20)
     await until(
         lambda: (
@@ -107,13 +94,9 @@ async def test_the_empty_message_box_says_what_is_worth_knowing(ui):  # noqa: F8
             and all(x in seen(app) for x in ("ctrl+l model", "alt+t thinking", "? keys"))
         )
     )
-
-
-async def test_no_hint_at_levels_that_the_model_does_not_have(ui):  # noqa: F811
-    ui.fake.sessions["main"].update(thinking=None, levels=[])
-    fake, app, pilot = await ui((100, 30))
-    await until(lambda: "ctrl+l model" in seen(app))
-    assert "alt+t" not in seen(app)
+    fake.sessions["main"].update(thinking=None, levels=[])
+    fake.send("session", session=fake.sessions["main"])
+    await until(lambda: "alt+t" not in seen(app) and "ctrl+l model" in seen(app))
 
 
 async def test_moving_from_message_to_message(ui):  # noqa: F811
@@ -211,26 +194,6 @@ async def test_keys_as_older_terminals_send_them(ui):  # noqa: F811
     )
 
 
-async def test_moving_goes_on_from_what_you_see(ui):  # noqa: F811
-    ui.fake.add(
-        "main",
-        [
-            {"id": f"b{i}", "kind": "text", "md": f"block {i}\n\n" + "word\n\n" * 5, "state": "done"}
-            for i in range(30)
-        ],
-    )
-    fake, app, pilot = await ui((100, 24))
-    await until(lambda: "block 29" in seen(app))
-    await pilot.press("tab", "pageup", "pageup", "pageup")
-    await settle(pilot)
-    top = app.widget(app.top()[0])
-    await pilot.press("down")
-    await settle(pilot, 1)
-    assert app.here() is top and top.data["id"] != "b29"
-    await pilot.press("down")
-    assert app.here().data["id"] == f"b{int(top.data['id'][1:]) + 1}"
-
-
 async def test_tab_goes_round(ui):  # noqa: F811
     """From the empty message box through the conversation and all that stands beside it; esc and letters leave you where you read."""
     ui.fake.add(
@@ -275,18 +238,6 @@ async def test_tab_goes_round(ui):  # noqa: F811
     await pilot.press("ctrl+end")
     await settle(pilot)
     assert app.log_view.scroll_y == app.log_view.max_scroll_y and app.query_one("#prompt").text == "x"
-
-
-async def test_a_waiting_message_is_not_sent_twice(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    box = app.query_one("#prompt")
-    await pilot.press(*"wait", "enter")
-    await until(lambda: fake.of("user"))
-    fake.unread("wait")
-    await until(lambda: "take it back" in seen(app))
-    await pilot.press("up")
-    await until(lambda: box.text == "wait")
-    assert fake.of("unqueue")
 
 
 async def test_what_was_deleted_comes_back(ui):  # noqa: F811

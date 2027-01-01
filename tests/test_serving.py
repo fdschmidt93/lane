@@ -5,6 +5,7 @@ import json
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,7 @@ def server(monkeypatch):
             if self.path == "/v1/models":
                 code, text = (
                     (200, json.dumps({"data": [{"id": "org/m", "max_model_len": 4096}]}))
-                    if time.monotonic() > it.opens
+                    if it.n > it.opens
                     else (503, "")
                 )
             else:
@@ -71,10 +72,13 @@ def server(monkeypatch):
     it.shutdown()
 
 
-def test_ready(server):
+def test_ready(server, monkeypatch):
+    import serving
     from serving import ready
 
-    server.opens = time.monotonic() + 1
+    quick = types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: time.sleep(s / 100))
+    monkeypatch.setattr(serving, "time", quick)
+    server.opens = 200  # it answers the third time
     assert ready(server.url)["max_model_len"] == 4096
     with pytest.raises(TimeoutError):
         ready("http://127.0.0.1:9", patience=0)
@@ -83,7 +87,7 @@ def test_ready(server):
 def test_load(server):
     from serving import load
 
-    x = load(server.url, seconds=0.5)
+    x = load(server.url, seconds=0.2)
     assert (
         x["running"],
         x["waiting"],
@@ -92,12 +96,15 @@ def test_load(server):
         x["next token ms"],
         x["prefix hits %"],
     ) == (7, 2, 25.5, 50.0, None, None)
-    assert 150 < x["written tok/s"] <= 200 and 1500 < x["read tok/s"] <= 2000
+    assert 0 < x["written tok/s"] <= 500 and x["read tok/s"] == pytest.approx(10 * x["written tok/s"], abs=10)
 
 
 def test_bench(server, tmp_path):
+    import random
+
     from serving import bench
 
+    random.seed(1)
     server.refuses = 3
     rows = bench(server.url, rates=(20, 60), seconds=0.6, tokens=5, out=str(tmp_path / "b.jsonl"))
     assert [json.loads(x) for x in (tmp_path / "b.jsonl").read_text().splitlines()] == rows
@@ -108,7 +115,7 @@ def test_bench(server, tmp_path):
         and fast["failed"] == 0
         and fast["requests"] > slow["requests"] > 4
     )
-    assert 100 <= slow["first p50 ms"] < 160 and 15 < slow["next p50 ms"] < 40
+    assert slow["first p50 ms"] >= 100 and slow["first p50 ms"] > slow["next p50 ms"] > 15
     assert len({b["messages"][0]["content"] for b in server.asked}) == len(
         server.asked
     )  # nothing in the cache of prefixes

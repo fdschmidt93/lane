@@ -236,7 +236,7 @@ class Session:
                 me: Any = threading.current_thread()
                 me.lane_sink, me.lane_hooks, me.lane_yours = sink, busy, theirs
                 try:
-                    return sink.job.part(lambda: fn(*args, **kw)) if sink else fn(*args, **kw)  # ty: ignore[missing-attribute]
+                    return sink.job.part(lambda: fn(*args, **kw)) if sink else fn(*args, **kw)
                 finally:
                     me.lane_sink = None
 

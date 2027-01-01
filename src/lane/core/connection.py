@@ -305,7 +305,7 @@ class Client:
             own
             and m.get("resume")
             and name not in sup.sessions
-            and not (sup.home / "s" / name / "messages.jsonl").exists()
+            and not (sup._at(name) / "messages.jsonl").exists()
         ):
             raise LookupError(f"there is no conversation {name!r}")
         if m.get("model") and not sup.fake_model:
@@ -534,7 +534,7 @@ class Client:
             ):
                 self.sup.say_trusted()
             x = h.about(h.server(name))  # ty: ignore[invalid-argument-type]
-            return {"result": f"{name}: {x['status']} ({x['exposure']})"}
+            return {"result": f"{name}: {x['status']}{', tools hidden' * (x['exposure'] == 'hidden')}"}
         raise LookupError(
             "Usage: /mcp, /mcp login, logout or reconnect [server], /mcp enable or disable server. To add one, in a shell: lane mcp add NAME -- COMMAND, or --url URL"
         )

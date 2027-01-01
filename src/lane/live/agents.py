@@ -14,13 +14,13 @@ import time
 import types
 import typing
 import weakref
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lane.core import box, past
-from lane.core.loop import Event
+from lane.core.loop import Entry, Event
 from lane.core.wire import ChatMessage, Request, SessionInfo
 
 from . import state
@@ -39,7 +39,7 @@ class Agents(dict):
         return iter(list(self.values()))
 
     def __repr__(self) -> str:
-        return "\n".join(map(repr, self.values())) or "no agents"
+        return lines(self.values()) or "no agents"
 
     def __missing__(self, name: str) -> Agent:
         """Any other agent here, as it is now."""
@@ -140,9 +140,14 @@ class Agent:
             return "gone"
         return plain(x["status"], x["parent"])
 
-    folder = property(
-        lambda self: state.home / "s" / self.name, doc="Its folder: kit.py, lib/, live/ and ui/ are in it."
-    )
+    @property
+    def folder(self) -> Path:
+        """Its folder: kit.py, lib/, live/ and ui/ are in it."""
+        try:
+            return state.home / "s" / self._now()["folder"]
+        except RuntimeError:  # its conversation is not open any more
+            return past.folder(state.home / "s", self.name)
+
     model = property(lambda self: self._now()["model"])
     thinking = property(lambda self: self._now()["thinking"])
     context = property(
@@ -204,11 +209,12 @@ class Agent:
     @property
     def report(self) -> Any:
         """Its last message, or the value for returns=. For one that failed or was stopped, why."""
-        x = {"status": self._status, "report": self._said, "data": self._value} if self.mine else self._now()
+        over = self.mine and not self.running  # else lane knows what it has said by now
+        x = {"status": self._status, "report": self._said, "data": self._value} if over else self._now()
         return (
             x["report"]
-            if x["data"] is None or x["status"] in ("failed", "stopped")
-            else json.loads(x["data"])
+            if x.get("data") is None or x["status"] in ("failed", "stopped")
+            else json.loads(str(x["data"]))
         )
 
     def wait(self, timeout: float | None = None) -> Any:
@@ -310,10 +316,7 @@ class Agent:
         return r.stdout
 
     def __repr__(self) -> str:
-        first = (
-            str(self._said if self.mine else self._now()["report"]) or self.task
-        ).strip().splitlines() or [""]
-        return f"<agent {' #'.join([self.name, *self.tags])}: {self.status}, {time.time() - self.started:.0f}s: {first[0][:80]}>"
+        return lines([self])
 
 
 # The index is a copy, so that the agent finds its own as it left it, and what git notes for this goes into a folder that is gone afterwards.
@@ -577,6 +580,49 @@ def plain(status: str, parent: str | None = "") -> str:
 def everyone() -> list[SessionInfo]:
     """All agents in this run, not only yours."""
     return state.call("agent.list")["agents"]
+
+
+def lines(them: Iterable[Agent]) -> str:
+    """One for each: how it stands, since when, and the first line of what it said last, or of its task."""
+    them = list(them)
+    now = {x["name"]: x for x in everyone()} if any(a.running or not a.mine for a in them) else {}
+    return "\n".join(_line(a, now) for a in them)
+
+
+def _line(a: Agent, now: Mapping[str, SessionInfo]) -> str:
+    x = now.get(a.name)
+    status = a._status if a.mine or not x else plain(x["status"], x["parent"])
+    words = a._said if a.mine else ""
+    if x and status not in ENDED:
+        words = x["report"]
+        its = [f"job {j['name']}" for j in x["jobs"]] + [
+            f"agent {y['name']}" for y in now.values() if y["parent"] == a.name and y["status"] not in ENDED
+        ]
+        its += [f"{x['timers']} timer{'s' * (x['timers'] > 1)}"] * bool(x["timers"])
+        if x["status"] == "background" and its:  # its turn has ended
+            status = f"answered, still running: {', '.join(its)}"
+    first = (str(words) or a.task).strip().splitlines() or [""]
+    return (
+        f"<agent {' #'.join([a.name, *a.tags])}: {status}, {time.time() - a.started:.0f}s: {first[0][:80]}>"
+    )
+
+
+def watch(seconds: float) -> Entry:
+    """Look at your agents every so often, as long as one works. It is a timer of lane's, so you are done without it."""
+    t = state.loop.timer(seconds, _look, repeat=True)
+    t["src"] = __name__, "watch()"  # or a lead that is done would wait for the next look
+    return t
+
+
+def _look() -> None:
+    from . import attention
+
+    if busy := [a for a in agents.values() if a.running]:
+        attention.forget(lambda x: x["about"] == "watch()")  # how they stood before
+        if any(a._status != "paused" for a in busy):  # else nothing goes on until the user says so
+            attention.put(f"[watch(): still at work]\n{lines(busy)}", wake=True, about="watch()")
+    elif not isinstance(rule := attention.speaker(), str):
+        rule.stop()
 
 
 def renamed(old: str, new: str) -> None:

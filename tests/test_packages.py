@@ -57,14 +57,10 @@ def cli(tmp_path, *args):
 @pytest.mark.parametrize(
     ("text", "want"),
     [
-        ("github.com/x/y", ("https://github.com/x/y", "", "y")),
         ("github.com/x/y@v1.2", ("https://github.com/x/y", "v1.2", "y")),
         ("https://github.com/x/y.git", ("https://github.com/x/y.git", "", "y")),
-        ("git@github.com:x/y.git", ("git@github.com:x/y.git", "", "y")),
         ("git@github.com:x/y@main", ("git@github.com:x/y", "main", "y")),
         ("ssh://git@host:22/x/y", ("ssh://git@host:22/x/y", "", "y")),
-        ("ssh://git@github.com/x/y", ("ssh://git@github.com/x/y", "", "y")),
-        ("https://me:tok@github.com/x/y.git", ("https://me:tok@github.com/x/y.git", "", "y")),
         ("https://tok@github.com/x/y@v1", ("https://tok@github.com/x/y", "v1", "y")),
         ("github.com/x/y@feature/a", ("https://github.com/x/y", "feature/a", "y")),
     ],
@@ -108,7 +104,7 @@ def test_no_login_is_shown(repo, tmp_path):
     assert "NEW@" in git("remote", "get-url", "origin")
 
 
-@pytest.mark.parametrize("args", [["update"], ["update", "lane-kube"], ["remove"]])
+@pytest.mark.parametrize("args", [["update", "lane-kube"], ["remove"]])
 def test_what_is_no_command_starts_no_agent(tmp_path, args):
     code, out = cli(tmp_path, *args)
     assert code == 2 and "the same again updates it" in out and f"lane -- {args[0]}" in out

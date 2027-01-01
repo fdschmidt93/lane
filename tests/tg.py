@@ -208,8 +208,23 @@ class View:
         if op == "resize":
             self.cols, self.rows = m["cols"], m["rows"]
             self.lay()
-            self.draw(empty=True)
+            self.draw(empty="text" not in self.option)
             time.sleep(0.01 * bool(self.n))  # so that this one goes out, too
+        elif (
+            op == "update" and "text" in m["update"]["lane"]
+        ):  # a formula or a diagram; as large as it has letters
+            its = m["update"]["lane"]
+            self.n, self.option = its["n"], its
+            wrong = {"wrong": "it makes no sense\nhere"} if "nonsense" in its["text"] else {}
+            size = {"cols": max(20, len(its["text"])), "rows": 3}
+            tell(
+                "console",
+                self.name,
+                level="info",
+                text="lane:" + json.dumps({"n": self.n, **(wrong or size)}),
+            )
+            if wrong or (self.cols, self.rows) != (size["cols"], 3):
+                return
         elif op == "update":
             self.lane(**m["update"]["lane"])
         elif op == "pointer" and m["kind"] == "move":

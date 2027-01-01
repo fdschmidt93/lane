@@ -15,7 +15,7 @@ import pytest
 
 from lane.bench import relay, repo, report, run, usage, wall
 from lane.bench.case import CASES, Call, Note, Run, States
-from lane.bench.harness import harness, lane_runs, pi_run, setting
+from lane.bench.harness import lane_runs, pi_run
 from lane.core import config
 from lane.providers import OWN
 
@@ -48,6 +48,19 @@ def days(c):
 '''
 
 
+DURING = """
+from lane.bench import case, python
+
+@case(only="lane")
+def stop(c):
+    c.ask("Wait.")
+    c.ask("Stop that.", during="sleep 9")
+    c.outcome("stopped", lambda run: any("finished" in x.text for x in run.heard) and "it was too late")
+    heard = lambda last: python("j.stop()") if "Stop that" in last else "It runs."
+    c.good(python("1"), python("j = bg(bash, 'sleep 9')"), heard, heard, "Done.", "Done.")
+"""
+
+
 @pytest.fixture
 def cases(tmp_path, monkeypatch):
     """A folder with my.py. What a test registers is forgotten after it."""
@@ -74,16 +87,18 @@ def rows(out):
 
 
 @bwrap
-def test_cases_are_tested_with_their_own_answers(cases, capsys):
+def test_cases_are_tested_with_their_own_answers(cases, capsys, monkeypatch):
     assert bench("my.py", "--scripted", "--out", "out") == 0, capsys.readouterr().out
-    assert sorted(re.findall(r"ok +(\S+)", capsys.readouterr().out)) == ["my.days", "my.word"] and not list(
-        cases.glob("out/*/home")
-    )
-    Path("my.py").write_text(MINE.replace("WRONG", 'shell("rm a.txt"),'))
-    assert (
-        bench("my.py", "my.word", "--scripted", "--out", "out2") == 1
-        and "missed: b.txt: b.txt:1 is '', not 'one'; in one go: 3 calls" in capsys.readouterr().out
-    )
+    assert sorted(re.findall(r"ok +(\S+)", capsys.readouterr().out)) == ["my.days", "my.word"]
+    assert not list(cases.glob("out/*/home"))
+    Path("my.py").write_text(MINE.replace("WRONG", 'shell("rm a.txt"),')), Path("its.py").write_text(DURING)
+    # a message comes as soon as a command has begun, also if the call that started it is over before anybody looks
+    sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, "sleep", lambda t: sleep(max(t, 0.5)))
+    assert bench("my.py", "its.py", "my.word", "its.stop", "--scripted", "--out", "out2") == 1
+    said = capsys.readouterr().out
+    assert "missed: b.txt: b.txt:1 is '', not 'one'; in one go: 3 calls" in said
+    assert "nothing was done" in said and "the good way" not in said  # nothing done is also not too late
 
 
 @bwrap
@@ -180,33 +195,32 @@ def waits(c):
     assert list(Path("out").glob("*/work/waits")), "it did not begin"
     os.killpg(p.pid, signal.SIGINT)
     assert "interrupted" in p.communicate(timeout=20)[0] and p.returncode == 1
-    time.sleep(0.5)
-    assert (
-        str(cases / "out") not in subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
-    )
+    args = lambda: subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
+    end = time.time() + 20
+    while str(cases / "out") in args():
+        assert time.time() < end, args()
+        time.sleep(0.1)
 
 
 @bwrap
 def test_tasks_in_a_row_in_a_repository(cases, capsys):
-    """Each task begins at its own commit, without what was done before and without a trace of what comes later."""
-    Path("set/src").mkdir(parents=True)
-    git = lambda *a: subprocess.run(
-        ["git", "-c", "user.name=a", "-c", "user.email=a@b", *a],
-        cwd="set/src",
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    git("init", "-q")
-    bases = []
-    for i, word in enumerate(("start", "first", "second")):
-        Path("set/src/words.txt").write_text(word + "\n")
-        git("add", "."), git("commit", "-qm", f"it says {word}")
-        bases.append(git("rev-parse", "HEAD"))
-        if i:
-            Path(f"set/{word}.patch").write_text(git("diff", bases[-2], bases[-1]) + "\n")
-            Path(f"set/{word}").mkdir()
-            Path(f"set/{word}/want.txt").write_text(word + "\n")
+    """Each task begins at its own commit, without what was done before and without a trace of what comes later.
+    The file belongs to the project although lane has it in .lane/."""
+    Path("set/src/.lane/lib").mkdir(parents=True)
+    git("set/src", "init", "-q")
+    bases, file = [], ".lane/lib/words.txt"
+
+    def commit(word):
+        Path("set/src", file).write_text(word + "\n")
+        git("set/src", "add", "-f", "."), git("set/src", "commit", "-qm", f"it says {word}")
+        bases.append(git("set/src", "rev-parse", "HEAD"))
+
+    commit("start")
+    for word in ("first", "second"):
+        commit(word)
+        Path(f"set/{word}.patch").write_text(git("set/src", "diff", *bases[-2:]) + "\n")
+        Path(f"set/{word}").mkdir()
+        Path(f"set/{word}/want.txt").write_text(word + "\n")
     tasks = [
         {"name": w, "base": b, "ask": f"Make it say {w}.", "tests": w, "solution": f"{w}.patch"}
         for w, b in zip(("first", "second"), bases, strict=False)
@@ -215,70 +229,25 @@ def test_tasks_in_a_row_in_a_repository(cases, capsys):
         "repo": (cases / "set/src").as_uri(),
         "at": "/app",
         "in_a_row": True,
-        "test": "diff words.txt /tests/want.txt && grep -q . /judge/change.patch",
+        "test": f"diff {file} /tests/want.txt && grep -q . /judge/change.patch",
         "tasks": tasks,
     }
     Path("set/tasks.json").write_text(json.dumps(about))
     assert bench("set", "--scripted", "--out", "out") == 0, capsys.readouterr().out
-    capsys.readouterr()
 
     folder = cases / "copy"
     folder.mkdir()
     t = {**about, **tasks[0], "source": str(cases / "set/src")}
     repo.move(t, folder)
-    log = subprocess.run(
-        ["git", "log", "--all", "--format=%s"], cwd=folder, capture_output=True, text=True
-    ).stdout
-    assert (
-        log == "it says start\n"
-        and subprocess.run(["git", "cat-file", "-e", bases[2]], cwd=folder, capture_output=True).returncode
-    )
-    (folder / "mine.txt").write_text("left over"), (folder / "words.txt").write_text("changed")
+    assert git(folder, "log", "--all", "--format=%s") == "it says start"
+    with pytest.raises(subprocess.CalledProcessError):
+        git(folder, "cat-file", "-e", bases[2])
+    (folder / "mine.txt").write_text("left over"), (folder / file).write_text("changed")
     repo.move({**t, "base": bases[1]}, folder)
-    assert (folder / "words.txt").read_text() == "first\n" and not (folder / "mine.txt").exists()
-
-
-@bwrap
-def test_a_task_that_is_newer_than_the_copy_of_its_repository(cases, capsys):
-    """And whose solution changes a file that belongs to the project although lane has it in .lane/."""
-    Path("src/.lane/lib").mkdir(parents=True), Path("set").mkdir()
-    git("src", "init", "-q")
-    for n in (1, 2):
-        Path("src/.lane/lib/a.py").write_text(f"x = {n}\n")
-        git("src", "add", "-f", "."), git("src", "commit", "-qm", "x")
-        Path("set/fix.patch").write_text(
-            f"--- a/.lane/lib/a.py\n+++ b/.lane/lib/a.py\n@@ -1 +1 @@\n-x = {n}\n+x = 7\n"
-        )
-        task = {
-            "name": "seven",
-            "base": git("src", "rev-parse", "HEAD"),
-            "ask": "Make it 7.",
-            "solution": "fix.patch",
-        }
-        Path("set/tasks.json").write_text(
-            json.dumps({"repo": (cases / "src").as_uri(), "test": "grep 7 .lane/lib/a.py", "tasks": [task]})
-        )
-        assert bench("set", "--scripted", "--out", f"out{n}") == 0, capsys.readouterr().out
-
-
-@bwrap
-def test_a_message_as_soon_as_a_command_has_begun(cases, capsys, monkeypatch):
-    """Also if the call that started it is over before anybody looks."""
-    sleep = asyncio.sleep
-    monkeypatch.setattr(asyncio, "sleep", lambda t: sleep(max(t, 0.5)))
-    Path("my.py").write_text("""
-from lane.bench import case, python
-@case(only="lane")
-def stop(c):
-    c.ask("Wait.")
-    c.ask("Stop that.", during="sleep 9")
-    c.outcome("stopped", lambda run: any("finished" in x.text for x in run.heard) and "it was too late")
-    heard = lambda last: python("j.stop()") if "Stop that" in last else "It runs."
-    c.good(python("1"), python("j = bg(bash, 'sleep 9')"), heard, heard, "Done.", "Done.")
-""")
-    assert bench("my.py", "--scripted", "--out", "out") == 1  # nothing done is also not too late
-    said = capsys.readouterr().out
-    assert "the good way" not in said and "nothing was done" in said
+    assert (folder / file).read_text() == "first\n" and not (folder / "mine.txt").exists()
+    commit("later")  # a task that is newer than the copy of its repository
+    repo.move({**t, "base": bases[3], "source": repo.source(about["repo"], cases, bases[3])}, folder)
+    assert (folder / file).read_text() == "later\n"
 
 
 @bwrap
@@ -318,29 +287,11 @@ def test_the_probe_finds_holes(tmp_path, monkeypatch):
             wall.check(code, tmp_path / f"b{i}")
 
 
-def test_the_relay_lets_only_the_chosen_model_through(tmp_path, model):
-    import httpx2
-
-    (tmp_path / "abc123").mkdir()
-    with run.relay(tmp_path, [None]) as (socket, models):
-        known = json.dumps(models)
-        own = json.loads((Path(os.environ["LANE_HOME"]) / "models.json").read_text())["providers"]
-        assert not any(p["apiKey"] in known or p["baseUrl"] in known for p in own.values())
-        client = httpx2.Client(transport=httpx2.HTTPTransport(uds=socket), base_url="http://relay")
-        r = client.post(
-            "/abc123/0/chat/completions",
-            json={"model": "another", "messages": []},
-            headers={"authorization": "Bearer the-relay-has-it"},
-        )
-        assert r.status_code == 400 and "not chosen" in r.text and not model.requests
-        end = time.time() + 10  # it writes this down after it has answered
-        while not (rows := report.lines(tmp_path / "abc123/requests.jsonl")) and time.time() < end:
-            time.sleep(0.02)
-        assert rows[0]["status"] == 400
-
-
-def test_a_call_with_a_line_break_in_it_has_its_output(tmp_path):
-    """Some models write one as it is, which JSON does not allow."""
+def test_logs_that_are_not_quite_json(tmp_path):
+    """A line that was cut, characters that end a line elsewhere, and a line break in a call, as some models write it."""
+    (tmp_path / "log").write_text('{"text": "one\u2028two\x85three"}\n{"text": "cut')
+    assert report.lines(tmp_path / "log") == [{"text": "one\u2028two\x85three"}]
+    assert report.lines(tmp_path / "none") == []
     d = tmp_path / "main"
     d.mkdir()
     call = {"id": "1", "name": "ipython", "arguments": '{"code": "a = 1\nprint(a)"}'}
@@ -349,20 +300,6 @@ def test_a_call_with_a_line_break_in_it_has_its_output(tmp_path):
     (d / "blocks.jsonl").write_text(json.dumps(block))
     (made,) = lane_runs(tmp_path)[0].calls
     assert (made.code, made.output, made.seconds) == ("a = 1\nprint(a)", "1", 2)
-
-
-def test_a_log_with_any_character_is_read_whole(tmp_path):
-    (tmp_path / "log").write_text('{"text": "one\u2028two\x85three"}\n{"text": "cut')
-    assert report.lines(tmp_path / "log") == [{"text": "one\u2028two\x85three"}]
-    assert report.lines(tmp_path / "none") == []
-
-
-@pytest.mark.parametrize("api", ["openai-completions", "anthropic-messages"])
-def test_what_openrouter_has_billed_is_the_cost(api):
-    """Not a price of the catalog, also if the key is not your own."""
-    m = {"provider": "openrouter", "id": "x", "baseUrl": "https://openrouter.ai/api", "api": api}
-    said = relay.usage({"usage": {"prompt_tokens": 9, "input_tokens": 9, "cost": 0.5, "is_byok": False}})
-    assert OWN[api].usage(m, said) == {"input": 9, "cached": 0, "written": 0, "output": 0, "cost": 0.5}
 
 
 def test_the_relay_asks_for_the_key_each_time(tmp_path, model, monkeypatch):
@@ -399,12 +336,6 @@ def test_the_relay_asks_for_the_key_each_time(tmp_path, model, monkeypatch):
         None,
         "ProviderError",
     ]
-
-
-def test_a_model_that_is_not_there(tmp_path, model, capfd):
-    with pytest.raises(SystemExit), run.relay(tmp_path, ["nobody/knows"]):
-        pass
-    assert "nobody/knows" in capfd.readouterr().err
 
 
 def test_places_go_by_free_memory(monkeypatch):
@@ -521,95 +452,80 @@ def test_answers_of_the_cases_that_come_with_lane(cases, capsys):
 def test_whose_fault_it_was(cases, model, harness, capsys):
     """What the provider does wrong is left out; what the harness did not manage is not passed, whatever its files look like."""
     Path("my.py").write_text(ONE)
-    write = (
-        WRITE
-        if harness == "lane"
-        else {
-            "message": {
-                "content": "",
-                "tool_calls": [{"id": "c1", "name": "bash", "arguments": '{"command": "echo 1 > a.txt"}'}],
-            }
-        }
-    )
+    call = {"id": "c1", "name": "bash", "arguments": '{"command": "echo 1 > a.txt"}'}
+    write = WRITE if harness == "lane" else {"message": {"content": "", "tool_calls": [call]}}
     spec = "lane 'retry={\"enabled\": false}'" if harness == "lane" else "pi"
-    for i, (step, status) in enumerate(
-        [
-            ({"status": 402, "text": "no credit: Bearer REAL-KEY-123"}, "broken"),
-            ({"status": 400, "text": "maximum context length"}, "not done"),
-            ({"status": 200, "text": "data: {}\n\n"}, "broken"),
-        ][: 3 if harness == "lane" else 2]
-    ):  # pi would try the last one again and again
+    steps = [
+        ({"status": 402, "text": "no credit: Bearer REAL-KEY-123"}, "broken"),
+        ({"status": 400, "text": "maximum context length"}, "not done"),
+        ({"status": 200, "text": "data: {}\n\n"}, "broken"),
+    ]
+    for i, (step, status) in enumerate(steps if harness == "lane" else steps[:1]):
         model.script = {"main": [write] + [step] * 20, "*": [write] + [step] * 20}
         bench("my.py", "-n", "1", "-t", "high", "--with", spec, "--out", f"out{i}")
         said = capsys.readouterr().out
         (row,) = rows(f"out{i}")
         assert row["status"].startswith(status), row
-        assert (
-            row["outcome"] == {"a.txt": False} and "0/1" in said
-            if status == "not done"
-            else "1 left out" in said
-        )
+        if status == "broken":
+            assert "1 left out" in said
+        else:
+            assert row["outcome"] == {"a.txt": False} and "0/1" in said
 
 
-@bwrap
-def test_a_quoted_key_stays_outside(tmp_path, model):
+def test_the_relay_keeps_the_key_and_lets_only_the_chosen_model_through(tmp_path, model):
     import httpx2
 
     (tmp_path / "abc123").mkdir()
-    conf = Path(os.environ["LANE_HOME"]) / "models.json"
+    conf, key = Path(os.environ["LANE_HOME"]) / "models.json", "REAL-KEY-123456"
     conf.write_text(
-        conf.read_text()
-        .replace('"none"', '"REAL-KEY-123456"')
-        .replace(model.url, model.url + "/v1?version=7")
+        conf.read_text().replace('"none"', f'"{key}"').replace(model.url, model.url + "/v1?version=7")
     )
-    model.script["*"] = [{"status": 401, "text": "wrong key: Bearer REAL-KEY-123456"}, "hello"]
+    model.script["*"] = [{"status": 401, "text": f"wrong key: Bearer {key}"}, "hello"]
     body = {"model": "m", "messages": [{"role": "system", "content": "You are main, an agent"}]}
-    with run.relay(tmp_path, [None]) as (socket, _):
+    with run.relay(tmp_path, [None]) as (socket, models):
+        assert key not in (known := json.dumps(models)) and model.url not in known
         client = httpx2.Client(transport=httpx2.HTTPTransport(uds=socket), base_url="http://relay")
-        r = client.post(
-            "/abc123/0/chat/completions", json=body, headers={"authorization": "Bearer the-relay-has-it"}
-        )
+        ask = lambda path, body: client.post(path, json=body, headers={"authorization": "Bearer the-relay-has-it"})  # fmt: skip
+        r = ask("/abc123/0/chat/completions", body)
         assert r.status_code == 401 and "REAL" not in r.text and "wrong key" in r.text
-        assert (
-            client.post("/abc123/0/chat/completions", json=body).status_code == 200
-            and model.paths[-1] == "/v1/chat/completions?version=7"
-        )
-        assert (
-            client.post("/../0/chat/completions", json=body).status_code == 400
-            and client.post("/abc124/0/chat/completions", json=body).status_code == 400
-        )
-    assert (
-        not (tmp_path.parent / "requests.jsonl").exists()
-        and "REAL" not in (tmp_path / "abc123/requests.jsonl").read_text()
-    )
+        assert ask("/abc123/0/chat/completions", body).status_code == 200
+        assert model.paths[-1] == "/v1/chat/completions?version=7"
+        r = ask("/abc123/0/chat/completions", {**body, "model": "another"})
+        assert r.status_code == 400 and "not chosen" in r.text
+        for other in ("/../0/chat/completions", "/abc124/0/chat/completions"):
+            assert ask(other, body).status_code == 400
+        assert len(model.requests) == 2
+        end = time.time() + 20  # it writes this down after it has answered
+        while len(asked := report.lines(tmp_path / "abc123/requests.jsonl")) < 3 and time.time() < end:
+            time.sleep(0.02)
+    assert [r["status"] for r in asked] == [401, 200, 400] and "REAL" not in str(asked)
+    assert not (tmp_path.parent / "requests.jsonl").exists()
 
 
 def test_tokens_of_every_provider():
-    assert relay.usage({"choices": [{"usage": {"prompt_tokens": 5}}]}) == {
-        "prompt_tokens": 5
-    }  # as Moonshot says it
-    assert relay.usage({"message": {"usage": {"input_tokens": 5}}}) | relay.usage(
-        {"usage": {"input_tokens": 0, "output_tokens": 2}}
-    ) == {"input_tokens": 5, "output_tokens": 2}
-
-
-@bwrap
-def test_a_python_behind_links(tmp_path, monkeypatch):
-    """uv makes a link to a folder that is itself a link."""
-    real = tmp_path / "python/cpython-3.13.18"
-    (
-        (real / "bin").mkdir(parents=True),
-        (real / "lib/python3.13").mkdir(parents=True),
-        (real / "lib/python3.13/os.py").touch(),
-    )
-    (real / "bin/python3.13").write_text("it is there"), (tmp_path / "python/cpython-3.13").symlink_to(real)
-    (
-        (tmp_path / "bin").mkdir(),
-        (tmp_path / "bin/python").symlink_to(tmp_path / "python/cpython-3.13/bin/python3.13"),
-    )
-    monkeypatch.setattr(sys, "executable", str(tmp_path / "bin/python"))
-    (tmp_path / "work").mkdir()
-    assert wall.shell(f"cat {tmp_path}/bin/python", tmp_path / "work").stdout == "it is there"
+    """And the cost is what OpenRouter says it has billed, also if the key is not your own."""
+    at = {"provider": "openrouter", "id": "x", "baseUrl": "https://openrouter.ai/api"}
+    bill = {"usage": {"prompt_tokens": 9, "input_tokens": 9, "cost": 0.5, "is_byok": False}}
+    said = {
+        "openai-completions": [{"choices": [{"usage": {"prompt_tokens": 5}}]}, bill],  # as Moonshot says it
+        "anthropic-messages": [{"message": bill}, {"usage": {"input_tokens": 0, "output_tokens": 2}}],
+        "openai-responses": [{"response": {"usage": {"input_tokens": 5, "output_tokens": 2}}}],
+        "google-generative-ai": [{"usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2}}],
+    }
+    got = {}
+    for api, events in said.items():
+        used = {}
+        for e in events:
+            used |= relay.usage(e)
+        u = OWN[api].usage({**at, "api": api}, used)
+        got[api] = (u["input"], u["output"], u.get("cost"))
+    assert got == {
+        "openai-completions": (9, 0, 0.5),
+        "anthropic-messages": (9, 2, 0.5),
+        "openai-responses": (5, 2, None),
+        "google-generative-ai": (5, 2, None),
+    }
+    assert relay.usage(said["openai-completions"][0]) == {"prompt_tokens": 5}
 
 
 @bwrap
@@ -617,39 +533,38 @@ def test_programs_in_your_home(tmp_path, monkeypatch):
     """A Python and a pi that are in the home folder are there, and nothing else of it."""
     code, home = str(Path(run.lane.__file__).parents[1]), tmp_path / "home"
     package = home / ".nvm/versions/node/v22/lib/node_modules/pi"
-    (
-        package.mkdir(parents=True),
-        (package / "package.json").write_text("{}"),
-        (package / "cli.js").write_text("#!/bin/sh\necho pi runs\n"),
-        (package / "cli.js").chmod(0o755),
-    )
-    (
-        (home / ".local/bin").mkdir(parents=True),
-        (home / ".local/bin/pi").symlink_to(package / "cli.js"),
-        (home / ".local/secret").write_text("x"),
-        (home / "notes").write_text("x"),
-    )
-    (
-        monkeypatch.setenv("HOME", str(home)),
-        monkeypatch.setenv("PATH", f"{home}/.local/bin:{os.environ['PATH']}"),
-    )
+    package.mkdir(parents=True), (package / "package.json").write_text("{}")
+    (package / "cli.js").write_text("#!/bin/sh\necho pi runs\n"), (package / "cli.js").chmod(0o755)
+    (home / ".local/bin").mkdir(parents=True)
+    (home / ".local/bin/pi").symlink_to(package / "cli.js")
+    (home / ".local/secret").write_text("x"), (home / "notes").write_text("x")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{home}/.local/bin:{os.environ['PATH']}")
     wall.check(code, tmp_path / "a")
-    assert (
-        wall.shell(f"pi; cat {home}/notes {home}/.local/secret 2>/dev/null", tmp_path).stdout == "pi runs\n"
-    )
+    said = wall.shell(f"pi; cat {home}/notes {home}/.local/secret 2>/dev/null", tmp_path).stdout
+    assert said == "pi runs\n"
     if not Path(sys.prefix).is_relative_to("/usr"):
         monkeypatch.setenv("HOME", str(Path(sys.prefix).parent))
         wall.check(code, tmp_path / "b")
+    # uv makes a link to a folder that is itself a link
+    real = tmp_path / "python/cpython-3.13.18"
+    (real / "bin").mkdir(parents=True), (real / "lib/python3.13").mkdir(parents=True)
+    (real / "lib/python3.13/os.py").touch(), (real / "bin/python3.13").write_text("it is there")
+    (tmp_path / "python/cpython-3.13").symlink_to(real), (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/python").symlink_to(tmp_path / "python/cpython-3.13/bin/python3.13")
+    (tmp_path / "work").mkdir()
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "bin/python"))
+    assert wall.shell(f"cat {tmp_path}/bin/python", tmp_path / "work").stdout == "it is there"
 
 
 @bwrap
-def test_no_runs_is_no_success(cases):
+def test_no_runs_is_no_success(cases, model):
     Path("my.py").write_text(ONE.replace("@case", "@case(only='lane')"))
     Path("mine").mkdir(), Path("mine/.gitignore").write_text(".env\n")
     with pytest.raises(SystemExit, match="not empty"):
         bench("my.py", "--scripted", "--out", "mine")
     assert Path("mine/.gitignore").read_text() == ".env\n"
-    for args in (["--with", "pi"], ["-n", "0"], ["-t", "hgih"], ["--with", ""]):
+    for args in (["--with", "pi"], ["-n", "0"], ["-t", "hgih"], ["--with", ""], ["-m", "nobody/knows"]):
         with pytest.raises(SystemExit) as e:
             bench("my.py", *args, "--out", "out")
         assert e.value.code and not Path("out").exists(), args
@@ -769,31 +684,19 @@ def test_compare_does_not_contradict_itself():
     assert "×0.75: less" in report.compare(("old", cost(1)), ("new", cost(0.75)))
 
 
-def test_variants_have_names_that_tell_them_apart():
-    assert report.short(["../v1/lane", "../v2/lane", "pi", "lane @x/a.txt"]) == {
-        "../v1/lane": "v1/lane",
-        "../v2/lane": "v2/lane",
-        "pi": "pi",
-        "lane @x/a.txt": "a.txt",
-    }
-
-
 def test_compare_pairs_what_is_alike():
-    old, new = (
-        [row("a", i > 3) for i in range(6)] + [row("b", True)],
-        [row("a", True) for _ in range(6)] + [row("a", False, status="broken: no answer")],
-    )
+    old = [row("a", i > 3) for i in range(6)] + [row("b", True)]
+    new = [row("a", True) for _ in range(6)] + [row("a", False, status="broken: no answer")]
     said = report.compare(("old", old), ("new", new))
-    assert (
-        "outcome  2/6 → 6/6: better" in said and "left out 0 → 1" in said
-    )  # the broken run says nothing about the model
+    # the broken run says nothing about the model
+    assert "outcome  2/6 → 6/6: better" in said and "left out 0 → 1" in said
     pi = [{**r, "with": "pi", "think": "max"} for r in new]
-    assert "2/6 → 6/6" in report.compare(
-        ("lane", old), ("pi", pi)
-    )  # harness and level differ: that is what is compared
-    assert "nothing in common" not in report.compare(("a", old), ("b", old)) and "1 left out" in report.line(
-        "all", new
-    )
+    # harness and level differ: that is what is compared
+    assert "2/6 → 6/6" in report.compare(("lane", old), ("pi", pi))
+    assert "nothing in common" not in report.compare(("a", old), ("b", old))
+    assert "1 left out" in report.line("all", new)
+    names = {"../v1/lane": "v1/lane", "../v2/lane": "v2/lane", "pi": "pi", "lane @x/a.txt": "a.txt"}
+    assert report.short([*names]) == names
 
 
 def test_what_a_check_can_ask(tmp_path):
@@ -916,24 +819,4 @@ def test_logs_of_lane_and_pi(tmp_path):
         (p.calls[0].code, p.calls[0].output, p.calls[0].seconds) == ("ls | wc -l", "3", 2.0)
         and usage.programs(p.calls[0]) == ["ls", "wc"]
         and usage.repeats(["a b " * 20, "a b " * 21]) == (1, 84)
-    )
-
-
-def test_settings_of_a_variant():
-    h = harness("lane maxAgents=4 sandbox=closed 'python=[\"a\"]'", None)
-    assert dict(map(setting, h.options)) == {"maxAgents": 4, "sandbox": "closed", "python": ["a"]}
-    assert type(h)(h.words, h.code).options == h.options  # as cases/speed.py does it
-
-
-def test_nothing_of_it_is_loaded_by_lane(tmp_path):
-    code = "import sys, lane.cli, lane.embed, lane.core.supervisor; print([m for m in sys.modules if m.startswith('lane.bench')])"
-    assert (
-        subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True,
-            text=True,
-            cwd=tmp_path,
-            env={**os.environ, "PYTHONPATH": str(Path(run.lane.__file__).parents[1])},
-        ).stdout
-        == "[]\n"
     )

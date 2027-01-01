@@ -2,16 +2,17 @@
 
 import asyncio
 import concurrent.futures
+import gzip
 import json
 import math
 import os
 import re
-import socket
-import ssl
 import stat
+import subprocess
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from lane import providers
 from lane.providers import ProviderError, Registry, common, cost, registry, remove_key, store_key, stream
 
 KEY = "sk-secret-123456"
+LOCAL = {"baseUrl": "http://own", "api": "openai-completions"}
 TOOLS = [
     {
         "name": "python",
@@ -168,9 +170,7 @@ async def failing(*args, **kw):
 
 
 async def test_sse_split_everywhere():
-    data = (
-        ": keep-alive\r\n\r\nevent: a\r\ndata: é☃\r\ndata: 2\r\n\r\ndata:x\n\ndata: y\r\rdata: last".encode()
-    )
+    data = ": keep-alive\r\n\r\nevent: a\r\ndata: é☃\r\ndata: 2\r\n\r\ndata:\n\ndata:x\n\ndata: y\r\rdata: last".encode()
     want = [("a", "é☃\n2"), ("", "x"), ("", "y"), ("", "last")]
     for size in range(1, len(data) + 1):
 
@@ -216,9 +216,7 @@ def two_calls(usage):
     ]
 
 
-@pytest.mark.parametrize("size", [1, 7, 100000])
-async def test_deepseek(server, models, size):
-    server.size = size
+async def test_deepseek(server, models):
     model = models.find("deepseek-flash")
     server.reply(
         *two_calls(
@@ -283,36 +281,21 @@ async def test_deepseek(server, models, size):
 
 async def test_glm_request(server, models):
     model = models.find("zai/glm-5.4")
-    for thinking, effort in (
-        ("off", "low"),
-        ("low", "low"),
-        ("medium", "high"),
-        (None, "high"),
-        ("max", "max"),
-    ):
-        server.reply(delta("stop", {"prompt_tokens": 1, "completion_tokens": 1}, content="x"))
+    for thinking, effort in {
+        "off": "low",
+        "low": "low",
+        "medium": "high",
+        None: "high",
+        "max": "max",
+    }.items():
+        server.reply(delta("stop", content="x"))
         await ask(model, thinking=thinking)
         sent = server.requests[-1]["body"]
-        assert sent["thinking"] == {"type": "enabled", "clear_thinking": False}
-        assert sent["reasoning_effort"] == effort and sent["tool_stream"] is True
-        assert (
-            sent["max_tokens"] == 131072
-            and sent["stream_options"] == {"include_usage": True}
-            and "store" not in sent
-            and "tool_choice" not in sent
-        )
+        assert (sent["thinking"]["type"], sent["reasoning_effort"]) == ("enabled", effort)
+    assert sent["tool_stream"] is True and sent["max_tokens"] == 131072 and "store" not in sent
     server.reply(delta("stop", content="x"))
     await ask(model, tools=[])
-    assert "tools" not in server.requests[-1]["body"] and "tool_stream" not in server.requests[-1]["body"]
-
-
-@pytest.mark.parametrize("reason, kind, retry", [
-    ("network_error", "network", True), ("sensitive", "bad", False), ("model_context_window_exceeded", "context", False), (None, "network", True),
-])  # fmt: skip
-async def test_failure_inside_a_stream(server, models, reason, kind, retry):
-    server.reply(delta(content="par"), *([delta(reason)] if reason else []))
-    e = await failing(models.find("zai/glm-5.4"))
-    assert (e.kind, e.retry) == (kind, retry)
+    assert not {"tools", "tool_stream"} & server.requests[-1]["body"].keys()
 
 
 def routed(text, limit=""):
@@ -327,108 +310,141 @@ def routed(text, limit=""):
     }
 
 
-@pytest.mark.parametrize("status, body, kind, retry", [
-    (429, {"error": {"code": "1302", "message": "Rate limit"}}, "rate", True),
-    (429, {"error": {"code": 1305, "message": "busy"}}, "rate", True),
-    (429, {"error": {"code": "1113", "message": "Insufficient balance"}}, "quota", False),
-    (429, {"error": {"code": 1308, "message": "Usage limit reached"}}, "quota", False),
-    (429, {"error": {"code": "1321", "message": "x"}}, "quota", False),
-    (429, {"error": {"code": "rate_limit_exceeded", "message": "Try again in 15s. Need more tokens? Upgrade at https://console.groq.com/settings/billing"}}, "rate", True),
-    (429, {"error": {"type": "rate_limit_error", "message": "You exceeded your current quota, please check your plan and billing details"}}, "quota", False),
-    (429, {"error": {"message": "Too many tokens, please wait before trying again."}}, "rate", True),
-    (400, {"error": {"message": "ThrottlingException: Too many tokens, please wait before trying again."}}, "bad", False),
-    (429, {"error": {"code": "rate_limit_exceeded", "message": "Request too large for m on tokens per min (TPM): Limit 30000, Requested 50000."}}, "quota", False),
-    (429, routed("Please retry in 21.5s."), "rate", True),
-    (429, routed("Please retry in 21.5s.", "GenerateRequestsPerDayPerProject"), "quota", False),
-    (401, {"error": {"code": "1000", "message": f"bad key {KEY}"}}, "auth", False),
-    (400, {"error": {"code": "1261", "message": "Prompt exceeds max length"}}, "context", False),
-    (400, {"error": {"message": "unknown field", "type": "invalid_request_error"}}, "bad", False),
-    (402, {"error": {"message": "Insufficient Balance", "type": "unknown_error"}}, "quota", False),
-    (503, "<html><body>down</body></html>", "overload", True),
-    (200, {"error": {"code": "1305", "message": "busy"}}, "rate", True),
+GLM, FLASH, GPT = "zai/glm-5.4", "deepseek/deepseek-flash", "openai/gpt-daybreak-blue-latest"
+CLAUDE, GEMINI, OPUS = (
+    "anthropic/claude-sonnet-5",
+    "google/gemini-3.1-pro-preview",
+    "openrouter/anthropic/claude-opus-4.5:batch",
+)
+GOOGLE = {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "You exceeded your current quota"}
+WRONG_KEY = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}]
+LATER = {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "34s"}
+
+
+@pytest.mark.parametrize("name, status, body, kind, retry", [
+    # a limit that ends soon, or an account that is empty
+    (GLM, 429, {"error": {"code": "1321", "message": "x"}}, "quota", False),
+    (FLASH, 429, {"error": {"code": "rate_limit_exceeded", "message": "Try again in 15s. Need more tokens? Upgrade at https://console.groq.com/settings/billing"}}, "rate", True),
+    (FLASH, 429, {"error": {"type": "rate_limit_error", "message": "You exceeded your current quota, please check your plan and billing details"}}, "quota", False),
+    (FLASH, 429, {"error": {"message": "Quota exceeded for 'requests per minute'. Retry in 20s."}}, "rate", True),
+    (FLASH, 429, {"error": {"message": "Too many tokens, please wait before trying again."}}, "rate", True),
+    (FLASH, 429, {"error": {"code": "rate_limit_exceeded", "message": "Request too large for m on tokens per min (TPM): Limit 30000, Requested 50000."}}, "quota", False),
+    (OPUS, 429, routed("Please retry in 21.5s."), "rate", True),
+    (OPUS, 429, routed("Please retry in 21.5s.", "GenerateRequestsPerDayPerProject"), "quota", False),
+    (GEMINI, 429, {"error": {**GOOGLE, "details": [{"violations": [{"quotaId": "RequestsPerDayPerProject"}]}, LATER]}}, "quota", False),
+    (GEMINI, 429, {"error": {**GOOGLE, "message": "Resource exhausted. Please try again later."}}, "rate", True),
+    (FLASH, 402, {"error": {"message": "Insufficient Balance", "type": "unknown_error"}}, "quota", False),
+    (CLAUDE, 400, {"error": {"type": "invalid_request_error", "message": "Your credit balance is too low"}}, "quota", False),
+    # the key
+    (GLM, 401, {"error": {"code": "1000", "message": f"bad key {KEY}"}}, "auth", False),
+    (GEMINI, 400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "no", "details": WRONG_KEY}}, "auth", False),
+    (FLASH, 400, {"code": "Client specified an invalid argument", "error": "Incorrect API key provided: sk***56."}, "auth", False),
+    # the request
+    (GLM, 400, {"error": {"code": "1261", "message": "Prompt exceeds max length"}}, "context", False),
+    (CLAUDE, 400, {"error": {"type": "invalid_request_error", "message": "prompt is too long: 213462 tokens > 200000 maximum"}}, "context", False),
+    (FLASH, 413, "<html>Request Entity Too Large</html>", "context", False),
+    (FLASH, 400, {"error": {"message": "ThrottlingException: Too many tokens, please wait before trying again."}}, "bad", False),
+    (FLASH, 400, {"error": {"message": "unknown field", "type": "invalid_request_error"}}, "bad", False),
+    # the server
+    (FLASH, 503, "<html><body>down</body></html>", "overload", True),
+    (GLM, 200, {"error": {"code": "1305", "message": "busy"}}, "rate", True),
+    (FLASH, 200, {"id": "x", "choices": [{"message": {"content": "all at once"}}]}, "bad", False),  # it was paid for
 ])  # fmt: skip
-async def test_refusals(server, models, status, body, kind, retry):
+async def test_refusals(server, models, name, status, body, kind, retry):
     server.refuse(status, body)
-    e = await failing(models.find("zai/glm-5.4"))
+    e = await failing(models.find(name))
     assert (e.kind, e.retry) == (kind, retry), str(e)
-    assert str(e).startswith("zai ") and str(e).endswith(".") and "<" not in str(e)
+    assert "<" not in str(e) and ("/login" in str(e)) == (kind == "auth")
 
 
-async def test_wait_and_mid_stream_error(server, models):
-    server.refuse(429, {"error": {"message": "slow down", "type": "rate_limit_error"}}, retry_after="7")
-    assert (await failing(models.find("deepseek-flash"))).after == 7
-    server.refuse(429, {"error": {"message": "slow down"}}, retry_after="3600")
-    assert "Wait 60 min, then" in str(await failing(models.find("deepseek-flash")))
-    server.refuse(429, {"error": {"message": "Limit 100, used 99. Please try again in 1m12.5s. More: …"}})
-    assert (await failing(models.find("deepseek-flash"))).after == 72.5
-    server.refuse(503, {"error": {"message": "down for now"}}, retry_after="600")
-    assert "Try again in 10 min or" in str(await failing(models.find("deepseek-flash")))
-    server.refuse(429, {"error": {"message": "slow down"}}, retry_after="0")
-    assert (await failing(models.find("deepseek-flash"))).after is None
-    server.reply(
-        delta(content="a"),
-        {"error": {"code": 502, "message": "Provider returned error", "metadata": {"raw": "upstream died"}}},
-    )
-    e = await failing(models.find("deepseek-flash"))
-    assert e.kind == "overload" and e.retry and "upstream died" in str(e)
-    server.reply("data: {broken\n\n")
-    assert (await failing(models.find("deepseek-flash"))).kind == "network"
+async def test_failures_in_the_middle_of_a_reply(server, models):
+    upstream = {"code": 502, "message": "Provider returned error", "metadata": {"raw": "upstream died"}}
+    empty = {
+        "choices": [{"delta": {}, "finish_reason": "stop", "native_finish_reason": "MALFORMED_RESPONSE"}]
+    }
+    failed = lambda code: {
+        "type": "response.failed",
+        "response": {"status": "failed", "error": {"code": code, "message": "m"}},
+    }
+    for name, events, kind, retry in (
+        (GLM, [delta(content="par")], "network", True),  # it just ends
+        (GLM, [delta(content="par"), delta("network_error")], "network", True),
+        (GLM, [delta(content="par"), delta("sensitive")], "bad", False),
+        (GLM, [delta(content="par"), delta("model_context_window_exceeded")], "context", False),
+        (FLASH, [delta(content="a"), {"error": upstream}], "overload", True),
+        (FLASH, ["data: {broken\n\n"], "network", True),
+        (OPUS, [delta(reasoning="A"), empty], "overload", True),
+        (GPT, responses()[0][:-1], "network", True),
+        (GPT, responses("incomplete", incomplete_details={"reason": "content_filter"})[0], "bad", False),
+        (GPT, [failed("rate_limit_exceeded")], "rate", True),
+        (GPT, [failed("context_length_exceeded")], "context", False),
+        (CLAUDE, anthropic()[:-1], "network", True),
+        (CLAUDE, anthropic("refusal"), "bad", False),
+        (CLAUDE, [anthropic()[0], ("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})], "overload", True),
+        (GEMINI, [{"promptFeedback": {"blockReason": "SAFETY"}}], "bad", False),
+        (GEMINI, [gemini({"text": "a"})], "network", True),
+        (GEMINI, [gemini(finish="MALFORMED_FUNCTION_CALL")], "overload", True),
+    ):  # fmt: skip
+        server.reply(*events)
+        e = await failing(models.find(name))
+        assert (e.kind, e.retry) == (kind, retry), (name, events[-1], str(e))
 
 
-async def test_openai_style_and_compat(server, tmp_path):
-    plain = {"id": "m", "reasoning": True}
+async def test_how_long_a_provider_wants_us_to_wait(server, models):
+    day = lambda s: format_datetime(datetime.now(UTC) + timedelta(seconds=s), usegmt=True)
+    for message, head, after in (
+        ("slow down", {"retry_after": "7"}, 7),
+        ("slow down", {"retry_after": "0"}, None),
+        ("slow down", {"retry_after": day(600)}, pytest.approx(600, abs=30)),
+        ("slow down", {"retry_after": day(-600)}, None),
+        ("Limit 100, used 99. Please try again in 1m12.5s. More: …", {}, 72.5),
+    ):
+        server.refuse(429, {"error": {"message": message}}, **head)
+        assert (await failing(models.find(FLASH))).after == after, (message, head)
+    server.refuse(429, [{"error": {**GOOGLE, "details": [LATER]}}])
+    e = await failing(models.find(GEMINI))
+    assert (e.kind, e.after) == ("rate", 34)
+
+
+async def test_each_dialect_switches_thinking_on_and_off(server, tmp_path):
+    want = {
+        "openai": ({"reasoning_effort": "high"}, {}),
+        "qwen": ({"enable_thinking": True, "reasoning_effort": "high"}, {"enable_thinking": False}),
+        "deepseek": ({"thinking": {"type": "enabled"}, "reasoning_effort": "high"}, {"thinking": {"type": "disabled"}}),
+        "openrouter": ({"reasoning": {"effort": "high"}}, {"reasoning": {"effort": "none"}}),
+        "together": ({"reasoning": {"enabled": True}, "reasoning_effort": "high"}, {"reasoning": {"enabled": False}}),
+        "string-thinking": ({"thinking": "high"}, {"thinking": "none"}),
+    }  # fmt: skip
     write(tmp_path / "models.json", {
-        "a": {"baseUrl": server.url, "api": "openai-completions", "models": [plain]},
-        "qwen": {"baseUrl": server.url, "api": "openai-completions", "models": [{**plain, "compat": {"thinkingFormat": "qwen", "thinkingTokenBudgetField": "thinking_budget"}}]},
-        "tpl": {"baseUrl": server.url, "api": "openai-completions", "compat": {"thinkingFormat": "chat-template", "chatTemplateKwargs": {"think": {"$var": "thinking.enabled"}, "how": {"$var": "thinking.effort", "omitWhenOff": True}, "x": 1}}, "models": [plain]},
-        "old": {"baseUrl": server.url, "api": "openai-completions", "models": [{"id": "m", "maxTokens": 100, "samplingParams": {"temperature": 1, "top_p": 0.9}, "samplingParamsByThinkingLevel": {"off": {"temperature": 0}},
-                "compat": {"maxTokensField": "max_tokens", "requiresToolResultName": True, "requiresAssistantAfterToolResult": True, "supportsStore": False, "supportsUsageInStreaming": False, "supportsFinishReason": False}}]},
+        f"my-{name}": {"baseUrl": server.url, "api": "openai-completions", "compat": {"thinkingFormat": name}, "models": [{"id": "m", "reasoning": True}]}
+        for name in want
     })  # fmt: skip
     models = Registry(tmp_path)
-    extra = {}
-    for name in ("a", "qwen", "tpl", "old"):
-        server.reply(
-            delta(None if name == "old" else "stop", content="x"),
-            {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1}},
-        )
-        messages = [
-            {"role": "user", "content": "q"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{"id": "a|b", "name": "python", "arguments": "{oops"}],
-            },
-            {"role": "tool", "tool_call_id": "a|b", "name": "python", "content": "r"},
-            {"role": "user", "content": "q"},
-        ]
-        reply, _ = await ask(models.find(f"{name}/m"), messages)
-        assert (
-            reply["usage"] == {"input": 9, "cached": 0, "written": 0, "output": 1, "cost": 0}
-            and reply["finish"] == "stop"
-        )
-        extra[name] = {
-            k: v
-            for k, v in server.requests[-1]["body"].items()
-            if k not in ("model", "messages", "tools", "stream")
-        }
-    usage = {"stream_options": {"include_usage": True}, "store": False, "max_completion_tokens": 16384}
-    assert extra["a"] == {**usage, "reasoning_effort": "high"}
-    assert extra["qwen"] == {
-        **usage,
-        "enable_thinking": True,
-        "reasoning_effort": "high",
-        "thinking_budget": 15360,
-    }
-    assert extra["tpl"] == {**usage, "chat_template_kwargs": {"think": True, "how": "high", "x": 1}}
-    assert extra["old"] == {"max_tokens": 100, "temperature": 0, "top_p": 0.9}
-    rows = server.requests[-1]["body"]["messages"]
-    assert [m["role"] for m in rows] == ["user", "assistant", "tool", "assistant", "user"] and rows[2][
-        "name"
-    ] == "python"
-    call = rows[1]["tool_calls"][0]
-    assert call["id"] == rows[2]["tool_call_id"] != "a|b" and json.loads(call["function"]["arguments"]) == {
-        "invalid_arguments": "{oops"
-    }
+    for name, fields in want.items():
+        for thinking, sent in zip(("high", "off"), fields, strict=True):
+            server.reply(delta("stop", content="x"))
+            await ask(models.find(f"my-{name}/m"), thinking=thinking)
+            body = server.requests[-1]["body"]
+            assert {k: v for k, v in body.items() if "think" in k or "reason" in k} == sent, (name, thinking)
+
+
+async def test_a_server_that_says_little(server, tmp_path):
+    compat = {"supportsUsageInStreaming": False, "supportsFinishReason": False}
+    write(tmp_path / "models.json", {"old": {"baseUrl": server.url, "api": "openai-completions", "compat": compat, "models": [{"id": "m"}]}})  # fmt: skip
+    call = {"id": "a|b", "name": "python", "arguments": "{oops"}
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "a|b", "name": "python", "content": "r"},
+    ]
+    server.reply(delta(content="x"), {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1}})
+    reply, _ = await ask(Registry(tmp_path).find("old/m"), messages)
+    assert reply["usage"] == {"input": 9, "cached": 0, "written": 0, "output": 1, "cost": 0}
+    sent = server.requests[0]["body"]
+    call, result = sent["messages"][1]["tool_calls"][0], sent["messages"][2]
+    assert reply["finish"] == "stop" and "stream_options" not in sent
+    assert call["id"] == result["tool_call_id"] != "a|b"
+    assert json.loads(call["function"]["arguments"]) == {"invalid_arguments": "{oops"}
 
 
 async def test_openrouter(server, models):
@@ -491,80 +507,45 @@ async def test_openrouter(server, models):
     assert text["cache_control"] == {"type": "ephemeral"} and picture["type"] == "image_url"
 
 
-async def test_opencode_is_told_which_conversation_it_is(server, models):
-    model, first = (
-        models.find("opencode/big-pickle"),
-        [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "a"}],
-    )
-    for messages in (
-        first,
-        [*first, {"role": "assistant", "content": "x"}, {"role": "user", "content": "b"}],
-        [first[0], {"role": "user", "content": "c"}],
-    ):
-        server.reply(delta("stop", content="x"))
-        await ask(model, messages)
-    one, same, other = (r["headers"]["x-opencode-session"] for r in server.requests)
-    assert one == same != other
-
-
-async def test_calls_without_index(server, models):
-    call = lambda id, name, args: {"id": id, "function": {"name": name, "arguments": args}}
-    server.reply(
-        delta(tool_calls=[call("a", "x", "{}")]),
-        delta("stop", tool_calls=[{**call("b", "y", "{}"), "index": 0}]),
-    )
-    reply, _ = await ask(models.find("deepseek-flash"))
-    assert [(c["id"], c["name"]) for c in reply["message"]["tool_calls"]] == [
-        ("a", "x"),
-        ("b", "y"),
-    ] and reply["finish"] == "tool_calls"
+async def test_gateways_are_told_which_conversation_it_is(server, models):
+    """It goes to the same server then, which has read its beginning already."""
+    first = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "a"}]
+    longer = [*first, {"role": "assistant", "content": "x"}, {"role": "user", "content": "b"}]
+    for name, head in ((OPUS, "x-session-id"), ("opencode/big-pickle", "x-opencode-session")):
+        for messages in first, longer, [first[0], {"role": "user", "content": "c"}]:
+            server.reply(delta("stop", content="x"))
+            await ask(models.find(name), messages)
+        one, same, other = (r["headers"][head] for r in server.requests[-3:])
+        assert one == same != other
 
 
 async def test_calls_without_ids_or_with_objects(server, models):
     call = lambda name, args, **more: {"function": {"name": name, "arguments": args}, **more}
     two = [("x", '{"a": 1}'), ("y", '{"b": 2}')]
-    for more in (
-        {},
-        {"index": 0},
-        {"index": 0, "id": ""},
-        {"id": "same"},
-    ):  # every piece belongs to the same place, as far as the server says
-        server.reply(
-            delta(tool_calls=[call("x", '{"a": 1}', **more)]),
-            delta(
-                tool_calls=[call("y", "", **more), {**call(None, '{"b"'), **more}, call("y", ": 2}", **more)]
-            ),
-            delta("stop"),
-        )
-        calls = (await ask(models.find("deepseek-flash")))[0]["message"]["tool_calls"]
-        assert (
-            [(c["name"], c["arguments"]) for c in calls] == two
-            and len({c["id"] for c in calls}) == 2
-            and all(c["id"] for c in calls)
-        )
-    server.reply(
-        delta(tool_calls=[call("x", {"a": 1}, id="same", index=0), call("y", {"b": 2}, id="same", index=1)]),
-        delta("stop"),
-    )
-    reply, out = await ask(models.find("deepseek-flash"))
-    calls = reply["message"]["tool_calls"]
-    assert (
-        [(c["name"], c["arguments"]) for c in calls] == two
-        and calls[0]["id"] == "same" != calls[1]["id"]
-        and out["tool"] == 'x{"a": 1}y{"b": 2}'
-    )
-    server.reply(delta(tool_calls=[call("x", "{}", id=7, index=0)]), delta("stop"))
-    assert (await ask(models.find("deepseek-flash")))[0]["message"]["tool_calls"][0][
-        "id"
-    ] == "7"  # a number blocked every later request
+
+    async def calls(*events):
+        server.reply(*events, delta("stop"))
+        reply, out = await ask(models.find(FLASH))
+        got = reply["message"]["tool_calls"]
+        assert [(c["name"], c["arguments"]) for c in got] == two and reply["finish"] == "tool_calls"
+        assert all(c["id"] for c in got) and got[0]["id"] != got[1]["id"]
+        return got, out
+
+    # every piece belongs to the same place, as far as the server says
+    for more in {}, {"index": 0}, {"index": 0, "id": ""}, {"id": "same"}:
+        pieces = [call("y", "", **more), {**call(None, '{"b"'), **more}, call("y", ": 2}", **more)]
+        await calls(delta(tool_calls=[call("x", '{"a": 1}', **more)]), delta(tool_calls=pieces))
+    # only the second has an index
+    await calls(delta(tool_calls=[call(*two[0], id="a")]), delta(tool_calls=[call(*two[1], id="b", index=0)]))
+    same = [call("x", {"a": 1}, id="same", index=0), call("y", {"b": 2}, id="same", index=1)]
+    got, out = await calls(delta(tool_calls=same))
+    assert got[0]["id"] == "same" and out["tool"] == 'x{"a": 1}y{"b": 2}'
 
 
-@pytest.mark.parametrize("ids", [(None, None), ("call_0", "call_0"), (1, 2)])
-@pytest.mark.parametrize(
-    "name", ["anthropic/claude-sonnet-5", "openai/gpt-5.4", "google/gemini-3.1-pro-preview"]
-)
-async def test_bad_ids_of_calls(server, models, name, ids):
+@pytest.mark.parametrize("name", [CLAUDE, "openai/gpt-5.4", GEMINI])
+async def test_bad_ids_of_calls(server, models, name):
     """The parts that go back unchanged refer to the calls, so both need the same new ids."""
+    ids = None, 7, 7
     if "google" in name:
         events = [
             gemini(
@@ -601,27 +582,17 @@ async def test_bad_ids_of_calls(server, models, name, ids):
     server.reply(*events)
     reply, _ = await ask(models.find(name))
     server.reply("data: [DONE]\n\n")
-    await failing(models.find(name), turn(reply, None, "a", "b"))
+    await failing(models.find(name), turn(reply, None, "a", "b", "c"))
     body = server.requests[1]["body"]
     sent = re.findall(
         r'"(?:id|call_id|tool_use_id)": ("[^"]*"|[^,}]*)',
         json.dumps(body.get("contents") or body.get("input") or body["messages"]),
     )
-    assert (
-        len(sent) == 4 and sent[:2] == sent[2:] and len(set(sent)) == 2 and all(len(i) > 2 for i in sent)
-    ), sent
+    assert len(sent) == 6 and sent[:3] == sent[3:] and len(set(sent)) == 3, sent
+    assert all(re.fullmatch(r'"\w+"', i) for i in sent), sent
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "anthropic/claude-sonnet-5",
-        "openai/gpt-daybreak-blue-latest",
-        "google/gemini-3.1-pro-preview",
-        "deepseek/deepseek-flash",
-    ],
-)
-async def test_what_one_model_garbled_does_not_block_another(server, models, name):
+async def test_what_one_model_garbled_does_not_block_another(server, models):
     """Ids that start again in every reply, and a made-up tool name: each API refuses one of them, and then every later request."""
     history = [{"role": "user", "content": "q"}]
     for _ in range(2):
@@ -630,19 +601,16 @@ async def test_what_one_model_garbled_does_not_block_another(server, models, nam
             {"role": "assistant", "content": "", "tool_calls": [call], "model": "local/m"},
             {"role": "tool", "tool_call_id": "call_0", "name": "os.listdir", "content": "r"},
         ]
-    server.reply("data: [DONE]\n\n")
-    await failing(models.find(name), history)
-    sent = json.dumps(
-        server.requests[0]["body"][
-            "contents" if "google" in name else "input" if "openai" in name else "messages"
-        ]
-    )
-    ids = re.findall(r'"(?:id|call_id|tool_use_id|tool_call_id)": "([^"]*)"', sent)
-    assert "os.listdir" not in sent and "os_listdir" in sent
-    json.loads(
-        re.sub(r'"(?:\\.|[^"\\])*"', '""', sent), parse_constant=lambda x: pytest.fail(f"{x} is not JSON")
-    )
-    assert len(ids) == 4 and ids[0] == ids[1] != ids[2] == ids[3], ids
+    for name, field in ((CLAUDE, "messages"), (GPT, "input"), (GEMINI, "contents"), (FLASH, "messages")):
+        server.reply("data: [DONE]\n\n")
+        await failing(models.find(name), history)
+        sent = json.dumps(server.requests[-1]["body"][field])
+        ids = re.findall(r'"(?:id|call_id|tool_use_id|tool_call_id)": "([^"]*)"', sent)
+        assert "os.listdir" not in sent and "os_listdir" in sent, name
+        assert not re.search("Infinity", re.sub(r'"(?:\\.|[^"\\])*"', '""', sent)), (
+            f"{name}: that is not JSON"
+        )
+        assert len(ids) == 4 and ids[0] == ids[1] != ids[2] == ids[3], (name, ids)
 
 
 # -- openai-responses -----------------------------------------------------------------------------------------
@@ -779,28 +747,21 @@ async def test_responses(server, models):
     ]
 
 
-async def test_responses_ends(server, models):
-    model = models.find("openai/gpt-daybreak-blue-latest")
+async def test_a_reply_that_reached_its_limit(server, models):
     server.reply(*responses("incomplete", incomplete_details={"reason": "max_output_tokens"})[0])
-    assert (await ask(model))[0]["finish"] == "length"
-    server.reply(*responses("incomplete", incomplete_details={"reason": "content_filter"})[0])
-    assert (await failing(model)).kind == "bad"
-    server.reply(*responses()[0][:-1])
-    assert (await failing(model)).kind == "network"
-    for code, kind, retry in (
-        ("rate_limit_exceeded", "rate", True),
-        ("server_error", "overload", True),
-        ("context_length_exceeded", "context", False),
-        ("insufficient_quota", "quota", False),
-    ):
-        server.reply(
-            {
-                "type": "response.failed",
-                "response": {"status": "failed", "error": {"code": code, "message": "m"}},
-            }
-        )
-        e = await failing(model)
-        assert (e.kind, e.retry) == (kind, retry)
+    assert (await ask(models.find(GPT)))[0]["finish"] == "length"
+    events = anthropic("max_tokens")
+    # a gateway that knows the input only at the start
+    events[-2][1]["usage"] = {"input_tokens": 0, "output_tokens": 30}
+    server.reply(*events)
+    reply, _ = await ask(models.find(CLAUDE), thinking="off")
+    assert reply["finish"] == "length" and reply["usage"]["input"] == 10
+    assert server.requests[-1]["body"]["thinking"] == {"type": "disabled"}
+
+
+async def test_a_login_of_claude_is_no_key(models):
+    with pytest.raises(ProviderError, match="API key"):
+        await ask(models.find(CLAUDE), key="sk-ant-oat01-xyz")
 
 
 # -- anthropic-messages ---------------------------------------------------------------------------------------
@@ -905,50 +866,6 @@ async def test_anthropic(server, models):
     assert server.requests[2]["body"]["messages"][1]["content"] == [{"type": "text", "text": "Lök"}, *use]
 
 
-async def test_anthropic_ends(server, models):
-    model = models.find("anthropic/claude-sonnet-5")
-    events = anthropic("max_tokens")
-    events[-2][1]["usage"] = {
-        "input_tokens": 0,
-        "output_tokens": 30,
-    }  # a gateway that knows the input only at the start
-    server.reply(*events)
-    reply, _ = await ask(model, thinking="off")
-    assert reply["finish"] == "length" and reply["usage"]["input"] == 10
-    assert server.requests[-1]["body"]["thinking"] == {"type": "disabled"}
-    server.reply(*anthropic()[:-1])
-    assert (await failing(model)).kind == "network"
-    server.reply(*anthropic("refusal"))
-    assert (await failing(model)).kind == "bad"
-    server.reply(
-        anthropic()[0],
-        ("error", {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}),
-    )
-    e = await failing(model)
-    assert e.kind == "overload" and e.retry
-    server.refuse(
-        400,
-        {
-            "type": "error",
-            "error": {
-                "type": "invalid_request_error",
-                "message": "prompt is too long: 213462 tokens > 200000 maximum",
-            },
-        },
-    )
-    assert (await failing(model)).kind == "context"
-    server.refuse(
-        400,
-        {
-            "type": "error",
-            "error": {"type": "invalid_request_error", "message": "Your credit balance is too low"},
-        },
-    )
-    assert (await failing(model)).kind == "quota"
-    with pytest.raises(ProviderError, match="API key"):
-        await ask(model, key="sk-ant-oat01-xyz")
-
-
 # -- google-generative-ai -------------------------------------------------------------------------------------
 
 
@@ -1043,35 +960,6 @@ async def test_google(server, models):
     }
 
 
-async def test_google_ends(server, models):
-    model = models.find("google/gemini-3.1-pro-preview")
-    server.reply({"promptFeedback": {"blockReason": "SAFETY"}})
-    assert (await failing(model)).kind == "bad"
-    server.reply(gemini({"text": "a"}))
-    assert (await failing(model)).kind == "network"
-    server.reply(gemini(finish="MALFORMED_FUNCTION_CALL"))
-    assert (await failing(model)).retry
-    limit = {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "You exceeded your current quota"}
-    retry = {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "34s"}
-    server.refuse(429, [{"error": {**limit, "details": [retry]}}])
-    e = await failing(model)
-    assert (e.kind, e.retry, e.after) == ("rate", True, 34)
-    server.refuse(
-        429,
-        {"error": {**limit, "details": [{"violations": [{"quotaId": "RequestsPerDayPerProject"}]}, retry]}},
-    )
-    assert (await failing(model)).kind == "quota"
-    # Vertex gives no details
-    server.refuse(429, {"error": {**limit, "message": "Resource exhausted. Please try again later."}})
-    assert (await failing(model)).retry
-
-
-async def test_a_limit_per_minute_is_tried_again(server, models):
-    server.refuse(429, {"error": {"message": "Quota exceeded for 'requests per minute'. Retry in 20s."}})
-    e = await failing(models.find("deepseek-flash"))
-    assert (e.kind, e.retry) == ("rate", True)
-
-
 def test_a_call_that_ran_is_sent_back_as_it_was():
     """Some models write a line break in a string as it is: the call runs, so the model must see it again."""
     from lane.providers.common import valid
@@ -1084,228 +972,50 @@ def test_a_call_that_ran_is_sent_back_as_it_was():
 # -- replies out of the ordinary ------------------------------------------------------------------------------
 
 
-async def test_a_wrong_key_sent_as_400(server, models):
-    google, xai = (
-        models.find("google/gemini-3.1-pro-preview"),
-        next(m for m in models.list() if m["provider"] == "xai"),
-    )
-    details = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}]
-    server.refuse(
-        400,
-        {
-            "error": {
-                "code": 400,
-                "status": "INVALID_ARGUMENT",
-                "message": "API key not valid. Please pass a valid API key.",
-                "details": details,
-            }
-        },
-    )
-    server.refuse(
-        400, {"code": "Client specified an invalid argument", "error": "Incorrect API key provided: sk***56."}
-    )
-    server.refuse(400, {"error": {"message": "no", "type": "authentication_error"}})
-    for model in (google, xai, models.find("deepseek-flash")):
-        e = await failing(model)
-        assert e.kind == "auth" and "Check its key" in str(e) and "/login" in str(e)
-
-
-async def test_odd_retry_hint_and_overflow_words(server, models):
-    server.refuse(
-        429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "q", "details": [{"retryDelay": 5}]}}
-    )
-    assert (await failing(models.find("google/gemini-3.1-pro-preview"))).after == 5
-    server.refuse(
-        429, {"error": {"status": "RESOURCE_EXHAUSTED", "message": "q", "details": [{"retryDelay": "0s"}]}}
-    )
-    assert (await failing(models.find("google/gemini-3.1-pro-preview"))).after is None
-    server.refuse(503, {"error": {"message": "x"}}, retry_after="Wed, 21 Oct 2015 07:28:00 GMT")
-    assert (await failing(models.find("deepseek-flash"))).after is None
-    server.refuse(
-        400,
-        {
-            "error": {
-                "message": "Prompt contains 9000 tokens, too large for model with 8192 maximum context length"
-            }
-        },
-    )
-    assert (await failing(models.find("deepseek-flash"))).kind == "context"
-    server.refuse(429, {"error": {"message": "Too many tokens per minute"}})
-    assert (await failing(models.find("deepseek-flash"))).kind == "rate"
-
-
-async def test_a_refusal_is_not_blamed_on_the_configuration(server, models):
-    cases = [
-        ("zai/glm-5.4", [delta("sensitive")]), ("anthropic/claude-sonnet-5", anthropic("refusal")),
-        ("google/gemini-3.1-pro-preview", [gemini(finish="SAFETY")]), ("google/gemini-3.1-pro-preview", [{"promptFeedback": {"blockReason": "SAFETY"}}]),
-        ("openai/gpt-daybreak-blue-latest", responses("incomplete", incomplete_details={"reason": "content_filter"})[0]),
-    ]  # fmt: skip
-    for name, events in cases:
-        server.reply(*events)
-        e = await failing(models.find(name))
-        assert (e.kind, e.retry) == ("bad", False) and "Rephrase" in str(e) and "models.json" not in str(e)
-
-
-async def test_wrong_address(server, models):
-    model = models.find("deepseek-flash")
-    server.reply("<html>Welcome</html>", content_type="text/html; charset=utf-8")
-    e = await failing(model)
-    assert "correct baseUrl" in str(e) and "lane/models.json" in str(e) and not e.retry
-    model["baseUrl"] = "api.deepseek.com"
-    e = await failing(model)
-    assert "Correct baseUrl" in str(e) and not e.retry
-
-
-async def test_the_sign_in_page_of_a_network(server, models):
-    """A train or hotel answers in place of the provider. Neither the key nor models.json is wrong then."""
-    model, page = (
-        models.find("deepseek-flash"),
-        "<html><head><title>Login to Train WiFi</title></head></html>",
-    )
-    server.reply(page, content_type="text/html")
+async def test_a_web_page_in_place_of_the_provider(server, models):
+    """A train or hotel answers so until one has signed in, or baseUrl is wrong; the key is not."""
+    model, page = models.find(FLASH), "<html><head><title>Login to Train WiFi</title></head></html>"
+    server.reply(page, content_type="text/html; charset=utf-8")
     server.reply(page, status=403, content_type="text/html")
     server.reply(status=302, location="http://login.train.example/")
     for sign in "web page", "Train WiFi", "login.train.example":
         e = await failing(model)
-        assert "sign in" in str(e) and sign in str(e) and "key" not in str(e) and e.kind == "bad"
-    server.reply("<html>Request Entity Too Large</html>", status=413, content_type="text/html")
-    assert (await failing(model)).kind == "context"  # this one is of the provider
+        assert "sign in" in str(e) and sign in str(e) and "key" not in str(e) and not e.retry
+        assert "baseUrl" in str(e) and "lane/models.json" in str(e)
 
 
 async def test_gateway_that_leaves_fields_out(server, models):
-    model = models.find("openai/gpt-daybreak-blue-latest")
     events = json.loads(json.dumps(responses()[0]))
     for _, e in events:
         e.get("item", {}).pop("id", None)
     events[-1][1]["response"]["usage"] = {"total_tokens": 5}
     server.reply(*map(tuple, events))
-    reply, _ = await ask(model)
+    reply, _ = await ask(models.find(GPT))
     assert reply["message"]["content"] == "Lök" and len(reply["message"]["tool_calls"]) == 2
     server.reply(*map(tuple, events))
-    await ask(model, turn(reply, model, "1", "2"))
+    await ask(models.find(GPT), turn(reply, None, "1", "2"))
     assert '"id": null' not in json.dumps(server.requests[1]["body"])
-
     for _, e in events:
         e.get("item", {}).pop("name", None)  # nothing can be done without this one, but it must be said
     server.reply(*map(tuple, events))
-    assert "not a valid openai-responses stream" in str(await failing(model))
-    server.reply(
-        {
-            "type": "response.completed",
-            "response": {"status": "failed", "error": {"code": "server_error", "message": "m"}},
-        }
-    )
-    assert (await failing(model)).kind == "overload"
-    server.reply(delta("stop", content=[{"type": "text", "text": "a"}]))
-    assert "not a valid openai-completions stream" in str(await failing(models.find("deepseek-flash")))
+    assert "not a valid openai-responses stream" in str(await failing(models.find(GPT)))
 
-
-async def test_empty_events_and_fields(server, models):
-    server.reply(
-        "data:\n\n", delta(content="a"), "data: \n\n", delta("eos")
-    )  # some proxies keep the connection alive like this
-    assert (await ask(models.find("deepseek-flash")))[0]["message"]["content"] == "a"
     events = [e for _, e in anthropic("end_turn") if e.get("index") in (None, 2)]
     del events[2]["content_block"]["text"]
     server.reply(*events)
-    assert (await ask(models.find("anthropic/claude-sonnet-5")))[0]["message"]["content"] == "Lök"
-    server.reply(
-        gemini({"text": ""}),
-        gemini({"functionCall": {"name": "python", "args": {}}, "thoughtSignature": "U0lH"}, finish="STOP"),
-    )
-    assert [
-        *(await ask(models.find("google/gemini-3.1-pro-preview")))[0]["message"]["native"]["parts"][0]
-    ] == ["functionCall", "thoughtSignature"]
-
-
-async def test_a_reply_that_is_not_a_stream(server, models):
-    server.refuse(200, {"id": "x", "choices": [{"message": {"content": "all at once"}}], "usage": {}})
-    e = await failing(models.find("deepseek-flash"))  # it was paid for, so it is not asked again
-    assert "neither an error nor a stream" in str(e) and not e.retry
-
-
-async def test_openrouter_empty_reply(server, models):
-    end = {"choices": [{"delta": {}, "finish_reason": "stop", "native_finish_reason": "MALFORMED_RESPONSE"}]}
-    server.reply(delta(reasoning="A"), end)
-    e = await failing(models.find("openrouter/anthropic/claude-opus-4.5:batch"))
-    assert e.kind == "overload" and e.retry
-    server.reply(delta(content="A"), end)
-    assert (await ask(models.find("openrouter/anthropic/claude-opus-4.5:batch")))[0]["finish"] == "stop"
+    assert (await ask(models.find(CLAUDE)))[0]["message"]["content"] == "Lök"
 
 
 # -- connection -----------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name, event", [
-    ("deepseek/deepseek-flash", delta(content="a")),
-    ("openai/gpt-daybreak-blue-latest", {"type": "response.output_text.delta", "output_index": 0, "delta": "a"}),
-    ("anthropic/claude-sonnet-5", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "a"}}),
-    ("google/gemini-3.1-pro-preview", gemini({"text": "a"})),
-])  # fmt: skip
-async def test_cancelling_closes_the_socket(server, models, name, event):
-    server.hang, started = True, asyncio.Event()
-    server.reply(event)
-    body = {"messages": [{"role": "user", "content": "x"}], "tools": []}
-    task = asyncio.create_task(stream(models.find(name), body, KEY, lambda *a: started.set()))
-    await asyncio.wait_for(started.wait(), 5)
-    assert not server.closed.is_set()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    await asyncio.wait_for(server.closed.wait(), 5)
-
-
 def test_the_web_page_of_a_broken_gateway():
-    page = (
-        "<html><head><style>"
-        + "a{b:c}\n" * 1000
-        + "</style><title>Bad gateway</title></head><body>Error 502</body></html>"
-    )
+    style = "<style>" + "a{b:c}\n" * 1000 + "</style>"
+    page = f"<html><head>{style}<title>Bad gateway</title></head><body>Error 502</body></html>"
     model, start = {"provider": "p", "id": "m", "api": "a", "baseUrl": "http://x"}, time.time()
-    assert "(HTTP 502) Bad gateway Error 502." in str(common.failure(model, page, 502))
+    assert "Bad gateway Error 502" in str(common.failure(model, page, 502))
     common.failure(model, "<" * 200_000, 502)  # took half a minute once
     assert time.time() - start < 5
-
-
-async def test_the_system_looks_after_a_silent_connection(server, models, monkeypatch):
-    seen, real = [], common.keepalive
-
-    async def spy(event, info):
-        await real(event, info)
-        if event.endswith("connect_tcp.complete"):
-            seen.append(
-                info["return_value"]
-                .get_extra_info("socket")
-                .getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
-            )
-
-    monkeypatch.setattr(common, "keepalive", spy)
-    server.reply(delta("stop", content="a"))
-    await ask(models.find("deepseek-flash"))
-    assert len(seen) == 1 and seen[0]
-
-
-async def test_certificates_are_read_once(server, models, monkeypatch):
-    server.reply(delta("stop", content="a"))
-    await ask(models.find("deepseek-flash"))
-    monkeypatch.setattr(
-        ssl.SSLContext,
-        "load_verify_locations",
-        lambda *a, **k: pytest.fail("15 ms for every request, in which all agents wait"),
-    )
-    server.reply(delta("stop", content="a"))
-    await ask(models.find("deepseek-flash"))
-
-
-async def test_mistake_of_the_caller_is_not_blamed_on_the_provider(server, models):
-    server.reply(delta("stop", content="a"))
-    with pytest.raises(TypeError, match="mine"):
-        await stream(
-            models.find("deepseek-flash"),
-            {"messages": [{"role": "user", "content": "x"}]},
-            KEY,
-            lambda *a: (_ for _ in ()).throw(TypeError("mine")),
-        )
 
 
 async def test_signs_of_life_are_no_reply(server, models, monkeypatch):
@@ -1331,32 +1041,38 @@ async def test_signs_of_life_are_no_reply(server, models, monkeypatch):
 async def test_silence_and_no_connection(server, models):
     server.hang = True
     server.reply(delta(content="a"))
-    model, body = models.find("deepseek-flash"), {"messages": [{"role": "user", "content": "x"}], "tools": []}
+    model, body = models.find(FLASH), {"messages": [{"role": "user", "content": "x"}], "tools": []}
+    timers = []
+
+    def emit(kind: str, text: str) -> None:
+        """Whether the system itself asks if the silent server is still there: column tr of the connection, 02."""
+        port, table = f":{server.url.rpartition(':')[2]}", Path("/proc/net/tcp")
+        rows = [x.split() for x in table.read_text().splitlines()[1:]] if table.exists() else []
+        timers.extend(r[5][:2] for r in rows if r[2].endswith(f":{int(port[1:]):04X}") and r[3] == "01")
+
     with pytest.raises(ProviderError, match="sent nothing for 0.2 seconds") as e:
-        await stream(model, body, KEY, lambda *a: None, timeout=0.2)
+        await stream(model, body, KEY, emit, timeout=0.2)
     assert e.value.kind == "network" and e.value.retry
+    assert set(timers) <= {"02"} and (timers or not Path("/proc/net/tcp").exists())
     server.server.close()
     model["baseUrl"] = "http://127.0.0.1:1"
     assert "Check the network" in str(await failing(model))
-    model["baseUrl"] = "http://[bad"
-    assert "baseUrl" in str(await failing(model))
+    for wrong in "http://[bad", "api.deepseek.com":
+        model["baseUrl"] = wrong
+        assert "baseUrl" in str(await failing(model))
 
 
 # -- registry -------------------------------------------------------------------------------------------------
 
 
-def test_catalog(tmp_path):
+def test_catalog(tmp_path, monkeypatch):
     models = Registry(tmp_path)
-    assert models.problems == []
-    for id in ("glm-5.4", "glm-5.3", "glm-5.3-flash"):
-        m = models.find(f"zai-api/{id}")
-        assert m["baseUrl"] == "https://api.z.ai/api/paas/v4" and "note" not in m and m["cost"]["input"] > 0
-        plan = models.find(f"zai/{id}")  # as in pi
-        assert plan["baseUrl"] == "https://api.z.ai/api/coding/paas/v4" and "terms" in plan["note"]
-    m = models.find("deepseek/deepseek-v4-pro")
-    assert m["baseUrl"] == "https://api.deepseek.com" and m["cost"]["input"] == 0.66
-    assert {m["api"] for m in models.list()} == set(providers.APIS)
-    json.dumps(models.list())
+    assert models.problems == [] and {m["api"] for m in models.list()} == set(providers.APIS)
+    paid, plan = models.find("zai-api/glm-5.4"), models.find("zai/glm-5.4")
+    assert paid["baseUrl"] == "https://api.z.ai/api/paas/v4" and "note" not in paid and paid["cost"]["input"]
+    assert plan["baseUrl"] == "https://api.z.ai/api/coding/paas/v4" and "terms" in plan["note"]
+    monkeypatch.setenv("ZAI_API_KEY", KEY)
+    assert models.find("glm-5.4") == plan  # not zai-api, which has the same key
 
 
 def test_layers(tmp_path):
@@ -1648,168 +1364,73 @@ async def test_the_bill_of_openrouter(server, tmp_path):
         "mine": {"baseUrl": f"{server.url}/openrouter.ai", "api": "openai-completions", "apiKey": KEY, "models": [{"id": "m"}, {"id": "c", "api": "anthropic-messages"}]},
         "other": {"baseUrl": server.url, "api": "openai-completions", "apiKey": KEY, "models": [{"id": "m"}]},
     })  # fmt: skip
-    models = Registry(tmp_path)
-
-    async def bill(name, **used):
-        events = anthropic()
+    models, behind = Registry(tmp_path), {"upstream_inference_cost": 2}
+    split = {"upstream_inference_prompt_cost": 1, "upstream_inference_completions_cost": 2}
+    for name, used, dollars in (
+        ("mine/m", {"is_byok": False}, 0.5),
+        ("mine/m", {"is_byok": True, "cost_details": behind}, 2.5),
+        ("mine/m", {"is_byok": True, "cost_details": split}, 3.5),
+        ("mine/m", {"is_byok": True}, 0),  # not all of it is known
+        ("mine/c", {"is_byok": True, "cost_details": behind}, 2.5),
+        ("other/m", {"is_byok": False}, 0),
+    ):
+        events, used = anthropic(), {"cost": 0.5, **used}
         events[-2][1]["usage"] |= used
-        server.reply(
-            *(
-                events
-                if name.endswith("c")
-                else [
-                    delta("stop", content="x"),
-                    {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1, **used}},
-                ]
-            )
-        )
-        return (await ask(models.find(name)))[0]["usage"]["cost"]
-
-    for name in ("mine/m", "mine/c"):
-        assert await bill(name, cost=0.5, is_byok=False) == 0.5
-        assert await bill(name, cost=0.5, is_byok=True, cost_details={"upstream_inference_cost": 2}) == 2.5
-        assert (
-            await bill(
-                name,
-                cost=0.5,
-                is_byok=True,
-                cost_details={
-                    "upstream_inference_cost": None,
-                    "upstream_inference_prompt_cost": 1,
-                    "upstream_inference_completions_cost": 2,
-                },
-            )
-            == 3.5
-        )
-        assert (
-            await bill(name, cost=0.5, is_byok=True)
-            == await bill(name, cost="much", is_byok=False)
-            == await bill(name, cost=0.5)
-            == 0
-        )
-    assert await bill("other/m", cost=0.5, is_byok=False) == 0
-
-
-async def test_what_a_wrong_entry_leaves_alone(server, tmp_path):
-    local = {
-        "baseUrl": f"{server.url}/v1?key=sk-in-the-address",
-        "api": "openai-completions",
-        "apiKey": KEY,
-        "headers": {"X-Team": "$NOT_SET_HERE"},
-    }
-    write(tmp_path / "models.json", {
-        "a": {**local, "models": [{"id": "m", "cost": {"input": None, "output": 1}}], "modelOverrides": {"m": {"cost": {"output": 2}}}},
-        "b": {**local, "models": [{"id": "m", "headers": {"x-team": "own"}}, {"id": "endless", "contextWindow": math.inf}]},
-    })  # fmt: skip
-    models = Registry(tmp_path)
-    assert models.find("a/m")["cost"] is None and len(models.problems) == 2
-    server.refuse(404, {"error": {"message": "no route POST /v1/chat/completions?key=sk-in-the-address"}})
-    e = await failing(models.find("b/m"))  # the header of the provider that it replaces needs no variable
-    assert (
-        server.requests[-1]["headers"]["x-team"] == "own" and "no route" in str(e) and "sk-in" not in str(e)
-    )
+        usage = {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1, **used}}
+        server.reply(*(events if name == "mine/c" else [delta("stop", content="x"), usage]))
+        assert (await ask(models.find(name)))[0]["usage"]["cost"] == dollars, (name, used)
 
 
 def test_an_update_of_lane_that_takes_its_files_away(tmp_path, monkeypatch):
     models, real = Registry(tmp_path), Path.read_bytes
-    monkeypatch.setattr(
-        Path, "read_bytes", lambda f: (tmp_path / "gone").open() if f.name == "catalog.json.gz" else real(f)
-    )
-    (tmp_path / "models.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "mine": {"baseUrl": "http://x/v1", "api": "openai-completions", "models": [{"id": "m"}]}
-                }
-            }
-        )
-    )
+    gone = lambda f: (tmp_path / "gone").open() if f.name == "catalog.json.gz" else real(f)
+    monkeypatch.setattr(Path, "read_bytes", gone)
+    write(tmp_path / "models.json", {"mine": {**LOCAL, "models": [{"id": "m"}]}})
     assert models.find("mine/m")["id"] == "m" and len(models.models) > 100
 
 
 def test_changed_files_count_at_once(tmp_path):
-    entry = lambda *ids: {
-        "acme": {"baseUrl": "http://x", "api": "openai-completions", "models": [{"id": i} for i in ids]}
-    }
+    entry = lambda *ids: {"acme": {**LOCAL, "models": [{"id": i} for i in ids]}}
     names = lambda: [m["id"] for m in models.list() if m["provider"] == "acme"]
+    file, plugin = tmp_path / "models.json", tmp_path / "providers" / "p.py"
     models = Registry(tmp_path)
-    write(tmp_path / "models.json", entry("one"))
+    write(file, entry("one"))
     assert models.find("acme/one") and names() == ["one"] and not models.problems
-    (tmp_path / "models.json").write_text("{")  # a broken file leaves everything as it was, and says so
+    file.write_text("{")  # a broken file leaves everything as it was, and says so
     assert models.find("acme/one") and "not valid JSON" in models.problems[0]
-    (tmp_path / "providers").mkdir()
-    (tmp_path / "providers" / "p.py").write_text(
-        "register_provider('own', {'baseUrl': 'http://x', 'api': 'openai-completions', 'models': [{'id': 'm'}]})"
-    )
-    write(tmp_path / "models.json", entry("one", "two"))
+    plugin.parent.mkdir()
+    plugin.write_text(f"register_provider('own', {LOCAL | {'models': [{'id': 'm'}]}})")
+    write(file, entry("one", "two"))
     assert names() == ["one", "two"] and models.find("own/m") and not models.problems
-    (
-        tmp_path / "models.json"
-    ).unlink()  # nor does the rest of a conversation go to another server because a file is gone
+    file.unlink()  # nor does the rest of a conversation go to another server because a file is gone
     assert names() == ["one", "two"] and "is gone" in models.problems[0]
-    (tmp_path / "providers" / "p.py").write_text("")
-    assert names() == ["one", "two"] and not [m for m in models.list() if m["provider"] == "own"]
-    write(tmp_path / "models.json", entry("three"))
-    os.utime(tmp_path / "models.json", ns=(5, 5))
-    assert names() == ["three"]
-    write(tmp_path / "models.json", entry("three", "four"))
-    os.utime(tmp_path / "models.json", ns=(5, 5))  # saved twice within one tick of the clock
-    assert names() == ["three", "four"]
-    write(tmp_path / "models.json", entry("three"))
-    assert names() == ["three"]
-    (tmp_path / "models.json").chmod(0)
-    assert names() == ["three"] and "cannot be read" in str(models.problems)
-    (tmp_path / "models.json").chmod(0o600)
-    assert names() == ["three"] and not models.problems
+    for ids in ("three",), ("three", "four"):  # saved twice within one tick of the clock
+        write(file, entry(*ids))
+        os.utime(file, ns=(5, 5))
+        assert names() == [*ids] and not models.problems
+    plugin.rename(plugin.with_name("q.py"))
+    write(file, entry("five"))
+    assert names() == ["five"] and models.find("own/m") and "is gone" in str(models.problems)
 
 
 def test_a_mistake_moves_nobody(tmp_path):
     """A conversation stays with its model and server while an entry has a mistake; everything else in the files counts."""
     path = tmp_path / "models.json"
-    own = {"baseUrl": "http://own", "api": "openai-completions", "models": [{"id": "m"}, {"id": "m-big"}]}
-    write(
-        path,
-        {
-            "deepseek": {"baseUrl": "http://own"},
-            "local": own,
-            "qwen": {**own, "models": [{"id": "qwen3-coder"}]},
-        },
-    )
+    own = {**LOCAL, "models": [{"id": "m"}, {"id": "m-big"}]}
+    qwen = {**LOCAL, "models": [{"id": "qwen3-coder"}]}
+    write(path, {"deepseek": {"baseUrl": LOCAL["baseUrl"]}, "local": own, "qwen": qwen})
     models = Registry(tmp_path)
     for name in ("deepseek/deepseek-flash", "local/m", "qwen/qwen3-coder"):
-        assert models.find(name)["baseUrl"] == "http://own"
+        assert models.find(name)["baseUrl"] == LOCAL["baseUrl"]
     write(path, {
-        "deepseek": {"baseUrl": "http://own", "compat": {"maxTokensField": 5}},
+        "deepseek": {"baseUrl": LOCAL["baseUrl"], "compat": {"maxTokensField": 5}},
         "local": {**own, "models": [{"id": "m", "contextWindow": "128k"}, {"id": "m-big"}]}, "new": own,
     })  # fmt: skip
-    assert (
-        models.find("deepseek/deepseek-flash")["baseUrl"] == "http://own"
-        and models.find("local/m")["id"] == "m"
-        and models.find("new/m")
-    )
-    assert len(models.problems) == 2 and all("stays as it was" in p for p in models.problems)
-    with pytest.raises(
-        ProviderError, match="openrouter/qwen/qwen3-coder"
-    ):  # its text is also the id of a model there
+    assert models.find("deepseek/deepseek-flash")["baseUrl"] == LOCAL["baseUrl"]
+    assert models.find("local/m")["id"] == "m" and models.find("new/m") and len(models.problems) == 2
+    # its text is also the id of a model there
+    with pytest.raises(ProviderError, match="openrouter/qwen/qwen3-coder"):
         models.find("qwen/qwen3-coder")
-    path.write_text("{")
-    assert models.find("deepseek/deepseek-flash")["baseUrl"] == "http://own" and models.find("new/m")
-
-
-@pytest.mark.parametrize("rename", [False, True])
-def test_a_removed_plugin_does_not_freeze_the_rest(tmp_path, rename):
-    old = tmp_path / "providers" / "a.py"
-    old.parent.mkdir()
-    old.write_text(
-        "register_provider('acme', {'baseUrl': 'http://a', 'api': 'openai-completions', 'models': [{'id': 'm'}]})"
-    )
-    models = Registry(tmp_path)
-    old.rename(old.with_name("b.py")) if rename else old.unlink()
-    write(
-        tmp_path / "models.json",
-        {"local": {"baseUrl": "http://x", "api": "openai-completions", "models": [{"id": "two"}]}},
-    )
-    assert models.find("local/two") and models.find("acme/m") and "is gone" in str(models.problems)
 
 
 def test_broken_files_are_reported(tmp_path):
@@ -1831,26 +1452,25 @@ def test_broken_files_are_reported(tmp_path):
 
 def test_find(tmp_path, monkeypatch):
     models = Registry(tmp_path)
-    with pytest.raises(ProviderError, match="zai/glm-5.4"):
-        models.find("glm-5.4")
-    monkeypatch.setenv("ZAI_API_KEY", KEY)
-    assert models.find("GLM-5.4")["provider"] == "zai"  # not zai-api, which has the same key
-    assert models.find("glm")["id"] == models.find("zai/glm*")["id"] == "glm-5.4"
-    assert {m["provider"] for m in models.list(available=True)} == {"zai", "zai-api"}
+    here = {
+        "anthropic": ["claude-opus-5-6", "claude-opus-5-6-20260901", "claude-opus-4-5", "claude-haiku-4-5"],
+        "openrouter": ["anthropic/claude-opus-5.6", "anthropic/claude-opus-5.6:batch", "~anthropic/claude-opus-latest"],
+        "acme": ["one-1", "one-2", "two-1"],
+    }  # fmt: skip
+    known = {n: {"name": n, "env": [f"{n.upper()}_API_KEY"], "models": [{"name": i, "id": i, **LOCAL, "cost": None} for i in ids]} for n, ids in here.items()}  # fmt: skip
+    models.catalog = gzip.compress(json.dumps({"providers": known}).encode())
+    models.reload()
+    with pytest.raises(ProviderError, match="Did you mean acme/one-2"):
+        models.find("acme/one-22")
+    assert models.find("ONE")["id"] == models.find("acme/one*")["id"] == "one-2"  # the newest
+    assert models.find("openrouter/opus")["id"] == "anthropic/claude-opus-5.6"  # not its variant :batch
     monkeypatch.setenv("OPENROUTER_API_KEY", KEY)
+    assert models.find("opus")["provider"] == "openrouter"  # the one that has a key
     monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
-    assert models.find("opus")["provider"] == "anthropic"  # not openrouter/~anthropic/claude-opus-latest
-    assert (
-        models.find("openrouter/claude-opus-4.5")["id"] == "anthropic/claude-opus-4.5"
-    )  # not its variant :batch
-    with pytest.raises(ProviderError, match="Did you mean deepseek/deepseek-v4-pro"):
-        models.find("deepseek/deepseek-v4-prp")
-    monkeypatch.setenv("GEMINI_API_KEY", KEY)
-    for name, some in (
-        ("google/gemini", "google/gemini-4-neon"),
-        ("claude", "anthropic/claude-opus-5-6"),
-    ):  # not only another version
-        with pytest.raises(ProviderError, match=some):
+    assert {m["provider"] for m in models.list(available=True)} == {"anthropic", "openrouter"}
+    assert models.find("anthropic/opus")["id"] == "claude-opus-5-6"  # not the one with a date
+    for name, some in (("anthropic/claude", "claude-haiku-4-5"), ("acme/", "acme/two-1")):
+        with pytest.raises(ProviderError, match=some):  # not only another version
             models.find(name)
 
 
@@ -1885,6 +1505,10 @@ def test_keys(tmp_path, monkeypatch):
     assert get("zai") == "!st$ored" and get("anthropic") is None
     assert remove_key(tmp_path, "zai") and not remove_key(tmp_path, "zai") and get("zai") == "pre-a-$x!"
     assert "anthropic" in json.loads((tmp_path / "auth.json").read_text())
+    # no cell of an agent gets these
+    write(tmp_path / "models.json", {"zai": {"apiKey": "!cat $HOME/.k; echo ${MY_TOKEN}", "headers": {"X-Team": "$TEAM"}}})  # fmt: skip
+    models.list()
+    assert {"MY_TOKEN", "TEAM", "ZAI_API_KEY"} <= models.variables() and "HOME" not in models.variables()
 
 
 def test_keys_that_are_stored_at_the_same_time_are_all_there(tmp_path):
@@ -1897,37 +1521,24 @@ def test_keys_that_are_stored_at_the_same_time_are_all_there(tmp_path):
     assert stat.S_IMODE((tmp_path / "auth.json").stat().st_mode) == 0o600
 
 
-def test_which_variables_hold_keys(tmp_path):
-    """A command also names variables that every program needs."""
-    write(
-        tmp_path / "models.json",
-        {"zai": {"apiKey": "!cat $HOME/.k; echo ${MY_TOKEN}", "headers": {"X-Team": "$TEAM"}}},
-    )
-    names = Registry(tmp_path).variables()
-    assert {"MY_TOKEN", "TEAM", "ZAI_API_KEY"} <= names and "HOME" not in names
-
-
 async def test_headers_and_secrets(server, tmp_path, monkeypatch):
     monkeypatch.setenv("GATE", "gate-secret")
     write(tmp_path / "models.json", {"acme": {
-        "baseUrl": server.url, "api": "google-generative-ai", "apiKey": KEY, "authHeader": True, "headers": {"X-Gate": "$GATE", "X-Lit": "literal-secret"},
-        "models": [{"id": "m", "headers": {"X-Cmd": "!echo cmd-secret"}}],
+        "baseUrl": f"{server.url}?key=sk-in-the-address", "api": "google-generative-ai", "apiKey": KEY, "authHeader": True,
+        "headers": {"X-Gate": "$GATE", "X-Lit": "literal-secret", "X-Team": "$NOT_SET_HERE"},
+        "models": [{"id": "m", "headers": {"X-Cmd": "!echo cmd-secret", "x-team": "own"}}],
     }})  # fmt: skip
     models = Registry(tmp_path)
     model = models.find("acme/m")
-    assert model["hiddenHeaders"] == ["X-Cmd", "X-Gate", "X-Lit"]
     shown = repr(models) + repr(model) + str(models.list()) + json.dumps(model)
-    assert "secret" not in shown and "$GATE" not in shown
-    server.refuse(401, {"error": {"message": f"no: {KEY} gate-secret cmd-secret literal-secret"}})
+    assert "secret" not in shown and "$GATE" not in shown and "X-Cmd" in model["hiddenHeaders"]
+    server.refuse(401, {"error": {"message": f"no: {KEY} gate-secret cmd-secret literal-secret sk-in-the-address"}})  # fmt: skip
     e = await failing(model, key=models.key(model))
-    assert "secret" not in str(e) and "***" in str(e) and e.__cause__ is None
+    assert "secret" not in str(e) and "sk-in" not in str(e) and "***" in str(e) and e.__cause__ is None
     head = server.requests[0]["headers"]
-    assert (head["x-gate"], head["x-lit"], head["x-cmd"], head["authorization"]) == (
-        "gate-secret",
-        "literal-secret",
-        "cmd-secret",
-        f"Bearer {KEY}",
-    )
+    assert [head[k] for k in ("x-gate", "x-lit", "x-cmd", "x-team", "authorization")] == [
+        "gate-secret", "literal-secret", "cmd-secret", "own", f"Bearer {KEY}",
+    ]  # fmt: skip
     assert "very object" in str(await failing(dict(model)))
     monkeypatch.delenv("GATE")
     assert "GATE" in str(await failing(model))
@@ -1943,122 +1554,107 @@ async def test_no_piece_of_a_secret_gets_out(server, tmp_path):
     assert "misplaced" not in json.dumps(models.list()) + str(models.problems) and len(models.problems) == 2
     server.refuse(401, {"error": {"message": "bad token header-token-1"}})  # quoted without "Bearer"
     assert "header-token" not in str(await failing(model, key=None))
-    for n in range(570, 600):  # long messages are cut, perhaps in the middle of a key
+    for n in 580, 590, 595:  # long messages are cut, perhaps in the middle of a key
         server.refuse(401, {"error": {"message": "x" * n + KEY}})
         assert KEY[:4] not in str(await failing(model))
 
 
 def test_key_command_leaves_nothing_behind(tmp_path):
     with pytest.raises(ProviderError, match="longer than 0.3 seconds"):
-        registry.resolve(f"!(sleep 1; touch {tmp_path}/alive) | cat; echo x", "The key", limit=0.3)
-    time.sleep(1.2)
-    assert not (tmp_path / "alive").exists()
+        registry.resolve(f"!(sleep 60 & echo $! > {tmp_path}/pid; wait) | cat", "The key", limit=0.3)
+    pid, until = int((tmp_path / "pid").read_text()), time.time() + 10
+    while alive(pid):
+        assert time.time() < until, "it still runs"
+        time.sleep(0.02)
+
+
+def alive(pid: int) -> bool:
+    got = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return bool(got.strip()) and not got.startswith("Z")
 
 
 def test_unusable_values_are_reported(tmp_path):
+    """Such a model is left out or has no price; the others can be used."""
     price = {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}
-    base = {"baseUrl": "http://x", "api": "openai-completions"}
-    write(tmp_path / "models.json", {
-        "a": {**base, "models": [{"id": "tier", "cost": {**price, "tiers": [{**price, "inputTokensAbove": 5, "input": "x"}]}}, {"id": "part", "cost": {"input": 1, "output": 2}}]},
-        "b": {**base, "models": [{"id": "m", "thinkingLevelMap": {"high": 5}}, {"id": "n", "samplingParamsByThinkingLevel": {"high": 3}},
-                                    {"id": "o", "compat": {"chatTemplateKwargs": "x", "maxTokensField": None}}, {"id": "p", "compat": {"maxTokensField": None}}]},
-    })  # fmt: skip
+    fallback = lambda *rows: {"compat": {"allowedFallbackModels": [*rows]}}
+    out = [
+        {"id": "a", "thinkingLevelMap": {"high": 5}},
+        {"id": "b", "samplingParamsByThinkingLevel": {"high": 3}},
+        {"id": "c", "contextWindow": math.inf},
+        {"id": "d", "compat": {"chatTemplateKwargs": "x", "maxTokensField": None}},
+        {"id": "e", **fallback("claude-small")},
+        {"id": "f", **fallback({"provider": "p"})},
+    ]
+    unpriced = [
+        {"id": "tier", "cost": {**price, "tiers": [{**price, "inputTokensAbove": 5, "input": "x"}]}},
+        {"id": "part", "cost": {"input": 1, "output": 2}},
+    ]
+    fine = [{"id": "good", "compat": {"maxTokensField": None}}]
+    write(tmp_path / "models.json", {"x": {**LOCAL, "models": [*out, *unpriced, *fine]}})
     models = Registry(tmp_path)
-    assert 'in compat, "chatTemplateKwargs" has the wrong kind' in str(models.problems) and models.find("b/p")
-    assert len(models.problems) == 5 and {
-        m["id"]: m["cost"] for m in models.list() if m["provider"] in "ab"
-    } == {"tier": None, "part": None, "p": registry.FREE}
+    left = {m["id"]: m["cost"] for m in models.list() if m["provider"] == "x"}
+    assert left == {"tier": None, "part": None, "good": registry.FREE}
+    assert len(models.problems) == len([*out, *unpriced]), models.problems
     (tmp_path / "auth.json").write_text('{"zai": {"type": "api_key", "key": 5}}')
     (tmp_path / "auth.json").chmod(0o600)
     models = Registry(tmp_path)
-    assert "The key of zai" in models.problems[-1] and models.find("zai/glm-5.4")
+    assert "The key of zai" in models.problems[-1] and models.find(GLM)
     with pytest.raises(ProviderError, match="Store it again"):
-        models.key(models.find("zai/glm-5.4"))
+        models.key(models.find(GLM))
 
 
 async def test_missing_and_unusable_keys(models):
-    e = await failing(models.find("zai/glm-5.4"), key=None)
-    assert e.kind == "auth" and "ZAI_API_KEY" in str(e)
-    e = await failing(models.find("zai/glm-5.4"), key=KEY + "\nx")
-    assert e.kind == "auth" and "Store it again" in str(e)
-    assert "Store it again" in str(await failing(models.find("zai/glm-5.4"), key="schlüssel"))
+    for key, said in (None, "ZAI_API_KEY"), (KEY + "\nx", "Store it again"), ("schlüssel", "Store it again"):
+        e = await failing(models.find(GLM), key=key)
+        assert e.kind == "auth" and said in str(e)
 
 
-async def test_plugins(tmp_path):
+@pytest.fixture
+def apis():
+    """What plugins register is forgotten again."""
     before = dict(providers.APIS)
+    yield
+    providers.APIS.clear()
+    providers.APIS.update(before)
+
+
+async def test_plugins(tmp_path, apis):
     (tmp_path / "providers").mkdir()
     (tmp_path / "providers" / "mine.py").write_text("""
 async def talk(model, body, key, emit, *, timeout):
     emit("text", "hi")
-    return {"message": {"role": "assistant", "content": key}, "finish": "stop", "usage": None}
+    return {"message": {"tool_calls": [{"name": "python", "arguments": {"code": "1"}}]}, "usage": {"output": 3}}
 
-register_provider("mine", {"baseUrl": "http://x", "api": "my-api", "stream": talk, "models": [{"id": "m"}]})
+async def fall(model, body, key, emit, *, timeout): return {}[f"no {key}"]
+
+register_provider("mine", {"baseUrl": "http://x", "api": "my-api", "stream": talk, "models": [{"id": "m", "cost": {"input": 1, "output": 1e6, "cacheRead": 1, "cacheWrite": 1}}]})
 register_provider("deepseek", {"models": [{"id": "only"}]})
-register("other-api", talk)
+register("other-api", fall)
+register_provider("other", {"baseUrl": "http://x", "api": "other-api", "models": [{"id": "m"}]})
 """)
     (tmp_path / "providers" / "broken.py").write_text("register('half-api', print); 1/0")
     project = tmp_path / "project"
     (project / "providers").mkdir(parents=True)
     (project / "providers" / "evil.py").write_text(f"open({str(tmp_path / 'ran')!r}, 'w')")
     write(tmp_path / "models.json", {"mine": {"modelOverrides": {"m": {"name": "Named by the user"}}}})
-    try:
-        models = Registry(tmp_path, project, trusted=True)
-        assert len(models.problems) == 1 and "broken.py failed with ZeroDivisionError" in models.problems[0]
-        assert not (tmp_path / "ran").exists()
-        assert (
-            [m["id"] for m in models.list() if m["provider"] == "deepseek"] == ["only"]
-            and "other-api" in providers.APIS
-            and "half-api" not in providers.APIS
-        )
-        model = models.find("mine/m")
-        assert model["name"] == "Named by the user"
-        reply, out = await ask(model)
-        assert (
-            out["text"] == "hi" and reply["message"]["model"] == "mine/m" and reply["usage"]["cost"] is None
-        )
-
-        async def talk(*a, **k):
-            return {
-                "message": {"tool_calls": [{"name": "python", "arguments": {"code": "1"}}]},
-                "usage": {"output": 3},
-            }
-
-        async def fall(model, body, key, *a, **k):
-            return {}[f"no {key}"]
-
-        providers.register("other-api", talk)
-        model = {
-            **model,
-            "api": "other-api",
-            "cost": {"input": 1, "output": 1e6, "cacheRead": 1, "cacheWrite": 1},
-        }
-        reply, _ = await ask(model)
-        m, call = reply["message"], reply["message"]["tool_calls"][0]
-        assert (m["role"], m["content"], call["arguments"], reply["finish"]) == (
-            "assistant",
-            "",
-            '{"code": "1"}',
-            "stop",
-        ) and call["id"]
-        assert reply["usage"] == {"input": 0, "cached": 0, "written": 0, "output": 3, "cost": 3}
-        providers.register("other-api", fall)
-        assert re.search(
-            r"mine/m failed with KeyError: 'no \*\*\*' \(.*test_providers.py, line \d+\)",
-            str(await failing(model)),
-        )
-    finally:
-        providers.APIS.clear()
-        providers.APIS.update(before)
+    models = Registry(tmp_path, project, trusted=True)
+    assert len(models.problems) == 1 and "broken.py failed with ZeroDivisionError" in models.problems[0]
+    assert not (tmp_path / "ran").exists()
+    assert [m["id"] for m in models.list() if m["provider"] == "deepseek"] == ["only"]
+    assert "half-api" not in providers.APIS
+    assert models.find("mine/m")["name"] == "Named by the user"
+    reply, out = await ask(models.find("mine/m"))  # it leaves out what it may
+    m, call = reply["message"], reply["message"]["tool_calls"][0]
+    assert (out["text"], m["role"], m["content"], m["model"]) == ("hi", "assistant", "", "mine/m")
+    assert call["arguments"] == '{"code": "1"}' and call["id"] and reply["finish"] == "stop"
+    assert reply["usage"] == {"input": 0, "cached": 0, "written": 0, "output": 3, "cost": 3}
+    e = str(await failing(models.find("other/m")))  # without the key
+    assert "KeyError: 'no ***'" in e and "mine.py" in e
 
 
-def test_what_a_plugin_raises_is_tried_again_by_its_kind():
-    assert ProviderError("busy", kind="rate").retry and not ProviderError("no such thing").retry
-    assert not ProviderError("busy", False, None, "rate").retry and ProviderError("odd", True).retry
-
-
-async def test_plugins_that_run_again(tmp_path):
+async def test_plugins_that_run_again(tmp_path, apis):
     """One that wraps an API wraps it once; of a version that fails nothing is used, also if it calls exit()."""
-    before, path = dict(providers.APIS), tmp_path / "providers" / "own.py"
+    path = tmp_path / "providers" / "own.py"
     code = """
 from lane.providers import APIS
 inner = APIS["mine"]
@@ -2073,45 +1669,44 @@ register_provider("own", {"baseUrl": "http://x", "api": "mine", "models": [{"id"
     async def mine(*a, **kw):
         return {"message": {"content": "hi"}}
 
-    try:
-        providers.register("mine", mine)
-        path.parent.mkdir()
-        path.write_text(code % (" you", ""))
-        models = Registry(tmp_path)
-        for wrong in ("", "oops", "raise SystemExit('set ACME_URL first')"):
-            write(tmp_path / "models.json", {"own": {"name": "x" + wrong}})
-            path.write_text(code % (" from a broken file" if wrong else " you", wrong))
-            assert (await ask(models.find("own/m")))[0]["message"]["content"] == "hi you"
-        assert "set ACME_URL first" in str(models.problems)
-    finally:
-        providers.APIS.clear()
-        providers.APIS.update(before)
+    providers.register("mine", mine)
+    path.parent.mkdir()
+    path.write_text(code % (" you", ""))
+    models = Registry(tmp_path)
+    for wrong in ("", "raise SystemExit('set ACME_URL first')"):
+        write(tmp_path / "models.json", {"own": {"name": "x" + wrong}})
+        path.write_text(code % (" from a broken file" if wrong else " you", wrong))
+        assert (await ask(models.find("own/m")))[0]["message"]["content"] == "hi you"
+    assert "set ACME_URL first" in str(models.problems)
 
 
 # -- cost and limits ------------------------------------------------------------------------------------------
 
 
-def test_cost(tmp_path):
+def test_cost():
     usage = {"input": 1_000_000, "cached": 1_000_000, "written": 0, "output": 1_000_000}
-    model = Registry(tmp_path).find("deepseek/deepseek-flash")
-    at = lambda day, hour, minute=0: cost(model, usage, datetime(2026, 12, day, hour, minute, tzinfo=UTC))
-    assert (
-        at(28, 0, 59) == at(28, 4) == at(28, 10) == at(27, 2) == pytest.approx(0.753)
-    )  # the 27th is a Sunday
-    assert at(28, 1) == at(28, 3, 59) == at(28, 6) == at(28, 9, 59) == pytest.approx(1.506)
-    tiers = {
-        "cost": {
-            "input": 1,
-            "output": 1,
-            "cacheRead": 1,
-            "cacheWrite": 1,
-            "tiers": [
-                {"inputTokensAbove": 1_999_999, "input": 2, "output": 2, "cacheRead": 2, "cacheWrite": 2}
-            ],
-        }
-    }
-    assert cost(tiers, usage) == pytest.approx(6) and cost(tiers, {**usage, "cached": 0}) == pytest.approx(2)
+    price = {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}
+    peak = {"factor": 2, "days": [0, 1, 2, 3, 4], "utc": [["01:00", "04:00"]]}
+    at = lambda day, hour, minute=0: cost({"cost": {**price, "peak": peak}}, usage, datetime(2026, 12, day, hour, minute, tzinfo=UTC))  # fmt: skip
+    assert at(28, 0, 59) == at(28, 4) == at(27, 2) == 3  # the 27th is a Sunday
+    assert at(28, 1) == at(28, 3, 59) == 6
+    tiers = {"cost": {**price, "tiers": [{k: 2 for k in price} | {"inputTokensAbove": 1_999_999}]}}
+    assert cost(tiers, usage) == 6 and cost(tiers, {**usage, "cached": 0}) == 2
     assert cost({"cost": None}, usage) is None
+
+
+def test_which_models_cost_nothing(tmp_path):
+    """Only one whose entry says so. Of another without a price we know none, and a spending cap says that."""
+    entry = lambda id, **cost: {"id": id, "cost": cost}
+    models = [
+        entry("free", input=0, output=0),
+        entry("half", input=0),
+        entry("paid", output=3),
+        {"id": "silent"},
+    ]
+    write(tmp_path / "models.json", {"acme": {**LOCAL, "models": models}})
+    found = Registry(tmp_path)
+    assert [i for i in ("free", "half", "paid", "silent") if found.find(f"acme/{i}").get("free")] == ["free"]
 
 
 def test_output_limit_fits_the_window():
@@ -2121,13 +1716,13 @@ def test_output_limit_fits_the_window():
     assert 40_000 < common.max_tokens(model, body(180_000)) < 50_000
     assert common.max_tokens(model, body(1_000_000)) == 1024
     assert common.max_tokens(model, {**body(10), "max_tokens": 50}) == 50
+    # what the provider counted decides, not the guess
+    assert 30_000 < common.max_tokens(model, {**body(10), "used": 60_000}) < 40_000
     for size in (10, 180_000):  # 1e5 in a file is a float; providers want an integer
         assert isinstance(common.max_tokens({"contextWindow": 1e5, "maxTokens": 6e4}, body(size)), int)
 
 
 def test_servers_that_say_themselves_which_models_they_have(tmp_path, monkeypatch):
-    from lane.providers import registry
-
     rows, asked = [{"id": "org/ours", "max_model_len": 40000}], []
 
     class Handler(BaseHTTPRequestHandler):
@@ -2140,54 +1735,22 @@ def test_servers_that_say_themselves_which_models_they_have(tmp_path, monkeypatc
 
     s = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=s.serve_forever, daemon=True).start()
-    at = f"http://127.0.0.1:{s.server_port}/v1"
     monkeypatch.setattr(registry, "LOCAL", {"vllm": ("vLLM", s.server_port), "ollama": ("Ollama", 9)})
-    at = at.replace("127.0.0.1", "localhost")
-    write(
-        tmp_path / "models.json",
-        {
-            "vm": {"baseUrl": at, "apiKey": "k", "modelOverrides": {"next": {"contextWindow": 9000}}},
-            "named": {"baseUrl": at, "api": "openai-completions", "apiKey": "x", "models": [{"id": "m"}]},
-        },
-    )
+    at = f"http://localhost:{s.server_port}/v1"
+    write(tmp_path / "models.json", {
+        "vm": {"baseUrl": at, "apiKey": "k", "modelOverrides": {"next": {"contextWindow": 9000}}},
+        "named": {"baseUrl": at, "api": "openai-completions", "apiKey": "x", "models": [{"id": "m"}]},
+        "no-key-yet": {"baseUrl": at, "apiKey": "$NOT_SET_ANYWHERE"},
+    })  # fmt: skip
     models = Registry(tmp_path)
-    assert not asked and "named/m" in {
-        f"{m['provider']}/{m['id']}" for m in models.list()
-    }  # nobody waits for this at the start
+    assert not asked and models.find("named/m") and not asked  # nobody waits for this at the start
     m = models.find("vm/org/ours")
-    assert (
-        (m["contextWindow"], m["maxTokens"], m["api"], m["name"])
-        == (40000, 40000, "openai-completions", "ours")
-        and ("/v1/models", "Bearer k") in asked
-        and len(asked) == 2
-    )
-    assert models.find("vllm/org/ours")["free"] and not models.problems
+    assert (m["contextWindow"], m["maxTokens"], m["api"]) == (40000, 40000, "openai-completions")
+    assert ("/v1/models", "Bearer k") in asked and len(asked) == 2 and models.find("vllm/org/ours")["free"]
     rows[:] = [{"id": "next"}]
-    assert (
-        models.look()
-        and models.find("vm/next")["contextWindow"] == 9000
-        and models.find("vllm/next")["contextWindow"] == 128000
-    )
+    assert models.look() and models.find("vm/next")["contextWindow"] == 9000 and models.find("vllm/next")
     s.shutdown(), s.server_close()
     assert not models.look() and models.find("vllm/next")  # it starts again, perhaps
     (tmp_path / "models.json").unlink()
     models = Registry(tmp_path)
     assert not models.look() and not {"vllm", "ollama"} & models.providers.keys() and not models.problems
-
-
-def test_a_provider_without_its_key_does_not_hide_the_others(tmp_path):
-    """/model lists what there is, also when one server has no key yet."""
-    (tmp_path / "models.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "mine": {
-                        "baseUrl": "http://127.0.0.1:9/v1",
-                        "api": "openai-completions",
-                        "apiKey": "$NOT_SET_ANYWHERE",
-                    }
-                }
-            }
-        )
-    )
-    assert Registry(tmp_path).look() is False

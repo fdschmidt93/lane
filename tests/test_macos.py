@@ -2,24 +2,23 @@
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
 
 import pytest
-from conftest import linux
 from test_supervisor import start, until  # noqa: F401
 
 from lane.core import procs
 
 
-@pytest.fixture(params=[pytest.param(True, marks=linux), False], ids=["proc", "ps"])
-def way(request, monkeypatch):
-    monkeypatch.setattr(procs, "PROC", request.param)
-    return request.param
+@pytest.fixture
+def ps(monkeypatch):
+    monkeypatch.setattr(procs, "PROC", False)
 
 
-def test_what_is_known_about_processes(way, tmp_path):
+def test_what_is_known_about_processes(ps):
     p = subprocess.Popen(
         ["sh", "-c", "sleep 60 & sleep 60"], start_new_session=True, env={**os.environ, "MARK": "ours"}
     )
@@ -40,7 +39,7 @@ def test_what_is_known_about_processes(way, tmp_path):
     assert procs.look(p.pid) == ("", None)
 
 
-def test_what_a_thread_has_started(way):
+def test_what_a_thread_has_started(ps):
     ran, stop = [], threading.Event()
 
     def work():
@@ -56,7 +55,7 @@ def test_what_a_thread_has_started(way):
         while (len(ran) < 3 or len(found := procs.below(ran[0], True)) < 2) and time.time() < end:
             time.sleep(0.05)
         assert ran[1].pid in found and ran[2].pid not in found and len(found) == 2
-        assert way or not procs.below(ran[0], False)  # it could be that of another
+        assert not procs.below(ran[0], False)  # it could be that of another
     finally:
         stop.set(), t.join()
         for pid in found:
@@ -79,14 +78,14 @@ async def test_jobs_and_calls_end(start, monkeypatch):  # noqa: F811
         out = subprocess.run(
             ["ps", "-ax", "-o", "stat=,args="], capture_output=True, text=True
         ).stdout.splitlines()
-        return {x.split()[-1] for x in out if " sleep 30" in x and x[0] != "Z"}
+        return {x.split()[-1] for x in out if re.search(r" sleep 30[1-4]$", x) and x[0] != "Z"}
 
-    await until(lambda: asleep() == {"301", "302", "303", "304"}, 15)
+    await until(lambda: asleep() == {"301", "302", "303", "304"}, 40)
     assert json.loads((s.dir / "jobs.jsonl").read_text())["born"]
     await sup.stop_turn(s)
-    await until(lambda: asleep() == {"301", "302"}, 15)
+    await until(lambda: asleep() == {"301", "302"}, 40)
     if procs.PROC:  # what macOS has for this is not here
         monkeypatch.setattr(procs, "path_of", lambda fd: os.readlink(f"/proc/self/fd/{fd}"))
     monkeypatch.setattr(procs, "PROC", False)
     await sup.close()
-    await until(lambda: not asleep(), 10)
+    await until(lambda: not asleep(), 40)

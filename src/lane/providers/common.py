@@ -675,7 +675,7 @@ def answer(
     text: str, reasoning: str | None, calls: Sequence[Mapping[str, Any]] | None, native: dict | None = None
 ) -> ChatMessage:
     """The assistant message in lane's form. Some servers and plugins send arguments as an object."""
-    m = {"role": "assistant", "content": text or ""}
+    m: ChatMessage = {"role": "assistant", "content": text or ""}
     if reasoning:
         m["reasoning_content"] = reasoning
     if calls:
@@ -689,7 +689,9 @@ def answer(
                     "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
                 }
             )
-    return m | ({"native": native} if native else {})
+    if native:
+        m["native"] = native
+    return m
 
 
 # -- cost -----------------------------------------------------------------------------------------------------

@@ -191,7 +191,7 @@ class Menu(Choices):
     @property
     def here(self) -> Path:
         """The folder where paths begin: the agent's, and in a line for its shell the one that this is in."""
-        at = self.app.home / "s" / self.app.current / "cwd" if self.shell and self.app.home else None
+        at = self.app.folder(self.app.current) / "cwd" if self.shell and self.app.home else None
         if at and at.exists():
             return Path(os.fsdecode(at.read_bytes()).strip())
         return Path((self.app.session or {}).get("root") or self.app.root)

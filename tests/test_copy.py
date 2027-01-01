@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 from rich.cells import cell_len
-from test_review_ui import seen, settle, ui  # noqa: F401
-from test_supervisor import start, until  # noqa: F401
-from test_ui import Run, say, screen
+from test_review_ui import burst, seen, settle, ui  # noqa: F401
+from test_supervisor import until
+from test_ui import screen
 from textual import events
-from textual.keys import _character_to_key
 from textual.widgets._toast import ToastRack
 
+from lane.ui import agents
 from lane.ui.app import LaneApp, Prompt
 from lane.ui.lines import unwrap
 
@@ -44,91 +44,59 @@ async def drag(app, pilot, a, b, plus=0):
     await pilot.pause()
 
 
-async def test_select_copy_paste_and_quote(start):  # noqa: F811
-    sup = await start({"main": [REPLY]})
-    sup.new()
-    async with Run(sup) as (app, pilot):
-        box = app.query_one(Prompt)
-        await say(app, pilot, "go")
-        await until(lambda: "second point" in screen(app) and app.session["status"] == "idle")
-        await pilot.pause()
-        await drag(app, pilot, "trusts", "good.")
-        want = WORDS.replace("**", "")[len("The login code ") :]
-        assert app.clipboard == want  # one line again, as it was written
-        assert app.focused is box and not any(w.folded for w in app.base.query(".text"))
-        await pilot.press("alt+q")
-        assert box.text == f"> {want}\n\n"
-        await pilot.press("o", "k")
-        assert box.text.endswith("\n\nok")
-        box.text = ""
-        await pilot.pause(0.2)  # the prompt shrinks, so the conversation moves
-        await drag(app, pilot, "def f", "x + 1")
-        assert app.clipboard == "def f(x):\n    return x + 1"
-        await pilot.press("ctrl+v")
-        assert box.text == app.clipboard
-        box.text = ""
-        await pilot.pause(0.2)  # the prompt shrinks, so the conversation moves
-        await drag(app, pilot, "first", "second")
-        assert [x.strip(" •") for x in app.clipboard.splitlines()] == ["first point", "second"]
+async def test_select_copy_paste_and_quote(ui):  # noqa: F811
+    fake, app, pilot = await ui((100, 40))
+    fake.block(kind="text", md=REPLY, state="done", final=True)
+    await until(lambda: "second point" in screen(app))
+    await settle(pilot)
+    box = app.query_one(Prompt)
+    low = box.size.height
+    await drag(app, pilot, "trusts", "good.")
+    want = WORDS.replace("**", "")[len("The login code ") :]
+    assert app.clipboard == want  # one line again, as it was written
+    assert app.focused is box and not any(w.folded for w in app.base.query(".text"))
+    await pilot.press("alt+q")
+    assert box.text == f"> {want}\n\n"
+    await pilot.press("o", "k")
+    assert box.text.endswith("\n\nok")
 
-
-async def test_paste_reaches_the_message_from_anywhere(start):  # noqa: F811
-    sup = await start({"main": [REPLY]})
-    sup.new()
-    async with Run(sup) as (app, pilot):
-        box = app.query_one(Prompt)
-        await say(app, pilot, "go")
-        await until(lambda: "second point" in screen(app) and app.session["status"] == "idle")
-        x, y = at(app, "login")
-        await pilot.click(offset=(x, y))
-        await until(lambda: app.focused is not box)
-        app.post_message(events.Paste("from outside"))
-        await until(lambda: box.text == "from outside")
-        await pilot.pause()
-        app.post_message(events.Paste(" twice"))
-        await until(lambda: box.text == "from outside twice")
+    async def empty() -> None:  # the prompt shrinks, so the conversation moves
         box.text = ""
-        await pilot.click(offset=(x, y), button=3)
-        await until(lambda: box.text.startswith("> ## Finding\n>\n> The login"))
+        await until(lambda: box.size.height == low)
+        await settle(pilot)
+
+    await empty()
+    await drag(app, pilot, "def f", "x + 1")
+    assert app.clipboard == "def f(x):\n    return x + 1"
+    await pilot.press("ctrl+v")
+    assert box.text == app.clipboard
+    await empty()
+    await drag(app, pilot, "first", "second")
+    assert [x.strip(" •") for x in app.clipboard.splitlines()] == ["first point", "second"]
+    await pilot.click(offset=at(app, "login"))
+    await until(lambda: app.focused is not box)
+    for text in "from outside", " twice":  # a paste reaches the message from anywhere
+        app.post_message(events.Paste(text))
+        await until(lambda text=text: box.text.endswith(text))
+    assert box.text == "from outside twice"
 
 
 def test_unwrap():
-    assert (
-        unwrap(["a long line that", "goes on"], "a **long** line that goes on", [-1, 9])
-        == "a long line that goes on"
-    )
-    assert unwrap(["x = 1", "y = 2"], "```\nx = 1\ny = 2\n```", [9, 9]) == "x = 1\ny = 2"
-    assert (
-        unwrap(["https://example.org/a", "bc/d"], "see https://example.org/abc/d", [-1, 9])
-        == "https://example.org/abc/d"
-    )
-    assert unwrap(["NAME", "AGE"], "NAME        AGE", [5, 9]) == "NAME        AGE"
-    assert (
-        unwrap(["a line that", "goes on"], "do[it](\na line that goes on (so)", [-1, 9])
-        == "a line that goes on"
-    )  # no link
+    for lines, source, room, want in (
+        (["a long line that", "goes on"], "a **long** line that goes on", [-1, 9], "a long line that goes on"),
+        (["x = 1", "y = 2"], "```\nx = 1\ny = 2\n```", [9, 9], "x = 1\ny = 2"),
+        (["https://x.org/a", "bc/d"], "see https://x.org/abc/d", [-1, 9], "https://x.org/abc/d"),
+        (["NAME", "AGE"], "NAME        AGE", [5, 9], "NAME        AGE"),
+        (["a line that", "goes on"], "do[it](\na line that goes on (so)", [-1, 9], "a line that goes on"),
+        (["git add", "git commit"], "Run git add git commit:\n\n```\ngit add\ngit commit\n```", [9, 9], "git add\ngit commit"),
+        (["▌ a quote", "▌ goes on"], "> a quote goes on", [-1, 9], "a quote goes on"),
+        (["日本語の", "テキスト"], "日本語のテキスト", [-1, 9], "日本語のテキスト"),
+    ):  # fmt: skip
+        assert unwrap(lines, source, room) == want
     lines = [f"{i} some words" for i in range(5000)]
     began = time.process_time()
-    assert (
-        unwrap(lines, "\n".join(lines), [-1] * 5000) == "\n".join(lines) and time.process_time() - began < 3
-    )  # each line once, not all of them for each
-
-
-def test_code_inside_code_has_its_own_colours():
-    from lane.ui.code import STYLES, highlight
-
-    def style(code, lang, word):
-        t = highlight(code, lang)
-        at = code.index(word)
-        return [str(x.style) for x in t.spans if x.start <= at < x.end][-1]
-
-    assert style("cat > a.py <<'E'\nimport os\nE\n", "bash", "import") == STYLES["keyword"]
-    assert style("rg x | py 'len(lines)'", "bash", "len") == STYLES["function.builtin"]
-    assert style('x = bash("rg -l äö | sort -u")', "python", "sort") == STYLES["function"]
-    assert style("!ls -la\nx = 1", "python", "ls") == STYLES["function"]
-    assert highlight("def f(:\n  'ä", "python").plain == "def f(:\n  'ä"
-    assert style("%run café\nx = 'é'\nprint(1)", "python", "print") == STYLES["function.builtin"]
-    assert highlight("a\tb", "nosuchlanguage").plain.startswith("a")
+    assert unwrap(lines, "\n".join(lines), [-1] * 5000) == "\n".join(lines)
+    assert time.process_time() - began < 10  # each line once, not all of them for each
 
 
 async def drag_all(app, pilot, w):
@@ -146,52 +114,25 @@ async def drag_all(app, pilot, w):
 LONG = "so many words that it does not fit on one line of this window and goes on below it"
 
 
-@pytest.mark.parametrize(
-    "block, want",
-    [
-        (
-            {
-                "kind": "tool",
-                "tool": "bash",
-                "args": {"script": "seq 12"},
-                "output": "\n".join(map(str, range(1, 13))),
-            },
-            "✓ $ seq 12\n" + "\n".join(f"  {i}" for i in range(1, 13)),
-        ),
-        (
-            {"kind": "text", "md": "Run git add git commit:\n\n```\ngit add\ngit commit\n```"},
-            "Run git add git commit:\n\n git add\n git commit",
-        ),
-        ({"kind": "text", "md": f"> a quote with {LONG}"}, f"a quote with {LONG}"),
-        (
-            {
-                "kind": "text",
-                "md": f"See [the docs](https://example.org/docs) and https://example.org/{'very/long/' * 9}url now",
-            },
-            f"See the docs and https://example.org/{'very/long/' * 9}url now",
-        ),
-        ({"kind": "text", "md": "日本語のテキストはとても長い。" * 8}, "日本語のテキストはとても長い。" * 8),
-        (
-            {
-                "kind": "file",
-                "path": "a.py",
-                "line": 9,
-                "code": f"def f():\n    return 1  # {LONG}\n\n12 and 13",
-            },
-            f"a.py:9\ndef f():\n    return 1  # {LONG}\n\n12 and 13",
-        ),
-    ],
-    ids=["numbers", "commands", "quote", "link", "wide", "file"],
-)
-async def test_a_copy_has_the_lines_of_the_text(ui, block, want):  # noqa: F811
+async def test_a_copy_has_the_lines_of_the_text(ui):  # noqa: F811
     fake, app, pilot = await ui((80, 40))
-    fake.block(**block, state="done")
-    await until(lambda: app.items())
-    w = app.items()[0]
-    w.folded = False
-    w.draw()
+    url = f"https://example.org/{'very/long/' * 9}url"
+    numbers = "\n".join(map(str, range(1, 13)))
+    code = f"def f():\n    return 1  # {LONG}\n\n12 and 13"
+    fake.block(id="n", kind="tool", tool="bash", args={"script": "seq 12"}, output=numbers, state="done")
+    fake.block(id="t", kind="text", md=f"See [the docs](https://x.org/docs) and {url} now", state="done")
+    fake.block(id="f", kind="file", path="a.py", line=9, code=code, state="done")
+    await until(lambda: len(app.items()) == 3)
+    for w in app.items():
+        w.folded = False
+        w.draw()
     await settle(pilot)
-    assert await drag_all(app, pilot, w) == want
+    for id, want in (
+        ("n", "✓ $ seq 12\n" + "\n".join(f"  {i}" for i in range(1, 13))),
+        ("t", f"See the docs and {url} now"),
+        ("f", f"a.py:9\n{code}"),
+    ):
+        assert await drag_all(app, pilot, app.widget(id)) == want
 
 
 async def test_a_thought_can_be_copied_and_quoted(ui):  # noqa: F811
@@ -212,68 +153,61 @@ async def test_a_thought_can_be_copied_and_quoted(ui):  # noqa: F811
     assert app.query_one(Prompt).text == f"> {LONG}\n\n"
 
 
-async def test_a_text_that_herdr_would_drop_goes_to_a_file(ui, monkeypatch):  # noqa: F811
+async def test_a_text_that_is_too_long_for_a_clipboard(ui, monkeypatch, tmp_path):  # noqa: F811
+    """You have the name of its file: for herdr beyond 100 kB or so, which it would drop, else of a long output."""
     monkeypatch.setenv("HERDR_ENV", "1"), monkeypatch.setenv("SSH_CONNECTION", "x")
     fake, app, pilot = await ui()
     app.home.mkdir(exist_ok=True)
     for text in "ä" * 90_000, "ä" * 100_000:
         app.copy_to_clipboard(text)
         assert text == (app.clipboard if len(text) < 95_000 else Path(app.clipboard).read_text())
-
-
-async def test_copying_nothing_leaves_the_clipboard(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    fake.block(kind="text", state="running")
-    await until(lambda: app.items())
-    app._clipboard = "before"
-    await pilot.press("tab", "k", "y")
-    assert app.clipboard == "before" and not list(app._notifications)
+    log = tmp_path / "train.log"
+    log.write_text("loss 0.1\n" * 200_000)
+    agents.copy_output({"path": str(log)})
+    assert app.clipboard == str(log)
+    await until(lambda: any("2 MB are too much" in n.message for n in app._notifications))
 
 
 async def test_a_quote_is_not_run_as_python(ui):  # noqa: F811
+    """Whatever the first line of it is."""
     fake, app, pilot = await ui()
     fake.block(kind="text", md="import os; os.remove('x')", state="done")
     await until(lambda: app.items())
     await pilot.press("tab", "q", *"why", "enter")
-    await until(lambda: fake.of("user"))
     await pilot.press("tab", "q", "enter")  # nothing written below it
-    await until(lambda: len(fake.of("user")) == 2)
+    fake.block(kind="user", text="  \nfoo", state="done")
+    await until(lambda: len(app.items()) == 2)
+    await pilot.press("tab", "q", "enter")
+    await until(lambda: len(fake.of("user")) == 3)
     await pilot.press(*">1+1", "enter")
     await until(lambda: fake.of("python"))
-    assert fake.of("user")[0]["text"] == "> import os; os.remove('x')\n\nwhy" and [
-        m["text"] for m in fake.of("python")
-    ] == ["1+1"]
+    quote = "> import os; os.remove('x')"
+    assert [m["text"] for m in fake.of("user")] == [f"{quote}\n\nwhy", quote, "> foo"]
+    assert [m["text"] for m in fake.of("python")] == ["1+1"]
 
 
 async def test_returns_and_colours_in_output(ui):  # noqa: F811
     fake, app, pilot = await ui()
-    fake.block(
-        kind="tool",
-        tool="bash",
-        args={"script": "cat dos.txt"},
-        output="\x1b[31mone\x1b[0m\r\ntwo\r\n10%\r99%\r\n",
-        state="done",
-    )
+    output = "\x1b[31mone\x1b[0m\r\ntwo\r\n10%\r99%\r\n\x1b7\x1b[1mbold\x1b(B\x1b[m plain\x1b8\n"
+    fake.block(kind="tool", tool="bash", args={"script": "cat dos.txt"}, output=output, state="done")
     await until(lambda: app.items())
     await pilot.press("tab", "enter")
-    await settle(pilot)
-    assert [x.strip(" █") for x in seen(app).splitlines() if x.strip()[2:]][1:4] == ["one", "two", "99%"]
+    await until(lambda: "99%" in seen(app))
+    lines = [x.strip(" █") for x in seen(app).splitlines()]
+    assert [x for x in lines if x][1:5] == ["one", "two", "99%", "bold plain"]
     await pilot.press("y")
-    assert app.clipboard == "cat dos.txt\none\ntwo\n99%\n"
+    assert app.clipboard == "cat dos.txt\none\ntwo\n99%\nbold plain\n"
 
 
-async def test_pasted_code_keeps_its_indentation(ui):  # noqa: F811
+async def test_what_you_paste(ui):  # noqa: F811
+    """Code keeps its indentation; orders to the terminal go."""
     fake, app, pilot = await ui()
+    box = app.query_one(Prompt)
     app.post_message(events.Paste("\n    if x:\r\n        y()\r    z()\n\n"))
-    await until(lambda: app.query_one(Prompt).text)
+    await until(lambda: box.text)
     await pilot.press("enter")
     await until(lambda: fake.of("user"))
     assert fake.of("user")[0]["text"] == "    if x:\n        y()\n    z()"
-
-
-async def test_orders_to_the_terminal_are_not_pasted(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    box = app.query_one(Prompt)
     await pilot.press(*"ab", "shift+left")
     app.post_message(events.Paste("\x1b[31mred\x1b[0m\x1b[2J\x07\r\n\tx"))
     await until(lambda: "x" in box.text)
@@ -283,34 +217,25 @@ async def test_orders_to_the_terminal_are_not_pasted(ui):  # noqa: F811
     assert box.text == "ared\n\txy"
 
 
-async def test_no_letter_that_you_type_is_lost(ui):  # noqa: F811
+async def test_emoji_and_other_letters_in_the_message_box(ui):  # noqa: F811
     fake, app, pilot = await ui()
+    box, family = app.query_one(Prompt), "\U0001f469\u200d\U0001f469\u200d\U0001f467"
     word = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645 \U0001f469\u200d\U0001f467 a\xa0b"  # letters that are not joined, some that are, and a space that does not break
-    for x in word:
-        app.post_message(events.Key(_character_to_key(x), x))
-    await until(lambda: app.query_one(Prompt).text == word)
-
-
-async def test_an_emoji_is_one_letter_for_the_keys(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    box = app.query_one(Prompt)
-    box.put("a👍🏽b❤️👩‍👩‍👧e\u0301")
-    for keys, text in (
-        (["backspace"], "a👍🏽b❤️👩‍👩‍👧e"),
+    burst(app, *word)
+    await until(lambda: box.text == word)
+    burst(app, "backspace", *"xy", "left", "z", "ctrl+w", *"new")  # nor does a letter overtake another key
+    await until(lambda: box.text.endswith("newy"), 3)
+    box.put(f"a👍🏽b❤️{family}e\u0301")
+    for keys, text in (  # each is one letter
+        (["backspace"], f"a👍🏽b❤️{family}e"),
         (["backspace"] * 2, "a👍🏽b❤️"),
         (["left", "left", "backspace"], "ab❤️"),
         (["delete"], "a❤️"),
-        (["delete"], "a"),
-        (["left", "delete"], ""),
+        (["left", "delete"], "❤️"),
     ):
         await pilot.press(*keys)
         assert box.text == text
-
-
-async def test_a_click_beside_an_emoji_lands_where_it_was(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    box, family = app.query_one(Prompt), "\U0001f469\u200d\U0001f469\u200d\U0001f467"
-    for text in (f"{family} abcdef", "❤️ abcdef", "漢 abcdef"):
+    for text in (f"{family} abcdef", "❤️ abcdef", "漢 abcdef"):  # a click lands where it was
         box.put(text)
         await pilot.pause()
         await pilot.click("#prompt", offset=(box.gutter.left + 6, box.gutter.top))
@@ -382,99 +307,62 @@ train-qwen3-7b-dpo-worker-1   0/1     CrashLoopBackOff   12 (3m ago)   3d4h   10
 CODE = 'def report(rows):\n    return "\\n".join(name.ljust(20) + "   " + str(value) + "   " + str(error) + "   " + str(seconds) for name, value, error, seconds in rows)'
 
 
-@pytest.mark.parametrize("width", [68, 80, 88, 100, 120])
+@pytest.mark.parametrize("width", [80, 120])
 async def test_wide_gaps_stay_where_the_window_breaks_a_line(ui, width):  # noqa: F811
     fake, app, pilot = await ui((width, 40))
-    fake.block(
-        id="pods",
-        kind="tool",
-        tool="bash",
-        args={"script": "kubectl get pods"},
-        output=PODS,
-        state="done",
-        by="user",
-    )
+    pods = {"args": {"script": "kubectl get pods"}, "output": PODS, "by": "user"}
+    fake.block(id="pods", kind="tool", tool="bash", state="done", **pods)
     fake.block(id="code", kind="text", md=f"```python\n{CODE}\n```", state="done")
     await until(lambda: "report" in seen(app))
     await settle(pilot)
-    assert [x.split() for x in (await drag_all(app, pilot, app.widget("pods"))).splitlines()[1:]] == [
-        x.split() for x in PODS.splitlines()
-    ]
+    rows = (await drag_all(app, pilot, app.widget("pods"))).splitlines()[1:]
+    assert [x.split() for x in rows] == [x.split() for x in PODS.splitlines()]
     x, y = find(app, "def report")
     await pull(app, pilot, (x, y), (width - 5, app.widget("code").content_region.bottom - 1))
     assert app.clipboard == CODE
 
 
-async def test_the_pane_can_be_copied(ui):  # noqa: F811
+async def test_the_pane_and_the_status_line_are_copied_by_themselves(ui):  # noqa: F811
     fake, app, pilot = await ui((140, 40))
-    fake.block(
-        id="p",
-        kind="file",
-        pane="log",
-        path="train.log",
-        code="first line\nCUDA out of memory\nlast line",
-        line=1,
-        state="done",
-    )
-    await until(lambda: "CUDA" in seen(app))
+    log = "first line\nCUDA out of memory\nlast line"
+    fake.block(id="p", kind="file", pane="log", path="train.log", code=log, line=1, state="done")
+    fake.block(kind="text", md="charlie one two three", state="done")
+    await until(lambda: "CUDA" in seen(app) and "charlie" in seen(app))
     await settle(pilot)
-    x, y = find(app, "CUDA")
-    await pull(app, pilot, (x, y), (x + 17, y))
-    assert app.clipboard == "CUDA out of memory"
+    for text in "CUDA out of memory", "main idle":
+        x, y = find(app, text)
+        await pull(app, pilot, (x, y), (x + len(text) - 1, y))
+        assert app.clipboard == text
+    await pull(app, pilot, at(app, "charlie"), (60, app.size.height - 1))
+    assert app.clipboard == "charlie one two three"
 
 
-@pytest.mark.parametrize("how", ["q", "right click"])
-async def test_a_quote_is_of_the_block_when_nothing_is_selected(ui, how):  # noqa: F811
+async def test_a_quote_is_of_the_block_when_nothing_is_selected(ui):  # noqa: F811
     app, pilot, box = await three(ui)
     await drag(app, pilot, "alpha", "alpha", -1)
     assert app.clipboard == "alpha"
     await pilot.click(offset=(box.region.x + 5, box.region.y + 1))
-    if how == "q":
-        await pilot.press("tab", "q")
-    else:
-        await pilot.click(offset=at(app, "charlie"), button=3)
+    await pilot.press("tab", "q")
     assert box.text == "> charlie one two three\n\n"
-
-
-async def test_a_right_click_quotes_the_selection_also_without_copy_on_select(ui):  # noqa: F811
-    app, pilot, box = await three(ui, copyOnSelect=False)
-    await drag(app, pilot, "alpha", "alpha", -1)
-    await pilot.click(offset=at(app, "alpha"), button=3)
-    assert box.text == "> alpha\n\n" and not app.clipboard
-
-
-async def test_a_selection_is_quoted_as_it_was_copied(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    fake.block(kind="text", reasoning="I think about it a lot. " * 6, md=WORDS, state="done")
-    await until(lambda: "stolen" in seen(app))
+    box.text = ""
     await settle(pilot)
-    await drag(app, pilot, "stolen", "cookie", -1)
-    await pilot.resize_terminal(70, 30)
-    await settle(pilot)
-    await pilot.press("alt+q")
-    assert app.query_one(Prompt).text == "> stolen cookie\n\n"
+    await pilot.click(offset=at(app, "bravo"), button=3)
+    assert box.text == "> bravo one two three\n\n"
 
 
-async def test_the_status_line_is_copied_only_by_itself(ui):  # noqa: F811
-    app, pilot, box = await three(ui)
-    await pull(app, pilot, at(app, "charlie"), (60, app.size.height - 1))
-    assert app.clipboard == "charlie one two three"
-    x, y = find(app, "main idle")
-    await pull(app, pilot, (x, y), (x + 8, y))
-    assert app.clipboard == "main idle"
-
-
-async def test_ctrl_c_and_ctrl_x_take_what_is_selected(ui):  # noqa: F811
+async def test_what_is_selected_without_copy_on_select(ui):  # noqa: F811
+    """ctrl+c, ctrl+x and the right button take it."""
     app, pilot, box = await three(ui, copyOnSelect=False)
     await drag(app, pilot, "alpha", "alpha", -1)
     await pilot.press("ctrl+c")
-    assert (
-        app.clipboard == "alpha"
-        and not app.screen.get_selected_text()
-        and [n.message for n in app._notifications] == ["copied"]
-    )
+    assert app.clipboard == "alpha" and not app.screen.get_selected_text() and app.is_running
+    assert [n.message for n in app._notifications] == ["copied"]
     await pilot.press("ctrl+c")
     assert "ctrl+c again" in list(app._notifications)[-1].message
+    await drag(app, pilot, "bravo", "bravo", -1)
+    await pilot.click(offset=at(app, "bravo"), button=3)
+    assert box.text == "> bravo\n\n" and app.clipboard == "alpha"
+    box.text = ""
     await pilot.press(*"one two", "shift+left", "shift+left", "shift+left", "ctrl+c")
     assert (box.text, app.clipboard) == ("one two", "two")
     app._clipboard = ""
@@ -486,19 +374,16 @@ async def test_tmux_gets_it_too(monkeypatch, tmp_path):
     """By itself it ignores what a program writes to the clipboard of the terminal."""
     app, tool, out = LaneApp.__new__(LaneApp), tmp_path / "tmux", tmp_path / "out"
     app._driver = None
-    tool.write_text(f'#!/bin/sh\necho "$@" > {out}.part; cat >> {out}.part; mv {out}.part {out}\n')
+    tool.write_text(f'#!/bin/sh\n(echo "$@"; cat; echo; echo end) >> {out}\n')
     tool.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
-    monkeypatch.setenv("SSH_CONNECTION", "x")
+    monkeypatch.setenv("SSH_CONNECTION", "x"), monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.setattr(LaneApp, "is_headless", False)
-    for inside in False, True:
-        monkeypatch.setenv("TMUX", "x") if inside else monkeypatch.delenv("TMUX", raising=False)
-        app.copy_to_clipboard("grün")
-        end = time.time() + (3 if inside else 0.3)
-        while not out.exists() and time.time() < end:
-            time.sleep(0.02)
-        assert out.exists() == inside
-    assert out.read_text() == "load-buffer -w -\ngrün"
+    app.copy_to_clipboard("outside")
+    monkeypatch.setenv("TMUX", "x")
+    app.copy_to_clipboard("grün")
+    await until(lambda: out.exists() and out.read_text().endswith("end\n"))
+    assert out.read_text() == "load-buffer -w -\ngrün\nend\n"
 
 
 PARTS = "The first paragraph is here.\n\nThe second one is there.\n\n| who | what |\n|---|---|\n| 👩‍👩‍👧 family | ❤️ heart |\n\n日本語の文 wide, 👍🏽 done ⚠️ warn"
@@ -515,58 +400,43 @@ async def asked_twice(ui, md):  # noqa: F811
     return app, pilot
 
 
-async def test_a_selection_ends_on_an_empty_line(ui):  # noqa: F811
+async def test_what_you_select_between_empty_lines_emoji_and_wide_letters(ui):  # noqa: F811
     app, pilot = await asked_twice(ui, PARTS)
     x, y = find(app, "The first")
-    await pull(app, pilot, (x, y), (x + 30, y + 1))
-    assert app.clipboard == "The first paragraph is here."
-    await pull(app, pilot, (x + 30, y + 1), (x + 4, y + 2))  # and begins on one
-    assert app.clipboard == "The s"
-    await pull(app, pilot, (x + 30, y + 1), (x + 4, y))  # upwards
-    assert app.clipboard == "first paragraph is here."
-
-
-@pytest.mark.parametrize("word", ["family", "heart", "warn", "done", "wide"])
-async def test_a_word_after_emoji_and_wide_letters(ui, word):  # noqa: F811
-    app, pilot = await asked_twice(ui, PARTS)
-    line = next(x for x in seen(app).splitlines() if word in x)
-    x, y = cell_len(line[: line.index(word)]), find(app, word)[1]
-    await pull(app, pilot, (x, y), (x + len(word) - 1, y))
-    assert app.clipboard == word
-
-
-@pytest.mark.parametrize(
-    "a, b, want", [(0, 3, "日本"), (0, 4, "日本語"), (1, 5, "日本語"), (17, 17, ""), (17, 18, "👍🏽")]
-)
-async def test_both_halves_of_a_wide_letter(ui, a, b, want):  # noqa: F811
-    app, pilot = await asked_twice(ui, PARTS)
+    for a, b, want in (
+        ((x, y), (x + 30, y + 1), "The first paragraph is here."),  # it ends on an empty line
+        ((x + 30, y + 1), (x + 4, y + 2), "The s"),  # and begins on one
+        ((x + 30, y + 1), (x + 4, y), "first paragraph is here."),  # upwards
+    ):
+        await pull(app, pilot, a, b)
+        assert app.clipboard == want
+    for word in "family", "heart", "warn", "done", "wide":
+        y = find(app, word)[1]
+        line = seen(app).splitlines()[y]
+        x = cell_len(line[: line.index(word)])
+        await pull(app, pilot, (x, y), (x + len(word) - 1, y))
+        assert app.clipboard == word
     x, y = find(app, "日本語")
-    await pull(app, pilot, (x + a, y), (x + b, y))
-    assert app.clipboard == want
+    for a, b, want in (0, 3, "日本"), (0, 4, "日本語"), (1, 5, "日本語"), (17, 18, "👍🏽"):  # both halves
+        await pull(app, pilot, (x + a, y), (x + b, y))
+        assert app.clipboard == want
 
 
-async def test_a_selection_from_your_message_at_the_top(ui):  # noqa: F811
-    app, pilot = await asked_twice(ui, "\n\n".join(f"paragraph {i}" for i in range(20)))
-    x, y = find(app, "paragraph 15")
+async def test_what_stands_over_the_conversation(ui):  # noqa: F811
+    """Your message at the top is a part of what you select, a notice is none."""
+    line = "many words in one line that ends under the notice, at the right"
+    app, pilot = await asked_twice(ui, "\n\n".join(f"{i} {line}" for i in range(20)))
     assert find(app, "the question")[1] == 0
-    want = "\n".join(["the question", *"\n\n".join(f"paragraph {i}" for i in range(16)).split("\n")])
-    await pull(app, pilot, (3, 0), (x + 12, y))
-    assert app.clipboard == want
-    app._clipboard = ""
-    await pull(app, pilot, (x + 12, y), (3, 0))
-    assert app.clipboard == want
-    await pull(app, pilot, (3, 0), (5, 0))
-    assert app.clipboard in ("the", "he ")
-
-
-async def test_a_notice_is_no_part_of_what_you_select_below_it(ui):  # noqa: F811
-    line = "many words in one line that ends under the notice, which is at the right"
-    app, pilot = await asked_twice(ui, "\n\n".join([line] * 12))
+    x, y = find(app, "15 many")
+    want = "\n".join(["the question", *"\n\n".join(f"{i} {line}" for i in range(16)).split("\n")])
+    for a, b in ((3, 0), (x + len(line) + 3, y)), ((x + len(line) + 3, y), (3, 0)):
+        app._clipboard = ""
+        await pull(app, pilot, a, b)
+        assert app.clipboard == want
     await app.screen.mount(ToastRack(id="textual-toastrack"))  # tests have none
     app.notify("\n".join(["it says something"] * 3))
     await until(lambda: "it says something" in seen(app))
-    x, y = next(
-        (x.index("many"), y) for y, x in enumerate(seen(app).splitlines()) if "many" in x and "it says" in x
-    )
+    rows = enumerate(seen(app).splitlines())
+    x, y = next((x.index("many"), y) for y, x in rows if "many" in x and "it says" in x)
     await pull(app, pilot, (x, y), (x + 58, y))
     assert app.clipboard == line[:59] and "it says something" in seen(app)

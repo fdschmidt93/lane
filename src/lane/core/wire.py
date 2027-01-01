@@ -4,17 +4,166 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Iterator
-from typing import IO, Any
+from collections.abc import Iterator, Mapping
+from typing import IO, Any, Literal, TypedDict, TypeVar
 
 Request = dict[str, Any]  # a line between the processes of lane: {"op": ..., ...}, see docs/internals.md
-SessionInfo = dict[str, Any]  # an agent as the supervisor describes it to the interfaces: Session.public()
-BlockInfo = dict[str, Any]  # one thing on the screen: {"id", "kind", ...}
-ChatMessage = dict[str, Any]  # of a conversation: {"role", "content", ...}
+LogRow = Mapping[
+    str, Any
+]  # a line of messages.jsonl or blocks.jsonl: a message or a block, or what docs/internals.md says of the others
+T = TypeVar("T")
 ModelInfo = dict[str, Any]  # an entry of the registry: {"provider", "id", ...}
 
 
-def valid(x: dict[str, Any]) -> dict[str, Any]:
+class SessionInfo(TypedDict, total=False):
+    """An agent as the supervisor describes it to the interfaces: Session.public()."""
+
+    name: str
+    status: str
+    parent: str | None
+    task: str
+    root: str
+    folder: str  # in .lane/s, which has its first name
+    model: str | None
+    alone: bool  # no other provider has this model
+    thinking: str | None
+    levels: list[str]
+    change: dict[str, Any] | None  # what another model or level costs with the next turn
+    usage: dict[str, Any]
+    earlier: dict[str, Any]
+    screens: int
+    context: int
+    hit: float | None
+    window: int | None
+    input: list[str]
+    python: str
+    jobs: list[dict[str, Any]]
+    ended: list[dict[str, Any]]
+    timers: int
+    heard: int
+    rests: bool
+    since: float
+    unread: list[BlockInfo]
+    ids: str
+    was: list[str]
+    tags: list[str]
+    report: str
+    data: str | None  # only with `agents`, where the report is whole
+    began: float | None
+    done_at: float | None
+    seen: float
+    alive: bool
+    error: str  # these two if its turn has failed
+    trouble: str | None
+
+
+class ToolCall(TypedDict, total=False):
+    """A call in a message of the model."""
+
+    id: str
+    name: str
+    arguments: str  # JSON, as the model wrote it
+
+
+class ChatMessage(TypedDict, total=False):
+    """A message of a conversation, as it is kept. Each module of providers/ makes of it what its API takes."""
+
+    role: str
+    content: str
+    images: list[Any]  # paths; for a provider {"mime", "data"}, see Supervisor._with_pictures()
+    thinking: str | None  # of a message of the user: the level from here on
+    said: bool | str  # whether it is of the user, or which part of it
+    blocks: list[str]  # what the user sees of it
+    reasoning_content: str
+    tool_calls: list[ToolCall]
+    native: dict[str, Any]  # what the same API wants back as it was
+    model: str
+    tokens: int  # the length of the conversation up to here
+    usage: dict[str, Any]
+    tool_call_id: str
+    name: str
+    read: dict[str, str | None]
+
+
+class BlockInfo(TypedDict, total=False):
+    """One thing on the screen, or what is new in it. docs/internals.md says under "Blocks" what each kind has."""
+
+    id: str
+    kind: str
+    time: float
+    nr: list[int]
+    session: str
+    state: str
+    text: str
+    md: str
+    title: str
+    name: str
+    # user, text, tool, agent, notice
+    by: str
+    sender: str
+    window: str | None
+    reasoning: str
+    final: bool
+    usage: dict[str, Any]
+    note: str | None  # why it waits to try again, and until when
+    again: float | None
+    tool: str
+    args: dict[str, Any]
+    output: str
+    seconds: float
+    took: dict[str, Any]
+    quiet: bool | None
+    job: str
+    task: str
+    tags: list[str]
+    count: int
+    level: str | None
+    context: int
+    cut: bool
+    trouble: str
+    anew: bool
+    unsaved: str | Literal[False]
+    # what show() shows
+    path: str
+    code: str
+    line: int
+    diff: str
+    columns: list[str]
+    rows: list[list[Any]]
+    total: int
+    width: int
+    height: int
+    option: dict[str, Any]
+    later: list[str]
+    what: str
+    url: str
+    file: str
+    far: list[str]
+    lines: list[dict[str, Any]]
+    x: str
+    ends: list[str] | None
+    all: str  # a file in tables/
+    stamp: str
+    # in the pane
+    pane: str
+    closed: bool
+    stand: dict[str, Any]
+    follows: str
+    of: dict[str, Any] | None
+    end: bool
+    last: int
+    damaged: int
+    without: str
+    asof: str
+
+
+def without(m: ChatMessage, *fields: str) -> ChatMessage:
+    """The message, but for these fields."""
+    rest: Any = {k: v for k, v in m.items() if k not in fields}
+    return rest
+
+
+def valid(x: T) -> T:  # noqa: UP047 (sessions run on 3.10)
     """`x` as other languages can read it: Python also writes and reads NaN and Infinity, which are no JSON."""
     text = json.dumps(x)
     return json.loads(text, parse_constant=str) if "NaN" in text or "Infinity" in text else x

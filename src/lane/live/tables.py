@@ -161,7 +161,7 @@ def _text(path: Path) -> io.TextIOWrapper:
     return open(path, errors="replace", newline="", encoding="utf-8-sig")
 
 
-def damaged(t: Table) -> str:
+def damaged(t: Mapping[str, Any]) -> str:
     """What is said of a table or chart if it does not show all of its data as it is now, else ""."""
     n = t.get("damaged")
     lines = f"without {n} damaged line{'s' * (n > 1)}" if n else ""

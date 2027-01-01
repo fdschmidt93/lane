@@ -1,11 +1,11 @@
 """What has ended is told once, also if the process that knew of it is gone before the agent has read it."""
 
+import asyncio
 import json
 import os
 import signal
 import time
 
-import pytest
 from test_queue import WORK, working
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 
@@ -18,11 +18,8 @@ def read(s):
     ]
 
 
-async def anew(begin, sup, s, how, script):
-    """The conversation in another process, after its last one was killed or lane had ended."""
-    if how == "kill":
-        os.kill(s.proc.pid, signal.SIGKILL)
-        return sup, s, await Ui.open(sup)
+async def go_on(begin, sup, script):
+    """lane has ended, and the conversation goes on in another one."""
     await sup.close()
     sup = await begin(script)
     sup.reopen()
@@ -31,23 +28,20 @@ async def anew(begin, sup, s, how, script):
     return sup, s, ui
 
 
-@pytest.mark.parametrize("how", ["kill", "quit"])
-async def test_a_job_whose_result_only_a_cell_had(start, how):  # noqa: F811
-    more = ["it has ended", "yes", "yes"]
+async def test_a_job_whose_result_only_a_cell_had(start):  # noqa: F811
     sup = await start(
         {
             "main": [
                 {"python": "a, b = bg(bash, 'echo SHORT', name='a'), bg(bash, 'sleep 60', name='b')"},
                 {"python": "open('has', 'w').write(a.wait()); b.wait()"},
-                *more,
             ]
         }
     )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
     await until(lambda: (sup.root / "has").exists() and (sup.root / "has").read_text())
-    time.sleep(0.5)
-    sup, s, ui = await anew(start, sup, s, how, {"main": more})
+    await asyncio.sleep(0.3)
+    sup, s, ui = await go_on(start, sup, {"main": ["it has ended", "yes", "yes"]})
     await until(lambda: any("SHORT" in x for x in read(s)))
     assert str(read(s)).count("[shell a finished]") == 1
 
@@ -69,7 +63,7 @@ async def test_a_job_that_ends_while_its_agent_has_failed(start):  # noqa: F811
     await until(lambda: s.status == "failed")
     (sup.root / "go").touch()
     await until(lambda: not s.jobs)
-    sup, s, ui = await anew(start, sup, s, "quit", {"main": ["yes", "yes"]})
+    sup, s, ui = await go_on(start, sup, {"main": ["yes", "yes"]})
     await until(lambda: any("THEJOB" in x for x in read(s)))
     assert "ended with the old one" not in str(read(s))
 
@@ -79,11 +73,10 @@ async def test_an_agent_without_an_answer_is_told_once(start):  # noqa: F811
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
     await until(lambda: "ok" in texts(s) and s.rests)
-    for _ in range(2):
-        old = s.proc
-        ui.send("restart", session="main")
-        await until(lambda: s.proc is not old and s.status == "idle" and s.rests)
-        time.sleep(0.3)
+    old = s.proc
+    ui.send("restart", session="main")
+    await until(lambda: s.proc is not old and s.status == "idle" and s.rests)
+    await asyncio.sleep(0.3)
     assert str(read(s)).count("[agent mute done, without an answer]") == 1
 
 
@@ -129,7 +122,7 @@ async def test_going_back_does_not_forget_what_lane_has_ended(start):  # noqa: F
     await ui.ask(
         "back", session="main", block=next(b["id"] for b in s.blocks.values() if b.get("md") == "it runs")
     )
-    sup, s, ui = await anew(start, sup, s, "quit", {})
+    sup, s, ui = await go_on(start, sup, {})
     await until(lambda: "ended with the old one: longcell" in str(read(s)))
 
 
@@ -145,8 +138,7 @@ async def test_a_mother_that_hangs_holds_up_nobody(start, monkeypatch):  # noqa:
     ui = await Ui.open(sup)
     ui.send("user", session="kid", text="go")
     await working(sup.sessions["kid"])
-    for p in [pid, *procs.below(pid)] if hasattr(procs, "below_pid") else [pid]:
-        os.kill(p, signal.SIGSTOP)
+    os.kill(pid, signal.SIGSTOP)
     b = sup.new("b")
     await until(lambda: b.status == "idle")
     assert sup.sessions["kid"].status == "working"

@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from lane.client import GONE, Client, choice, find, nobody, recipients, run_dir, running, source  # noqa: F401
-from lane.core import config, procs
+from lane.core import config, past, procs
 from lane.core.box import open_own
 from lane.core.wire import BlockInfo
 
@@ -45,7 +45,7 @@ lane models [text]     models you have a key for, or all with this in the name
 lane add, remove, mcp  plugins and skills: github.com/x/y, ./x; MCP servers
 lane serve             agents for web pages and other programs, over HTTP
 lane acp               for editors: Agent Client Protocol on stdin and stdout
-lane bench             how well a model works with lane; see lane bench --help
+lane tour, bench       the interface explained; how well a model works here
 
 -C DIR                 start in DIR, not here
 -m, --model NAME       provider/id, or a part of the id or name
@@ -68,6 +68,7 @@ OPTIONS = {  # what goes with which command, besides -C
     "add": "",
     "remove": "",
     "run": "resume model thinking cap sandbox timeout schema json verbose",
+    "tour": "",
     "acp": "model thinking cap sandbox",
     "serve": "model thinking cap sandbox timeout port host names token",
 }
@@ -514,9 +515,9 @@ def last_run(root: Path) -> str | None:
     runs = [
         f
         for f in (root / ".lane" / "s").glob("run*/messages.jsonl")
-        if re.fullmatch(r"run(-\d+)?", f.parent.name)
+        if re.fullmatch(r"run(-\d+)?", past.called(f.parent))
     ]
-    return max(runs, key=lambda f: f.stat().st_mtime).parent.name if runs else None
+    return past.called(max(runs, key=lambda f: f.stat().st_mtime).parent) if runs else None
 
 
 def material(end: float) -> str | None:
@@ -801,7 +802,7 @@ def parse(argv: list[str]) -> tuple[argparse.Namespace, str | None, list[str]]:
         and n <= 2
         or first == "remove"
         and n == 2
-        or first in ("ls", "stop", "acp", "serve")
+        or first in ("ls", "stop", "acp", "serve", "tour")
         and n == 1
         else None
     )
@@ -917,6 +918,10 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
         return run(a, " ".join(words))
     if what == "serve":
         return serve_http(a)
+    if what == "tour":
+        from lane.tour import run as tour
+
+        return tour()
     root = project_root(a.dir)
     if what == "models":
         return models(root, " ".join(words))

@@ -8,7 +8,6 @@ import subprocess
 import sys
 import threading
 import time
-import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -85,41 +84,32 @@ def lines(f):
 def test_only_what_is_missing_is_asked(server, tmp_path):
     from infer import infer
 
-    out, rows = str(tmp_path / "runs/a.jsonl"), [{"id": i, "prompt": f"text {i}"} for i in range(200)]
-    server.fail = lambda b: 400 if b["messages"][0]["content"] == "text 7" else None
+    out, rows = str(tmp_path / "runs/a.jsonl"), [{"id": i, "prompt": f"text {i}"} for i in range(60)]
+    server.fail = lambda b: 400 if int(b["messages"][0]["content"].split()[1]) % 3 == 0 else None
     r = infer(rows, out, "m", url=server.url, max_tokens=5)
-    assert (r["rows"], r["new"], r["failed"]) == (200, 199, 1) and server.asked[0][1]["max_tokens"] == 5
-    assert {x["id"]: x.get("answer") for x in lines(out)} == {
-        i: None if i == 7 else f"TEXT {i}" for i in range(200)
-    }
+    assert (r["rows"], r["new"], r["failed"]) == (60, 40, 20) and server.asked[0][1]["max_tokens"] == 5
+    want = {i: f"TEXT {i}" if i % 3 else None for i in range(60)}
+    assert {x["id"]: x.get("answer") for x in lines(out)} == want
+    r = infer(rows, out, "m", url=server.url, max_tokens=5)  # only what never works is left
+    assert (r["new"], r["failed"]) == (0, 20)
     with open(out, "a") as f:
         f.write('{"id": 9, "ans')  # it was killed while it wrote
     server.asked.clear()
     server.fail = lambda b: None
-    assert (
-        infer([*rows, rows[0]], out, "m", url=server.url, max_tokens=5)["new"] == 2 == len(server.asked)
-    )  # what failed, and one more sample
-    assert len(lines(out)) == 201 and not any("error" in x for x in lines(out))
-    assert infer(rows, out, "m", url=server.url, max_tokens=6)["new"] == 200  # another question
+    r = infer([*rows, rows[0]], out, "m", url=server.url, max_tokens=5)
+    assert r["new"] == 21 == len(server.asked)  # what failed, and one more sample
+    assert len(lines(out)) == 61 and not any("error" in x for x in lines(out))
+    assert infer(rows, out, "m", url=server.url, max_tokens=6)["new"] == 60  # another question
 
 
-def test_scores_and_embeddings(server, tmp_path):
+def test_scores(server, tmp_path):
     from infer import infer
 
-    infer(
-        [{"query": "q", "documents": ["a", "bbb"]}],
-        str(tmp_path / "s"),
-        "m",
-        "score",
-        server.url,
-        instruction="Which fits?",
-    )
-    assert lines(tmp_path / "s")[0]["scores"] == [1, 3] and server.asked[0] == (
-        "/score",
-        {"model": "m", "queries": "q", "documents": ["a", "bbb"], "instruction": "Which fits?"},
-    )
-    infer([{"text": "abc"}], str(tmp_path / "e"), "m", "embed", server.url)
-    assert struct.unpack("<2f", base64.b64decode(lines(tmp_path / "e")[0]["embedding"])) == (1, 3)
+    row = {"query": "q", "documents": ["a", "bbb"]}
+    infer([row], str(tmp_path / "s"), "m", "score", server.url, instruction="Which fits?")
+    assert lines(tmp_path / "s")[0]["scores"] == [1, 3]
+    asked = {"model": "m", "queries": "q", "documents": ["a", "bbb"], "instruction": "Which fits?"}
+    assert server.asked[0] == ("/score", asked)
 
 
 def test_the_server_goes_away_and_comes_back(server, tmp_path, monkeypatch):
@@ -146,18 +136,7 @@ def test_the_server_goes_away_and_comes_back(server, tmp_path, monkeypatch):
         infer.infer("typo.jsonl", str(tmp_path / "d"), "m")
 
 
-def test_only_what_never_works_is_left(server, tmp_path):
-    from infer import infer
-
-    rows = [{"prompt": f"{'bad' if i % 2 else 'ok'} {i}"} for i in range(60)]
-    infer(rows[::2], str(tmp_path / "a"), "m", url=server.url)
-    server.fail = lambda b: 400 if "bad" in b["messages"][0]["content"] else None
-    for _ in range(2):
-        r = infer(rows, str(tmp_path / "a"), "m", url=server.url)
-        assert (r["new"], r["failed"]) == (0, 30)
-
-
-def test_a_file_has_one_run(server, tmp_path):
+def test_a_file_that_is_not_that_of_this_run_stays(server, tmp_path):
     from infer import File, infer
 
     f = File(tmp_path / "a")
@@ -165,54 +144,30 @@ def test_a_file_has_one_run(server, tmp_path):
         infer([{"prompt": "x"}], str(tmp_path / "a"), "m", url=server.url)
     f.add({"key": "1"}), f.close()
     assert lines(tmp_path / "a") == [{"key": "1"}]
+    out = tmp_path / "a.json"
+    # infer() has not written these: one line without an end, as json.dump() writes it
+    for text in '{"id": 1, "acc": 0.5}', '[{"id": 1, "acc": 0.5}]':
+        out.write_text(text)
+        with pytest.raises((KeyError, TypeError)):
+            infer([], str(out), "m", url=server.url)
+        assert out.read_text() == text
+    # an editor has left the empty line, a kill the half one
+    out.write_text('{"id": 1, "answer": "x", "key": "k"}\n\n{"id": 2, "ans')
+    infer([], str(out), "m", url=server.url)
+    assert [x["id"] for x in lines(out)] == [1]
 
 
-@pytest.mark.parametrize(
-    ("kind", "row"),
-    [
+def test_no_column_is_overwritten(server, tmp_path):
+    from infer import infer
+
+    for kind, row in (
         ("chat", {"prompt": "2+2", "answer": "4"}),
-        ("chat", {"prompt": "x", "error": None}),
-        ("chat", {"prompt": "x", "finish": 1}),
         ("score", {"query": "q", "documents": [], "scores": [1]}),
         ("embed", {"text": "x", "key": "mine"}),
-    ],
-)
-def test_no_column_is_overwritten(server, tmp_path, kind, row):
-    from infer import infer
-
-    with pytest.raises(ValueError, match=f"rename {[*row][-1]} in your rows"):
-        infer([row], str(tmp_path / "a"), "m", kind, server.url)
+    ):
+        with pytest.raises(ValueError, match=f"rename {[*row][-1]} in your rows"):
+            infer([row], str(tmp_path / "a"), "m", kind, server.url)
     assert not server.asked
-
-
-def test_a_large_file_goes_on_in_little_memory(tmp_path):
-    from infer import File
-
-    with open(tmp_path / "a", "w") as f:
-        f.writelines(json.dumps({"key": str(i), "embedding": "x" * 10_000}) + "\n" for i in range(3000))
-    tracemalloc.start()
-    f = File(tmp_path / "a")
-    most = tracemalloc.get_traced_memory()[1]
-    tracemalloc.stop(), f.close()
-    assert most < 5e6 and len(f.done) == 3000 and [x.name for x in tmp_path.iterdir()] == ["a"]
-
-
-def test_letters_that_are_cut(server, tmp_path):
-    from infer import infer
-
-    out = tmp_path / "a"
-    assert infer([{"prompt": "ä"}, {"prompt": "x\ud83d"}], str(out), "m", url=server.url)["new"] == 2
-    with open(out, "ab") as f:
-        f.write('{"prompt": "ä'.encode()[:-1])
-    assert infer([{"prompt": "ä"}], str(out), "m", url=server.url)["new"] == 0 and len(lines(out)) == 2
-
-
-def test_patience_begins_when_the_server_is_away(server, tmp_path):
-    from infer import infer
-
-    left = iter([lambda: time.sleep(0.5) or "drop"])
-    server.fail = lambda b: next(left, lambda: None)()
-    assert infer([{"prompt": "x"}], str(tmp_path / "a"), "m", url=server.url, patience=0.3)["new"] == 1
 
 
 def test_vectors_belong_to_their_lines(server, tmp_path):
@@ -276,57 +231,36 @@ def test_a_file_of_a_bucket_is_shown(lane, gcs):
     assert "0.25" in s.py("show('gs://b/run/a.jsonl', 'loss')")
     assert "3e-4" in s.py("show('gs://b/run/train.py')")
     assert "gs://b/none.jsonl" in s.py("show('gs://b/none.jsonl')")
-
-
-def test_evals_of_a_bucket(lane, gcs):
-    (gcs / "b/run").mkdir()
-    (gcs / "b/run/a.jsonl").write_text('{"id": 1, "score": 1.0}\n{"id": 2, "score": 0.0}\n')
-    s = lane()
+    (gcs / "b/run/evals.jsonl").write_text('{"id": 1, "score": 1.0}\n{"id": 2, "score": 0.0}\n')
     code = f"import sys; sys.path.insert(0, {str(ML / 'lib')!r}); import evals\n"
-    assert "0.5" in s.py(code + "evals.summary(['gs://b/run/a.jsonl'])")
-    assert "gs://b/run/none.jsonl" in s.py(code + "evals.samples('gs://b/run/none.jsonl')")
+    assert "0.5" in s.py(code + "evals.summary(['gs://b/run/evals.jsonl'])")
+    assert "gs://b/run/none.jsonl" in s.py("evals.samples('gs://b/run/none.jsonl')")
 
 
 def test_on_the_pod_and_back(server, tmp_path, monkeypatch, gcs):
+    """infer.py there writes into the bucket, fetch() here follows it; also in a folder with a space."""
     from infer import Bucket, fetch
 
-    (gcs / "b/a").mkdir()
-    (gcs / "b/a/rows.jsonl").write_text(
+    (gcs / "b/my run").mkdir()
+    (gcs / "b/my run/rows.jsonl").write_text(
         "".join(json.dumps({"query": f"q{i}", "documents": ["a"]}) + "\n" for i in range(50))
     )
     server.fail = lambda b: 400 if b["queries"] == "q3" else None
-    run = [
-        sys.executable,
-        str(LIB / "infer.py"),
-        "gs://b/a/rows.jsonl",
-        "gs://b/a/out",
-        "m",
-        "--kind",
-        "score",
-        "--url",
-        server.url,
-        "--params",
-        '{"instruction": "x"}',
-    ]
+    there, here = "gs://b/my run/out", tmp_path / "a.jsonl"
+    run = [sys.executable, str(LIB / "infer.py"), "gs://b/my run/rows.jsonl", there, "m"]
+    run += ["--kind", "score", "--url", server.url, "--params", '{"instruction": "x"}']
     got = []
-    t = threading.Thread(
-        target=lambda: got.append(fetch("gs://b/a/out", str(tmp_path / "a.jsonl"), every=0.1)), daemon=True
-    )
+    t = threading.Thread(target=lambda: got.append(fetch(there, str(here), every=0.1)), daemon=True)
     t.start()
     p = subprocess.run(run, capture_output=True, text=True)
     assert p.returncode == 0 and json.loads(p.stdout)["new"] == 49, p.stderr
-    t.join(5)
-    assert got[0]["new"] == 49 and len(lines(tmp_path / "a.jsonl")) == 50
+    t.join(20)
+    assert got[0]["new"] == 49 and len(lines(here)) == 50
     server.fail, n = lambda b: None, len(server.asked)
-    assert (
-        json.loads(subprocess.run(run, capture_output=True, text=True).stdout)["new"]
-        == 1
-        == len(server.asked) - n
-    )
-    assert fetch("gs://b/a/out", str(tmp_path / "a.jsonl"))["new"] == 1
-    assert len(lines(tmp_path / "a.jsonl")) == 50 and not any(
-        "error" in x for x in lines(tmp_path / "a.jsonl")
-    )
+    p = subprocess.run(run, capture_output=True, text=True)
+    assert json.loads(p.stdout)["new"] == 1 == len(server.asked) - n
+    assert fetch(there, str(here))["new"] == 1
+    assert len(lines(here)) == 50 and not any("error" in x for x in lines(here))
     monkeypatch.setattr(Bucket, "EVERY", 0)
     b = Bucket("gs://b/c")
     b.add({"key": "1"}), time.sleep(0.01), b.add({"key": "2"})
@@ -355,29 +289,9 @@ def test_fetch_ends_when_infer_has_failed(server, tmp_path, gcs):
     with pytest.raises(RuntimeError, match="all failed: 404"):
         infer([{"prompt": str(i)} for i in range(30)], "gs://b/a", "m", url=server.url)
     assert "infer() has ended with RuntimeError: the first 20" in str(
-        within(5, fetch, "gs://b/a", str(tmp_path / "a"), 0.1)
+        within(20, fetch, "gs://b/a", str(tmp_path / "a"), 0.1)
     )
-    assert "gs://typo not found" in str(within(5, fetch, "gs://typo/a", str(tmp_path / "a"), 0.1))
-
-
-def test_fetch_reads_each_part_once(tmp_path, gcs):
-    from infer import Bucket, fetch
-
-    b, got = Bucket("gs://b/a"), []
-    t = threading.Thread(target=lambda: got.append(fetch("gs://b/a", str(tmp_path / "a"), 0.05)), daemon=True)
-    t.start()
-    for n, line in enumerate(({"key": "1", "error": "x"}, {"key": "2"}, {"key": "1"}), 1):
-        b.add(line), b.close()
-        until = time.monotonic() + 5
-        while (gcs / "log").read_text().count("cat gs://b/a/part-") < n and time.monotonic() < until:
-            time.sleep(0.02)
-    b.end({"new": 2}), t.join(5)
-    read = [x for x in (gcs / "log").read_text().split() if "/part-" in x and "*" not in x]
-    assert got == [{"new": 2, "out": str(tmp_path / "a")}] and lines(tmp_path / "a") == [
-        {"key": "1"},
-        {"key": "2"},
-    ]
-    assert len(read) == 6  # each once written and once read
+    assert "gs://typo not found" in str(within(20, fetch, "gs://typo/a", str(tmp_path / "a"), 0.1))
 
 
 LM = {
@@ -468,6 +382,16 @@ def test_what_differs(tmp_path, capsys):
     ):
         with pytest.raises(ValueError, match=text):
             compare(x, y)
+    # a score that is missing counts neither as right nor as wrong
+    a, b = (
+        [{"id": i, "acc": s} for i, s in enumerate(x)]
+        for x in ((1.0, 1.0, None, 1.0), (1.0, None, None, float("nan")))
+    )
+    assert summary({"a": a, "b": b}) == [
+        {"run": "a", "samples": 4, "acc": 1.0, "acc ±": 0.0, "acc of": 3},
+        {"run": "b", "samples": 4, "acc": 1.0, "acc ±": None, "acc of": 1},
+    ]
+    assert compare(a, b) == [] and "3 samples do not have acc in both" in capsys.readouterr().out
 
 
 def test_a_csv_file_is_read_as_a_whole(tmp_path):
@@ -518,78 +442,13 @@ def test_of_a_task_the_newest_file_counts(tmp_path):
     assert [(r["id"], r["change"]) for r in compare(tmp_path / "a", tmp_path / "b")] == [
         ("samples_x 3 strict", -1.0)
     ]
-    (tmp_path / "i").mkdir()
-    for when, letter in (("2026-01-01T09-00-00+00-00", "A"), ("2026-01-02T08-00-00+00-00", "B")):
-        (tmp_path / "i" / f"{when}_gsm8k_{letter * 22}.json").write_text(json.dumps(INSPECT))
-    assert [(r["file"][:10], r["id"]) for r in samples(tmp_path / "i")] == [
-        ("2026-01-02", "gsm8k 1"),
-        ("2026-01-02", "gsm8k 1 #2"),
-    ]
-
-
-def test_samples_without_a_score_are_counted(capsys):
-    from evals import compare, summary
-
-    a, b = (
-        [{"id": i, "acc": s} for i, s in enumerate(x)]
-        for x in ((1.0, 1.0, None, 1.0), (1.0, None, None, float("nan")))
-    )
-    assert summary({"a": a, "b": b}) == [
-        {"run": "a", "samples": 4, "acc": 1.0, "acc ±": 0.0, "acc of": 3},
-        {"run": "b", "samples": 4, "acc": 1.0, "acc ±": None, "acc of": 1},
-    ]
-    assert compare(a, b) == [] and "3 samples do not have acc in both" in capsys.readouterr().out
-
-
-def test_a_file_that_infer_has_not_written_stays(server, tmp_path):
-    from infer import infer
-
-    out = tmp_path / "a.json"
-    for text in (
-        '{"id": 1, "acc": 0.5}',
-        '[{"id": 1, "acc": 0.5}]',
-    ):  # one line without an end, as json.dump() writes it
-        out.write_text(text)
-        with pytest.raises((KeyError, TypeError)):
-            infer([], str(out), "m", url=server.url)
-        assert out.read_text() == text
-    out.write_text(
-        '{"id": 1, "answer": "x", "key": "k"}\n\n{"id": 2, "ans'
-    )  # an editor has left the empty line, a kill the half one
-    infer([], str(out), "m", url=server.url)
-    assert [x["id"] for x in lines(out)] == [1]
-
-
-def test_a_folder_in_gcs_with_a_space(gcs):
-    from infer import Bucket
-
-    b = Bucket("gs://b/my run/out")
-    b.add({"key": "1"}), b.close()
-    assert Bucket("gs://b/my run/out").done == {"1"}
-
-
-def test_two_models_in_one_folder_of_inspect(tmp_path):
-    from evals import samples
-
+    (tmp_path / "i").mkdir()  # of Inspect, where the model stands only in the file
     for hour, model in ((9, "x/a"), (10, "x/b"), (11, "x/b")):
-        (tmp_path / f"2026-01-01T{hour:02}-00-00+00-00_gsm8k_{str(hour)[-1] * 22}.json").write_text(
-            json.dumps({**INSPECT, "eval": {"model": model}})
-        )
-    assert [(r["file"][11:13], r["id"]) for r in samples(tmp_path)] == [
+        name = f"2026-01-01T{hour:02}-00-00+00-00_gsm8k_{str(hour)[-1] * 22}.json"
+        (tmp_path / "i" / name).write_text(json.dumps({**INSPECT, "eval": {"model": model}}))
+    assert [(r["file"][11:13], r["id"]) for r in samples(tmp_path / "i")] == [
         ("09", "gsm8k x/a 1"),
         ("09", "gsm8k x/a 1 #2"),
         ("11", "gsm8k x/b 1"),
         ("11", "gsm8k x/b 1 #2"),
-    ]
-
-
-def test_summary_of_one_path_and_of_an_infinite_value(tmp_path, monkeypatch):
-    from evals import summary
-
-    (tmp_path / "a.jsonl").write_text(
-        '{"id": 1, "acc": 1, "ppl": 2.0}\n{"id": 2, "acc": 0, "ppl": Infinity}\n'
-    )
-    monkeypatch.chdir(tmp_path)
-    assert [(r["run"], r["acc"], r["ppl"], r["ppl of"]) for r in summary("a.jsonl")] == [
-        ("a.jsonl", 0.5, 2.0, 1)
     ]

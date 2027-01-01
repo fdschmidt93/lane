@@ -82,9 +82,10 @@ def display() -> Iterator[subprocess.Popen[bytes]]:
     (RUN / "i3.conf").write_text(
         f"font pango:monospace 9\nipc-socket {RUN}/i3.sock\nfocus_follows_mouse no\nfake-outputs 1600x900+0+0\n"
     )
-    running = [
-        subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1600x900x24", "-nolisten", "tcp"], **QUIET)
-    ]
+    screen = ["-screen", "0", "1600x900x24", "-nolisten", "tcp"]
+    if "-crtcs" in call("Xvfb", "-help").stderr:  # an Xvfb that else keeps the mouse within 1280x1024
+        screen += ["-crtcs", "1@1600x900"]
+    running = [subprocess.Popen(["Xvfb", DISPLAY, *screen], **QUIET)]
     try:
         time.sleep(1)
         running.append(subprocess.Popen(["i3", "-c", str(RUN / "i3.conf")], **QUIET))
@@ -160,7 +161,7 @@ def open_(name: str, folder: str = "project") -> None:
             "/run/inside.py",
             "bash",
             "-c",
-            "export PATH=$HOME/bin:/opt/bin:$PATH; exec bash --norc -i",
+            "export PATH=$HOME/bin:/opt/bin:$PATH KITTY_WINDOW_ID=1; exec bash --norc -i",
         ],
         {ROOT / x: f"/opt/{x}" for x in ("tools", "tests")}
         | ({DESK / "bin": "/opt/bin"} if (DESK / "bin").is_dir() else {}),

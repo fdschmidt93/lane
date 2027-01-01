@@ -2,11 +2,13 @@
 
 import re
 from collections.abc import Callable, Iterable
+from pathlib import Path
 
-from lane.core.loop import Event  # noqa: F401  (for your functions)
+from lane.core.loop import Entry, Event  # noqa: F401  (for your functions)
 from lane.live import attention, display, files, jobs, state
 from lane.live.agents import Agent
 from lane.live.agents import start as _start
+from lane.live.agents import watch as _watch
 from lane.live.jobs import Job, Output
 from lane.live.me import Me
 
@@ -56,7 +58,7 @@ def bg(do: Callable, *args: object, name: str | None = None, **options: object) 
 
 @files.also
 def edit(
-    path: str, old: str | re.Pattern | list[tuple[str | re.Pattern, str]], new: str | None = None
+    path: str | Path, old: str | re.Pattern | list[tuple[str | re.Pattern, str]], new: str | None = None
 ) -> str:
     r"""Replace a text that occurs once, or every match of a pattern. A list of changes is made all or none.
 
@@ -73,7 +75,7 @@ def edit(
 
 
 @files.also
-def write(path: str, text: str) -> str:
+def write(path: str | Path, text: str) -> str:
     r"""Write a whole file.
 
     Returns:
@@ -138,7 +140,7 @@ def agent(
         for p in parts: bg(care, p)
         for area, files in plan.items():  # a whole tree, from below: you hear only from the leads
             team = [agent(f"Review {f}", fork=scout) for f in files]
-            agent(f"Your agents are reviewing {area}, one file each. Steer who goes astray, then join what they found", name=area, agents=team)
+            agent(f"Your agents are reviewing {area}, one file each. Look after them with watch(600), then join what they found", name=area, agents=team)
     """
     return _start(
         task,
@@ -154,6 +156,11 @@ def agent(
     )
 
 
+def watch(seconds: float) -> Entry:
+    r"""Wakes you every so many seconds with how each of your agents stands, until all are done. Has .stop()."""
+    return _watch(seconds)
+
+
 def show(
     value: object,
     name: str | None = None,
@@ -162,14 +169,15 @@ def show(
     x: str | None = None,
     by: str | None = None,
 ) -> None:
-    r"""Show something to the user, and print it for you as well. The display persists if `name` is set, and then follows changes of a file.
+    r"""Show something to the user, and print it for you as well. It stands in the conversation. With a `name` it stays in the pane beside it and follows
+    changes of a file: for what runs for long.
 
     Examples:
-        show(rows); show("results.json", "results")  # tables: list[dict], DataFrame, json, jsonl, csv, parquet
+        show(rows); show("results.json")  # tables: list[dict], DataFrame, json, jsonl, csv, parquet
         show(fig); show("plot.png"); show("src/a.py:10-40"); show("**3** of 9 done")  # pictures, code, Markdown
         show("log.jsonl", "loss", y=["loss", "eval_loss"], x="step", by="run")  # curves, one for each run
         from visuals import beside, heatmap, line  # any chart, as a dict: an option of ECharts that you can change; help("visuals")
-        show(heatmap("sweep.csv", x="batch", y="lr", value="accuracy", label={"show": True}), "sweep")
+        show(heatmap("sweep.csv", x="batch", y="lr", value="accuracy", label={"show": True}))
     """
     display.show(value, name, y=y, x=x, by=by)
 

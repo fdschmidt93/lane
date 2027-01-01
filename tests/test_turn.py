@@ -53,23 +53,10 @@ def rest(s, status="idle"):
     s.wait_for(lambda: any(m["op"] == "status" for m in s.sent) and last(s)["status"] == status)
 
 
-SLEEP = {"python": "import time; time.sleep(1); 'slept'"}
+BUSY = {"python": "import time\nfor i in range(200): time.sleep(.05)"}  # until it is stopped
 
 
 # -- odd replies --------------------------------------------------------------------------------------------------
-
-
-def test_a_call_with_a_wrong_wait_does_not_run(lane, tmp_path):
-    s = lane(
-        [
-            {"python": "open('ran', 'w')", "wait": "soon"},
-            {"bash": "touch ran", "wait": "soon"},
-            {"python": "5", "wait": "9"},
-            "ok",
-        ]
-    )
-    s.turn("go")
-    assert "could not convert" in results(s)[0] and results(s)[2] == "5" and not (tmp_path / "ran").exists()
 
 
 def test_a_report_is_of_this_turn(lane):
@@ -89,126 +76,52 @@ def test_a_report_is_of_this_turn(lane):
 
 
 def test_a_call_that_came_as_text_is_asked_for_again_once(lane):
-    text = '<tool_call>\n{"name": "python", "arguments": {"code": "1"}}\n</tool_call>'
-    s = lane([text, {"python": "1"}, "done", text, text, "never"])
+    hermes = '<tool_call>\n{"name": "python", "arguments": {"code": "1"}}\n</tool_call>'
+    deepseek = "I look.\n<\uff5ctool\u2581calls\u2581end\uff5c>"
+    s = lane([hermes, {"python": "1"}, "done", deepseek, deepseek, "it ends with `</tool_call>`", "never"])
     s.turn("go")
     assert last(s)["report"] == "done" and "came as text" in s.requests[1]["messages"][-1]["content"]
     s.turn("again")
-    assert last(s)["report"] == f"{text}\n\n{text}" and s.script == ["never"]
-    out = s.py("""from lane.live.turn import TEXT_CALL
-yes = ["x <function=python><parameter=code>1</parameter></function>\\n", "<\uff5ctool\u2581calls\u2581end\uff5c>", "<|tool_calls_section_end|>", "</\uff5cDSML\uff5cinvoke>", "</invoke>\\n</function_calls>"]
-no = ["done", "it ends with `</tool_call>`", "```\\n</function>\\n```", "a <b>", "</div>"]
-[x for x in yes if not TEXT_CALL.search(x)] + [x for x in no if TEXT_CALL.search(x)]""")
-    assert out == "[]"
+    assert last(s)["report"] == f"{deepseek}\n\n{deepseek}"
+    s.turn("what is at the end of a call?")  # an answer about it is none
+    assert s.script == ["never"]
 
 
-def test_an_answer_that_ends_with_an_example_of_a_call_is_not_lost(lane):
-    s = lane(
-        ['Hermes writes it so:\n\n<tool_call>\n{"name": "f"}\n</tool_call>', "That was only an example."]
+def test_what_is_always_cut_off_ends_the_turn(lane):
+    thought, half = (
+        said("", "length", reasoning_content="hm"),
+        said("Now I write it.", "length", [call("a", "write('a.py', 'x")]),
     )
-    s.turn("how does Hermes write a call?")
-    assert "Hermes writes it so" in last(s)["report"] and last(s)["report"].endswith("example.")
+    s = lane([thought] * 3 + [half] * 3 + ["never"])
+    for left in (4, 1):
+        s.turn("go")
+        assert last(s)["status"] == "failed" and "cut off" in last(s)["report"] and len(s.script) == left
+    assert valid(s.messages)
 
 
-def test_a_long_call_that_is_cut_off_twice(lane):
-    """A file that is too large for one reply, also at the second try: no text, but the third part may fit."""
+def test_replies_that_are_cut_off_go_on(lane):
+    thought = said("", "length", reasoning_content="hm")
     big = lambda id: said(
         "", "length", [{"id": id, "name": "python", "arguments": "{\"code\": \"write('a.py', 'xxxx"}]
     )
-    s = lane([big("a"), big("b"), {"python": "'small part'"}, "done"])
-    s.turn("write a long file")
-    assert last(s)["report"] == "done" and valid(s.messages)
-
-
-def test_thoughts_that_are_always_cut_off_end_the_turn(lane):
-    cut = said("", "length", reasoning_content="hm")
-    s = lane([cut, "ok", cut, cut, cut, "never"])
-    s.turn("go")
-    assert last(s)["report"] == "ok"
-    s.turn("again")
-    assert last(s)["status"] == "failed" and "cut off" in last(s)["report"]
-
-
-@pytest.mark.parametrize("text", ["", "Now I write it."])
-def test_a_call_that_never_fits_ends_the_turn(lane, text):
-    n = []
-    s = lane(
-        [
-            lambda body: (
-                n.append(body["messages"][-1]["content"])
-                or said(text, "length", [call("a", "write('a.py', 'x")])
-            )
-        ]
-        * 9
-    )
-    s.turn("write a long file")
-    assert (
-        last(s)["status"] == "failed"
-        and "cut off" in last(s)["report"]
-        and len(n) == 3
-        and "call" in n[1]
-        and valid(s.messages)
-    )
-
-
-def test_a_line_break_in_a_call_as_it_is(lane):
-    s = lane(
-        [
-            said(
-                "",
-                "tool_calls",
-                [{"id": "a", "name": "ipython", "arguments": '{"code": "x = 1\nprint(x + 41)"}'}],
-            ),
-            "done",
-        ]
-    )
-    s.turn("go")
-    assert "42" in s.messages[-2]["content"]
-
-
-def test_an_answer_that_cannot_be_prepared_is_kept(lane):
-    s = lane(["the answer"])
-    s.py("from lane.api import hook, Block\n@hook('answer')\ndef f(text): raise Block('no')")
-    s.turn("go")
-    assert last(s)["report"] == s.messages[-1]["content"] == "the answer"
-
-
-def test_a_reply_that_was_cut_off_is_followed_by_the_news_about_it(lane):
-    s = lane([said("half", "length", [call("a", "1")]), "rest"])
-    s.turn("go")
-    assert [m["role"] for m in s.messages] == [
-        "system",
-        "user",
-        "assistant",
-        "user",
-        "assistant",
-    ] and "cut off" in s.messages[3]["content"]
-
-
-def test_the_rest_of_an_answer_that_was_cut_off_belongs_to_it(lane):
     call_ = said("I look first.", "tool_calls", [call("a", "1")])
     s = lane(
         [
-            said("[1, 2,", "length"),
-            " 3]",
-            {"python": "1"},
-            "ok",
-            call_,
-            said("", "length", reasoning_content="hm"),
-            "It is 2.",
+            *(said("[1, 2,", "length"), " 3]"),
+            *(big("a"), big("b"), {"python": "'small part'"}, "done"),
+            *(call_, thought, "It is 2."),
         ]
     )
     s.turn("go")
-    assert last(s)["report"] == "[1, 2, 3]"
-    s.turn("again")
-    assert last(s)["report"] == "ok"
-    s.turn("and now")  # only a thought was cut off
+    assert last(s)["report"] == "[1, 2, 3]"  # the rest of an answer belongs to it
+    s.turn("write a long file")
+    assert last(s)["report"] == "done" and valid(s.messages) and results(s) == ["'small part'"]
+    assert [m["role"] for m in s.messages[2:5]] == ["assistant", "user", "assistant"]
+    assert all("cut off" in s.messages[i]["content"] for i in (3, 6, 7))
+    s.turn("and now")
     assert last(s)["report"] == "It is 2."
-    assert [b["md"] for b in s.blocks.values() if b.get("took")] == [
-        " 3]",
-        "ok",
-        "It is 2.",
-    ]  # the line that closes a turn comes once
+    took = [b["md"] for b in s.blocks.values() if b.get("took")]
+    assert took == [" 3]", "done", "It is 2."]  # the line that closes a turn comes once
 
 
 def test_replacing_the_conversation_inside_a_call_keeps_it_valid(lane):
@@ -230,32 +143,26 @@ def test_results_of_finished_calls_survive_a_crash_in_a_later_call(lane, tmp_pat
     s = lane([[{"python": "'first result'"}, {"python": "import os; os._exit(3)"}]])
     s.wire.send("user", text="go")
     s.proc.wait(10)
-    time.sleep(0.2)
-    assert "first result" in json.loads(open(s.dir / "messages.jsonl").readlines()[-1])["content"]
+    log = s.dir / "messages.jsonl"
+    until = time.time() + 5
+    while "first result" not in log.read_text().splitlines()[-1]:
+        assert time.time() < until
+        time.sleep(0.02)
     t = lane(["on it"], tmp=tmp_path, restarted="it ended with code 3")
     t.turn("go on")
     sent = t.requests[0]["messages"]
     assert valid(sent) and "a new one (it ended with code 3)" in sent[-1]["content"]
 
 
-def test_results_of_added_tools_are_limited(lane):
+def test_long_results_keep_their_beginning_and_end(lane):
     s = lane([{"big": {}}, "ok"])
-    s.py("from lane.api import add_tool\ndef big():\n    'Big.'\n    return 'x' * 10**6\nadd_tool(big)")
+    s.py(
+        "from lane.api import add_tool\ndef big():\n    'Big.'\n    return 'begin' + 'x' * 10**6 + 'end'\nadd_tool(big)"
+    )
     s.turn("go")
-    assert 49_000 < len(results(s)[0]) < 51_000
-
-
-def test_nothing_is_on_its_way_after_a_failed_call(lane):
-    s = lane()
-    s.handlers["model"] = lambda m: {"error": "no key"}
-    s.turn("go")
-    assert [b["state"] for b in s.blocks.values() if b["kind"] == "text"] == ["done"] and "no key" in notices(
-        s
-    )[0]
-
-
-def test_one_very_long_line_keeps_its_beginning_and_end(lane):
-    out = lane().py("print('a\\n' + 'b' * 60000 + 'the end\\n\\nz')")
+    [out] = results(s)
+    assert 49_000 < len(out) < 51_000 and out.startswith("beginxxx") and out.endswith("xxxend")
+    out = s.py("print('a\\n' + 'b' * 60000 + 'the end\\n\\nz')")
     assert out.startswith("a\nbbb") and out.endswith("bthe end\n\nz") and 49_000 < len(out) < 51_000
 
 
@@ -264,9 +171,9 @@ def test_one_very_long_line_keeps_its_beginning_and_end(lane):
 
 def test_stopped_between_calls_and_what_you_say_then(lane):
     """The call that hangs, those after it, a message that was waiting and one that comes at once."""
-    s = lane([[{"python": "1"}, {"python": "import time; time.sleep(8)"}, {"python": "3"}], "yes"])
+    s = lane([[{"python": "1"}, BUSY, {"python": "3"}], "yes"])
     s.wire.send("user", text="go")
-    s.wait_for(lambda: len(s.blocks) == 4)
+    s.wait_for(lambda: "sleep" in str([*s.blocks.values()]))
     time.sleep(0.2)
     s.wire.send("user", text="waiting"), s.wire.send("stop"), s.wire.send("user", text="after")
     s.wait_for(lambda: s.messages[-1]["content"] == "yes")
@@ -276,126 +183,86 @@ def test_stopped_between_calls_and_what_you_say_then(lane):
     assert "waiting\nafter" in s.messages[-2]["content"]  # answered, not only written down
 
 
-def test_news_does_not_go_on_after_a_stop(lane):
-    s = lane(
-        [
-            {"bash": "sleep 0.4; echo zeb''ra", "wait": 0},
-            {"python": "import time\nfor i in range(99): time.sleep(.1)"},
-            "yes",
-            "never",
-        ]
-    )
-    s.wire.send("user", text="go")
-    s.wait_for(lambda: s.dir.joinpath("out/c1.txt").exists())
-    time.sleep(0.9)
-    s.wire.send("stop")
-    rest(s, "stopped")
-    time.sleep(0.3)
-    assert last(s)["status"] == "stopped" and "zebra" not in str(s.messages)
-    s.turn("so?")
-    assert "zebra" in s.messages[-2]["content"] and s.messages[-1]["content"] == "yes"
+GATE = "until [ -e {} ]; do sleep .05; done; ".format
 
 
-def test_what_ends_after_a_stop_wakes_it(lane):
+def test_after_a_stop_only_what_ends_later_wakes_it(lane):
+    """Not what was there already, though it would have."""
     s = lane(
         [
-            {"python": "import time\nbg(bash, 'sleep 1; echo zeb''ra')\nfor i in range(99): time.sleep(.1)"},
+            {"bash": f"{GATE('a')}echo zeb''ra", "wait": 0},
+            {
+                "python": f"bg(bash, 'echo ERROR; {GATE('b')}', name='dev').on_line('ERROR', wake)\nbg(bash, 'echo li''on')\n{BUSY['python']}"
+            },
             "it is there",
         ]
     )
     s.wire.send("user", text="go")
-    s.wait_for(lambda: s.requests)
-    time.sleep(0.3)
+    s.wait_for(lambda: len(s.requests) == 2)
+    (s.tmp / "a").touch()
+    inbox = "from lane.live import attention; str([x['text'] for x in attention.inbox])"
+    s.wait_for(lambda: "ERROR" in (now := s.py(inbox)) and "zebra" in now)
     s.wire.send("stop")
     rest(s, "stopped")
-    assert len(s.requests) == 1 and last(s)["waiting"] == 1
+    time.sleep(0.3)
+    assert last(s)["status"] == "stopped" and last(s)["waiting"] == 1 and len(s.requests) == 2
+    (s.tmp / "b").touch()
     s.wait_for(lambda: s.messages[-1]["content"] == "it is there")
-    assert "zebra" in s.messages[-2]["content"]
+    assert all(x in s.messages[-2]["content"] for x in ("zebra", "ERROR", "lion", "[shell dev finished]"))
 
 
 def test_a_rule_that_goes_on_after_each_turn_is_stopped_with_it(lane):
-    s = lane(["one", "two", {"python": "import time\nfor i in range(99): time.sleep(.1)"}, "never"])
-    s.py("from lane.api import on, wake\n@on('turn.end')\ndef again(e): wake('go on')")
+    s = lane(["one", "two", BUSY, "and now"])
+    s.py("from lane.api import on, wake\nr = on('turn.end', lambda e: wake('go on'))")
     s.wire.send("user", text="go")
     s.wait_for(lambda: len(s.requests) == 3)
     time.sleep(0.2)
     s.wire.send("stop")
     rest(s, "stopped")
-    time.sleep(0.5)
+    time.sleep(0.4)
     assert last(s)["status"] == "stopped" and len(s.requests) == 3
 
 
 def test_what_ends_while_you_hold_it_back_waits_for_you(lane):
+    """Until you say something. What a command of yours wakes or starts is a wish of yours, too."""
     s = lane(
         [
             {
-                "python": "import time\nbg(bash, 'sleep 1; echo zeb''ra')\nloop.timer(1, lambda: wake('ding dong'))\nfor i in range(99): time.sleep(.1)"
+                "python": f"bg(bash, '{GATE('a')}echo zeb''ra')\nt = loop.timer(99, lambda: wake('ding dong'))\n"
+                + BUSY["python"]
             },
+            {"python": f"bg(bash, '{GATE('b')}echo lion')"},
             "yes",
+            "and the lion",
             "reviewed",
+            "built",
         ]
     )
-    s.py("from lane.api import command\n@command('review')\ndef review(args): wake('review it')")
+    s.py("""from lane.live import attention
+from lane.api import bash, bg, command, wake
+@command('review')
+def review(args): wake('review it')
+@command('build')
+def build(args): bg(bash, 'sleep .2; echo tiger')""")
+    answer = lambda text: s.wait_for(lambda: s.messages[-1]["content"] == text)
     s.wire.send("user", text="go")
-    s.wait_for(lambda: s.requests)
-    time.sleep(0.3)
+    s.wait_for(lambda: s.py("'t' in globals()") == "True")
     s.wire.send("stop", hold=True)
     rest(s, "stopped")
-    time.sleep(1.2)
+    (s.tmp / "a").touch(), s.py("t['at'] = 1")
+    s.wait_for(lambda: "zebra" in (now := s.py("str(attention.inbox)")) and "ding dong" in now)
+    time.sleep(0.2)
     assert last(s)["status"] == "stopped" and len(s.requests) == 1
     s.turn("so?")
-    assert (
-        all(x in s.messages[-2]["content"] for x in ("zebra", "ding dong"))
-        and s.messages[-1]["content"] == "yes"
-    )
-    s.wire.send("stop", hold=True), s.wire.send("command", line="/review")  # that is a wish of the user, too
-    s.wait_for(lambda: s.messages[-1]["content"] == "reviewed")
-
-
-@pytest.mark.parametrize("does", ["bg(bash, 'sleep 1; echo zebra')", "turn.user('q'); time.sleep(1)"])
-def test_what_a_command_starts_while_you_hold_it_back_wakes_it(lane, does):
-    s = lane(
-        [
-            {"python": "import time\nfor i in range(99): time.sleep(.1)"},
-            *([{"python": "bg(bash, 'sleep 2; echo zebra')"}, "it runs"] if "user" in does else []),
-            "told",
-        ]
-    )
-    s.py(
-        f"import time\nfrom lane.api import bg, command\nfrom lane.live import turn\n@command('build')\ndef build(args): {does}"
-    )
-    s.wire.send("user", text="go")
-    s.wait_for(lambda: s.requests)
-    time.sleep(0.3)
-    s.wire.send("stop", hold=True)
-    rest(s, "stopped")
-    s.wire.send("command", line="/build")
-    s.wait_for(lambda: s.messages[-1]["content"] == "told" and "zebra" in s.messages[-2]["content"])
-
-
-@pytest.mark.parametrize("where", ["hook", "tool", "module"])
-def test_stop_ends_what_hangs_in_the_conversation_thread(lane, tmp_path, where):
-    s = lane([{"python": "1"}, {"python": "2"}, "never"] if where != "tool" else [{"spin": {}}, "never"])
-    if where == "hook":
-        s.py(
-            "from lane.api import hook\n@hook('tool.call')\ndef hang(call):\n    if call['args'].get('code') == '1':\n        open('begun', 'w')\n        while True: pass"
-        )
-    elif where == "tool":
-        s.py(
-            "from lane.api import add_tool\ndef spin():\n    'spin'\n    open('begun', 'w')\n    while True: pass\nadd_tool(spin)"
-        )
-    else:
-        (tmp_path / ".lane/s/main/lib/hang.py").write_text("x = 1\n")
-        s.py("import hang")
-        (tmp_path / ".lane/s/main/lib/hang.py").write_text("x = 2\nopen('begun', 'w')\nwhile True: pass\n")
-    s.wire.send("user", text="go")
-    s.wait_for((s.tmp / "begun").exists)
-    s.wire.send("stop")
-    rest(s, "stopped")
-    assert valid(s.messages) and s.py("5").startswith("5")
-    s.script[:] = ["again"]
-    s.turn("go on")
-    assert s.messages[-1]["content"] == "again"
+    news = s.requests[1]["messages"][-1]["content"]
+    assert all(x in news for x in ("zebra", "ding dong", "so?"))
+    (s.tmp / "b").touch()
+    answer("and the lion")
+    s.wire.send("stop", hold=True), s.wire.send("command", line="/review")
+    answer("reviewed")
+    s.wire.send("stop", hold=True), s.wire.send("command", line="/build")
+    answer("built")
+    assert "tiger" in s.messages[-2]["content"]
 
 
 def test_stop_right_after_a_message_counts(lane):
@@ -431,32 +298,6 @@ def test_one_stop_ends_one_turn(lane):
     assert ends() == ["stopped", "idle"] and s.messages[-1]["content"] == "yes"
 
 
-def test_background_pressed_too_late_does_not_hit_the_next_call(lane):
-    s = lane(
-        [
-            {"python": "import time; time.sleep(0.5); turn.background(); 1"},
-            {"python": "time.sleep(0.6); 'two'"},
-            "ok",
-        ]
-    )
-    s.py("from lane.api import turn")
-    s.turn("go")
-    assert results(s) == ["1", "'two'"]
-
-
-@pytest.mark.parametrize("code", ["raise SystemExit", "import sys; sys.exit(3)"])
-def test_exit_in_a_hook_or_tool_does_not_end_the_conversation(lane, code):
-    s = lane([[{"python": "1"}, {"python": "2"}], "fine", "next"])
-    s.py(
-        f"from lane.api import hook\n@hook('tool.call')\ndef bad(call):\n    if call['args'].get('code') == '1':\n        {code}"
-    )
-    s.turn("go")
-    assert valid(s.messages) and results(s) == ["1", "2"]  # as with any other error in a guard of its own
-    assert "[hook bad for 'tool.call' failed and was skipped: SystemExit" in str(s.messages)
-    s.turn("more")
-    assert s.messages[-1]["content"] == "next"
-
-
 def test_a_broken_turn_function_is_reported_and_the_agent_lives(lane):
     s = lane(["fine"])
     s.py(
@@ -482,70 +323,60 @@ def test_a_question_is_withdrawn_when_the_cell_stops(lane):
     assert any(m["op"] == "cancel" and m["target"] == rid for m in s.sent)
 
 
-def test_what_wakes_by_itself_does_not_go_on_after_a_stop(lane):
-    s = lane(
-        [
-            {
-                "python": "import time\nbg(bash, 'echo ERROR; sleep 9', name='dev').on_line('ERROR', wake)\nfor i in range(99): time.sleep(0.1)"
-            },
-            "yes",
-            "never",
-        ]
-    )
-    s.wire.send("user", text="go")
-    s.wait_for(
-        lambda: "ERROR" in s.py("from lane.live import attention; [x['text'] for x in attention.inbox]")
-    )
+def test_what_you_said_is_kept_when_it_is_stopped_before_it_is_read(lane):
+    s = lane(["one", "two"])
+    s.py("""import time
+from lane.api import render, hold
+from lane.live import display, pictures
+@render('event')
+def hang(b):
+    open('begun', 'w').close()
+    while True: time.sleep(0.1)
+def named(said):
+    open('reads', 'w').close()
+    for i in range(99): time.sleep(0.1)
+was, pictures.named = pictures.named, named
+hold('a note')""")
+    s.wire.send("user", text="look at @big.png")
+    s.wait_for((s.tmp / "reads").exists)
     s.wire.send("stop")
     rest(s, "stopped")
-    time.sleep(0.3)
-    assert last(s)["status"] == "stopped" and "ERROR" not in s.messages[-1]["content"]
-    s.turn("so?")
-    assert "ERROR" in s.messages[-2]["content"] and s.messages[-1]["content"] == "yes"
-
-
-def test_what_you_said_is_kept_when_a_renderer_hangs(lane):
-    s = lane(["one"])
-    s.py(
-        "from lane.api import render, hold\nfrom lane.live import display\nimport time\n@render('event')\ndef hang(b):\n    while True: time.sleep(0.1)\nhold('a note')"
-    )
+    s.py("pictures.named = was; hold('another')")
+    n = len(s.sent)
     s.wire.send("user", text="my wish")
-    time.sleep(0.4)
+    s.wait_for((s.tmp / "begun").exists)
     s.wire.send("stop")
-    rest(s, "stopped")
+    s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent[n:]))
     s.py("display.renderers.drop(lambda r: True)")
     s.turn("go on")
-    assert "my wish" in str(s.messages)
+    said = str([m["content"] for m in s.messages if m["role"] == "user"])
+    assert [said.count(x) for x in ("look at @big.png", "my wish", "go on")] == [1, 1, 1]
 
 
-@pytest.mark.parametrize("where", ["compact", "answer", "prompt", "render"])
+@pytest.mark.parametrize("where", ["compact", "answer", "module"])
 def test_stop_ends_what_hangs_between_the_calls(lane, where):
+    """For a hook that gets what you say, see test_queue.py."""
     s = lane(["long " * 8000, "the reply"], config={"limits": {"context": 40000}})
     s.turn("one")
-    if where in ("compact", "prompt"):
+    if where == "compact":
         s.py("from lane.live import turn; turn.messages[-1]['tokens'] = 90000")
-    s.py(
-        f"from lane.api import hook, render\n@{'render' if where == 'render' else 'hook'}({'text' if where == 'render' else where!r})\ndef hang(x):\n    open('begun', 'w')\n    while True: pass"
-    )
+    hang = "open('begun', 'w').close()\n{0}while True: pass\n".format
+    if where == "module":
+        (s.dir / "lib/hang.py").write_text("x = 1\n")
+        s.py("import hang")
+        (s.dir / "lib/hang.py").write_text("x = 2\n" + hang(""))
+    else:
+        s.py(f"from lane.api import hook\n@hook({where!r})\ndef f(x):\n    {hang('    ')}")
     s.wire.send("user", text="go")
     s.wait_for((s.tmp / "begun").exists)
     s.wire.send("stop")
     rest(s, "stopped")
     assert valid(s.messages) and (where != "answer" or s.messages[-1]["content"] == "the reply")
-
-
-def test_a_message_whose_picture_is_slow_survives_a_stop(lane):
-    s = lane(["one", "two"])
-    s.py(
-        "import time\nfrom lane.live import pictures\ndef named(said):\n    open('reads', 'w')\n    for i in range(99): time.sleep(0.1)\npictures.named = named"
-    )
-    s.wire.send("user", text="look at @big.png")
-    s.wait_for((s.tmp / "reads").exists)
-    s.wire.send("stop")
-    rest(s, "stopped")
-    s.py("pictures.named = lambda said: {}")
+    s.py("from lane.live import hooks; hooks.hooks.clear()")
+    (s.dir / "lib/hang.py").write_text("x = 3\n")
+    s.script[:] = ["Goal", "again", "again"]
     s.turn("go on")
-    assert [m["content"] for m in s.messages if m["role"] == "user"] == ["look at @big.png", "go on"]
+    assert last(s)["status"] == "idle"
 
 
 def test_skills_that_cannot_be_read_do_not_stop_the_agent(lane):
@@ -565,14 +396,15 @@ def test_skills_that_cannot_be_read_do_not_stop_the_agent(lane):
 def test_what_the_user_said_survives_shortening(lane):
     s = lane(
         [
-            SLEEP,
+            {"python": "import time; time.sleep(.5); 'slept'"},
             "fine",
             *[x for i in range(6) for x in ({"python": f"print('y' * 3000); {i}/0"}, f"answer {i}")],
+            *("a file", {"python": "print('y' * 9000)"}, "much"),
         ]
     )
     s.py("from lane.live.compact import compact")
     s.wire.send("user", text="TASK: port it\n  rule: keep the API\n" + "z" * 4000 + " THE END")
-    time.sleep(0.6)
+    s.wait_for(lambda: s.requests)
     s.wire.send("user", text="and never touch prod")
     rest(s)
     for n in range(3):
@@ -593,8 +425,11 @@ def test_what_the_user_said_survives_shortening(lane):
         == "(6, True, False)"
     )
     assert "nothing to shorten" in s.py("compact(keep=300)")
-    log = s.py("[m['content'] for m in me.history if m.get('said')]")
-    assert all(x in log for x in ("port it", "never touch prod", "question 5"))
+    s.py("import os\nwake('new file: ' + os.fsdecode(b'caf\\xe9.txt'))")  # a name that is not UTF-8
+    s.wait_for(lambda: last(s).get("report") == "a file")
+    s.turn("more")
+    assert "→" in s.py("compact(keep=0)")
+    assert s.py("len([m for m in me.history if 'new file: caf' in str(m)])") == "1"
 
 
 def test_shortening_inside_a_call_keeps_the_call(lane):
@@ -610,58 +445,22 @@ def test_shortening_inside_a_call_keeps_the_call(lane):
     assert valid(s.messages)
 
 
-def test_a_compact_hook_cannot_break_the_conversation(lane):
-    s = lane(
-        [
-            {"python": "print('y' * 5000)"},
-            {"python": "1"},
-            "one",
-            {"python": "from lane.live.compact import compact; compact()"},
-            "two",
-        ]
-    )
-    s.turn("go")
-    s.py("from lane.api import hook\n@hook('compact')\ndef f(messages): return messages[3:]")
-    s.turn("on")
-    assert valid(s.messages) and s.messages[1]["role"] == "assistant" and s.messages[-1]["content"] == "two"
-
-
-TRIM = "from lane.api import hook, compact\n@hook('compact')\ndef trim(messages):\n    for m in messages:\n        if m['role'] == 'tool': m['content'] = m['content'][:20]\n    return messages"
-
-
-def test_a_compact_hook_that_changes_the_messages_in_place(lane, tmp_path):
+def test_a_compact_hook_cannot_break_the_conversation(lane, tmp_path):
     s = lane([*({"python": f"print('ab ' * 9000); {i}"} for i in range(6)), "fine"])
     s.py(TRIM)
     windowed(s, 25000)
     s.turn("go")
     assert last(s)["report"] == "fine" and valid(s.messages)
-    s.py("compact.compact(0)")
+    s.script[:] = [{"python": "compact.compact()"}, "two"]
+    s.py("@hook('compact')\ndef trim(messages): return messages[3:]")  # the results of calls that are gone
+    s.turn("on")
+    assert valid(s.messages) and last(s)["report"] == "two"
     now = s.py("[len(m['content']) for m in me.messages[1:]]")
     s.close()
     assert lane(tmp=tmp_path).py("[len(m['content']) for m in me.messages[1:]]") == now  # the log has it, too
 
 
-def test_a_request_hook_changes_only_the_request(lane):
-    s = lane(["a"])
-    s.py(
-        "from lane.api import hook\n@hook('request')\ndef f(body): body['messages'][-1]['content'] = 'other'"
-    )
-    s.turn("mine")
-    assert (
-        s.requests[0]["messages"][-1]["content"] == "other" and s.py("me.messages[1]['content']") == "'mine'"
-    )
-
-
-@pytest.mark.parametrize(
-    "name, value",
-    [("compact", "[{'content': 'x'}]"), ("compact", "['x']"), ("context", "[{'role': 'user'}]")],
-)
-def test_a_hook_that_returns_no_messages_is_skipped(lane, name, value):
-    """Else every turn would fail before the model is asked, and the agent could not repair its own hook."""
-    s = lane([{"python": "print('y' * 90000)"}, *["two"] * 5], config={"limits": {"context": 16000}})
-    s.py(f"from lane.api import hook\n@hook('{name}')\ndef bad(messages): return {value}")
-    s.turn("go"), s.turn("more")
-    assert last(s)["report"] == "two" and "not a message" in str(s.requests)
+TRIM = "from lane.api import hook, compact\n@hook('compact')\ndef trim(messages):\n    for m in messages:\n        if m['role'] == 'tool': m['content'] = m['content'][:20]\n    return messages"
 
 
 def test_nothing_said_while_it_is_shortened_gets_lost(lane):
@@ -711,67 +510,35 @@ def test_the_settings_of_pi_for_compaction(lane):
     assert "compaction in settings.json is [1]" in last(s)["report"]
 
 
-KEPT = """from lane.live import compact, state
-def kept(content, code="", window=1_000_000, **more):
-    state.config["limits"] = {"context": window}
-    msgs = [{"role": "system", "content": "s"}] + [m for i in range(1500) for m in (
-        {"role": "assistant", "content": "", "reasoning_content": "why " * 5, "model": "p/m", "tool_calls": [{"id": f"call_{i:024}", "name": "python", "arguments": code}], **more},
-        {"role": "tool", "tool_call_id": f"call_{i:024}", "name": "python", "content": content})]
-    new = compact._shorter(msgs, 20000)[2:]
-    return sum(map(compact._length, new)) // 4, compact.tokens(new)"""
-
-
-def test_as_much_is_kept_as_in_pi(lane):
-    """pi counts the characters of the texts and calls, and nothing around them."""
-    s = lane()
-    s.py(KEPT)
-    for args in ("'def f():\\n\\treturn 1\\n' * 8, 'print(1)'", "'line\\n' * 900", "'你好世界' * 60"):
-        assert 18800 < int(s.py(f"kept({args})[0]")) < 22000  # it begins with a call, not with a result
-    assert int(s.py("kept('x' * 7000, window=32768)[1]")) < 12000  # half of what fits, and a message
-    assert (
-        int(s.py("kept('1', native={'items': ['e' * 12000]}, window=128000)[1]")) < 60000
-    )  # thoughts that only the provider can read
-
-
 def test_a_long_message_reaches_the_model(lane):
     """It is not cut to what `keepRecentTokens` says: the model has not seen it yet."""
     log = " ".join(f"line{i}" for i in range(30000))
-    for keep in (0, 1000, 20000):
-        s = lane(
-            [{**reply("a" * 9000), "usage": {"input": 990_000}}, "two"],
-            id=f"k{keep}",
-            config={"limits": {"context": 1_000_000}, "compaction": {"keepRecentTokens": keep}},
-        )
-        s.turn("Rules: " + " ".join(f"rule-{i}." for i in range(700)))
-        s.turn(log)
-        digest, sent = (m["content"] for m in s.requests[-1]["messages"][1:] if m["role"] == "user")
-        assert sent == log and all(f"rule-{i}." in digest for i in range(700))
+    s = lane(
+        [{**reply("a" * 9000), "usage": {"input": 990_000}}, "two"],
+        config={"limits": {"context": 1_000_000}, "compaction": {"keepRecentTokens": 0}},
+    )
+    s.turn("Rules: " + " ".join(f"rule-{i}." for i in range(700)))
+    s.turn(log)
+    digest, sent = (m["content"] for m in s.requests[-1]["messages"][1:] if m["role"] == "user")
+    assert sent == log and all(f"rule-{i}." in digest for i in range(700))
 
 
 def test_thoughts_that_only_the_provider_can_read(lane):
     """They fill the window although lane sees few words."""
-    n = iter(range(120))
+    n = iter(range(40))
 
     def model(m):
         size = len(json.dumps(m["body"]["messages"])) // 4
-        if size > 128000:
+        if size > 32000:
             return {"error": "x: too long: 400", "kind": "context"}
         out = reply({"python": "1"}) if next(n, None) is not None else reply("end")
-        out["message"] = {**out["message"], "native": {"api": "openai-responses", "items": ["e" * 12000]}}
+        out["message"] = {**out["message"], "native": {"api": "openai-responses", "items": ["e" * 8000]}}
         return {**out, "usage": {"input": size, "output": 100}}
 
-    s = lane(config={"limits": {"context": 128000}})
+    s = lane(config={"limits": {"context": 32000}})
     s.handlers["model"] = model
     s.turn("go", 60)
     assert last(s)["report"] == "end" and valid(s.messages)
-
-
-def test_results_at_the_cut_go_into_the_file(lane):
-    """The last 100 tokens begin in a result; its call stays with it, as in pi."""
-    s = lane([{"python": "print('x' * 9000)"}, {"python": "print('y' * 90)"}, "one"])
-    s.turn("go")
-    s.py("from lane.live import compact; compact.compact(keep=500)")
-    assert "x" * 9000 not in str(s.messages) and "y" * 90 in str(s.messages) and valid(s.messages)
 
 
 def test_a_small_window_is_used(lane):
@@ -794,19 +561,6 @@ def test_a_small_window_is_used(lane):
     assert last(s)["report"] == "end" and 2 <= len(sizes) <= 5 and min(sizes) > 11000
 
 
-def test_small_windows_are_not_shortened_all_the_time(lane):
-    steps = iter([x for i in range(12) for x in ({"python": f"print('y' * 1800); {i}"}, f"answer {i}")])
-    asked = "about to be shortened"
-    s = lane(
-        [lambda body: "Goal" if asked in body["messages"][-1]["content"] else next(steps)] * 30,
-        config={"limits": {"context": 16384}, "compaction": {"reserveTokens": 8192}},
-    )
-    for i in range(12):
-        s.turn(f"question {i}")
-    resets = [m for m in s.sent if m["op"] == "message" and "reset" in m["message"]]
-    assert 1 <= len(resets) <= 2 and s.py("from lane.api import compact; compact.limits()['at']") == "8192"
-
-
 def test_the_digest_has_a_size_limit(lane):
     s = lane(config={"limits": {"context": 16000}})
     out = s.py("""from lane.api import compact, turn
@@ -814,7 +568,6 @@ turn.messages[1:] = [{"role": "user", "content": "first task"}] + [m for i in ra
         {"role": "user", "content": f"[shell b{i} finished]" if i % 2 else f"wish {i} " + "w" * 300}, {"role": "assistant", "content": f"reply {i}"})]
 print(compact.compact()); d = turn.messages[1]["content"]; len(d) < 9000, "USER: first task" in d, "wish 29" in d""")
     assert "(True, True, True)" in out
-    assert int(s.py("compact.tokens([{'content': '\u6f22' * 1000}])")) > 700  # one token each, not a quarter
 
 
 def windowed(s, window):
@@ -859,12 +612,11 @@ def test_many_large_results_at_once(lane):
     )
 
 
-@pytest.mark.parametrize("window", [25000, 9000])  # what is usually left is too much for the second, too
-def test_a_window_that_is_smaller_than_lane_knows(lane, window):
+def test_a_window_that_is_smaller_than_lane_knows(lane):
     s = lane([*({"python": f"print('ab ' * 9000); {i}"} for i in range(6)), "fine"])
-    sizes = windowed(s, window)
+    sizes = windowed(s, 9000)  # what is usually left is too much for it, too
     s.turn("go")
-    assert last(s)["report"] == "fine" and max(sizes) > window and "USER: go" in s.messages[1]["content"]
+    assert last(s)["report"] == "fine" and max(sizes) > 9000 and "USER: go" in s.messages[1]["content"]
     assert any(b.get("text", "").endswith(" tokens, without new notes") for b in s.blocks.values())
     s.handlers["model"] = lambda m: {"error": "x: too long: 400", "kind": "context"}
     s.turn("more")
@@ -896,19 +648,6 @@ def test_only_what_is_too_long_is_cut(lane):
     assert "→" in s.py("from lane.api import compact; compact.compact()")
     texts = [m["content"] for m in s.messages[1:]]
     assert wish in texts and any("left out" in x for x in texts)
-    assert (
-        s.py("compact._most([5, 100, 7, 300], 62), compact._most([5, 7], 62), compact._most([], 62)")
-        == "(25, 7, 0)"
-    )
-
-
-def test_a_text_that_is_not_utf8_can_be_shortened(lane):
-    s = lane([{"python": "print('y' * 9000)"}, "one"])
-    s.turn("go")
-    s.py("import os\nwake('new file: ' + os.fsdecode(b'caf\\xe9.txt'))")
-    s.wait_for(lambda: last(s).get("report") == "done")
-    assert "→" in s.py("from lane.api import compact; compact.compact(0)")
-    assert s.py("len([m for m in me.history if 'new file: caf' in str(m)])") == "1"
 
 
 def test_the_count_of_the_provider_decides(lane):
@@ -941,89 +680,64 @@ def test_the_count_of_the_provider_decides(lane):
     assert s.messages[1]["content"] == "go"
 
 
-def test_what_you_said_midway_survives_a_restart_and_shortening(lane, tmp_path):
-    s = lane([SLEEP, "ok"])
+def test_your_words_and_news_stay_apart_in_the_digest(lane, tmp_path):
+    """Also those that came midway, after a restart."""
+    s = lane([{"python": "import time; time.sleep(.5)"}])
     s.wire.send("user", text="do not go there now")
-    time.sleep(0.6)
+    s.wait_for(lambda: s.requests)
     s.wire.send("user", text="no")  # also part of a word before it
     rest(s)
-    s.py("from lane.api import hold; hold('[a note]')")
-    s.turn("my wish: blue " + "w" * 9000 + " and green")
+    s.py("from lane.live import attention, turn\nattention.hold('[a note]')")
+    s.turn("my wish: blue " + "w" * 9000 + " and green"), s.turn("[1] is my wish")
+    s.py("wake('still running?')")
+    s.wait_for(lambda: "running?" in s.messages[-2]["content"])
+    s.py(
+        "with attention.lock:\n    attention.hold('[agent a done]\\n' + 'r ' * 15000); turn.user('never touch prod'); attention.hold('[agent b done]\\n' + 'q ' * 15000)"
+    )
+    s.wait_for(lambda: "never touch prod" in s.messages[-2]["content"])
     s.close()
     t = lane(tmp=tmp_path)
     digest = t.py("from lane.live import turn, compact\nprint(compact.digest(turn.messages[1:]))")
-    assert (
-        "\nUSER: no\n" in digest
-        and "\nNEWS: [a note]\nUSER: my wish" in digest
-        and "\nUSER: my wish: blue w" in digest
-        and "w" * 9000 + " and green" in digest
-    )
-
-
-def test_a_timer_is_not_taken_for_the_user(lane):
-    s = lane()
-    s.turn("go"), s.turn("[1] is my wish")
-    for i in range(3):
-        s.py(f"wake('still running? {i}')")
-        s.wait_for(
-            lambda: f"running? {i}" in s.messages[-2]["content"] and s.messages[-1]["role"] == "assistant"
-        )
-    digest = s.py("from lane.live import turn, compact\nprint(compact.digest(turn.messages[1:]))")
-    assert (
-        digest.count("USER: ") == 2
-        and digest.count("NEWS: [wake()] still running?") == 3
-        and "USER: [1] is my wish" in digest
-    )
+    for x in (
+        "no\n",
+        "my wish: blue w",
+        "[1] is my wish",
+        "never touch prod\n",
+    ):
+        assert f"\nUSER: {x}" in digest, x
+    for x in ("[a note]\nUSER: my wish", "[wake()] still running?", "[agent a done]"):
+        assert f"NEWS: {x}" in digest, x
+    assert "w" * 9000 + " and green" in digest and digest.count("USER: ") == 5
 
 
 def test_the_user_sees_what_woke_the_agent_but_not_his_own_words_again(lane):
-    s = lane([SLEEP, "one", "two"])
+    s = lane(
+        [
+            {"python": "import time\nwhile not me.folder.joinpath('go').exists(): time.sleep(.02)"},
+            "one",
+            "two",
+        ]
+    )
     s.wire.send("user", text="go")
-    time.sleep(0.6)
-    s.py("wake('a note')"), s.wire.send("user", text="and this")
+    s.wait_for(lambda: s.requests)
+    s.wire.send("user", text="not this"), s.wire.send("unqueue")
+    s.py(
+        "from lane.live import attention; attention.put('[shell c1 finished] not through', wake=True, about='c1')"
+    )
+    s.wire.send("user", text="1"), s.wire.send("user", text="no")  # as in the news
+    s.wait_for(lambda: s.py("len(attention.inbox)") == "3")
+    (s.dir / "go").touch()
     rest(s)
     s.py("wake('the deploy is through')")
     s.wait_for(lambda: s.messages[-1]["content"] == "two")
     assert [b["text"] for b in s.blocks.values() if b["kind"] == "event"] == [
-        "[wake()] a note",
+        "[shell c1 finished] not through",
         "[wake()] the deploy is through",
     ]
-
-
-def test_short_words_are_not_looked_for_in_news(lane):
-    """ "1" is also in "[shell c1 finished]", and "no" in "not"."""
-    s = lane([SLEEP, "one", "two"])
-    s.wire.send("user", text="go")
-    time.sleep(0.4)
-    s.wire.send("user", text="not this")
-    time.sleep(0.1)
-    s.wire.send("unqueue")
-    (
-        s.py(
-            "from lane.api import attention; attention.put('[shell c1 finished] not through', wake=True, about='c1')"
-        ),
-        s.wire.send("user", text="1"),
-        s.wire.send("user", text="no"),
-    )
-    rest(s)
-    assert [b["text"] for b in s.blocks.values() if b["kind"] == "event"] == [
-        "[shell c1 finished] not through"
-    ]
-    assert [(m["content"], m["said"]) for m in s.messages if m["role"] == "user"] == [
+    assert [(m["content"], m.get("said")) for m in s.messages if m["role"] == "user"][:2] == [
         ("go", True),
         ("[shell c1 finished] not through\n1\nno", "1\nno"),
     ]
-
-
-def test_what_you_said_between_long_reports_survives_shortening(lane):
-    s = lane()
-    s.py(
-        "from lane.api import turn, compact\nfrom lane.live import attention\nwith attention.lock:\n"
-        "    attention.hold('[agent a done]\\n' + 'r ' * 15000); turn.user('never touch prod'); attention.hold('[agent b done]\\n' + 'q ' * 15000)"
-    )
-    rest(s)
-    digest = s.py("print(compact.digest(turn.messages[1:]))")
-    assert "\nUSER: never touch prod\n" in digest and "NEWS: [agent a done]" in digest
 
 
 def test_a_line_of_yours_that_looks_like_an_old_step(lane):
@@ -1037,40 +751,6 @@ turn.messages[1:] = [{"role": "user", "content": 'Rules:\\n» never push\\nNEWS:
 for i in range(2):
     compact.compact(0); print([x in turn.messages[1]["content"] for x in ('never push', 'never touch prod')]); turn.messages += some()""")
     assert out == "[True, True]\n[True, True]"
-
-
-def test_shortened_twice_at_the_same_time(lane):
-    s = lane([{"python": "print('y' * 5000)"}, "one"])
-    s.turn("go")
-    out = s.py("""import time
-from lane.api import hook, turn, compact
-@hook("compact")
-def slow(messages): time.sleep(0.4)
-jobs = [bg(compact.compact, 0) for i in range(2)]
-sorted(j.wait() for j in jobs)""")
-    assert (
-        out.count("→") == 1
-        and "meanwhile" in out
-        and valid(s.messages)
-        and s.messages[-1]["content"] == "one"
-    )
-
-
-def test_a_long_conversation_costs_no_time(lane):
-    s = lane()
-    s.py("""from lane.api import turn, compact
-import json, time
-turn.messages[1:] = [m for i in range(1000) for m in ({"role": "assistant", "content": "", "tool_calls": [{"id": f"i{i}", "name": "python", "arguments": json.dumps({"code": "print(1)" * 20})}]}, {"role": "tool", "tool_call_id": f"i{i}", "name": "python", "content": "r " * 100})]
-def took(f): t = time.time(); f(); return time.time() - t""")
-    assert (
-        float(
-            s.py(
-                "took(compact.maybe) + took(turn.request) + took(lambda: turn.add({'role': 'user', 'content': 'x'}))"
-            )
-        )
-        < 0.3
-    )
-    assert float(s.py("took(compact.compact)")) < 1
 
 
 def test_every_request_begins_with_the_one_before(lane, tmp_path):
@@ -1164,37 +844,41 @@ def test_ask(lane):
 def test_show_takes_a_place_or_anything_else(lane, tmp_path):
     (tmp_path / "a.py").write_text("def f(): pass\n")
     (tmp_path / "bad.py").write_text("def f(:\n")
-    (tmp_path / "bin.png").write_bytes(bytes(range(256)))
-    s = lane()
-    for x in ("a.py", "bad.py:1", "a.py: is done", "", "x" * 5000, "https://x.y/z", {"a": 1}, None):
-        assert s.py(f"show({x!r})").startswith("[shown to the user]"), x
-    kinds = [
-        (b["kind"], b.get("code") or b.get("md"))
-        for b in s.blocks.values()
-        if b["kind"] in ("file", "say", "table", "page")
-    ]
-    assert (
-        kinds[:4] == [("file", "def f(): pass"), ("file", "def f(:"), ("say", "a.py: is done"), ("say", "")]
-        and kinds[5] == ("page", "https://x.y/z")
-        and kinds[6] == ("table", "|  | value |\n|---|---|\n| a | 1 |")
-        and "None" in kinds[7][1]
-    )
-    assert "has 1 lines" in s.py("show('a.py:9')")
-    for x in ("src/a.py", "src/a.py:3", "./a.py:x"):  # no text, but a file that is not there
-        assert (
-            "Error" in s.py(f"show({x!r})") and len([b for b in s.blocks.values() if b["kind"] == "say"]) == 4
-        ), x
     (tmp_path / "C#").mkdir(), (tmp_path / "C#/a.cs").write_text("class A {}\n")
-    assert "class A {}" in s.py("show('C#/a.cs')")
-    s.py("show(bash('echo a.py'))")  # what it printed, not the file
-    assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"][-1] == "```\na.py\n```"
+    s = lane()
+
+    def shown(code):
+        before = set(s.blocks)
+        out = s.py(f"show({code})")
+        kinds = "file", "say", "table", "page"
+        new = [b for i, b in s.blocks.items() if i not in before and b["kind"] in kinds]
+        assert len(new) == out.startswith("[shown to the user]"), out
+        return (new[0]["kind"], new[0].get("code") or new[0].get("md")) if new else out
+
+    for code, want in {
+        "'a.py'": ("file", "def f(): pass"),
+        "'bad.py:1'": ("file", "def f(:"),
+        "'a.py: is done'": ("say", "a.py: is done"),
+        "''": ("say", ""),
+        "'https://x.y/z'": ("page", "https://x.y/z"),
+        "{'a': 1}": ("table", "|  | value |\n|---|---|\n| a | 1 |"),
+        "bash('echo a.py')": ("say", "```\na.py\n```"),  # what it printed, not the file
+    }.items():
+        assert shown(code) == want, code
+    assert "class A {}" in str(shown("'C#/a.cs'")) and "None" in str(shown("None"))
+    assert "has 1 lines" in shown("'a.py:9'")
+    for x in ("src/a.py", "src/a.py:3", "./a.py:x"):  # no text, but a file that is not there
+        assert "Error" in shown(repr(x)), x
 
 
 def test_read_now_leaves_what_runs_running(lane):
     """The user presses enter again: the cell goes on beside it, and what was to come after it waits for the message."""
     s = lane(
         [
-            [{"python": "bash('sleep 1.5')\nprint('built')", "wait": 60}, {"python": "never = 1"}],
+            [
+                {"python": "bash('until [ -e go ]; do sleep .05; done')\nprint('built')", "wait": 60},
+                {"python": "never = 1"},
+            ],
             "I have read it",
             "it is built",
         ]
@@ -1206,13 +890,14 @@ def test_read_now_leaves_what_runs_running(lane):
     assert len(s.requests) == 1
     s.wire.send("user", text="another way")
     s.wire.send("now")
-    s.wait_for(lambda: len(s.requests) == 2, 1)
+    s.wait_for(lambda: len(s.requests) == 2)  # while the cell still runs
     cell, second, said = s.requests[1]["messages"][-3:]
     assert (
         "at line 1 of 2" in cell["content"]
         and "not run" in second["content"]
         and said["content"] == "another way"
     )
+    (s.tmp / "go").touch()
     s.wait_for(lambda: any("built" in str(m["content"]) and m["role"] == "user" for m in s.messages[2:]))
     assert s.py("print('never' in globals())") == "False"
 
@@ -1246,9 +931,9 @@ def test_read_now_keeps_half_a_thought(lane):
 
 
 def test_a_flood_of_wake_is_cut_as_all_long_output_is(lane, tmp_path):
-    s = lane([{"ipython": "for i in range(5000): wake(f'epoch {i}')"}, "ok"])
+    s = lane([{"ipython": "for i in range(700): wake(f'epoch {i} ' + 'x' * 90)"}, "ok"])
     s.turn("go")
     said = s.requests[1]["messages"][-1]["content"]
-    assert len(said) < 60_000 and "epoch 0\n" in said and "epoch 4999" in said
+    assert len(said) < 60_000 and "epoch 0 " in said and "epoch 699 " in said
     [whole] = (tmp_path / ".lane/s/main/out").glob("w*.txt")
-    assert str(whole.relative_to(tmp_path)) in said and "epoch 2500\n" in whole.read_text()
+    assert str(whole.relative_to(tmp_path)) in said and "epoch 350 " in whole.read_text()

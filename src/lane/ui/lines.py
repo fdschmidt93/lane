@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import textwrap
 from collections.abc import Callable, Iterator
@@ -84,9 +85,13 @@ def paragraphs(md: str) -> list[str]:
     return out
 
 
-def marked(part: str) -> Marked | Group:
+def marked(part: str, plain: bool = False) -> Marked | Group:
     """One of them, with the empty line that separates it from the next."""
-    return Group(Marked(part), Text("")) if part.endswith("\n") else Marked(part)
+    md = Marked(part, plain)
+    return Group(md, Text("")) if part.endswith("\n") else md
+
+
+unmarked = functools.partial(marked, plain=True)  # always the same one, as what is drawn is kept by it
 
 
 def flat(x: Any) -> list[Any]:
@@ -173,6 +178,23 @@ class Lines(Visual):
         return self.styled[1][:height]
 
 
+def as_written(strip: Strip, span: tuple[int, int], had: set[int]) -> list[str]:
+    """What is selected of a line in which something stands in place of what was written, such as a picture of a formula: that text, once."""
+    out, at, drawn = "", 0, False
+    for text, style, _ in strip:
+        a, b = max(0, span[0] - at), max(0, span[1] - at)
+        at += len(text)
+        written = style.meta.get("written") if style else None
+        if text[a:b] and written:
+            number, source = written
+            drawn = True
+            out += "" if number in had else source
+            had.add(number)
+        else:
+            out += text[a:b]
+    return out.rstrip().split("\n") if out.strip() or not drawn else []
+
+
 def unwrap(lines: list[str], source: str, room: list[int]) -> str:
     """Selected screen lines as text: a line the window broke is one line again, a break of the text itself stays.
     room: for each line how many columns were left if the first word of the next one stood there, too. The window breaks a line only if the gap is wider."""
@@ -242,10 +264,16 @@ class Page(Static):
         return strip
 
     def get_selection(self, selection: Selection) -> tuple[str, str] | None:
-        rows = [super(Page, self).render_line(y).text for y in range(self.content_size.height)]
+        strips = [super(Page, self).render_line(y) for y in range(self.content_size.height)]
+        rows, had = [x.text for x in strips], set()
         lines, room, (first, wide) = [], [], self.numbers(rows)
         for y, text in enumerate(rows):
             if span := self.span(selection, y, text):
+                if any(x.style and x.style.meta.get("written") for x in strips[y]):
+                    if said := as_written(strips[y], span, had):
+                        lines += said
+                        room += [10**6] * len(said)
+                    continue
                 skip = wide if y >= first else 0
                 a, b, text = max(0, span[0] - skip), max(0, span[1] - skip), text[skip:]
                 lines.append(" " * a + text[a:b] if a and text[a:b] and not text[:a].strip() else text[a:b])

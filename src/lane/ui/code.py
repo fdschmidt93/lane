@@ -26,8 +26,12 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
+from . import api
+from .formulas import formulas, letters
+
 if TYPE_CHECKING:
     import tree_sitter
+    from rich.console import RenderableType
 
 STYLES = {
     "keyword": "magenta",
@@ -310,9 +314,43 @@ def _pygments(code: str, lang: str) -> list[tuple[int, int, str | Style]]:
     return [(s.start, s.end, s.style) for s in text.spans if s.start < len(code)]
 
 
+numbers = itertools.count()
+
+
+def written(text: str) -> Style:
+    """For what stands on the screen in place of this text: whoever copies some of it gets the text."""
+    return Style(meta={"written": (next(numbers), text)})
+
+
 class _Fence(CodeBlock):
-    def __rich_console__(self, console: Console, options: ConsoleOptions) -> Iterator[Padding]:
-        yield Padding(highlight(str(self.text).rstrip(), self.lexer_name), (0, 1))
+    written = ""  # as it was written, with its fence; "" if nothing is to be drawn for it, as long as that is not finished
+    source = ""  # of a formula, with what stands around it
+
+    @classmethod
+    def create(cls, markdown: Markdown, token: Token) -> _Fence:
+        out = super().create(markdown, token)
+        out.written, out.source = token.meta.get("written", ""), token.meta.get("source", "")  # ty: ignore[missing-attribute]
+        return out  # ty: ignore[invalid-explicit-return]
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> Iterator[Padding | Segment]:
+        code, lang = str(self.text).rstrip(), self.lexer_name
+        drawn = self.drawn(code, lang) if self.written else None
+        if drawn is not None:
+            yield from Segment.apply_style(
+                console.render(Padding(drawn, (0, 1)), options), post_style=written(self.written)
+            )
+        else:
+            yield Padding(Text(self.source) if self.source else highlight(code, lang), (0, 1))
+
+    def drawn(self, code: str, lang: str) -> RenderableType | None:
+        """What a plugin makes of it; of a formula else its letters."""
+        for x in reversed(api.fences):
+            if (
+                x["lang"] == lang
+                and (out := api.app.safely(x["do"], code, what=f"fence({lang!r})")) is not None
+            ):
+                return out
+        return Text(said) if lang == "math" and (said := letters(code)) is not None else None
 
 
 # as in a book: only lines across, heavy ones above, below the head and at the end
@@ -321,15 +359,15 @@ NUMBER = re.compile(r"[-+−~≈<>]?\s*[$€£]?\s*\d[\d.,' ]*\s*(%|[a-zA-Zµ]{1
 
 
 def grid(columns: list[Text], rows: list[list[Text]], right: list[bool]) -> Table:
-    """A table as lane draws it, from Text; right: for each column whether it holds numbers."""
+    """A table as lane draws it, from Text; right: for each column whether it is on the right, as numbers are."""
     t = Table(
         box=RULES, show_lines=True, pad_edge=False, padding=(0, 1), border_style="dim", header_style="bold"
     )
     for c, r in zip(columns, right, strict=True):
         t.add_column(c, justify="right" if r else "left", overflow="fold")
+    for x in itertools.chain(columns, *rows):
+        x.justify = None  # as the column
     for r in rows:
-        for x in r:
-            x.justify = None  # as the column
         t.add_row(*r)
     return t
 
@@ -346,7 +384,9 @@ class _Table(TableElement):
             columns[:n],
             [r[:n] for r in rows],
             [
-                bool(rows) and all(NUMBER.fullmatch(r[i].plain.strip()) for r in rows)
+                columns[i].justify == "right"
+                or bool(rows)
+                and all(NUMBER.fullmatch(r[i].plain.strip()) for r in rows)
                 for i in range(len(columns[:n]))
             ],
         )
@@ -354,10 +394,15 @@ class _Table(TableElement):
             yield Text(f"{len(columns) - n} more columns", "dim")
 
 
-def _named(tokens: list[Token]) -> Iterator[Token]:
-    """Pictures as text, each with its name where it stands; Rich puts them all before the paragraph."""
+def _named(tokens: list[Token], plain: bool) -> Iterator[Token]:
+    """Pictures and formulas as text. Of a picture it is its name, where it stands; Rich puts them all before the paragraph."""
     linked = False  # then it leads where the link around it does
+    styles: list[str] = []
     for t in tokens:
+        if t.type in ("strong_open", "em_open"):
+            styles.append({"strong": "bold", "em": "italic"}[t.tag])
+        elif t.type in ("strong_close", "em_close"):
+            styles.pop()
         linked = t.type == "link_open" or linked and t.type != "link_close"
         if t.type == "image":
             src = str(t.attrs.get("src", ""))
@@ -367,22 +412,42 @@ def _named(tokens: list[Token]) -> Iterator[Token]:
                 if linked
                 else [Token("link_open", "a", 1, attrs={"href": src}), name, Token("link_close", "a", -1)]
             )
+        elif t.type == "formula":
+            said, style = None if plain else letters(t.content), Style.parse(" ".join(styles))
+            said = Text(t.markup, style) if said is None else Text(said, style + written(t.markup))
+            yield Token("text", "", 0, content=said)  # ty: ignore[invalid-argument-type]
         else:
             yield t
 
 
+PARSER = formulas(
+    MarkdownIt("commonmark", {"html": False, "maxNesting": 100}).enable(["strikethrough", "table"])
+)  # Rich leaves out what looks like HTML
+
+
+@functools.lru_cache(200)
+def turns(text: str) -> bool:
+    """Is there something in this Markdown that is not shown as it was written?"""
+    drawn = {"math", *(x["lang"] for x in api.fences)}
+    return any(
+        t.type == "fence" and t.info in drawn or any(x.type == "formula" for x in t.children or ())
+        for t in PARSER.parse(text)
+    )
+
+
 class Marked(Markdown):
-    """Markdown whose code blocks have the same colours."""
+    """Markdown whose code blocks have the same colours. plain: formulas and diagrams stay as they were written."""
 
     elements = {**Markdown.elements, "fence": _Fence, "code_block": _Fence, "table_open": _Table}
 
-    def __init__(self, text: str, **kw: Any) -> None:
+    def __init__(self, text: str, plain: bool = False, **kw: Any) -> None:
         super().__init__("", code_theme="ansi_dark", **kw)
-        self.markup, self.parsed = (
-            text,
-            MarkdownIt("commonmark", {"html": False, "maxNesting": 100})
-            .enable(["strikethrough", "table"])
-            .parse(text),
-        )  # Rich leaves out what looks like HTML
+        self.markup, self.parsed = text, PARSER.parse(text)
+        rows = text.split("\n")
         for t in self.parsed:
-            t.children = t.children and [*_named(t.children)]
+            t.children = t.children and [*_named(t.children, plain)]
+            if t.type == "fence" and not plain:
+                its = rows[slice(*t.map)]  # ty: ignore[not-iterable]
+                closed = len(its) > 1 and its[-1].strip(" >").startswith(t.markup)
+                if t.meta.get("closed", t.markup and closed):
+                    t.meta["written"] = "\n".join(its)

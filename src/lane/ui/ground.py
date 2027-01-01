@@ -16,9 +16,11 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import rich.color
+from rich.control import Control
 from rich.segment import Segment
 from rich.style import Style
 from rich.terminal_theme import TerminalTheme
+from textual._compositor import ChopsUpdate
 from textual._xterm_parser import XTermParser
 from textual.app import App
 from textual.color import Color
@@ -31,12 +33,15 @@ from textual.theme import BUILTIN_THEMES
 from .choices import CONTROL, Again
 
 if TYPE_CHECKING:
+    from rich.console import Console
+
     from lane.ui.app import LaneApp
 
 READABLE = 4.5  # what WCAG asks of running text
 ASK = "".join(
     f"\x1b]{n};?\x1b\\" for n in ("10", *(f"4;{n}" for n in range(1, 7)), "11")
 )  # the text, red to cyan of its palette, and last the background
+Shown = dict[int, tuple[int, str]]
 AGAIN = 75  # the interface ends with this if it is to be started again
 RGB = r"\](1[01]|4;\d+);rgba?:([\da-fA-F]+)/([\da-fA-F]+)/([\da-fA-F]+)[^\x07\x1b]*(?:\x07|\x1b\\)"
 
@@ -128,6 +133,28 @@ class Parser(XTermParser):
         yield from super().tick()
 
 
+class Changes(ChopsUpdate):
+    """What Textual draws anew, without what is there already: as an answer grows, all lines come again and few are others, which counts over ssh.
+    `there` is what each line of the screen shows: {column: (the column behind it, its text with the codes)}."""
+
+    def __init__(self, update: ChopsUpdate, there: dict[int, Shown]) -> None:
+        super().__init__(update.chops, update.spans, update.chop_ends)
+        self.there = there
+
+    def render_segments(self, console: Console) -> str:
+        out = []
+        for y, left, right in self.spans:
+            for end, (x, strip) in zip(self.chop_ends[y], self.chops[y].items(), strict=False):
+                if strip is None or x >= right or end <= left:
+                    continue
+                end = min(end, right)
+                line, new = self.there.get(y, {}), (end, strip.crop(0, end - x).render(console))
+                if line.get(x) != new:
+                    out.append(Control.move_to(x, y).segment.text + new[1])
+                    self.there[y] = {a: old for a, old in line.items() if old[0] <= x or a >= end} | {x: new}
+        return "".join(out)
+
+
 class Terminal(LinuxDriver):
     """Textual's own, but it gives the terminal back at once: that one looks ten times a second whether it is to stop reading, and then waits once more.
     `typed` is what was typed before it was there. And it has the terminal say when its colours change, as many do that go with the time of day."""
@@ -138,6 +165,7 @@ class Terminal(LinuxDriver):
 
     def start_application_mode(self) -> None:
         self.bell = os.pipe()
+        self.there: dict[int, Shown] = {}
         super().start_application_mode()
         self.write("\x1b[?2031h" + ASK * self.been)  # while another program had the terminal nobody told us
         self.been = True

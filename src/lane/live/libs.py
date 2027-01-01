@@ -212,16 +212,16 @@ def signatures(source: str) -> str:
                 k
                 for d in n.decorator_list
                 if ast.unparse(d).startswith("files.")
-                for k in range(d.lineno, d.end_lineno + 1)  # ty: ignore[unsupported-operator]
+                for k in range(d.lineno, (d.end_lineno or 0) + 1)
             }
             first = n.body[1:2] if ast.get_docstring(n) is not None else n.body[:1]
             if first and first[0].lineno > n.lineno:
-                out |= {*range(first[0].lineno, n.end_lineno + 1)}  # ty: ignore[unsupported-operator]
+                out |= {*range(first[0].lineno, (n.end_lineno or 0) + 1)}
     out |= {
         k
         for n in tree.body
         if isinstance(n, IMPORTS) or n is tree.body[0] and ast.get_docstring(tree)
-        for k in range(n.lineno, n.end_lineno + 1)  # ty: ignore[unsupported-operator]
+        for k in range(n.lineno, (n.end_lineno or 0) + 1)
     }
     return re.sub(r"\n{3,}", "\n\n", "\n".join(x for k, x in enumerate(rows, 1) if k not in out)).strip()
 

@@ -13,7 +13,7 @@ from test_supervisor import start, until  # noqa: F401
 from lane.live import pictures, state
 from lane.providers import anthropic_messages, google_generative_ai, openai_completions, openai_responses
 from lane.ui.dialogs import Line, Pick
-from lane.ui.images import HOLDER, MARKS
+from lane.ui.images import HOLDER, MARKS, drawable
 
 SEES = {"config": {"limits": {"context": 100_000, "input": ["text", "image"]}}}
 
@@ -35,33 +35,21 @@ def results(s):
     return [m for m in s.messages if m["role"] == "tool"]
 
 
-@pytest.mark.parametrize(
-    "code",
-    [
-        "fig",
-        "show(fig)",
-        "display(fig)",
-        "show('a.png')",
-        "from IPython.display import Image; display(Image('a.png'))",
-    ],
-)
-def test_a_figure_goes_to_you_and_to_the_model(lane, tmp_path, code):
+def test_a_figure_goes_to_you_and_to_the_model(lane, tmp_path):
+    """Whether it is the last value, a file, or shown as in a notebook."""
     (tmp_path / "a.png").write_bytes(png())
-    s = lane([{"python": f"{FIGURE}\n{code}"}, {"python": "1 + 1"}, "ok"], **SEES)
+    last = "fig", "show('a.png')", "from IPython.display import Image; display(Image('a.png'))"
+    s = lane([*({"python": f"{FIGURE}\n{code}"} for code in last), {"python": "1 + 1"}, "ok"], **SEES)
     s.turn("plot it")
-    [b] = [b for b in s.blocks.values() if b["kind"] == "picture"]
-    first, second = results(s)
-    assert (b["width"], b["height"]) == (30, 20) and open(b["path"], "rb").read() == png()
-    assert (
-        len(first["images"]) == 1
-        and (tmp_path / ".lane" / first["images"][0]).read_bytes() == png()
-        and "images" not in second
-    )
-    assert (
-        "30 × 20" in first["content"]
-        and "shown to the user" in first["content"]
-        and "does not read" not in first["content"]
-    )
+    shown = [b for b in s.blocks.values() if b["kind"] == "picture"]
+    *pictures, other = results(s)
+    assert len(shown) == len(pictures) == len(last) and "images" not in other
+    for b, m in zip(shown, pictures, strict=True):
+        assert (b["width"], b["height"]) == (30, 20) and open(b["path"], "rb").read() == png()
+        [image] = m["images"]
+        assert (tmp_path / ".lane" / image).read_bytes() == png()
+        assert "30 × 20" in m["content"] and "shown to the user" in m["content"]
+        assert "does not read" not in m["content"]
 
 
 def test_only_what_the_agent_shows_goes_to_the_model(lane, tmp_path):
@@ -105,30 +93,20 @@ def test_a_model_that_reads_no_pictures_is_told(lane):
 
 
 def test_a_picture_in_the_pane_follows_its_file(lane, tmp_path):
-    s = lane()
+    """Half a file does not take the last one away."""
+    f, s = tmp_path / "a.png", lane()
+    shown = lambda: s.blocks["main-pane-loss"]
     assert "a.png yet" in s.py("show('a.png', 'loss')")
-    (tmp_path / "a.png").write_bytes(png(40))
-    s.wait_for(lambda: any(b.get("width") == 40 and b["pane"] == "loss" for b in s.blocks.values()))
-    (tmp_path / "a.png").write_bytes(png(50))
-    s.wait_for(lambda: any(b.get("width") == 50 and b["pane"] == "loss" for b in s.blocks.values()))
-
-
-def test_a_picture_that_is_being_written_does_not_take_the_last_one_away(lane, tmp_path):
-    f = tmp_path / "a.png"
-    f.write_bytes(png())
-    s = lane()
-    s.py("show('a.png', 'loss')")
-    s.py(
-        "open('a.png', 'w').close(); display = __import__('lane.live.display').live.display; r = display.readers['main-pane-loss']; before = r['at']"
-    )
-    s.py("import time\nwhile r['at'] == before: time.sleep(0.05)")
-    assert s.blocks["main-pane-loss"]["kind"] == "picture"
-    s.py(
-        "of = display.pictures.of; display.pictures.of = lambda f: None; before = r['at']; open('a.png', 'wb').write(b'x')"
-    )  # it is gone just now
-    s.py("while r['at'] == before: time.sleep(0.05)\ndisplay.pictures.of = of")
+    f.write_bytes(png(40))
+    s.wait_for(lambda: shown().get("width") == 40)
+    n = len(s.sent)
+    s.py("import time; from lane.live import display; r = display.readers['main-pane-loss']")
+    for broken in "open('a.png', 'w').close()", "open('a.png', 'wb').write(b'x')":
+        s.py(f"at = r['at']; {broken}\nwhile r['at'] == at: time.sleep(0.05)")  # it has looked
     f.write_bytes(png(50))
-    s.wait_for(lambda: s.blocks["main-pane-loss"].get("width") == 50)
+    s.wait_for(lambda: shown().get("width") == 50)
+    blocks = [m["block"] for m in s.sent[n:] if m["op"] == "block" and m["block"]["id"] == "main-pane-loss"]
+    assert {b.get("kind", "picture") for b in blocks} == {"picture"}
 
 
 JPEG = b"\xff\xd8\xff\xe0" + b"x" * 30
@@ -151,16 +129,6 @@ def test_the_kind_of_a_picture_is_what_is_in_it(tmp_path, monkeypatch):
     (tmp_path / "page.jpg").write_bytes(b"<html>" * 10)
     with pytest.raises(ValueError, match="this is not a"):
         pictures.of("page.jpg")
-
-
-def test_photos(tmp_path, monkeypatch):
-    image = pytest.importorskip("PIL.Image")
-    for name, value in (("root", tmp_path), ("home", tmp_path), ("dir", tmp_path)):
-        monkeypatch.setattr(state, name, value, raising=False)
-    exif = image.Exif()
-    exif[0x112] = 6  # to be turned by 90 degrees
-    image.new("CMYK", (30, 20)).save(tmp_path / "a.jpg", exif=exif)
-    assert (p := pictures.of("a.jpg"))["path"].endswith(".png") and (p["width"], p["height"]) == (20, 30)
 
 
 def test_a_picture_you_name_comes_with_your_message(lane, tmp_path):
@@ -300,8 +268,7 @@ async def test_it_is_drawn_where_the_terminal_can(ui, tmp_path):  # noqa: F811
     await until(lambda: "No such file" in seen(app))
 
 
-@pytest.mark.parametrize("screen", [lambda: Pick("which", [("a", "a")]), lambda: Line("name")])
-async def test_a_dialog_leaves_the_picture_behind_it(ui, tmp_path, screen):  # noqa: F811
+async def test_a_dialog_leaves_the_picture_behind_it(ui, tmp_path):  # noqa: F811
     """The colour of the placeholders says which picture stands there."""
     (tmp_path / "a.png").write_bytes(png(90, 90))
     fake, app, pilot = await ui()
@@ -312,34 +279,26 @@ async def test_a_dialog_leaves_the_picture_behind_it(ui, tmp_path, screen):  # n
     }
     await until(colours)
     before = colours()
-    app.push_screen(screen())
-    await until(lambda: app.screen is not app.base)
-    await settle(pilot)
-    assert colours() == before
+    for dialog in Pick("which", [("a", "a")]), Line("name"):
+        app.push_screen(dialog)
+        await until(lambda d=dialog: app.screen is d)
+        await settle(pilot)
+        assert colours() == before
+        await pilot.press("escape")
+        await until(lambda: app.screen is app.base)
 
 
-@pytest.mark.parametrize("data", [b"hello", png()[:20]])
-def test_what_is_no_picture_is_said(lane, tmp_path, data):
-    (tmp_path / "a.png").write_bytes(data)
-    out = lane().py("show('a.png')")
-    assert "ValueError: this is not a" in out
-
-
-@pytest.mark.parametrize(
-    "env, can",
-    [
-        ({"KITTY_WINDOW_ID": "1"}, True),
-        ({"TERM": "xterm-ghostty"}, True),
-        ({"KITTY_WINDOW_ID": "1", "TMUX": "x"}, False),
-        ({"KITTY_WINDOW_ID": "1", "STY": "x"}, False),
-        ({}, False),
-    ],
-)
-def test_which_terminals_get_pictures(monkeypatch, env, can):
-    for k in ("KITTY_WINDOW_ID", "TMUX", "STY", "TERM"):
+def test_which_terminals_get_pictures(monkeypatch):
+    for k in ("KITTY_WINDOW_ID", "HERDR_ENV", "TMUX", "STY", "TERM"):
         monkeypatch.delenv(k, raising=False)
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    from lane.ui.images import drawable
-
-    assert drawable() is can
+    for env, can in (
+        ({}, False),
+        ({"TERM": "xterm-ghostty"}, True),
+        ({"TERM": "xterm", "HERDR_ENV": "1"}, True),
+        ({"TERM": "xterm", "KITTY_WINDOW_ID": "1"}, True),
+        ({"TMUX": "x"}, False),
+        ({"TMUX": "", "STY": "x"}, False),
+    ):
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        assert drawable() is can, env

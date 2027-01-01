@@ -1,4 +1,5 @@
-"""Charts and pages that live in the conversation and the pane, drawn by tg. Without it, or on a terminal without pictures, lane's own drawing counts."""
+"""Charts and pages that live in the conversation and the pane, and formulas and diagrams in what agents write, drawn by tg. Without it, or on a terminal
+without pictures, lane's own drawing counts."""
 
 from __future__ import annotations
 
@@ -12,17 +13,21 @@ import json
 import os
 import shutil
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from _charts import Chart, Charts
 from _dress import dressed
-from _tg import VERSION, Event, Tg, View, fetch, offered, program, there, version, walled
+from _set import Drawing, Setter
+from _tg import VERSION, Event, Tg, View, fetch, lacks, offered, program, there, version, walled
+from rich.console import Console, ConsoleOptions, Group, RenderableType
 from rich.segment import Segment
 from rich.style import Style
+from rich.text import Text
 from textual import events
+from textual.color import Color
 from textual.geometry import Region, Size
 from textual.strip import Strip
 from textual.widget import Widget
@@ -32,8 +37,9 @@ from lane.core.box import open_own
 from lane.core.wire import BlockInfo
 from lane.live import charts
 from lane.ui import images
-from lane.ui.api import app, command, render
+from lane.ui.api import app, command, fence, render
 from lane.ui.choices import cut, safe
+from lane.ui.code import highlight
 
 seen: dict[str, Visual] = {}  # {id of a block: Visual}
 tgs: dict[str, Tg] = {}  # {"files" or "web": Tg}
@@ -79,7 +85,7 @@ async def run(kind: str) -> None:
     """As long as somebody wants something of it. If it ends by itself, it begins again; if it does so at once, lane draws without it."""
     began, why = time.monotonic(), None
     try:
-        why = await tgs[kind].run(images.cell())
+        why = await asyncio.to_thread(lacks, tgs[kind].command[-1]) or await tgs[kind].run(images.cell())
     except OSError as e:
         why = str(e)
     finally:
@@ -89,6 +95,7 @@ async def run(kind: str) -> None:
         and not tgs[kind].hung
         and time.monotonic() - began < 3
         and not any(v.view and v.view.png for v in seen.values() if v.kind == kind)
+        and not any(d.png for d in drawings.values())
     ):
         broken[kind] = why
         for v in [v for v in seen.values() if v.view and v.kind == kind and not v.wrong]:
@@ -133,7 +140,7 @@ class Visual:
         return web(self.b)
 
     def fill(self, b: BlockInfo) -> None:
-        old, self.b = self.b, dict(b)
+        old, self.b = self.b, b.copy()
         if old and all(old.get(k) == b.get(k) for k in ("option", "stamp", "url", "path", "file", "lines")):
             return
         self.wrong, self.option = "", self.whole() if self.chart else None  # ty: ignore[invalid-assignment]
@@ -153,7 +160,7 @@ class Visual:
             }
         try:
             return (
-                json.loads(own(app.home / "s" / app.current / "tables" / Path(b["all"]).name))
+                json.loads(own(app.folder(app.current) / "tables" / Path(b["all"]).name))
                 if b.get("all")
                 else o
             )
@@ -464,8 +471,7 @@ class Live(Widget):
         if not v.chart:
             return (
                 v.page.get("link")
-                or v.b.get("far")
-                and v.b["md"].partition("; ")[2]
+                or (v.b["md"].partition("; ")[2] if v.b.get("far") else "")
                 or v.page.get("url")
                 or v.b.get("md", "")
             )
@@ -579,7 +585,7 @@ async def offer() -> None:
         await asyncio.sleep(0.5)
     old = ", ".join([*there(user), *({v} if (tg := shutil.which("tg")) and (v := version(tg, 0)) else ())])
     said = await app.pick(
-        f"Charts to point at and zoom, and pages, need tgk {VERSION}, a program of 87 MB. Download it once, from GitHub?"
+        f"Charts to point at and zoom, pages, formulas and diagrams need tgk {VERSION}, a program of 87 MB. Download it once, from GitHub?"
         + f" You have {old}, which this lane does not know." * bool(old),
         [("yes", "yes"), ("no", "no, lane draws them as text; /tgk asks again")],
     )
@@ -593,22 +599,17 @@ async def offer() -> None:
     except (OSError, ValueError) as e:
         return app.notify(f"tgk could not be installed: {e}", severity="error", timeout=15, markup=False)
     app.notify("tgk is there: charts and pages are live now")
-    for b in [*app.blocks.get(app.current, {}).values()]:
-        if b["kind"] in ("chart", "curves", "page"):
-            app.dirty[b["id"]] = b
-    for id, b in app.pinned.get(app.current, {}).items():
-        app.pinned[app.current][id] = {**b}
-    app.stale = True
+    app.draw_anew("")
 
 
 @command("tgk", "download the program that draws charts to zoom, and pages")
 async def tgk(args: str) -> None:
-    if program(app.settings.get("userDir")):
-        return app.notify("tgk is there")
     if app.pictures is None:
         return app.notify(
-            "this terminal shows no pictures, so tgk could draw nothing here; kitty and Ghostty do, outside of tmux"
+            "this terminal shows no pictures, so tgk could draw nothing here; kitty and Ghostty do, also with herdr, but not in tmux"
         )
+    if program(app.settings.get("userDir")):
+        return app.notify("tgk is there")
     await offer() if offered() else app.notify("there is no tgk for this computer")
 
 
@@ -625,6 +626,7 @@ def drawable(b: BlockInfo) -> object:
     )
     return (
         b["kind"] in KINDS
+        and not app.is_plain(b)
         and app.pictures is not None
         and web(b) not in broken
         and program(app.settings.get("userDir"))
@@ -632,8 +634,8 @@ def drawable(b: BlockInfo) -> object:
     )
 
 
-def live(b: BlockInfo) -> Live | None:
-    """Drawn by tg if that can be; None: by the renderer before this one."""
+def wished() -> None:
+    """Something is there that is better with tg: if there is none, the user is asked, once."""
     user = app.settings.get("userDir")
     if (
         app.pictures is not None
@@ -644,6 +646,11 @@ def live(b: BlockInfo) -> Live | None:
         and not asked
     ):
         asked.append(app.call(offer))
+
+
+def live(b: BlockInfo) -> Live | None:
+    """Drawn by tg if that can be; None: by the renderer before this one."""
+    wished()
     if not drawable(b):
         return None
     v = seen[b["id"]] = seen.get(b["id"]) or Visual(b)
@@ -654,6 +661,86 @@ def live(b: BlockInfo) -> Live | None:
 KINDS = "chart", "curves", "page"
 for kind in KINDS:
     render(kind)(live)
+
+
+# -- formulas and diagrams in Markdown ---------------------------------------------------------------------------------------
+drawings: dict[tuple[str, ...], Drawing] = {}  # {(kind, text, *colours): Drawing}
+
+
+class Placed:
+    """A drawing, as large as it is, or as there is room."""
+
+    def __init__(self, drawing: Drawing) -> None:
+        self.drawing = drawing
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> Iterator[Segment]:
+        d = self.drawing
+        cols = min(d.cols, options.max_width)
+        rows = max(1, round(d.rows * cols / d.cols))
+        number = images.send(app, f"{d.kind} {d.text} {d.colours}", cols, rows, d.png)
+        for y in range(rows):
+            yield images.line(number, y, cols)
+            yield Segment.line()
+
+
+def inks() -> dict[str, str]:
+    """The colours for a drawing, from those of the terminal."""
+    g = app.drawn_on
+    back = g.back or Color.parse("#ffffff" if g.light else "#1e1e1e")
+    text = g.colours[0] or Color.parse("#000000" if g.light else "#ffffff")
+    line = (g.curves or [back.blend(text, 0.6).hex6] * 2)[1]
+    return {
+        "text": text.hex6,
+        "back": back.hex6,
+        "box": back.blend(text, 0.1).hex6,
+        "line": line,
+        "grey": back.blend(text, 0.6).hex6,
+    }
+
+
+def drawn(kind: str, text: str) -> RenderableType | None:
+    """None, and so the text, until it is drawn."""
+    if not text.strip():
+        return None
+    wished()
+    if app.pictures is None or "files" in broken or not program(app.settings.get("userDir")):
+        return None
+    colours = inks()
+    key = kind, text, *colours.values()
+    if key not in drawings:
+        drawings[key] = d = Drawing(kind, text, colours)
+        if not d.load(kept(), images.cell()):
+            its = tg("files")
+            page = next((v for v in its.views.values() if isinstance(v, Setter)), None) or Setter(its, done)
+            page.draw(d)
+    d = drawings[key]
+    if d.wrong and kind == "mermaid":
+        return Group(
+            highlight(text, kind),
+            Text(f"cannot be drawn: {safe(d.wrong.splitlines()[0].rstrip(':'))}", "dim"),
+        )
+    return Placed(d) if d.png else None
+
+
+def kept() -> Path:
+    return Path(app.settings["userDir"], "drawn")
+
+
+def done(d: Drawing) -> None:
+    if d.sure:
+        with contextlib.suppress(OSError):  # then it is drawn again the next time
+            d.save(kept(), images.cell())
+    app.draw_anew(max(d.text.splitlines(), key=len).strip())
+
+
+@fence("math")
+def formula(text: str) -> RenderableType | None:
+    return drawn("math", text)
+
+
+@fence("mermaid")
+def diagram(text: str) -> RenderableType | None:
+    return drawn("mermaid", text)
 
 
 # -- for the agent ----------------------------------------------------------------------------------------------------------

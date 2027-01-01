@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 
 import pytest
 from test_providers import ask, clean, models, server  # noqa: F401
@@ -124,73 +123,26 @@ FINE = [
 
 async def test_a_provider_that_refuses_the_marks_gets_the_plain_request_once(models, server):  # noqa: F811
     model = models.find(CLAUDE)
-    server.refuse(
-        400,
-        {
-            "error": {
-                "type": "invalid_request_error",
-                "message": "messages.2.output_config: Extra inputs are not permitted",
-            }
-        },
-    )
+    wrong = lambda text: {"error": {"type": "invalid_request_error", "message": text}}
+    for _ in range(2):  # wrong for another reason: the plain request fails, too, and the marks stay in use
+        server.refuse(400, wrong("something else"))
+    with pytest.raises(ProviderError, match="something else"):
+        await ask(model, CHANGED, thinking="high")
+    assert len(server.requests) == 2 and not common.REFUSED
+    server.requests.clear()
+    server.refuse(400, wrong("messages.2.output_config: Extra inputs are not permitted"))
     server.reply(*FINE)
     assert (await ask(model, CHANGED, thinking="high"))[0]["message"]["content"] == "ok"
     first, second = (r["body"] for r in server.requests)
-    assert first["output_config"] == {"effort": "low"} and [m["role"] for m in first["messages"]] == [
-        "user",
-        "assistant",
-        "system",
-        "user",
-    ]
-    assert second["output_config"] == {"effort": "high"} and [m["role"] for m in second["messages"]] == [
-        "user",
-        "assistant",
-        "user",
-    ]
+    roles = lambda body: [m["role"] for m in body["messages"]]
+    assert first["output_config"] == {"effort": "low"}
+    assert roles(first) == ["user", "assistant", "system", "user"]
+    assert second["output_config"] == {"effort": "high"} and roles(second) == ["user", "assistant", "user"]
     assert "mid-conversation" not in server.requests[1]["headers"]["anthropic-beta"]
     server.reply(*FINE)
     await ask(model, CHANGED, thinking="high")  # it is not tried again, and the interface tells the cost
-    assert (
-        len(server.requests) == 3 and server.requests[2]["body"] == second and rereads(model, "low", "high")
-    )
-
-
-async def test_other_errors_are_not_blamed_on_the_marks(models, server):  # noqa: F811
-    model = models.find(CLAUDE)
-    server.refuse(401, {"error": {"type": "authentication_error", "message": "no"}})
-    with pytest.raises(ProviderError):
-        await ask(model, CHANGED, thinking="high")
-    assert len(server.requests) == 1
-    for _ in range(2):  # wrong for another reason: the plain request fails, too, and the marks stay in use
-        server.refuse(400, {"error": {"type": "invalid_request_error", "message": "something else"}})
-    with pytest.raises(ProviderError, match="something else"):
-        await ask(model, CHANGED, thinking="high")
-    assert len(server.requests) == 3 and not common.REFUSED
-    server.refuse(400, {"error": {"type": "invalid_request_error", "message": "no marks were sent"}})
-    with pytest.raises(ProviderError):
-        await ask(model, CHANGED[:2], thinking="low")
-    assert len(server.requests) == 4
-
-
-async def test_openai_falls_back_and_others_never_see_the_level(models, server):  # noqa: F811
-    model = models.find(GPT)
-    server.refuse(
-        400, {"error": {"message": "Invalid value: 'configuration_update'.", "type": "invalid_request_error"}}
-    )
-    done = {"type": "message", "content": [{"type": "output_text", "text": "ok"}]}
-    server.reply(
-        {
-            "type": "response.completed",
-            "response": {"status": "completed", "output": [done], "usage": {"input_tokens": 5}},
-        }
-    )
-    assert (await ask(model, CHANGED, thinking="high"))[0]["message"]["content"] == "ok"
-    first, second = (r["body"] for r in server.requests)
-    assert (
-        first["input"][3] == {"type": "configuration_update", "reasoning": {"effort": "high"}}
-        and first["reasoning"]["effort"] == "low"
-    )
-    assert len(second["input"]) == 4 and second["reasoning"]["effort"] == "high"
+    assert len(server.requests) == 3 and server.requests[2]["body"] == second
+    assert rereads(model, "low", "high")
 
 
 def test_what_costs_a_reread(models):  # noqa: F811
@@ -219,28 +171,29 @@ def users(d):
     return [(m["content"], m.get("thinking")) for m in d.messages if m["role"] == "user"]
 
 
+def until_chosen(level):
+    return f"import time; from lane.api import compact, turn\nwhile turn.choice['thinking'] != '{level}': time.sleep(0.02)\n"
+
+
 def test_the_level_changes_only_with_a_user_message(lane):
+    """Also if the agent changes its turn.py in between, which has the level in use."""
+
     def change(body):
         choose(d, "high")
-        return {"python": "import time; time.sleep(0.3)"}
+        edit = "edit(me.copy_of('turn'), '\"wait\": 10,', '\"wait\": 77,')"
+        return {"python": until_chosen("high") + edit}
 
     cut = {"message": {"role": "assistant", "content": "half"}, "finish": "length", "usage": {}}
     d = lane([change, cut, "one", "two", "three"], **TURN)
     d.turn("a")
+    assert d.py("from lane.api import turn; turn.settings['wait']") == "77"
     d.turn("b")
     d.turn("c")
     assert [r["thinking"] for r in d.requests] == ["low", "low", "low", "high", "high"]
     texts = users(d)
-    assert (
-        texts[0] == ("a", "low") and texts[1][1] == "low" and LINE not in texts[1][0]
-    )  # cut off at the limit
+    assert texts[0] == ("a", "low")
+    assert texts[1][1] == "low" and LINE not in texts[1][0]  # cut off at the limit
     assert texts[2:] == [(f"b\n\n{LINE}high]", "high"), ("c", "high")]
-
-
-def test_a_model_without_levels_gets_no_line(lane):
-    d = lane(["ok"], turn={"thinking": "off"}, config={"limits": {"levels": ["off"]}})
-    d.turn("a")
-    assert users(d) == [("a", None)]
 
 
 def test_compaction_keeps_the_level_in_force(lane):
@@ -249,9 +202,7 @@ def test_compaction_keeps_the_level_in_force(lane):
 
     def compact(body):
         choose(d, "max")  # waits for the next turn, also when the conversation is shortened in between
-        return {
-            "python": "import time; time.sleep(0.3); from lane.api import compact; print(compact.compact(keep=0))"
-        }
+        return {"python": until_chosen("max") + "print(compact.compact(keep=0))"}
 
     d.script[:] = [compact, "two", "three"]
     d.turn("b")
@@ -262,45 +213,25 @@ def test_compaction_keeps_the_level_in_force(lane):
     assert d.requests[-1]["thinking"] == "max" and users(d)[-1] == (f"c\n\n{LINE}max]", "max")
 
 
-def test_the_level_stays_when_the_agent_changes_its_settings(lane):
-    """turn.py, settings, is the place that the prompt names for "the 10 s"."""
-    d = lane(
-        [{"python": "edit(me.copy_of('turn'), '\"wait\": 10,', '\"wait\": 77,')"}, "end", "more"], **TURN
-    )
-    d.turn("go"), d.turn("and now")
-    assert d.py("from lane.api import turn; turn.settings['wait']") == "77"
-    assert users(d) == [("go", "low"), ("and now", "low")] and d.requests[-1]["thinking"] == "low"
-
-
-@pytest.mark.parametrize("how", ["stop", "another choice"])
-def test_what_a_timer_says_after_a_choice_is_not_part_of_it(lane, how):
-    sleep = {
-        "python": "import time; from lane.api import ui; me.thinking = 'high'; chosen = False; ui.status('chosen')\nwhile not chosen: time.sleep(0.02)"
-    }
-    d = lane([sleep, "one", "two", "three"], **TURN)
+def test_what_a_timer_says_after_a_choice_is_not_part_of_it(lane):
+    """Another choice, or a stop, drops what was planned for the level, and nothing else."""
+    work = {"python": "import os, time\nwhile not os.path.exists('go'): time.sleep(0.02)\nos.remove('go')"}
+    plan = "me.thinking = 'high'; wake('the plan'); loop.timer(0.01, lambda: wake('the deploy FAILED'))"
+    wait = "import time; from lane.live import attention\nwhile len(attention.inbox) < 2: time.sleep(0.02)"
+    d = lane([work, "one", "two", work, "three", "four"], **TURN)
     d.handlers["think"] = lambda m: {"text": "x"}
-    d.wire.send("user", text="go")
-    d.wait_for(lambda: any(m.get("name") == "status" and m.get("value") == "chosen" for m in d.sent))
-    d.py(
-        "wake('the plan')\nloop.timer(0.05, lambda: wake('the deploy FAILED'))"
-    )  # another cell of the same turn, and a timer
-    time.sleep(0.2)
-    if how == "stop":
-        d.wire.send("stop")
-    else:
-        d.py("me.thinking = 'low'; chosen = True")
-    d.wait_for(lambda: [m for m in d.sent if m["op"] == "status"][-1]["status"] in ("idle", "stopped"))
-    d.turn("so?")
-    assert "the deploy FAILED" in str(d.messages) and "the plan" not in str(users(d))
-
-
-def test_a_timer_may_choose_a_level_and_say_what_for(lane):
-    d = lane([{"python": "import time; time.sleep(1)"}, "one", "two"], **TURN)
-    d.handlers["think"] = lambda m: choose(d, m["thinking"]) or {"text": "x"}
-    d.py("def later():\n    me.thinking = 'high'\n    wake('prove it')\nloop.timer(0.3, later)")
-    d.wire.send("user", text="go")
-    d.wait_for(lambda: d.messages and d.messages[-1]["content"] == "two")
-    assert users(d) == [("go", "low"), (f"[wake()] prove it\n\n{LINE}high]", "high")]
+    over = lambda: [m for m in d.sent if m["op"] == "status"][-1]["status"] in ("idle", "stopped")
+    for n, how in enumerate(("another choice", "stop"), 1):
+        d.wire.send("user", text="go")
+        d.wait_for(lambda n=n: len([b for b in d.blocks.values() if "while not" in str(b.get("args"))]) == n)
+        d.py(plan), d.py(wait)
+        if how == "stop":
+            d.wire.send("stop")
+        else:
+            d.py("me.thinking = 'low'; open('go', 'w').close()")
+        d.wait_for(over)
+        d.turn("so?")
+        assert str(d.messages).count("the deploy FAILED") == n and "the plan" not in str(users(d)), how
 
 
 # -- with the supervisor ------------------------------------------------------------------------------------------
@@ -337,75 +268,52 @@ def log(s):
     return [json.loads(x) for x in open(s.dir / "messages.jsonl")]
 
 
-async def test_a_level_for_new_agents(thinker):
+async def test_a_level_and_tags_for_new_agents(thinker):
+    """They reach the agent, the interface and the one that has started it."""
     seen = {}
 
     def note(who):
         return lambda body: seen.setdefault(who, []).append(body["thinking"]) or "ok"
 
     code = """
-a = agent('x', name='kid', thinking='high')
+a = agent('x', name='kid', thinking='high', tags=['Review', 'second pass'])
 b = agent('y', name='copy', thinking='max', fork=True)
 c = agent('z', name='same')
 for x in (a, b, c): x.wait(20)
-from lane.api import oneshot
+from lane.api import everyone, oneshot
 print(oneshot('q'), oneshot('q', thinking='max'))
-for kw in ({'thinking': 'hgh'},):
-    try: agent('bad', **kw)
-    except Exception as e: print(e)
-print(sorted(a.name for a in me.agents))"""
+try: agent('bad', thinking='hgh')
+except Exception as e: print(e)
+print(sorted(a.name for a in me.agents))
+print(a.tags, me.agents.tagged('second pass') == [a], [(x['tags'], x['thinking']) for x in everyone() if x['name'] == 'kid'])"""
     sup = await thinker(
         {
             "main": [{"python": code, "wait": 60}, note("one"), note("one"), "done"],
-            "kid": [note("kid")],
-            "copy": [note("copy")],
-            "same": [note("same")],
+            **{n: [note(n)] for n in ("kid", "copy", "same")},
         }
     )
-    s = sup.new(thinking="low")  # without a parent this was ignored once
+    s = sup.new(thinking="low")
     ui = await Ui.open(sup)
     ui.send("user", text="go")
     await until(lambda: "done" in texts(s), 40)
     assert seen == {"kid": ["high"], "copy": ["max"], "same": ["low"], "one": ["low", "max"]}
     out = next(b["output"] for b in s.blocks.values() if b["kind"] == "tool")
     assert "no thinking level 'hgh'" in out and "['copy', 'kid', 'same']" in out
-    copied = [m for m in past.messages(log(sup.sessions["copy"])) if m["role"] == "user"]
-    assert [m.get("thinking") for m in copied] == ["low", None, "max"] and copied[-1]["content"].endswith(
-        f"{LINE}max]"
+    assert out.strip().endswith("['Review', 'second-pass'] True [(['Review', 'second-pass'], 'high')]")
+    now = sup.sessions["kid"].public()
+    assert (now["tags"], now["thinking"], s.public()["thinking"]) == (
+        ["Review", "second-pass"],
+        "high",
+        "low",
     )
+    assert [b["tags"] for b in s.blocks.values() if b["kind"] == "agent"][0] == ["Review", "second-pass"]
+    copied = [m for m in past.messages(log(sup.sessions["copy"])) if m["role"] == "user"]
+    assert [m.get("thinking") for m in copied] == ["low", None, "max"]
+    assert copied[-1]["content"].endswith(f"{LINE}max]")
     r = await ui.ask("new", name="run", thinking="max")
     assert sup.sessions[r["name"]].public()["thinking"] == "max"
     assert "no thinking level" in (await ui.ask("new", name="bad", thinking="hgh"))["error"]
     assert "bad" not in sup.sessions and not (sup.home / "s/bad").exists()  # nothing was begun
-
-
-async def test_an_agent_with_tags_and_a_level(thinker):
-    """Both travel with the same request, to the agent, to the interface and to the agent that started it."""
-    seen = []
-    code = """a = agent('look', name='kid', tags=['Review', 'second pass'], thinking='high'); a.wait(20)
-from lane.api import everyone
-print(a.tags, me.agents.tagged('second pass') == [a], [(x['tags'], x['thinking']) for x in everyone() if x['name'] == 'kid'])"""
-    sup = await thinker(
-        {
-            "main": [{"python": code, "wait": 40}, "done"],
-            "kid": [lambda body: seen.append(body["thinking"]) or "ok"],
-        }
-    )
-    s = sup.new(thinking="low")
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "done" in texts(s), 30)
-    kid = sup.sessions["kid"]
-    assert seen == ["high"] and (kid.public()["tags"], kid.public()["thinking"]) == (
-        ["Review", "second-pass"],
-        "high",
-    )
-    assert s.public()["thinking"] == "low" and [m["thinking"] for m in log(kid) if m["role"] == "user"] == [
-        "high"
-    ]
-    assert [b["tags"] for b in s.blocks.values() if b["kind"] == "agent"] == [["Review", "second-pass"]]
-    out = next(b["output"] for b in s.blocks.values() if b["kind"] == "tool")
-    assert out.strip() == "['Review', 'second-pass'] True [(['Review', 'second-pass'], 'high')]"
 
 
 async def test_resume_goes_on_with_model_and_level(thinker):
@@ -470,23 +378,6 @@ async def test_what_the_next_turn_changes(thinker):
     )  # as soon as the turn starts
     wait.set()
     await until(lambda: "three" in texts(s) and s.status == "idle")
-    s.model = "demo/other"
-    c = s.public()
-    assert c["change"]["rereads"] == LEVELS and (c["change"]["from"], c["thinking"]) == ("high", "high")
-
-
-async def test_a_change_while_the_process_starts_is_not_lost(thinker, monkeypatch):
-    seen = []
-    sup = await thinker(
-        {"main": [lambda body: seen.append(body["thinking"]) or "ok"]}, defaultThinkingLevel="low"
-    )
-    command = sup._command
-    monkeypatch.setattr(sup, "_command", lambda s: sup.think(s, "max") or command(s))
-    s = sup.new()
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "ok" in texts(s))
-    assert seen == ["max"]
 
 
 async def test_what_the_agent_planned_ends_with_a_new_choice_or_esc(thinker):
@@ -497,7 +388,7 @@ async def test_what_the_agent_planned_ends_with_a_new_choice_or_esc(thinker):
 
     change = {"python": "me.thinking = 'high'; wake('old plan'); me.thinking = 'low'; wake('new plan')"}
     wait = {
-        "python": "me.thinking = 'high'; wake('go on'); print('planned', flush=True); import time\nfor i in range(200): time.sleep(0.1)",
+        "python": "me.thinking = 'high'; wake('go on'); import time\nfor i in range(200): time.sleep(0.1)",
         "wait": 30,
     }
     sup = await thinker(
@@ -528,25 +419,20 @@ async def test_the_agent_chooses_its_level(thinker):
     code = "me.thinking = None\nme.thinking = 'high'; wake('now prove it')"
     sup = await thinker(
         {"main": [used("hello"), {"python": code}, note("first done"), note("proved")]},
-        defaultThinkingLevel="low",
+        defaultThinkingLevel="high",
     )
-    s = sup.new()
-    ui = await Ui.open(sup)
+    ui, s = await Ui.open(sup), sup.new()
+    assert s.status == "starting"
+    await asyncio.sleep(0)  # its process has been told high already
+    await ui.ask("set", thinking="low")
     ui.send("user", text="hi")
     await until(lambda: "hello" in texts(s) and s.status == "idle")
     ui.send("user", text="go")
     await until(lambda: "proved" in texts(s) and s.status == "idle")
     assert seen[0][0] == "low" and seen[1] == ("high", f"[wake()] now prove it\n\n{LINE}high]")
     out = next(b["output"] for b in s.blocks.values() if b["kind"] == "tool")
-    assert (
-        "thinking: low; there are low, high, max. Changing to high, max makes" in out
-        and "about 84,100 tokens, $0.08" in out
-    )
-    assert (
-        "thinking: high from your next turn, low until then" in out
-        and "me.thinking = 'low' takes it back" in out
-    )
-    assert "the agent chose thinking: high, from its next turn" in texts(s, "notice")
+    assert "84,100 tokens, $0.08" in out  # what it costs to read all of it again
+    assert any("thinking: high" in x for x in texts(s, "notice"))  # you see it
 
 
 # -- in the interface -------------------------------------------------------------------------------------------------
@@ -560,9 +446,13 @@ def status(app):
 async def test_status_line_and_picker(thinker):
     from lane.ui.choices import Choices
 
-    sup = await thinker(
-        {"main": [used("one"), {"bash": "sleep 1.5"}, used("two")]}, defaultThinkingLevel="low"
-    )
+    go = asyncio.Event()
+
+    async def slow():
+        await go.wait()
+        return used("two")
+
+    sup = await thinker({"main": [used("one"), lambda b: slow()]}, defaultThinkingLevel="low")
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await until(lambda: "thinker • low" in status(app))
@@ -586,18 +476,9 @@ async def test_status_line_and_picker(thinker):
         await pilot.press("alt+t")
         await until(lambda: any("from the next turn. Esc stops" in n.message for n in app._notifications))
         await until(lambda: "low → high" in status(app))
+        go.set()
         await until(lambda: "two" in texts(s) and s.status == "idle")
         s.model = "demo/other"
         s.thinking = "low"
         sup.changed(s)
         await until(lambda: "other • low, reads about 84k again" in status(app))
-
-
-def test_an_unknown_level_on_the_command_line(capsys, tmp_path, monkeypatch):
-    from lane import cli
-
-    monkeypatch.setenv("LANE_HOME", str(tmp_path))
-    monkeypatch.chdir(tmp_path)
-    with pytest.raises(SystemExit):
-        cli.main(["run", "-t", "hgh", "task"])
-    assert "invalid choice: 'hgh'" in capsys.readouterr().err

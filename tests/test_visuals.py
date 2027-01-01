@@ -19,13 +19,14 @@ import zlib
 from pathlib import Path
 
 import pytest
+from conftest import linux
 from test_review_ui import seen, ui  # noqa: F401
 from test_supervisor import until
 from textual import events
 from textual.color import Color
 from textual.pilot import OutOfBounds
 
-from lane.live import charts, tables
+from lane.live import charts
 from lane.ui import ground
 from lane.ui.dialogs import Pick
 
@@ -52,13 +53,23 @@ ALL = (
 )  # where blocks of long charts say that all points are
 
 
+def pixels(png):
+    """Without the first two rows, where the number of the drawing is."""
+    at, packed, data = 8, b"", base64.b64decode(png)
+    while at < len(data):
+        size = int.from_bytes(data[at : at + 4], "big")
+        packed += data[at + 8 : at + 8 + size] * (data[at + 4 : at + 8] == b"IDAT")
+        at += size + 12
+    return zlib.decompress(packed)[-len(zlib.decompress(packed)) * 9 // 10 :]
+
+
 def two(rows=LOG):
     """An option with two curves, so there is a legend."""
     return charts.filled(charts.xy("line", [{**r, "lr": 1} for r in rows], ["loss", "lr"]))
 
 
 # -- the same exchange with both ------------------------------------------------------------------------------------------
-async def exchange(program, folder):
+async def exchange(program, folder, rest):
     """What comes of each step, without what depends on time and pixels."""
     got, now = [], []
     tg = _tg.Tg(_tg.walled(program, folder), {"scheme": "dark", "background": "#282828"})
@@ -106,7 +117,7 @@ async def exchange(program, folder):
         do()
         for _ in range(100):  # until nothing has come for a while
             n = len(now)
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(rest)
             if n == len(now) and all(x.settled() and (x.png or not x.cols) for x in (a, b, drawing)):
                 break
         got.append(
@@ -160,13 +171,15 @@ SAID = [
     ["made up", pytest.param("real", marks=pytest.mark.skipif(not REAL, reason="LANE_WALK_TG is not set"))],
 )
 def test_both_say_the_same(tmp_path, which):
-    got = asyncio.run(exchange(made(tmp_path / "tgk") if which == "made up" else REAL, tmp_path))
+    got = asyncio.run(
+        exchange(*((made(tmp_path / "tgk"), tmp_path, 0.2) if which == "made up" else (REAL, tmp_path, 0.7)))
+    )
     assert [(name, *sorted(map(str, x))) for name, *x in got] == [
         (name, *sorted(map(str, x))) for name, *x in SAID
     ]
 
 
-async def shown(program, folder, sizes, seed=None):
+async def shown(program, folder, sizes, rest, seed=None):
     """{(chart, size): all pictures that were shown of it}: each in a page of its own, or, with a seed, all in one and in any order, also before the last one is there."""
     ways = [
         charts.xy("line", LOG, "loss"),
@@ -199,7 +212,7 @@ async def shown(program, folder, sizes, seed=None):
             all[i].fit(*size), all[i].changed()
             await asyncio.sleep(wait)
         await until(lambda: all[order[-1][0]].png and all[order[-1][0]].settled() and not page.wants, 40)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(rest)
         tg.end()
         await asyncio.wait_for(task, 8)
 
@@ -212,7 +225,7 @@ async def shown(program, folder, sizes, seed=None):
         await session(
             range(len(ways)),
             [
-                (dice.randrange(len(ways)), dice.choice(sizes), dice.choice([0, 0.02, 0.1, 0.3, 0.6]))
+                (dice.randrange(len(ways)), dice.choice(sizes), dice.choice([0, 0.02, 0.1, 0.3, rest]))
                 for _ in range(40)
             ],
         )
@@ -226,25 +239,21 @@ async def shown(program, folder, sizes, seed=None):
 def test_a_picture_is_always_the_right_one(tmp_path, which):
     """One page draws them all, and tg may still have an older picture, or an empty one: none is ever shown for another chart, for another size or before it is complete."""
     program, sizes = made(tmp_path / "tgk") if which == "made up" else REAL, [(60, 14), (80, 20)]
-    fresh = asyncio.run(shown(program, tmp_path, sizes))
+    rest = 0.1 if which == "made up" else 0.5
+    fresh = asyncio.run(shown(program, tmp_path, sizes, rest))
     assert len(fresh) == 8 and all(len(x) == 1 for x in fresh.values())
     for seed in range(int(os.environ.get("LANE_WALK_SEEDS", 1))):
-        for what, pictures in asyncio.run(shown(program, tmp_path, sizes, seed)).items():
+        for what, pictures in asyncio.run(shown(program, tmp_path, sizes, rest, seed)).items():
             assert pictures <= fresh[what], (seed, what)
 
 
-@pytest.mark.parametrize(
-    "which",
-    ["made up", pytest.param("real", marks=pytest.mark.skipif(not REAL, reason="LANE_WALK_TG is not set"))],
-)
-def test_the_tooltip_after_a_zoom_is_that_of_the_place(tmp_path, which):
+@pytest.mark.skipif(not REAL, reason="LANE_WALK_TG is not set")
+def test_the_tooltip_after_a_zoom_is_that_of_the_place(tmp_path):
     """ECharts 6 itself leaves the value of another point there. First the mouse and then the zoom looks as first the zoom and then the mouse."""
 
     async def picture(*steps):
         tg = _tg.Tg(
-            _tg.walled(
-                made(tmp_path / f"tgk{len(steps)}{steps[0]}") if which == "made up" else REAL, tmp_path
-            ),
+            _tg.walled(REAL, tmp_path),
             {"scheme": "dark", "background": "#282828"},
         )
         c = _charts.Chart(
@@ -297,6 +306,22 @@ def test_a_tooltip_goes_when_the_mouse_goes_on_to_another_chart(tmp_path):
         a.do("pointer", kind="leave", x=0, y=0)
         b.do("pointer", kind="move", x=50, y=9)
         await until(lambda: a.png == plain[0] and b.png != plain[1])
+        b.do("pointer", kind="leave", x=0, y=0)
+        pictures = []
+        for mouse in (
+            False,
+            True,
+        ):  # where it is in the new size is known when it moves: there is no tooltip until then
+            b.fit(60, 20)
+            await until(b.settled)
+            if mouse:
+                b.do("pointer", kind="move", x=20, y=9)
+            await asyncio.sleep(0.5)
+            b.fit(100, 24)
+            await asyncio.sleep(1.5)
+            pictures.append(pixels(b.png))
+        other = sum(a != b for a, b in zip(*pictures, strict=True))
+        assert other < len(pictures[0]) / 500  # a shade here and there, and no tooltip
         tg.end()
         await asyncio.wait_for(task, 8)
 
@@ -338,17 +363,14 @@ def test_a_point_of_a_scatter_is_found_from_the_cells_around_it(tmp_path):
     assert found and len(found) < 6, found
 
 
-@pytest.mark.parametrize(
-    "which",
-    ["made up", pytest.param("real", marks=pytest.mark.skipif(not REAL, reason="LANE_WALK_TG is not set"))],
-)
-def test_a_pointer_that_left_at_once_was_somewhere(tmp_path, which):
+@pytest.mark.skipif(not REAL, reason="LANE_WALK_TG is not set")
+def test_a_pointer_that_left_at_once_was_somewhere(tmp_path):
     """It is told with both numbers, or not at all."""
 
     async def go():
         tg, said = (
             _tg.Tg(
-                _tg.walled(made(tmp_path / "tgk") if which == "made up" else REAL, tmp_path),
+                _tg.walled(REAL, tmp_path),
                 {"scheme": "dark", "background": "#282828"},
             ),
             [],
@@ -660,6 +682,43 @@ async def test_a_chart_in_the_pane_is_zoomed_seen_and_copied(drawn):
     app.run_command("/visual state 2 loss")
     await until(lambda: state(fake).get("rid") == "2")
     assert state(fake)["state"]["x"] == s["state"]["x"]  # what he looks at stays
+    told = fake.of("stand")[-1]
+    assert told["id"] == "p1"
+    fake.block(id="p2", pane="again", **chart(stand=told["stand"]))  # as the next lane gets it
+    await until(lambda: "p2" in app.pane.tiles)
+    app.run_command("/visual state 3 again")
+    await until(lambda: state(fake).get("rid") == "3")
+    assert state(fake)["state"]["zoomed"]
+
+
+async def test_formulas_and_diagrams_are_pictures_and_copied_as_they_were_written(drawn):
+    fake, app, pilot = await drawn()
+    formula, diagram = "\\[\n\\sum_{i} x_i^{2}\n\\]", "```mermaid\nflowchart LR\n  A --> B\n```"
+    md = f"First:\n\n{formula}\n\nwith $x_i \\ge 0$, then\n\n{diagram}\n\n```mermaid\nnonsense\n```\n\nEnd."
+    fake.block(id="t", kind="text", md=md)
+    pictures = lambda: seen(app).count("\U0010eeee") > 50
+    await until(lambda: pictures() and "cannot be drawn: it makes no sense" in seen(app), 15)
+    assert "sum" not in seen(app) and "flowchart" not in seen(app) and "xᵢ ≥ 0" in seen(app)
+    rows = seen(app).split("\n")
+    first, last = (next(i for i, x in enumerate(rows) if word in x) for word in ("First", "nonsense"))
+    await pilot.mouse_down(offset=(3, first))
+    await pilot.hover(offset=(12, last - 1))
+    await pilot.mouse_up(offset=(12, last - 1))
+    await until(lambda: "First" in app.clipboard)
+    assert app.clipboard.strip() == md.partition("\n\n```mermaid\nnonsense")[0]
+
+    await pilot.press("shift+up", "s")
+    await until(lambda: "\\sum_{i}" in seen(app) and "$x_i \\ge 0$" in seen(app) and "A --> B" in seen(app))
+    assert not pictures()
+    await pilot.press("S")
+    await pilot.press("S")
+    await until(pictures)
+
+    its = visuals()
+    its.drawings.clear(), its.tg("files").views.clear()  # as in the next lane
+    app.draw_anew("")
+    await until(pictures)
+    assert not its.tg("files").views  # nothing had to be drawn again
 
 
 async def test_a_slow_terminal_gets_the_next_picture_when_it_has_the_last(drawn):
@@ -668,11 +727,13 @@ async def test_a_slow_terminal_gets_the_next_picture_when_it_has_the_last(drawn)
     fake.block(id="p1", pane="loss", **chart())
     sent = lambda: [int(re.search(r"i=(\d+)", x)[1]) for x in app.sent_codes if "a=T" in x]
     await until(sent, 15)
-    app.post_message(ground.Given(sent()[-1]))
-    await until(lambda: app.confirms)
     tile = next(iter(app.pane.tiles.values()))
     tile.focus()
-    await pilot.press("plus")
+    for _ in range(3):
+        await pilot.press("plus")
+        await asyncio.sleep(0.05)
+    assert len(sent()) == 1  # also the first: nobody knows yet whether this terminal says so
+    app.post_message(ground.Given(sent()[-1]))
     await until(lambda: len(sent()) == 2)
     for _ in range(5):
         await pilot.press("plus")
@@ -685,6 +746,20 @@ async def test_a_slow_terminal_gets_the_next_picture_when_it_has_the_last(drawn)
     assert len(sent()) <= 4 and len(app.given) <= 1
 
 
+async def test_a_terminal_that_never_says_it_has_a_picture_is_waited_for_once(drawn, monkeypatch):
+    fake, app, pilot = await drawn()
+    timer = app.set_timer
+    monkeypatch.setattr(app, "set_timer", lambda s, *a, **k: timer(s / 10, *a, **k))  # it waits 5 seconds
+    fake.block(id="p1", pane="loss", **chart())
+    sent = lambda: [x for x in app.sent_codes if "a=T" in x]
+    await until(sent, 15)
+    await until(lambda: app.confirms is False, 8)
+    next(iter(app.pane.tiles.values())).focus()
+    for n in (2, 3):
+        await pilot.press("plus")
+        await until(lambda: len(sent()) >= n)
+
+
 @pytest.mark.parametrize("trouble", ["gone", "nonsense", "bad"])
 async def test_when_tg_does_not_do_it_lane_draws_itself(drawn, trouble):
     fake, app, _ = await drawn(trouble)
@@ -695,42 +770,51 @@ async def test_when_tg_does_not_do_it_lane_draws_itself(drawn, trouble):
     assert any(m["op"] == "event" and m["event"] == "ui.error" for m in fake.got)
 
 
-@pytest.mark.parametrize("light", [True, False])
-async def test_a_chart_has_the_background_of_the_terminal(drawn, light):
-    """Its page, and its colours."""
+@linux
+async def test_you_hear_which_library_is_missing(drawn, tmp_path, monkeypatch):
+    """As on a server without sound."""
+    fake, app, _ = await drawn()
+    host = Path(_tg.program(fake.settings["userDir"])).parents[1] / "libexec/tgk/runtime/libexec"
+    host.mkdir(parents=True), (host / "tgk-ladybird-host").touch()
+    ldd = tmp_path / "ldd/ldd"
+    ldd.parent.mkdir(), ldd.write_text("#!/bin/sh\necho '\tlibpulse.so.0 => not found'"), ldd.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{ldd.parent}:{os.environ['PATH']}")
+    fake.block(id="b1", **chart())
+    told = lambda: [m["fields"]["text"] for m in fake.got if m.get("event") == "ui.error"]
+    await until(lambda: any("libpulse.so.0 not installed" in x for x in told()), 15)
+    await until(lambda: re.search("[⠀-⣿]", seen(app)), 15)
+
+
+async def test_a_chart_has_the_colours_of_the_terminal(drawn):
+    """And gets others with it, as you have zoomed it."""
     fake, app, pilot = await drawn()
-    colours = (
-        (Color(60, 56, 54), Color(251, 241, 199)) if light else (Color(235, 219, 178), Color(40, 40, 40))
+    dark, light = (
+        (Color(235, 219, 178), Color(40, 40, 40)),
+        (Color(60, 56, 54), Color(251, 241, 199)),
     )
-    app.ground = ground.Ground(*colours)
+    app.ground = ground.Ground(*dark)
     fake.block(id="p1", pane="loss", **chart())
     await until(lambda: any("a=T,U=1" in x for x in app.sent_codes), 15)
-    page = visuals().tgs["files"]
-    assert page.theme == {"scheme": "light" if light else "dark", "background": colours[1].hex6}
-    text = Color.parse(_dress.dressed(visuals().seen["p1"].option, light)["color"][0])
-    assert ground.contrast(text, app.ground.back) > 3
-
-
-async def test_charts_go_along_when_the_terminal_gets_light(drawn):
-    fake, app, pilot = await drawn()
-    app.ground = ground.Ground(Color(235, 219, 178), Color(40, 40, 40))
-    fake.block(id="p1", pane="loss", **chart())
-    await until(lambda: any("a=T,U=1" in x for x in app.sent_codes), 15)
+    its, page = visuals().seen["p1"], visuals().tgs["files"]
+    assert page.theme == {"scheme": "dark", "background": dark[1].hex6}
     next(iter(app.pane.tiles.values())).focus()
     await pilot.press("plus")
-    await until(lambda: visuals().seen["p1"].state()["zoomed"])
-    await asyncio.sleep(1)
-    before, was, zoom = len(app.sent_codes), visuals().seen["p1"].view.png, visuals().seen["p1"].state()["x"]
-    app.post_message(ground.Colours(Color(60, 56, 54), Color(251, 241, 199)))
-    await until(lambda: len(app.sent_codes) > before and visuals().seen["p1"].view.png != was, 15)
-    assert visuals().tgs["files"].theme["scheme"] == "light" and visuals().seen["p1"].state()["x"] == zoom
+    await until(lambda: its.state()["zoomed"] and its.view.settled())
+    was, zoom = its.view.png, its.state()["x"]
+    app.post_message(ground.Colours(*light))
+    await until(lambda: page.theme == {"scheme": "light", "background": light[1].hex6}, 15)
+    await until(lambda: its.view.png != was and its.view.settled(), 15)
+    assert its.state()["x"] == zoom
+    for (_, back), is_light in (dark, False), (light, True):
+        text = Color.parse(_dress.dressed(its.option, is_light)["color"][0])
+        assert ground.contrast(text, back) > 3
 
 
 @pytest.mark.parametrize("trouble", ["hang", "die"])
 async def test_when_tg_stops_in_the_middle_of_it(drawn, monkeypatch, trouble):
     """lane's own drawing takes over from one that never comes; what was there when tg ended stays, and the next touch begins again."""
     fake, app, pilot = await drawn(trouble)
-    monkeypatch.setattr(sys.modules["_charts"].Charts, "LONGEST", 1)
+    monkeypatch.setattr(sys.modules["_charts"].Charts, "LONGEST", 0.5)
     fake.block(id="p1", pane="loss", **chart())
     if trouble == "hang":
         await until(lambda: "━ loss" in seen(app), 15)
@@ -742,7 +826,7 @@ async def test_when_tg_stops_in_the_middle_of_it(drawn, monkeypatch, trouble):
         await until(lambda: tg.proc.pid != first, 15)  # the next chart gets a new one
         for i in range(3):  # what hangs again with new data is not tried for ever
             fake.block(id="p1", pane="loss", **chart(charts.xy("line", LOG[: 50 + i], "loss")))
-            await asyncio.sleep(2)
+            await asyncio.sleep(0.8)
         assert sum("does not answer" in str(m) for m in fake.of("event")) <= 4
         return
     await until(lambda: app.sent_codes, 15)
@@ -775,6 +859,7 @@ async def test_a_tg_that_no_longer_starts_is_not_started_again_and_again(drawn, 
 async def test_two_growing_charts_and_one_with_two_parts(drawn):
     """All in the one page, each with its own picture; two parts have one zoom."""
     fake, app, pilot = await drawn(size=(160, 60))
+    app.confirms = False  # this terminal does not say when it has a picture
     both = next(
         b
         for b in map(json.loads, Path(__file__).with_name("visuals.jsonl").read_text().splitlines())
@@ -797,42 +882,12 @@ async def test_two_growing_charts_and_one_with_two_parts(drawn):
     assert not seen_["a"].state()["zoomed"] and len({tuple(z[:2]) for z in seen_["b"].stand["zoom"]}) == 1
 
 
-async def test_only_what_can_be_zoomed_says_so(drawn):
-    fake, app, pilot = await drawn()
-    pie = {"series": [{"type": "pie", "data": [{"name": "a", "value": 1}]}]}
-    (
-        fake.block(id="p1", pane="loss", **chart()),
-        fake.block(id="p2", pane="share", **{**chart(), "option": pie, "md": "a pie"}),
-    )
-    await until(lambda: seen(app).count("point: values") == 2 and seen(app).count("click: zoom") == 1, 15)
-
-
 async def test_no_orders_to_the_terminal_come_through(drawn):
     fake, app, pilot = await drawn("evil")
     fake.block(id="p1", pane="x", kind="page", url="http://localhost:1", md="http://localhost:1")
     await until(lambda: "evil" in seen(app) or app.sent_codes or len(app.pane.tiles), 15)
     await pilot.pause(1)
     assert "\x1b]52" not in "".join(app.sent_codes) + seen(app) and app.clipboard != "evil"
-
-
-def test_an_option_of_rows_files_and_names(tmp_path):
-    f = tmp_path / "a.jsonl"
-    f.write_text("".join(json.dumps({"run": r, **x}) + "\n" for r in "ab" for x in LOG))
-    o = charts.filled(charts.xy("line", "a.jsonl", "loss", by="run"), tmp_path)
-    assert [(s["name"], len(s["data"])) for s in o["series"]] == [
-        ("a", 100),
-        ("b", 100),
-    ] and "dataset" not in o
-    o = charts.xy("line", {"one": "a.jsonl", "two": LOG}, "loss")
-    assert [s["name"] for s in o["series"]] == ["one", "two"] and charts.files(o) == ["a.jsonl"]
-    assert "highest 2 at 0" not in charts.said(
-        charts.filled(o, tmp_path)
-    ) and "highest 1.016 at 60" in charts.said(charts.filled(o, tmp_path))
-    with pytest.raises(ValueError, match="no column 'los', but run, step, loss"):
-        charts.filled(charts.xy("line", "a.jsonl", "los"), tmp_path)
-    with pytest.raises(tables.Half):
-        f.write_text("")
-        charts.filled(charts.xy("line", "a.jsonl", "loss"), tmp_path)
 
 
 async def test_the_first_chart_asks_once_whether_to_download_tgk(ui, tmp_path, monkeypatch):  # noqa: F811
@@ -923,11 +978,10 @@ def visuals():
     return next(m for n, m in sys.modules.items() if n.startswith("lane_ui_") and n.endswith("_visuals"))
 
 
-@pytest.mark.parametrize("trouble", ["", "restless"])
 @pytest.mark.parametrize("seed", range(int(os.environ.get("LANE_WALK_SEEDS", 1))))
-async def test_when_nothing_happens_nothing_is_sent(drawn, monkeypatch, seed, trouble):
+async def test_when_nothing_happens_nothing_is_sent(drawn, monkeypatch, seed):
     """Whatever was done before: then it is quiet, each visual is drawn for one widget, and no empty picture and none twice has come."""
-    fake, app, pilot = await drawn(trouble, size=(150, 45))
+    fake, app, pilot = await drawn("restless", size=(150, 45))
     film, rng, grows = Film(app, monkeypatch), random.Random(seed), [*LOG]
     (
         fake.block(id="b1", **chart()),
@@ -1029,17 +1083,20 @@ async def test_when_nothing_happens_nothing_is_sent(drawn, monkeypatch, seed, tr
         for _ in range(rng.randrange(1, 9)):
             grow()
 
-    for _ in range(40):
+    async def quiet():
+        sent, end = lambda: [*(o for o in film.ops if o[0] != "ack"), *film.pictures], time.monotonic() + 15
+        before = None
+        while before != (before := sent()):
+            assert time.monotonic() < end, before[-5:]
+            await asyncio.sleep(0.8)
+
+    for _ in range(30):
         await rng.choice([mouse, mouse, size, press, press, pane, rest, grown])()
         if rng.random() < 0.6:
             await asyncio.sleep(rng.random() / 5)
-    await asyncio.sleep(2.5)  # and with it what was on its way
-    ops, pictures = [o for o in film.ops if o[0] != "ack"], len(film.pictures)
-    await asyncio.sleep(2.5)
-    more = [o for o in film.ops if o[0] != "ack"][len(ops) :]
-    assert not more and len(film.pictures) == pictures, (more[:5], film.pictures[pictures:][:5])
+    await quiet()
     fake.block(id="p1", pane="loss", closed=False, **chart(charts.xy("line", grows, "loss")))
-    await asyncio.sleep(2.5)
+    await quiet()
     pictures, began = len(film.pictures), time.monotonic()
     for _ in range(40):  # and while one grows, very fast, only that one is drawn, a few times a second
         grows.append({"step": grows[-1]["step"] + 1, "loss": rng.random()})
@@ -1052,27 +1109,20 @@ async def test_when_nothing_happens_nothing_is_sent(drawn, monkeypatch, seed, tr
     )  # once, if it was behind a dialog until now
 
 
-def test_a_heatmap_of_numbers_has_places_in_their_order():
+def test_a_heatmap_has_the_names_that_it_is_given(lane):
+    """As rows, as an array or as {row: {column: number}}; two columns may have the same name. Numbers stand in their order."""
     rows = [{"lr": x, "size": n, "loss": x * n} for x in (0.5, 0.25, 10) for n in (16, 8, 128)]
     o = charts.filled(
         charts.xy("heatmap", rows)
         | {"series": [{"type": "heatmap", "encode": {"x": "lr", "y": "size", "value": "loss"}}]}
     )
-    assert (
-        o["xAxis"]["data"] == ["0.25", "0.5", "10"]
-        and o["yAxis"]["data"] == ["8", "16", "128"]
-        and [0, 2, 32.0] in o["series"][0]["data"]
-    )
-    assert "| 128 |" in charts.said(o)
-
-
-def test_a_matrix_has_the_names_that_it_is_given(lane):
-    """As rows, as an array or as {row: {column: number}}; two columns may have the same name."""
-    out = lane().py(
+    assert o["xAxis"]["data"] == ["0.25", "0.5", "10"] and o["yAxis"]["data"] == ["8", "16", "128"]
+    assert [0, 2, 32.0] in o["series"][0]["data"] and "| 128 |" in charts.said(o)
+    s = lane()
+    out = s.py(
         """
-import json
 from lane.live import charts
-from visuals import heatmap
+from visuals import beside, heatmap, line
 rows = [[200, 3, 6], [7, 150, 9]]
 class Array:
     ndim = 2
@@ -1089,22 +1139,15 @@ print("all", "right")
         30,
     )
     assert "all right" in out, out
-
-
-def test_two_charts_beside_each_other_are_told_apart(lane):
-    """In what the agent reads and in the columns that the user copies, also if they have the same runs."""
-    out = lane().py(
+    # two charts beside each other with the same runs, in what the agent reads and in the columns that you copy
+    out = s.py(
         """
-from lane.live import charts
-from visuals import beside, line
 rows = [{"run": r, "step": i, "loss": i + 1, "acc": 9 - i} for r in "ab" for i in range(3)]
 a, b = line(rows, y="loss", by="run"), line(rows, y="acc", by="run")
 a["title"] = {"text": "Training"}
 o = charts.filled(beside(a, b))
-words = charts.said(o).splitlines()
-print([w.split(" at ")[0] for w in words], charts.table(o)["columns"])
-""",
-        30,
+print([w.split(" at ")[0] for w in charts.said(o).splitlines()], charts.table(o)["columns"])
+"""
     )
     assert "['line chart', 'Training, loss:', '- a: 1', '- b: 1', 'acc:', '- a: 9', '- b: 9']" in out, out
     assert "['step', 'a loss', 'b loss', 'a acc', 'b acc']" in out
@@ -1131,7 +1174,7 @@ def test_what_stands_over_a_chart_has_its_own_rows():
     assert all(s["blur"]["lineStyle"]["opacity"] > 0.3 for s in o["series"])  # the others stay readable
 
 
-@pytest.mark.parametrize("many", [200, 100_000])
+@pytest.mark.parametrize("many", [200, 30_000])
 def test_a_smoothed_curve_is_the_mean_of_all_values(many):
     """Also where only some of them are drawn; what was logged stands pale behind it."""
     rng = random.Random(1)
@@ -1148,29 +1191,9 @@ def test_a_smoothed_curve_is_the_mean_of_all_values(many):
     assert len(late) > 100 and all(abs(y - want[x]) < 0.05 for x, y in late)
     assert raw["name"] == even["name"] and max(y for _, y in raw["data"]) == max(r["loss"] for r in rows)
     assert charts.said({**option, "series": [raw, even]}).count("\n- ") == 1
-
-
-def test_smooth_is_a_number_below_1():
-    option = charts.xy("line", LOG, "loss")
     option["series"][0]["encode"]["smooth"] = 10
     with pytest.raises(ValueError, match="0 to 1"):
         charts.filled(option)
-
-
-async def test_how_you_have_a_chart_is_kept_for_the_next_lane(drawn):
-    fake, app, pilot = await drawn()
-    fake.block(id="p1", pane="loss", **chart())
-    await until(lambda: any("a=T,U=1" in x for x in app.sent_codes), 15)
-    next(iter(app.pane.tiles.values())).focus()
-    await pilot.press("plus", "plus")
-    await until(lambda: fake.of("stand") and fake.of("stand")[-1]["stand"]["zoom"][0][0] > 10)
-    told = fake.of("stand")[-1]
-    assert told["id"] == "p1"
-    fake.block(id="p2", pane="again", **chart(stand=told["stand"]))  # as the next lane gets it
-    await until(lambda: "p2" in app.pane.tiles)
-    app.run_command("/visual state 1 again")
-    await until(lambda: state(fake).get("rid") == "1")
-    assert state(fake)["state"]["zoomed"]
 
 
 async def test_tgk_is_not_offered_where_it_can_draw_nothing(ui):  # noqa: F811

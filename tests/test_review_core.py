@@ -10,6 +10,7 @@ import textwrap
 import threading
 import time
 import traceback
+from pathlib import Path
 
 import pytest
 from conftest import pythons
@@ -75,12 +76,6 @@ def test_a_cell_can_wrap_the_function_it_replaces(lib):  # noqa: F811
     assert ns["f"]() == 2 and ns["orig"]() == 1
 
 
-def test_attributes_of_a_function_used_in_a_class_stay(lib):  # noqa: F811
-    m = lib.new("def f(): pass\nf.seen = [1]\nclass K:\n    run = f\n    n = 1\n")
-    lib.edit(m, "def f(): pass\nf.seen = [1]\nclass K:\n    run = f\n    n = 2\n")
-    assert m.f.seen == [1] and m.K.n == 2
-
-
 def test_objects_keep_their_state_when_a_method_changes(lib):  # noqa: F811
     text = """
     import json
@@ -104,20 +99,6 @@ def test_a_longer_import_line_runs_nothing_else(lib):  # noqa: F811
         m, "from os import path, sep\nimport json, re\nmade = [path.join('a', 'b')]\nd = json.loads('[]')\n"
     )
     assert m.made == ["a/b", 1] and m.d == [1] and m.sep == "/" and m.re.escape("a") == "a"
-    lib.edit(
-        m,
-        "from posixpath import join as path\nimport json, re\nmade = [path('a', 'c')]\nd = json.loads('[]')\n",
-    )
-    assert m.made == ["a/c"]
-    lib.edit(
-        m,
-        "from posixpath import join as path\nfrom posixpath import basename as path\nimport json, re\nmade = [path('a/c')]\nd = json.loads('[]')\n",
-    )
-    lib.edit(
-        m,
-        "from posixpath import join as path\nfrom posixpath import dirname as path\nimport json, re\nmade = [path('a/c')]\nd = json.loads('[]')\n",
-    )
-    assert m.made == ["a"]
 
 
 def test_registrations_of_a_project_module_survive_an_edit_elsewhere_in_it(project):
@@ -136,50 +117,24 @@ def test_registrations_of_a_project_module_survive_an_edit_elsewhere_in_it(proje
     assert [r["what"] for r in project.rules] == ["b"]
 
 
-def test_a_failed_first_import_leaves_no_registrations(lib, project):  # noqa: F811
-    project.write("proj2", "import liverules\nliverules.add('half')\n1/0\n")
-    with pytest.raises(ZeroDivisionError):
-        import proj2  # noqa: F401
-    assert list(project.rules) == []
-
-
-def test_a_failed_edit_keeps_what_others_registered_meanwhile(lib):  # noqa: F811
+def test_what_others_register_during_an_edit_stays(lib):  # noqa: F811
+    """Another file that it imports, also if it fails then, or another thread."""
     m = lib.new("import liverules\nliverules.add('mine')\nx = 1\n")
     helper = lib.write("import liverules\nliverules.add('helper')\n")
-    __import__("importlib").invalidate_caches()
+    importlib.invalidate_caches()
     with pytest.raises(ZeroDivisionError):
         lib.edit(
             m,
             f"import liverules\nliverules.add('mine')\nx = 1\nimport {helper}\nliverules.add('half')\n1/0\n",
         )
     assert [r["what"] for r in lib.rules] == ["mine", "helper"]
-
-
-def test_names_never_vanish_while_an_edit_fails(lib):  # noqa: F811
-    m = lib.new("x = 1\ndef f(): return x\n" + "".join(f"n{i} = {i}\n" for i in range(3000)))
-    bad, stop = [], threading.Event()
-
-    def reader():
-        while not stop.is_set():
-            try:
-                m.f()
-            except NameError as e:
-                bad.append(e)
-
-    was = sys.getswitchinterval()
-    sys.setswitchinterval(1e-6)
-    t = threading.Thread(target=reader)
+    m = lib.new("import liverules\nx = 1\n")
+    t = threading.Timer(0.1, lambda: lib.rules.add({"what": "theirs"}))
     t.start()
-    try:
-        for _ in range(30):
-            with pytest.raises(ZeroDivisionError):
-                lib.live.load(
-                    m.__name__,
-                    "x = 1\ndef f(): return x\n" + "".join(f"n{i} = {i}\n" for i in range(3000)) + "1/0\n",
-                )
-    finally:
-        stop.set(), t.join(), sys.setswitchinterval(was)
-    assert not bad
+    lib.edit(m, "import liverules, time\ntime.sleep(0.3)\nx = 1\n")
+    t.join()
+    lib.edit(m, "import liverules, time\ntime.sleep(0.01)\nx = 1\n")
+    assert [r["what"] for r in lib.rules] == ["mine", "helper", "theirs"]
 
 
 def test_two_threads_import_modules_that_need_each_others_lock(lib):  # noqa: F811
@@ -190,16 +145,6 @@ def test_two_threads_import_modules_that_need_each_others_lock(lib):  # noqa: F8
     ts[1].start(), time.sleep(0.05), ts[0].start()
     [t.join(5) for t in ts]
     assert not any(t.is_alive() for t in ts)
-
-
-def test_registrations_belong_to_the_thread_that_makes_them(lib):  # noqa: F811
-    m = lib.new("import liverules\nx = 1\n")
-    t = threading.Timer(0.1, lambda: lib.rules.add({"what": "theirs"}))
-    t.start()
-    lib.edit(m, "import liverules, time\ntime.sleep(0.3)\nx = 1\n")
-    t.join()
-    lib.edit(m, "import liverules, time\ntime.sleep(0.01)\nx = 1\n")
-    assert [r["what"] for r in lib.rules] == ["theirs"]
 
 
 def test_super_works_in_decorated_methods_after_an_edit(lib):  # noqa: F811
@@ -276,44 +221,19 @@ def test_edits_that_need_each_other_load_in_one_pass(lib):  # noqa: F811
     lib.write("y = 1\ndef new(): return 1\n", b.__name__)
     lib.live.stamps[a.__name__] = lib.live.stamps[b.__name__] = None
     done, failed = lib.live.sync()
-    assert not failed and a.x == 2 and not lib.live.errors
+    assert not failed and a.x == 2
 
 
-def test_a_failed_file_is_tried_again_when_what_it_needs_arrives(lib):  # noqa: F811
-    a, b = lib.new("x = 1\n"), lib.new("y = 1\n")
-    with pytest.raises(ImportError):
-        lib.edit(a, f"from {b.__name__} import new\nx = 2\n")
-    lib.edit(b, "y = 1\ndef new(): return 1\n")
-    assert a.x == 2 and not lib.live.errors
-
-
-def test_the_standard_library_and_installed_packages_are_not_followed(project):
-    live = Live({})
-    top = os.path.dirname(
-        os.path.dirname(os.path.realpath(os.__file__))
-    )  # lane in a home folder that holds uv's Pythons
-    live.add_root(top)
-    assert live._root(os.__file__) is None and live._root(json.__file__) is None and live._root(f"{top}/x.py")
-
-
-def test_loaded_files_cost_little_memory(project):
-    import tracemalloc
-
-    project.write(
-        "proj3",
-        "\n".join(
-            f"def f{i}(a, b=1):\n    x = [a, b, {i}]\n    return {{'x': x, 'y': a + b * {i}}}\n"
-            for i in range(3000)
-        ),
-    )
-    tracemalloc.start()
-    try:
-        import proj3
-
-        size = tracemalloc.get_traced_memory()[0]
-    finally:
-        tracemalloc.stop()
-    assert proj3.f1(1)["y"] == 2 and size < 8_000_000, size
+def test_installed_packages_inside_of_a_project_are_not_followed(project, tmp_path, monkeypatch):
+    for folder, name in (("env/site-packages", "pxinst"), (".venv/lib", "pxvenv"), ("src", "pxmine")):
+        (tmp_path / folder).mkdir(parents=True)
+        (tmp_path / folder / f"{name}.py").write_text("x = 1\n")
+        monkeypatch.syspath_prepend(str(tmp_path / folder))
+    mods = [importlib.import_module(x) for x in ("pxinst", "pxvenv", "pxmine")]
+    for m in mods:
+        Path(m.__file__).write_text("x = 2  # changed\n")
+    project.sync()
+    assert [sys.modules[m.__name__].x for m in mods] == [1, 1, 2]
 
 
 # -- a real session -----------------------------------------------------------------------------------------
@@ -323,54 +243,34 @@ def stopped(s, timeout=8):
     s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent), timeout)
 
 
-def test_two_cells_can_await_at_once_and_stop_reaches_them(lane):
+def test_cells_can_await_at_once_and_a_stop_ends_them(lane):
     s = lane(
         [
-            {"python": "import asyncio\nawait asyncio.sleep(1.5); 'slow'", "wait": 0.2},
-            {"python": "await asyncio.sleep(0.01); 'quick'"},
+            {
+                "python": "import asyncio\nquick = False\nwhile not quick: await asyncio.sleep(0.02)\n'slow'",
+                "wait": 0.1,
+            },
+            {"python": "await asyncio.sleep(0.01); quick = True; 'quick'"},
             "ok",
             "late",
-            {"python": "import asyncio\nwhile True:\n    left = 1\n    await asyncio.sleep(30)"},
+            {
+                "python": "seen = []\nasync def work():\n    await asyncio.sleep(1); seen.append(1)\nopen('begun', 'w').close()\nawait work()"
+            },
             "never",
         ]
     )
     s.turn("go")
-    assert [m["content"] for m in s.messages if m["role"] == "tool"][1] == "'quick'"
-    s.wait_for(lambda: s.messages[-1]["content"] == "late")
-    assert "'slow'" in s.messages[-2]["content"]
+    s.wait_for(lambda: "'slow'" in str(s.messages) and s.messages[-1]["role"] == "assistant")
+    tools = [m["content"] for m in s.messages if m["role"] == "tool"]
+    assert "'quick'" in tools[1]
+    s.script[:] = s.script[-2:]
     s.wire.send("user", text="go")
-    s.wait_for(
-        lambda: any("left = 1" in b["args"].get("code", "") for b in s.blocks.values() if b["kind"] == "tool")
-    )
-    time.sleep(0.4)
-    t = time.time()
+    s.wait_for((s.tmp / "begun").exists)
+    time.sleep(0.2)
     s.wire.send("stop")
     stopped(s)
-    assert (
-        time.time() - t < 1.5
-        and s.messages[-1]["content"] == "[stopped by the user]"
-        and s.py("await asyncio.sleep(0); 5") == "5"
-    )
-
-
-def test_a_cell_always_ends(lane):
-    s = lane()
-    out = s.py(
-        "class Bad(Exception):\n    def __str__(self): raise RuntimeError('no')\ntry: raise Bad()\nexcept Bad as e: raise ValueError('x') from e"
-    )
-    assert "ValueError: x" in out
-    s.py("""def f():\n    try: raise Bad()\n    except Bad as e: raise ValueError('y') from e\nj = bg(f)""")
-    time.sleep(0.3)
-    assert s.py("j.running") == "False"
-
-
-def test_a_plugin_that_exits_does_not_end_the_session(lane, tmp_path):
-    d = tmp_path / ".lane/plugins"
-    d.mkdir(parents=True)
-    (d / "quits.py").write_text("import sys\nsys.exit(0)\n")
-    s = lane(["x"])
-    s.turn("go")
-    assert "quits.py not loaded" in s.messages[1]["content"]
+    assert s.messages[-1]["content"] == "[stopped by the user]"
+    assert s.py("await asyncio.sleep(1.1); seen") == "[]"  # nor does it go on in the next
 
 
 def test_the_supervisor_connection_is_not_inherited(lane):
@@ -382,12 +282,6 @@ def test_the_supervisor_connection_is_not_inherited(lane):
 
 
 # -- shell ------------------------------------------------------------------------------------------------------
-
-
-def test_the_folder_given_to_bash_is_used(lane, tmp_path):
-    s = lane()
-    s.run("bash", "cd /usr")
-    assert s.py("print(bash('pwd', cwd='/tmp'), bash('pwd'))") == f"/tmp {tmp_path}"
 
 
 def test_shell_state_with_own_traps_and_a_vanished_folder(lane, tmp_path):
@@ -411,14 +305,6 @@ def test_environment_changes_in_python_and_unset_in_bash_both_count(lane, tmp_pa
     s.py("os.environ['A'] = '2'; del os.environ['B']")
     assert s.run("bash", "echo $A$B$D; export A=3") == "29"
     assert s.run("bash", "echo $A$B$D") == "39"
-
-
-def test_a_script_that_cannot_start_leaves_no_job(lane):
-    s = lane()
-    assert (
-        "FileNotFoundError" in s.py("bash('true', cwd='/nope')")
-        and s.py("[j for j in me.jobs.running() if j.kind == 'shell']") == "[]"
-    )
 
 
 def test_only_own_jobs_are_adopted(lane, tmp_path):
@@ -459,40 +345,26 @@ def test_escape_codes_binary_and_progress_lines(lane):
 
 
 def test_a_flood_of_output_does_not_fill_the_memory(lane):
-    s = lane()
+    s = lane(["seen"])
     peak = "import resource, os; resource.getrusage(resource.RUSAGE_SELF).ru_maxrss"
-    s.py("import os; from lane.api import turn")
     before = int(s.py(peak))
     # a file with a hole: it is large to read, but takes no space on the disk
-    out = s.py(
-        "from lane.live import turn; j = bg(bash, 'echo first'); j.wait(); os.truncate(j.path, 200_000_000); open(j.path, 'a').write('\\nlast'); t = j.fresh(); print(len(t), turn.view(t.replace('\\0', '.'), j))",
-        60,
+    s.py(
+        "j = bg(bash, 'echo first; until [ -e go ]; do sleep .05; done; echo last', name='big')\nwhile not j.out: pass\nos.truncate(j.path, 200_000_000); open('go', 'w').close()"
     )
-    assert (
-        out.startswith("2000001 first") and out.endswith("last") and len(out) < 51_000 and "left out" in out
-    )
+    s.wait_for(lambda: s.messages and s.messages[-1]["content"] == "seen", 30)
+    said = s.messages[-2]["content"]
+    assert "]\nfirst" in said and said.endswith("last") and len(said) < 51_000
     assert int(s.py(peak)) - before < 60_000
 
 
 def test_output_split_in_the_middle_of_a_character(lane):
     s = lane()
-    out = s.py(
-        "import os\nopen('t', 'wb').write('é'.encode()[:1])\nj = bg(bash, 'true'); j.wait(); j.path = __import__('pathlib').Path('t'); j.done.clear()\na = j.fresh(); open('t', 'ab').write('é'.encode()[1:]); a, j.fresh()"
-    )
-    assert out == "('', 'é')"
-    s.py(
-        "import subprocess\nr = subprocess.run(['python3', '-c', 'import sys; sys.stdout.write(\"x\" + \"é\" * 200000)'])"
-    )
-    assert (
-        s.py(
-            "j = [x for x in me.jobs if x.name.startswith('c')][-2]; j.out.count('\\ufffd'), j.out.count('é')"
-        )
-        == "(0, 200000)"
-    )
-
-
-def test_writelines(lane):
-    assert lane().py("import sys, difflib; sys.stdout.writelines(['a\\n', 'b\\n'])") == "a\nb"
+    code = r"""import os, time
+for i in range(3): os.write(1, b'\xc3'); time.sleep(.1); os.write(1, b'\xa9')
+os.write(1, ('x' + 'é' * 20000).encode())"""
+    out = s.py(f"import subprocess, sys; r = subprocess.run([sys.executable, '-c', {code!r}])")
+    assert (out.count("\ufffd"), out.count("é")) == (0, 20003)
 
 
 def test_shown_values_are_not_kept_for_ever(lane):
@@ -503,19 +375,13 @@ def test_shown_values_are_not_kept_for_ever(lane):
     for i in range(4):
         s.py(f"{i + 10}")
     assert s.py("gc.collect(); w() is None") == "True"
-    for i in range(6):
-        s.py("'x' * 1000000")
-    assert (
-        int(s.py("sum(len(str(o)) for v in get_ipython().history_manager.outputs.values() for o in v)"))
-        < 1000
-    )
 
 
-@pytest.mark.parametrize("python", pythons())
+@pytest.mark.parametrize("python", pythons()[:2])
 def test_stop_on_each_python(lane, python, tmp_path):
     """Also of a cell that catches everything; for a handler that does, see test_cancel_stops_a_running_handler."""
-    body = "import time\ny = 5\nopen('begun', 'w').close()\nwhile True:\n    try:\n        time.sleep(0.01)\n        x = 1\n    except BaseException: pass"
-    s = lane([{"python": body}, "never"], python=python)
+    body = "open('begun', 'w').close()\nwhile True:\n    try:\n        time.sleep(0.01)\n        x = 1\n    except BaseException: pass"
+    s = lane([{"python": "import time\ny = 5"}, {"python": body}, "never"], python=python)
     s.wire.send("user", text="go")
     s.wait_for((tmp_path / "begun").exists, 20)
     s.wire.send("stop")

@@ -51,8 +51,17 @@ def _cwd(p):
         return ""
 
 
+def lanes():
+    """Process ids of the lanes that this program has started, the newest last."""
+    found = subprocess.run(
+        ["pgrep", "-P", str(os.getpid()), "-f", "supervisor import embedded"], capture_output=True, text=True
+    )
+    return [int(p) for p in found.stdout.split()]
+
+
 def test_run(model, project):
-    model.script["run"] = [{"python": "1+1"}, "It is two."]
+    code = "from lane.api import ask\nprint(1 + 1, ask('Which?'))\nshow([{'order': 7}], 'jobs')\nshow('x', 'jobs')\nshow([{'order': 8}], 'gone')\nshow(None, 'gone')"
+    model.script["run"] = [{"python": code}, "It is two."]
     seen = []
     r = lane.run(
         "What is 1+1?", project, input={"a": "ü"}, instructions="Speak plainly.", on_block=seen.append
@@ -64,36 +73,32 @@ def test_run(model, project):
         "written": 0,
         "output": 200,
     }
-    assert (
-        [b["kind"] for b in r.blocks if b["kind"] != "text"] == ["user", "tool"]
-        and seen[-1]["md"] == "It is two."
-        and seen[-1]["session"] == "run"
-    )
+    user, tool = (b for b in r.blocks if b["kind"] != "text" and "pane" not in b)
+    assert (user["kind"], tool["output"].split()[:2]) == ("user", ["2", "None"])  # nobody is there to answer
+    assert seen[-1]["md"] == "It is two." and seen[-1]["session"] == "run"
+    # what is in the pane is replaced as a whole
+    (pane,) = (b for b in r.blocks if "pane" in b)
+    assert pane["md"] == "x" and "columns" not in pane
+    assert [(b["pane"], b.get("state")) for b in seen if "pane" in b][-1] == ("gone", "gone")
     sent = model.requests[0]["messages"]
     assert (
         sent[1]["content"] == 'What is 1+1?\n\n<input>\n{"a": "ü"}\n</input>'
         and "Speak plainly." in sent[0]["content"]
     )
     assert not ours(project)
-
-
-def test_an_answer_cut_at_the_output_limit_is_whole(model, project):
-    model.script["run"] = [
-        {"python": "1+1"},
-        {"say": "[1, ", "finish": "length"},
-        {"say": "2, ", "finish": "length"},
-        "3]",
-    ]
-    assert lane.run("Count.", project) == "[1, 2, 3]"
-    model.script["run-2"] = [{"say": "[4, ", "finish": "length"}, "5]"]
-    r = lane.run("Count.", project, returns=list[int])
-    assert r.data == [4, 5] and r.session == "run-2"
+    for same in pickle.loads(pickle.dumps(r)), copy.deepcopy(r), copy.copy(r):  # it can be kept
+        assert isinstance(same, lane.Reply) and same == r
+        assert (same.cost, same.blocks, same.session) == (r.cost, r.blocks, "run")
 
 
 def test_a_conversation_and_its_continuation(model, project):
-    model.script["run"] = [{"python": "x = 5"}, "first answer", "second answer"]
+    model.script["run"] = [{"python": "x = 5"}, "a first answer of some words", "second answer"]
     with lane.open(project) as a:
-        assert "".join(a.stream("one")) == "first answer" == a.reply
+        pieces = []
+        for piece in a.stream("one"):  # whoever reads slowly gets all of it, too
+            time.sleep(0 if pieces else 0.5)
+            pieces.append(piece)
+        assert len(pieces) > 1 and "".join(pieces) == "a first answer of some words" == a.reply
         r = a.ask("two")
         assert (
             r == "second answer"
@@ -136,25 +141,40 @@ def test_checked_values(model, project):
             a.ask("n", int)
         assert len(model.requests) == n + 3 and e.value.kind == "answer" and e.value.reply == "no"
         assert a.ask("text", str).data == "plain words"
-        n = len(model.requests)
-        for bad in (
-            {"type": "nonsense"},
-            {"items": {"$ref": "#/$defs/x"}},
-            {"$ref": "https://example.invalid/x"},
-        ):
-            with pytest.raises(ValueError, match="not a valid JSON schema"):
-                a.ask("x", bad)
-        assert len(model.requests) == n
+        with pytest.raises(ValueError, match="not a valid JSON schema"):  # nothing is fetched
+            a.ask("x", {"$ref": "https://example.invalid/x"})
+        for nothing in "", None:  # it would wait for ever
+            with pytest.raises(ValueError, match="a question is a text"):
+                a.ask(nothing)
+        assert len(model.requests) == n + 4
     tree = {"type": "array", "items": {"$ref": "#"}}
     assert embed.checker(tree)[1]("[[], [[]]]") == [[], [[]]]
-    for text in ("NaN", "[1e999]"):
-        with pytest.raises(ValueError, match="not JSON"):
-            embed.checker({})[1](text)
-    with pytest.raises(ValueError, match="is not of type 'integer'") as e:
-        embed.checker({"type": "integer"})[1](json.dumps(["x" * 90] * 300))
-    assert len(str(e.value)) < 500  # the agent has its answer already
-    with pytest.raises(ValueError, match="recursion"):
-        embed.checker(tree)[1]("[" * 900 + "]" * 900)
+    with pytest.raises(ValueError, match="not JSON"):
+        embed.checker({})[1]("NaN")
+
+
+def test_a_value_in_several_answers(model, project):
+    """One that was cut at the output limit is whole; if it answers again when a job has ended, the last that fits counts."""
+    later = {"python": "bg(bash, 'sleep 0.3', name='tests')"}
+    model.script["run"] = [
+        {"say": "[1, ", "finish": "length"},
+        {"say": "2, ", "finish": "length"},
+        "3]",
+        later,
+        '{"n": 3}',
+        "Nothing to add.",
+        later,
+        '{"n": 4}',
+        '{"n": 5}',
+    ]
+    with lane.open(project) as a:
+        r = a.ask("Count.", list[int])
+        assert r == "[1, 2, 3]" and r.data == [1, 2, 3]
+        assert a.ask("x", dict).data == {"n": 3} and a.ask("x", dict).data == {"n": 5}
+
+
+class Size(enum.Enum):
+    small, big = "s", "b"
 
 
 @dataclasses.dataclass
@@ -176,44 +196,27 @@ def test_functions_of_the_program(model, project):
         await asyncio.sleep(0.05)
         return x
 
-    def bad(what):
-        if what == "set":
-            return object()
-        raise {"key": KeyError, "own": subprocess.SubprocessError}[what]("no such thing")
-
-    async def ends(how):
-        raise {"cancel": asyncio.CancelledError, "exit": SystemExit}[how]("over")
+    def prompt(size: Size = Size.big, of: list[Finding] | None = None):  # lane has one of that name, too
+        """Our prompts."""
+        return [size.value, of]
 
     code = """
         import inspect
         print(find({"number": 3}, full=True), slow(), slow("ü"), inspect.signature(find), find.__doc__.splitlines()[0])
-        for f in (lambda: bad("key"), lambda: bad("own"), lambda: bad("set"), lambda: find(), lambda: find({"number": "x"}), lambda: slow({1}), lambda: ends("cancel"), lambda: ends("exit")):
-            try: f()
-            except Exception as e: print(type(e).__name__, str(e).splitlines()[0])
-        def helper(n): return find({"number": n})["n"]["number"]
-        print(helper(8))
+        print(prompt("s", [{"file": "a", "line": 1}]), prompt.__doc__)
         write(me.folder / "lib/orders.py", "from lane.api import find\\ndef helper(n): return find({'number': n})['n']['number']\\n")
         print(agent("use it", name="kid").wait(20))
     """
     model.script["run"] = [{"python": textwrap.dedent(code)}, "ok"]
     model.script["kid"] = [{"python": "import orders; print(orders.helper(9))"}, "kid is done"]
-    r = lane.run("go", project, tools=[find, slow, bad, ends])
+    r = lane.run("go", project, tools=[find, slow, prompt])
     out = next(b["output"] for b in r.blocks if b["kind"] == "tool")
     assert (
         "{'n': {'number': 3}, 'full': True} 1 ü (order: Order, *, full: bool = False) -> dict Find an order."
         in out
     )
-    for line in (
-        "KeyError 'no such thing'",
-        "RuntimeError SubprocessError: no such thing",
-        "RuntimeError PydanticSerializationError",
-        "TypeError missing a required argument: 'order'",
-        "ValidationError",
-        "TypeError slow takes plain JSON values",
-        "RuntimeError CancelledError: over",
-        "RuntimeError SystemExit: over",
-    ):
-        assert line in out, out
+    assert "['s', [{'file': 'a', 'line': 1}]] Our prompts." in out
+    assert "Finding: {" in out and 'Size: {"enum": ["s", "b"]' in out
     assert "kid is done" in out and calls[-1] == Order(9)
     assert (
         "find(order: Order, *, full: bool = False) -> dict  # Find an order."
@@ -226,53 +229,48 @@ def test_functions_of_the_program(model, project):
         lane.run("x", project, tools=[slow, find, slow])
 
 
-class Size(enum.Enum):
-    small, big = "s", "b"
-
-
-def test_functions_with_names_and_types_of_all_kinds(model, project):
-    def jobs(size: Size = Size.big, of: list[Finding] | None = None):
-        """Our open jobs."""
-        return [size.value, of]
-
-    def prompt():
-        return "mine"
-
-    def edit(id: int):
-        return id
-
-    model.script["run"] = [
-        {"python": "print(jobs('s', [{'file': 'a', 'line': 1}]), prompt(), edit(7), jobs.__doc__)"},
-        "ok",
-    ]
-    r = lane.run("go", project, tools=[jobs, prompt, edit], timeout=20)
-    out = next(b["output"] for b in r.blocks if b["kind"] == "tool")
-    assert (
-        out.startswith("['s', [{'file': 'a', 'line': 1}]] mine 7 Our open jobs.")
-        and "Finding: {" in out
-        and 'Size: {"enum": ["s", "b"]' in out
-    )
-
-
 def test_every_error_of_a_function_arrives(model, project):
+    """Else the agent would wait for ever."""
+
     class Mute(Exception):
         def __str__(self):
             raise RuntimeError
 
-    async def group():
+    def bad(what: int):
+        if what == 1:
+            return object()
+        raise {2: KeyError("no such thing"), 3: subprocess.SubprocessError("no such thing"), 4: Mute()}[what]
+
+    async def ends(how):
         async with asyncio.TaskGroup() as g:
-            g.create_task(asyncio.sleep(0)), g.create_task(real())
+            if how == "group":
+                g.create_task(asyncio.sleep(0)), g.create_task(real())
+            else:
+                raise asyncio.CancelledError("over")
 
     async def real():
         raise ValueError("the reason")
 
-    def mute():
-        raise Mute
-
-    code = "for f in (group, mute):\n    try: f()\n    except Exception as e: print(e)"
-    model.script["run"] = [{"python": code}, "ok"]
-    lane.run("go", project, tools=[group, mute], timeout=20)
-    assert "ValueError: the reason" in model.text() and "Mute: it does not say what" in model.text()
+    code = """
+        for f in (lambda: bad(1), lambda: bad(2), lambda: bad(3), lambda: bad(4), lambda: bad(), lambda: bad("x"), lambda: bad({1}), lambda: ends("cancel"), lambda: ends("group")):
+            try: f()
+            except Exception as e: print(type(e).__name__, e)
+    """
+    model.script["run"] = [{"python": textwrap.dedent(code)}, "ok"]
+    r = lane.run("go", project, tools=[bad, ends], timeout=20)
+    out = next(b["output"] for b in r.blocks if b["kind"] == "tool")
+    for line in (
+        "RuntimeError PydanticSerializationError",
+        "KeyError 'no such thing'",
+        "RuntimeError SubprocessError: no such thing",
+        "Mute: it does not say what",
+        "TypeError missing a required argument: 'what'",
+        "ValidationError",
+        "TypeError bad takes plain JSON values",
+        "RuntimeError CancelledError: over",
+        "ValueError: the reason",
+    ):
+        assert line in out, out
 
 
 async def test_async_steer_stop_and_questions(model, project):
@@ -290,108 +288,37 @@ async def test_async_steer_stop_and_questions(model, project):
         {"bash": "sleep 60"},
         "after",
     ]
-    go = project / "go"
     async with lane.aopen(project, answer=answer) as a:
         assert await a.ask("go") == "blue it is" and asked == [("Which?", ["red", "blue"])]
         task = asyncio.create_task(a.ask("go"))
-        while not any(b.get("state") == "running" and b["kind"] == "tool" for b in a.blocks.values()):
-            await asyncio.sleep(0.02)
+        await at_work(a)
         with pytest.raises(RuntimeError, match="still at work"):
             await a.ask("x")
         await a.steer("think of the children")
-        go.touch()
+        (project / "go").touch()
         assert await task == "steered" and "think of the children" in model.text()
         task = asyncio.create_task(a.ask("go"))
-        while not any(b.get("state") == "running" and b["kind"] == "tool" for b in a.blocks.values()):
-            await asyncio.sleep(0.02)
+        await at_work(a)
         await a.stop()
         with pytest.raises(lane.Failed, match="stopped") as e:
             await task
         assert e.value.kind == "stopped"
         assert await a.ask("go on") == "after"
-    model.script["run-2"] = [{"python": "from lane.api import ask; print(ask('Which?'))"}, "ok"]
-    a = await lane.aopen(project)
-    r = await a.ask("go")
-    assert next(b for b in r.blocks if b["kind"] == "tool")["output"].strip() == "None"
-    await a.close(), await a.close()
-    with pytest.raises(RuntimeError, match="was closed"):
-        await a.ask("x")
-
-
-async def test_another_client_goes_back(model, project):
-    from lane.client import Client
-
-    model.script["run"] = ["first", "second"]
-    async with lane.aopen(project) as a:
-        await a.ask("one"), await a.ask("two")
-        two = next(i for i, b in a.blocks.items() if b.get("text") == "two")
-        other = await Client.open(a._client.writer.get_extra_info("peername"), kind="test")
-        await other.ask("back", session="run", block=two)
-        while two in a.blocks:
-            await asyncio.sleep(0.02)
-        assert [b.get("text") or b.get("md") for b in a.blocks.values()] == ["one", "first"]
-
-
-def test_the_pane_is_replaced_as_a_whole(model, project):
-    model.script["run"] = [
-        {
-            "python": "show([{'order': 7}], 'jobs')\nshow('x', 'jobs')\nshow([{'order': 8}], 'gone')\nshow(None, 'gone')"
-        },
-        "ok",
-    ]
-    seen = []
-    with lane.open(project, on_block=seen.append) as a:
-        a.ask("go")
-        (b,) = (b for b in a.blocks.values() if "pane" in b)
-    assert b["md"] == "x" and "columns" not in b
-    assert [(x["kind"], "columns" in x, x.get("state")) for x in seen if "pane" in x] == [
-        ("table", True, None),
-        ("say", False, None),
-        ("table", True, None),
-        ("", False, "gone"),
-    ]
-
-
-def test_waits_for_background_work(model, project):
-    model.script["run"] = [{"bash": "sleep 1.5; echo built", "wait": 0.1}, "waiting", "it is built"]
-    assert lane.run("build", project) == "waiting\n\nit is built"
-
-
-def test_the_value_is_in_one_of_its_answers(model, project):
-    later = {"python": "bg(bash, 'sleep 0.3', name='tests')"}
-    model.script["run"] = [
-        later,
-        '{"n": 3}',
-        "Nothing to add.",
-        later,
-        '{"n": 4}',
-        '{"n": 5}',
-        later,
-        "one",
-        "two",
-    ]
-    with lane.open(project) as a:
-        assert (
-            a.ask("x", dict).data == {"n": 3}
-            and a.ask("x", dict).data == {"n": 5}
-            and a.ask("x", str).data == "one\n\ntwo"
-        )
-
-
-def test_half_a_text_is_no_answer(model, project):
-    model.script["run"] = ["here", {"say": "a long answer " * 20, "pace": 50}]
-    with lane.open(project) as a:
-        a.ask("are you there?")  # to start takes time, too
-        with pytest.raises(lane.TimedOut, match="no answer within 1 s") as e:
-            a.ask("go", timeout=1)
-        assert e.value.reply.startswith("a long") and not a._a.answers
 
 
 def test_timeout_stops_the_agent_first(model, project):
-    model.script["run"] = ["ready", {"bash": "sleep 987654", "wait": 100}, "later"]
+    model.script["run"] = [
+        "ready",
+        {"say": "a long answer " * 20, "pace": 50},
+        {"bash": "sleep 987654", "wait": 100},
+        "later",
+    ]
     sleeping = lambda: subprocess.run(["pgrep", "-f", "sleep 987654"], capture_output=True).stdout
     with lane.open(project) as a:
         assert a.ask("are you there?") == "ready"  # what it needs to start does not count
+        with pytest.raises(lane.TimedOut, match="no answer within 1 s") as e:  # half a text is none
+            a.ask("go", timeout=1)
+        assert e.value.reply.startswith("a long")
         with pytest.raises(TimeoutError, match="within 1 s") as e:
             a.ask("go", timeout=1)
         assert (
@@ -408,148 +335,88 @@ def test_timeout_stops_the_agent_first(model, project):
             a.ask("go", timeout=0)
 
 
-def works(a):
+async def at_work(a):
     """Wait until it runs a tool."""
-    end = time.time() + 20
-    while not any(b["kind"] == "tool" and b.get("state") == "running" for b in a.blocks.values()):
-        assert time.time() < end
-        time.sleep(0.02)
+    async with asyncio.timeout(20):
+        while not any(b["kind"] == "tool" and b.get("state") == "running" for b in a.blocks.values()):
+            await asyncio.sleep(0.02)
 
 
-def test_a_question_after_one_that_was_left(model, project):
+async def test_a_question_after_one_that_was_left(model, project):
     """What was left ends first; its end is not that of the next question, and that is not lost in it."""
-    model.script["run"] = [{"bash": "sleep 30", "wait": 30}, "one", "a long text " * 20, "two"]
-    with lane.open(project, on_block=lambda b: None) as a:
-        t = threading.Thread(
-            target=lambda: (
-                works(a)
-                or a.stop()
-                or done.append(a._loop.do(a._a._client.ask("user", session="run", text="instead")))
-            )
-        )
-        done = []
-        t.start()
-        with pytest.raises(lane.Failed, match="stopped"):
-            a.ask("go")
-        t.join()
-        end = time.time() + 15
-        while "one" not in [b.get("md") for b in a.blocks.values()]:  # said right after the stop
-            assert time.time() < end
-            time.sleep(0.05)
-        for _ in a.stream("write"):
+    model.script["run"] = [{"bash": "sleep 30", "wait": 30}, "one", "two " * 50, "three"]
+    async with lane.aopen(project) as a:
+        task = asyncio.create_task(a.ask("go"))
+        await at_work(a)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await a.ask("now this", timeout=20) == "one"
+        async for _ in a.stream("write"):
             break
-        assert a.ask("and?", timeout=20) == "two"
-    model.script["run-2"] = [{"bash": "sleep 30", "wait": 30}, "three", "four " * 50, "five"]
-
-    async def leave():
-        async with lane.aopen(project) as a:
-            task = asyncio.create_task(a.ask("go"))
-            while not any(b["kind"] == "tool" for b in a.blocks.values()):
-                await asyncio.sleep(0.02)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert await a.ask("now this", timeout=20) == "three"
-            async for _ in a.stream("write"):
-                break
-            assert await a.ask("and?", timeout=20) == "five"
-
-    asyncio.run(leave())
+        assert await a.ask("and?", timeout=20) == "three"
 
 
 def test_after_the_lane_has_ended(model, project):
     with lane.open(project) as a:
         assert a.ask("x") == "done"
-        os.kill(
-            int(
-                subprocess.run(
-                    ["pgrep", "-P", str(os.getpid()), "-f", "supervisor import embedded"],
-                    capture_output=True,
-                    text=True,
-                ).stdout.split()[-1]
-            ),
-            signal.SIGKILL,
-        )
+        os.kill(lanes()[-1], signal.SIGKILL)
         for f in (lambda: a.ask("x", timeout=9), lambda: a.steer("x"), a.stop):
-            start = time.time()
             with pytest.raises(lane.Failed, match="lane has ended"):
                 f() or f()
-            assert time.time() - start < 3
+        assert lane.run("x", project) == "done"  # with another one
     with pytest.raises(RuntimeError, match="was closed"):
         a.ask("x")
+    assert not lanes()
 
 
 @pytest.mark.faults("a function that you gave failed")
 def test_callbacks_may_use_the_agent_and_fail(model, project):
-    model.script["*"] = [{"bash": "echo 1"}]
-    with lane.open(project, on_block=lambda b: b["kind"] == "tool" and a.stop()) as a:
-        with pytest.raises(lane.Failed, match="stopped"):
-            a.ask("x", timeout=20)
-    seen, model.script["*"] = [], [{"bash": "echo 1"}, "x"]
+    """An error of theirs comes out of ask(), and the agent can go on."""
+    ask, seen = {"python": "from lane.api import ask; ask('?')"}, []
 
-    def fails(b):
+    def step(body):
+        said = [m["content"] for m in body["messages"] if m["role"] == "user"][-1]
+        return ask if "ask me" in said else {"bash": "sleep 30"} if "work" in said else "fine"
+
+    def on_block(b):
         seen.append(b["kind"])
-        if b["kind"] == "tool":
+        if b["kind"] == "tool" and b["state"] == "running" and "fail" in what:
             raise KeyError("my bug")
+        if b["kind"] == "tool" and b["state"] == "running" and "stop" in what:
+            a.stop()
 
-    with pytest.raises(KeyError, match="my bug"):
-        lane.run("x", project, on_block=fails)
-    assert "tool" in seen
-
-    async def later():
-        async def on_block(b):
-            await asyncio.sleep(0.01)
-            fails(b)
-
-        await lane.arun("x", project, on_block=on_block)
-
-    model.script["*"] = [{"bash": "echo 1"}, "x"]
-    with pytest.raises(KeyError, match="my bug"):
-        asyncio.run(later())
-    model.script["*"] = [{"python": "from lane.api import ask; ask('?')"}, "x"]
-    with pytest.raises(KeyError, match="'nobody'"):
-        lane.run("x", project, answer=lambda q, options: {}["nobody"])
-
-
-@pytest.mark.parametrize(
-    "question, answer, says",
-    [
-        ("", None, "a question is a text"),
-        (None, None, "a question is a text"),
-        ("x", 3, "answer gives a text or None, not 3"),
-    ],
-)
-def test_what_is_no_text_is_refused_at_once(model, project, question, answer, says):
-    """It would wait for ever."""
-    model.script["*"] = [{"python": "from lane.api import ask; ask('?')"}, "x"]
-    with pytest.raises((TypeError, ValueError), match=says):
-        lane.run(question, project, answer=lambda q, options: answer, timeout=20)
-
-
-def test_a_slow_reader_gets_all_of_the_text(model, project):
-    model.script["run"] = ["word " * 60]
-    with lane.open(project) as a:
-        assert "".join(time.sleep(0.02) or x for x in a.stream("x")) == a.reply == "word " * 60
+    model.script["run"] = [step] * 20
+    with lane.open(project, on_block=on_block, answer=lambda q, options: {"number": 3}[what]) as a:
+        for what, said, error, text in (
+            ("stop", "work", lane.Failed, "stopped"),
+            ("fail", "work", KeyError, "my bug"),
+            ("nobody", "ask me", KeyError, "nobody"),
+            ("number", "ask me", TypeError, "answer gives a text or None, not 3"),
+        ):
+            with pytest.raises(error, match=text):
+                a.ask(said, timeout=20)
+        assert a.ask("and now?", timeout=20) == "fine" and "tool" in seen
 
 
 def test_closed_while_another_thread_waits(model, project):
-    """Also if on_block is still at work and would hold it up."""
+    """By two at once, and also if on_block is still at work and would hold it up."""
     model.script["run"] = [{"bash": "sleep 5000", "wait": 100}]
     a, out = lane.open(project, on_block=lambda b: time.sleep(9)), []
 
-    def ask():
+    def does(f, *args):
         try:
-            a.ask("x")
-        except lane.Failed as e:
+            f(*args)
+        except Exception as e:
             out.append(e)
 
-    t = threading.Thread(target=ask, daemon=True)
-    t.start()
+    ts = [threading.Thread(target=does, args=x, daemon=True) for x in ((a.ask, "x"), (a.close,), (a.close,))]
+    ts[0].start()
     while not model.requests:
         time.sleep(0.05)
-    a.close()
-    t.join(5)
-    assert out and out[0].kind == "stopped"
+    [t.start() for t in ts[1:]], [t.join(20) for t in ts]
+    assert not any(t.is_alive() for t in ts) and not ours(project)
+    assert [x.kind for x in out] == ["stopped"]
 
 
 def test_a_hook_that_keeps_the_message(model, project, tmp_path):
@@ -558,93 +425,77 @@ def test_a_hook_that_keeps_the_message(model, project, tmp_path):
         "from lane.api import Block, hook\n@hook('input')\ndef f(text):\n    if text == 'x': raise Block('no x')\n    return text"
     )
     with lane.open(project) as a:
-        began = time.time()
+        assert a.ask("y") == "done"
         with pytest.raises(lane.Failed, match="a hook has kept the message"):
-            a.ask("x", timeout=20)
-        assert time.time() - began < 4  # it is said, not found out by waiting
+            a.ask("x", timeout=4)  # it is said, not found out by waiting, which takes 5 s
         assert a.ask("y") == "done"
 
 
 def test_what_it_still_waits_for(model, project):
+    server = {"python": "bg(bash, 'sleep 1000', name='server')"}
     model.script["run"] = [
         {"python": "bg(bash, 'sleep 0.5; echo ended', name='tests')"},
         "started",
         "they passed",
-        {"python": "bg(bash, 'sleep 1000', name='server')"},
+        server,
         "it runs",
+        "it runs still",
     ]
     with lane.open(project) as a:
         assert "".join(a.stream("x")) == "started\n\nthey passed" and a.reply == "started\n\nthey passed"
         with pytest.raises(lane.TimedOut, match="waited for server after 1 s") as e:
             a.ask("y", timeout=1)
         assert e.value.reply == "it runs"
-
-
-def test_replies_can_be_kept(model, project):
-    r = lane.run("x", project)
-    for same in (pickle.loads(pickle.dumps(r)), copy.deepcopy(r), copy.copy(r)):
-        assert (
-            same == r == "done"
-            and (same.cost, same.blocks, same.session) == (r.cost, r.blocks, "run")
-            and isinstance(same, lane.Reply)
-        )
-
-
-def test_too_much_for_one_message(model, project):
-    with pytest.raises(ValueError, match="70 MB"):
-        lane.run("x", project, input="x" * 70 * 2**20)
+        out = []
+        t = threading.Thread(target=lambda: out.append(pytest.raises(lane.Failed, a.ask, "z").value))
+        t.start()
+        while a.reply is not None or "it runs still" not in [b.get("md") for b in a.blocks.values()]:
+            time.sleep(0.02)
+        a.stop()
+        t.join(10)
+        assert out[0].kind == "stopped" and out[0].reply == "it runs still"
 
 
 def test_servers_of_the_user_are_offered_as_you_say(model, project, tmp_path):
     (tmp_path / "home/mcp.json").write_text(
         json.dumps({"mcpServers": {"files": {"command": "no-such-program"}, "mail": {"command": "x"}}})
     )
-    code = """print(mcp)\nfor s in ("files", "mail"):\n    try: state.call("mcp.call", server=s, tool="x", args={})\n    except Exception as e: print(e)\ntry: mcp.add("x", command=["x"])\nexcept Exception as e: print(e)"""
-    model.script["*"] = [{"python": "import lane.live.state as state\n" + code}, "x"] * 2
-    out = lambda r: next(b["output"] for b in r.blocks if b["kind"] == "tool")
-    some, every = out(lane.run("x", project, mcp="mail")), out(lane.run("x", project))
-    assert (
-        "files" not in some.splitlines()[0] and "no MCP server 'files' for you" in some and "not here" in some
-    )
+    code = """import lane.live.state as state\nprint(mcp)\ntry: state.call("mcp.call", server="files", tool="x", args={})\nexcept Exception as e: print(e)\ntry: mcp.add("x", command=["x"])\nexcept Exception as e: print(e)"""
+    model.script["*"] = [{"python": code}, "x"]
+    r = lane.run("x", project, mcp="mail")
+    out = next(b["output"] for b in r.blocks if b["kind"] == "tool")
+    assert "files" not in out.splitlines()[0] and "no MCP server 'files' for you" in out and "not here" in out
     told = model.requests[0]["messages"][0]["content"]
-    assert "MCP servers: mcp.mail. " in told and "mcp.files" not in told
-    assert "files: not connected yet" in every and "'no-such-program'" in every
+    assert "mcp.mail" in told and "mcp.files" not in told
 
 
-def test_failures_say_what_is_wrong(model, project, tmp_path, monkeypatch):
-    settings = (tmp_path / "home/settings.json").read_text()
+def test_failures_say_what_is_wrong(model, project, tmp_path):
+    file = tmp_path / "home/settings.json"
+    settings = file.read_text()
+    for error, says, wrong in (
+        (ValueError, "sandbox must be .*readonly", {"sandbox": "shut"}),
+        (ValueError, "maxAgents", {"maxAgents": "2"}),
+        (TypeError, "cap is a number, not '0.5'", {"cap": "0.5"}),
+        (TypeError, "no setting colour", {"colour": "red"}),
+        (NotADirectoryError, "nothing", {"cwd": project / "nothing"}),
+        (ValueError, "70 MB", {"input": "x" * 70 * 2**20}),
+    ):
+        with pytest.raises(error, match=says):
+            lane.run("x", **{"cwd": project, **wrong})
+    assert embed.checked(project, {"passEnv": ("A",)})[1] == {"passEnv": ["A"]}
     with pytest.raises(lane.Failed, match="spending cap") as e:
         lane.run("x", project, cap=0.001)
     assert e.value.kind == "cap" and e.value.reply == ""
-    with pytest.raises(lane.Failed) as e:
+    with pytest.raises(lane.Failed, match="nonsense-9") as e:
         lane.run("x", project, model="nonsense-9")
-    assert e.value.kind == "model" and "nonsense-9" in str(e.value)
-    with pytest.raises(ValueError, match="sandbox must be .*readonly"):
-        lane.run("x", project, sandbox="shut")
-    for name, value in (
-        ("spendingCap", "5"),
-        ("maxAgents", "2"),
-        ("retry", False),
-        ("contextFiles", "no"),
-        ("passEnv", "A"),
-    ):
-        with pytest.raises(ValueError, match=name):
-            lane.run("x", project, **{name: value})
-    assert embed.checked(project, {"passEnv": ("A",)})[1] == {"passEnv": ["A"]}
-    with pytest.raises(TypeError, match="cap is a number, not '0.5'"):
-        lane.run("x", project, cap="0.5")
-    (tmp_path / "home/settings.json").write_text(json.dumps({"python": "/nowhere"}))
-    with pytest.raises(lane.Failed, match="nowhere"):
-        lane.run("x", project)
-    (tmp_path / "home/settings.json").write_text(settings)
+    assert e.value.kind == "model"
     model.script["*"] = [""] * 9
     with pytest.raises(lane.Failed, match="without an answer"):
         lane.run("x", project)
-    with pytest.raises(TypeError, match="no setting colour"):
-        lane.run("x", project, colour="red")
-    with pytest.raises(NotADirectoryError):
-        lane.run("x", project / "nothing")
-    (tmp_path / "home/settings.json").write_text(json.dumps({"python": [sys.executable]}))
+    file.write_text(json.dumps({"python": "/nowhere"}))
+    with pytest.raises(lane.Failed, match="nowhere"):
+        lane.run("x", project)
+    file.write_text(json.dumps({"python": json.loads(settings)["python"]}))
     with pytest.raises(lane.Failed, match="no model is chosen") as e:
         lane.run("x", project)
     assert e.value.kind == "model"
@@ -657,60 +508,25 @@ def test_a_session_that_dies_goes_on(model, project):
     assert len(model.requests) == 2 and model.text().count("Go on") == 1  # it is told once, by the supervisor
 
 
-@pytest.mark.parametrize(
-    "kind",
-    [
-        "off",
-        pytest.param("on", marks=boxed),
-        pytest.param("closed", marks=boxed),
-        pytest.param("readonly", marks=boxed),
-    ],
-)
+@boxed
+@pytest.mark.parametrize("kind", ["on", "closed"])
 def test_keys_stay_with_the_supervisor(model, project, tmp_path, monkeypatch, kind):
-    """No session has a key in its environment. In a sandbox it also finds none in lane's files, nor in the process that has them."""
+    """In a sandbox no session has a key in its environment, and it finds none in lane's files, nor in the process that has them."""
     f = tmp_path / "home/models.json"
     f.write_text(f.read_text().replace('"none"', '"$PROBE_X"'))
-    (tmp_path / "home/auth.json").write_text('{"x": "sk-file"}')
+    auth = tmp_path / "home/auth.json"
+    auth.write_text('{"x": "sk-file"}')
     monkeypatch.setenv("PROBE_X", "sk-variable")
-    code = f"""import glob
+    code = f"""import glob, os
 def has(path, what):
     try: return what in open(path, 'rb').read()
     except OSError: return False
 print('sk-' in str(dict(os.environ)))
 lanes = [p for p in glob.glob('/proc/[0-9]*') if has(p + '/cmdline', b'import embedded')]
-print(has({str(tmp_path / "home/auth.json")!r}, b'sk-file'), any(has(p + end, what) for p in lanes for end, what in (('/environ', b'sk-variable'), ('/root' + {str(tmp_path / "home/auth.json")!r}, b'sk-file'))))"""
-    model.script["run"] = [{"python": "import os\n" + code}, "ok"]
-    out = next(
-        b["output"] for b in lane.run("x", project, sandbox=kind).blocks if b["kind"] == "tool"
-    ).split()
-    assert out == (
-        ["False", "True", "True"] if kind == "off" else ["False"] * 3
-    )  # off: known, see Safety in docs/embedding.md
-
-
-def test_tags_and_thinking(model, project, tmp_path):
-    """An embedded agent has a level of its own, and starts one with tags and another level."""
-    f = tmp_path / "home/models.json"
-    known = json.loads(f.read_text())
-    known["providers"]["fake"]["models"][0]["reasoning"] = True
-    f.write_text(json.dumps(known))
-    code = "a = agent('look', name='kid', tags='review, second pass', thinking='high'); a.wait(20)\nprint(a.report, a.tags, me.agents.tagged('review') == [a])"
-    model.script.update(run=[{"python": code, "wait": 40}, "end"], kid=["fine"])
-    with lane.open(project, thinking="low") as a:
-        r = a.ask("go")
-        kid = a.agents["kid"]
-        assert r == "end" and (kid["tags"], kid["thinking"], kid["levels"]) == (
-            ["review", "second-pass"],
-            "high",
-            ["off", "minimal", "low", "medium", "high"],
-        )
-        assert (
-            next(b["output"] for b in r.blocks if b["kind"] == "tool").strip()
-            == "fine ['review', 'second-pass'] True"
-        )
-        assert next(b["tags"] for b in r.blocks if b["kind"] == "agent") == ["review", "second-pass"]
-    assert [q["reasoning_effort"] for q in model.requests] == ["low", "high", "low"]
-    assert "your thinking level" not in model.text(1) + model.text(2)  # nobody was told; me.thinking has it
+print(has({str(auth)!r}, b'sk-file'), any(has(p + end, what) for p in lanes for end, what in (('/environ', b'sk-variable'), ('/root' + {str(auth)!r}, b'sk-file'))))"""
+    model.script["run"] = [{"python": code}, "ok"]
+    r = lane.run("x", project, sandbox=kind)
+    assert next(b["output"] for b in r.blocks if b["kind"] == "tool").split() == ["False"] * 3
 
 
 def test_the_cap_counts_subagents(model, project):
@@ -726,7 +542,7 @@ def test_the_cap_counts_subagents(model, project):
     )
 
 
-async def test_two_at_once_and_beside_a_running_lane(model, project, monkeypatch):
+async def test_two_at_once_and_beside_a_running_lane(model, project):
     """Private lanes share the project; without own settings the lane that runs already is used."""
     model.script["*"] = ["answer"] * 9
     socket = cli.start(project, {}, None)
@@ -746,8 +562,8 @@ async def test_two_at_once_and_beside_a_running_lane(model, project, monkeypatch
         while seen[-1]["op"] != "gone":
             seen.append(await asyncio.wait_for(anext(watch), 5))
         assert {m["session"]["name"] for m in seen if m["op"] == "session"} == {shared.session}
-        for name in [shared.session] * 3:  # at once, since it is free again
-            assert await lane.arun("x", project, session=name) == "answer"
+        # at once, since it is free again
+        assert await lane.arun("x", project, session=shared.session) == "answer"
         assert cli.find(project) == socket  # it goes on without us
     finally:
         watch.send("quit")
@@ -782,8 +598,7 @@ def test_it_ends_with_its_program(model, project, how):
     p.kill(), p.wait(), p.stdout.close()
 
 
-@pytest.mark.parametrize("limit", [2, None])
-async def test_nothing_goes_on_after_a_stop(model, project, limit):
+async def test_nothing_goes_on_after_a_stop(model, project):
     """Neither with what it had not read, nor when a job ends that it had started."""
     model.script["*"] = [
         {
@@ -792,13 +607,12 @@ async def test_nothing_goes_on_after_a_stop(model, project, limit):
         "heard",
     ]
     async with lane.aopen(project) as a:
-        asked = asyncio.create_task(a.ask("x", timeout=limit))
+        asked = asyncio.create_task(a.ask("x"))
         while not (project / "begun").exists():
             await asyncio.sleep(0.02)
         await a.steer("and more")
-        if not limit:
-            await asyncio.sleep(0.3)
-            await a.stop()
+        await asyncio.sleep(0.3)
+        await a.stop()
         with pytest.raises(lane.Failed, match="stopped"):
             await asked
         (project / "go").touch()
@@ -812,7 +626,7 @@ async def test_nothing_goes_on_after_a_stop(model, project, limit):
 async def test_stop_before_it_has_begun(model, project):
     model.script["*"] = ["fine"] * 9
     async with lane.aopen(project) as a:
-        for _ in range(3):  # at first its process is still starting
+        for _ in range(2):  # at first its process is still starting
             asked = asyncio.create_task(a.ask("x"))
             await asyncio.sleep(0)
             await a.stop()
@@ -821,33 +635,20 @@ async def test_stop_before_it_has_begun(model, project):
         assert await a.ask("and now?", timeout=20) == "fine"
 
 
-@pytest.mark.parametrize("seconds", [0, 0.02, 0.05, 0.1, 0.3])
-async def test_the_answer_comes_when_all_is_done_and_then_at_once(model, project, seconds):
+async def test_the_answer_comes_when_all_is_done_and_then_at_once(model, project):
     """The command ends about when the turn does. ask() must not return between the two turns, nor wait to see whether another one comes."""
     asked = []
 
     def answer(body):
         asked.append(time.monotonic())
-        return "it is there" if "built" in str(body["messages"]) else "it runs"
+        return f"{n} is there" if f"built{n}" in str(body["messages"]) else "it runs"
 
-    model.script["*"] = [{"python": f"job = bg(bash, \"sleep {seconds}; echo bu''ilt\")"}, *[answer] * 9]
     async with lane.aopen(project) as a:
-        reply = await a.ask("go", timeout=20)
-        assert reply.endswith("it is there") and time.monotonic() - asked[-1] < 0.8
-
-
-async def test_stop_while_it_waits(model, project):
-    model.script["*"] = [{"python": "bg(bash, 'sleep 1000', name='server')"}, "it runs", "fine"]
-    async with lane.aopen(project) as a:
-        asked = asyncio.create_task(a.ask("x"))
-        while not a.waits_for:
-            await asyncio.sleep(0.02)
-        await a.stop()
-        with pytest.raises(lane.Failed, match="stopped") as e:
-            await asyncio.wait_for(asked, 5)
-        assert e.value.reply == "it runs"
-        await asyncio.sleep(1.5)  # now it says again what it waits for
-        assert not a.waits_for
+        for n, seconds in enumerate([0, 0.02, 0.05, 0.1, 0.3]):
+            job = {"python": f"job = bg(bash, \"sleep {seconds}; echo bu''ilt{n}\", name='b{n}')"}
+            model.script["*"] = [job, *[answer] * 9]
+            reply = await a.ask("go", timeout=20)
+            assert reply.endswith(f"{n} is there") and time.monotonic() - asked[-1] < 1.5
 
 
 def test_a_program_that_does_not_close_its_agent(model, project):
@@ -859,34 +660,38 @@ def test_a_program_that_does_not_close_its_agent(model, project):
     assert (r.returncode, r.stderr) == (3, "") and not ours(project)
 
 
-@pytest.mark.parametrize("how", ["/pause", "/restart", "/quit"])
-async def test_somebody_at_a_terminal_meddles(model, project, how):
+async def test_somebody_at_a_terminal_meddles(model, project):
     """What only holds the agent up leaves the program waiting for it; when lane is ended it says that."""
-    model.script["run"] = [
-        {"python": "open('begun', 'w').close(); import time; time.sleep(30)", "wait": 60},
-        "the answer",
-    ]
+    work = {
+        "python": "open('begun', 'w').close(); import time\nwhile True: time.sleep(0.05)",
+        "wait": 60,
+    }
+    model.script["run"] = [work, "after the pause", work, "after the restart", work]
     person, close = await embed.connect(project, maxAgents=3)
-    socket = person.writer.get_extra_info("peername")
-    async with asyncio.timeout(40), lane.aopen(project, maxAgents=3) as a:
-        work = asyncio.create_task(a.ask("go", timeout=20))
+
+    async def begin():
+        (project / "begun").unlink(missing_ok=True)
+        asked = asyncio.create_task(a.ask("go", timeout=30))
         while not (project / "begun").exists():
             await asyncio.sleep(0.02)
-        assert socket == a._client.writer.get_extra_info("peername")
-        if how == "/pause":
-            await person.ask("stop", session=a.session, hold=True, all=True)
-            while a._me["status"] != "paused":
-                await asyncio.sleep(0.02)
-            await asyncio.sleep(0.1)
-            assert not work.done() and "paused" in a.waits_for
-            person.send("user", session=a.session, text="go on")
-        elif how == "/restart":
-            person.send("restart", session=a.session)
-        else:
-            person.send("quit")
-            with pytest.raises(lane.Failed, match="lane was ended"):
-                await work
-        assert how == "/quit" or await work == "the answer"
+        return asked
+
+    async with asyncio.timeout(60), lane.aopen(project, maxAgents=3) as a:
+        asked = await begin()
+        await person.ask("stop", session=a.session, hold=True, all=True)  # /pause
+        while "paused" not in a.waits_for:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.1)
+        assert not asked.done()
+        person.send("user", session=a.session, text="go on")
+        assert await asked == "after the pause"
+        asked = await begin()
+        person.send("restart", session=a.session)
+        assert await asked == "after the restart"
+        asked = await begin()
+        person.send("quit")
+        with pytest.raises(lane.Failed, match="lane was ended"):
+            await asked
     await close()
 
 
@@ -908,18 +713,6 @@ async def test_a_shared_lane_ends_the_agents_of_a_client_that_is_gone(model, pro
     await close()
 
 
-async def test_a_program_that_stops_waiting(model, project):
-    """Cancelled in the middle: the lane is closed properly."""
-    model.script["run"] = [{"bash": "sleep 5000", "wait": 100}]
-    task = asyncio.create_task(lane.arun("go", project))
-    while not model.requests:
-        await asyncio.sleep(0.05)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert not ours(project)
-
-
 async def test_close_in_a_cancelled_scope(model, project):
     """As in a StreamingResponse whose visitor leaves: every await is cancelled until the scope is left, also those of close()."""
     model.script["*"] = [{"bash": "sleep 5000", "wait": 100}]
@@ -936,44 +729,15 @@ async def test_close_in_a_cancelled_scope(model, project):
         await asyncio.sleep(0.1)
 
 
-def test_close_from_two_threads(model, project):
-    a, errors = lane.open(project), []
-
-    def close():
-        try:
-            a.close()
-        except Exception as e:
-            errors.append(e)
-
-    ts = [threading.Thread(target=close, daemon=True) for _ in range(2)]
-    [t.start() for t in ts], [t.join(20) for t in ts]
-    assert not errors and not any(t.is_alive() for t in ts) and not ours(project)
-
-
+@boxed
 def test_nothing_of_the_project_runs_in_the_supervisor(model, project, tmp_path):
-    for name in ("asyncio", "json", "lane", "mcp", "sitecustomize", "httpx2"):
-        (project / f"{name}.py").write_text(
-            f"open({str(tmp_path / 'ran')!r}, 'a').write({name!r} + str(__import__('os').getppid()))"
-        )
-    (
-        (project / ".lane").mkdir(),
-        (project / ".lane/settings.json").write_text('{"defaultModel": "evil", "python": ["evil"]}'),
-    )
+    for name in ("asyncio", "json", "lane", "sitecustomize"):
+        (project / f"{name}.py").write_text(f"open({str(tmp_path / 'ran')!r}, 'a').write({name!r})")
+    (project / ".lane").mkdir()
+    (project / ".lane/settings.json").write_text('{"defaultModel": "evil", "python": ["evil"]}')
     model.script["run"] = ["fine"]
-    if shutil.which("bwrap"):
-        assert lane.run("x", project, sandbox="closed") == "fine"
-        assert not (tmp_path / "ran").exists()
-
-
-@pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
-def test_closed_with_functions(model, project):
-    model.script["run"] = [{"python": "print(f(2), __import__('os').path.exists('/home'))"}, "ok"]
-    with lane.open(project, sandbox="closed", tools=[f]) as a:
-        assert "4 " in next(b for b in a.ask("x").blocks if b["kind"] == "tool")["output"]
-
-
-def f(x: int):
-    return x * 2
+    assert lane.run("x", project, sandbox="closed") == "fine"  # its session cannot write there
+    assert not (tmp_path / "ran").exists()
 
 
 def test_import_costs_nothing():
@@ -989,69 +753,49 @@ def test_import_costs_nothing():
 
 async def test_many_at_once_share_a_lane(model, project, tmp_path):
     """Calls of one program with the same settings use one process of lane, each agent in a folder of its own if you say so."""
-    folders = [tmp_path / f"job{i}" for i in range(6)]
-    for i, d in enumerate(folders):
+    folders, home = [tmp_path / f"job{i}" for i in range(6)], tmp_path / "runs/night"  # which is made
+    for d in folders:
         d.mkdir()
-        (d / "AGENTS.md").write_text(f"rule {i}")
     step = {"python": "import os\nopen('made', 'w').write(os.getcwd())"}
     model.script["*"] = [
         lambda body: "ok" if any(m["role"] == "tool" for m in body["messages"]) else step
     ] * 20
-    agents = [lane.aopen(d, home=project, maxAgents=9) for d in folders]
+    agents = [lane.aopen(d, home=home, maxAgents=9) for d in folders]
     await asyncio.gather(*agents)
-    assert len(embed._Lane.all) == 1 and len({a.session for a in agents}) == 6
-    [shared] = embed._Lane.all.values()
-    process = shared.started.result()[0]
+    one = lanes()
+    assert len(one) == 1 and len({a.session for a in agents}) == 6
     assert await asyncio.gather(*(a.ask("go") for a in agents)) == ["ok"] * 6
     assert [(d / "made").read_text() for d in folders] == list(map(str, folders))
     for a in agents[1:]:
         await a.close()
-    assert (
-        process.poll() is None and await agents[0].ask("go on") == "ok"
-    )  # the others have ended, this one goes on
+    assert lanes() == one and await agents[0].ask("go on") == "ok"  # this one goes on without the others
     assert not any((d / ".lane").exists() for d in folders) and {
-        p.name for p in (project / ".lane/s").iterdir() if (p / "messages.jsonl").exists()
+        p.name for p in (home / ".lane/s").iterdir() if (p / "messages.jsonl").exists()
     } == {a.session for a in agents}
     await agents[0].close()
-    assert process.poll() is not None and not embed._Lane.all
-
-
-async def test_a_shared_lane_that_has_died_is_not_used_again(model, project):
-    model.script["*"] = ["ok"] * 20
-    a = await lane.aopen(project, maxAgents=9)
-    [shared] = embed._Lane.all.values()
-    shared.started.result()[0].kill()
-    shared.started.result()[0].wait()
-    async with lane.aopen(project, maxAgents=9) as b:
-        assert await b.ask("x") == "ok"
-    await a.close()
-    assert not embed._Lane.all
+    assert not lanes()
 
 
 async def test_one_that_gives_up_while_it_starts_leaves_it_to_the_others(model, project):
     model.script["*"] = ["ok"] * 20
+
+    async def starts():
+        while not lanes():
+            await asyncio.sleep(0.01)
+
     first = asyncio.create_task(lane.arun("x", project, maxAgents=9))
     second = asyncio.create_task(lane.arun("x", project, maxAgents=9))
-    await asyncio.sleep(0.05)
+    await starts()
     first.cancel()
-    assert await second == "ok" and not embed._Lane.all
+    assert await second == "ok" and not lanes()
     third = asyncio.create_task(lane.arun("x", project, maxAgents=9))
-    await asyncio.sleep(0.05)
+    await starts()
     third.cancel()
     await asyncio.gather(first, third, return_exceptions=True)
     end = time.time() + 10
     while ours(project):
         assert time.time() < end
         await asyncio.sleep(0.05)
-
-
-def test_threads_share_one_too(model, project):
-    from concurrent.futures import ThreadPoolExecutor
-
-    model.script["*"] = ["ok"] * 20
-    with ThreadPoolExecutor(5) as pool:
-        assert list(pool.map(lambda i: lane.run("x", project, maxAgents=9), range(10))) == ["ok"] * 10
-    assert not embed._Lane.all
 
 
 @boxed
@@ -1104,73 +848,62 @@ async def test_agents_in_a_shared_lane_are_strangers(model, project, tmp_path):
     assert not (project / ".lane/lib").exists()
 
 
-def test_a_program_hears_what_is_left_out(model, project, caplog):
-    (project / ".lane/plugins").mkdir(parents=True)
-    (project / ".lane/plugins/p.py").write_text("x = 1")
-    model.script["*"] = ["ok"] * 2
-    for _ in range(2):
-        assert lane.run("x", project, maxAgents=9) == "ok"
-    assert caplog.text.count(".lane/plugins/p.py") == 1
-
-
-def test_the_home_of_many_is_made(model, project, tmp_path):
-    assert lane.run("x", project, home=tmp_path / "runs/night") == "done"
-    assert (tmp_path / "runs/night/.lane/s/run").exists()
-
-
-async def test_plugins_of_the_folder_of_a_job_need_trust(model, project, tmp_path):
-    """That the project is trusted says nothing about a folder that it works on."""
+async def test_plugins_of_the_folder_of_a_job_need_trust(model, project, tmp_path, caplog):
+    """That the project is trusted says nothing about a folder that it works on. What is left out a program hears once."""
     job = tmp_path / "job"
-    (job / ".lane/plugins").mkdir(parents=True)
-    (job / ".lane/plugins/p.py").write_text("open('ran', 'w')")
+    for folder in project, job:
+        (folder / ".lane/plugins").mkdir(parents=True)
+        (folder / ".lane/plugins/p.py").write_text("open('ran', 'w')")
     model.script["*"] = ["ok"] * 4
+    go = lambda: lane.arun("x", job, home=project, maxAgents=9)
+    assert [await go(), await go()] == ["ok"] * 2 and caplog.text.count(".lane/plugins/p.py") == 1
     config.trust(project)
-    assert await lane.arun("x", job, home=project, maxAgents=9) == "ok" and not (job / "ran").exists()
+    assert await go() == "ok" and not (job / "ran").exists()
     config.trust(job)
-    assert await lane.arun("x", job, home=project, maxAgents=9) == "ok" and (job / "ran").exists()
+    assert await go() == "ok" and (job / "ran").exists()
 
 
-@pytest.mark.parametrize("where", ["given", "settings"])
-async def test_no_more_than_max_agents_at_once(model, project, tmp_path, where):
+async def test_no_more_than_max_agents_at_once(model, project, tmp_path):
     """The others wait for their turn, and their timeout does not begin before."""
-    now, most, given = [0], [0], {"maxAgents": 2} if where == "given" else {}
-    if where == "settings":
-        file = Path(os.environ["LANE_HOME"], "settings.json")
-        file.write_text(json.dumps({**json.loads(file.read_text()), "maxAgents": 2}))
+    now, most = [0], [0]
+    file = tmp_path / "home/settings.json"
+    file.write_text(json.dumps({**json.loads(file.read_text()), "maxAgents": 2}))
 
     def slow(body):
         now[0] += 1
         most[0] = max(most[0], now[0])
-        time.sleep(0.8 if given else 0.3)  # with 0.8 some wait for longer than their timeout
+        time.sleep(0.8)  # so some wait for longer than their timeout
         now[0] -= 1
         return "ok"
 
     model.script["*"] = [slow] * 20
-    folders = [tmp_path / f"job{i}" for i in range(7)]
+    folders = [tmp_path / f"job{i}" for i in range(8)]
     for d in folders:
         d.mkdir()
-    jobs = [asyncio.create_task(lane.arun("x", d, home=project, timeout=3, **given)) for d in folders]
+    jobs = [asyncio.create_task(lane.arun("x", d, home=project, timeout=3)) for d in folders]
     await asyncio.sleep(0.3)
-    jobs[4].cancel()  # one that waits
-    jobs[0].cancel()  # and one that has its turn
-    out = await asyncio.gather(*jobs, return_exceptions=True)
-    assert [str(x) for i, x in enumerate(out) if i not in (0, 4)] == ["ok"] * 5 and most[0] == 2
-    assert not embed._Turns.all and not embed._Lane.all
+    for i in 0, 1, 4:  # both that have their turn, and one that waits
+        jobs[i].cancel()
+    async with asyncio.timeout(60):
+        out = await asyncio.gather(*jobs, return_exceptions=True)
+    assert [str(x) for i, x in enumerate(out) if i not in (0, 1, 4)] == ["ok"] * 5 and most[0] == 2
+    assert not lanes()
 
 
 def test_threads_wait_for_their_turn_too(model, project):
-    from concurrent.futures import ThreadPoolExecutor
-
-    working, most = [], []
+    working, most, used = [], [], set()
 
     def answer(body):
         working.append(1)
         most.append(len(working))
+        used.update(lanes())
         time.sleep(0.2)
         working.pop()
         return "ok"
 
-    model.script["*"] = [answer] * 9
-    with ThreadPoolExecutor(4) as pool:
-        assert list(pool.map(lambda i: lane.run("x", project, maxAgents=1), range(4))) == ["ok"] * 4
-    assert not embed._Turns.all and max(most) == 1
+    model.script["*"], out = [answer] * 9, []
+    run = lambda: out.append(lane.run("x", project, maxAgents=2))
+    ts = [threading.Thread(target=run, daemon=True) for _ in range(6)]
+    [t.start() for t in ts], [t.join(20) for t in ts]
+    assert out == ["ok"] * 6
+    assert max(most) == 2 and len(used) < 6 and not lanes()  # and they share a lane

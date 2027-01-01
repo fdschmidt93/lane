@@ -102,7 +102,7 @@ class Me(Agent):
         return (agents.get(name) or Agent(name, "", known=False)) if name else None
 
     @property
-    def model(self) -> str:
+    def model(self) -> str | None:
         return self._now()["model"]
 
     @model.setter

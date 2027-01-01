@@ -10,7 +10,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from .wire import BlockInfo, ChatMessage
+from .wire import BlockInfo, ChatMessage, LogRow, without
 
 RUNS = "[no result yet: {!r} is still running this]"  # in a copy, for a call of the conversation that it was made from
 # states of a message of the user that the agent has not in its conversation
@@ -21,7 +21,27 @@ UNREAD = (
 )
 
 
-def rows(lines: Iterable[bytes | str]) -> Iterator[dict[str, Any]]:
+def called(folder: Path) -> str:
+    """The name of the conversation in this folder: that of the folder, or if the user has given it another one, what is in the file beside it."""
+    with suppress(OSError, ValueError):
+        return folder.with_name(f"{folder.name}.name").read_text(encoding="utf-8")
+    return folder.name
+
+
+def folder(there: Path, name: str) -> Path:
+    """Where the conversation of this name is in `there`, the folder of all. It stays in the one in which it began. If there is none, where one would be made."""
+    d, n = there / name, 2
+    if d.is_dir() and called(d) == name:
+        return d
+    for f in there.glob("*.name"):
+        if f.with_suffix("").is_dir() and called(f.with_suffix("")) == name:
+            return f.with_suffix("")
+    while d.exists():  # that one has another name by now
+        d, n = there / f"{name}-{n}", n + 1
+    return d
+
+
+def rows(lines: Iterable[bytes | str]) -> Iterator[Any]:
     """The dicts of a file; damaged lines are skipped."""
     for line in lines:
         try:
@@ -32,26 +52,27 @@ def rows(lines: Iterable[bytes | str]) -> Iterator[dict[str, Any]]:
             yield x
 
 
-def read(path: Path | str) -> Iterator[dict[str, Any]]:
+def read(path: Path | str) -> Iterator[Any]:
     """The same of a file by its name; nothing if it is not there yet."""
     with suppress(FileNotFoundError), open(path, encoding="utf-8", errors="replace") as f:
         yield from rows(f)
 
 
-def messages(rows: Iterable[dict[str, Any]]) -> list[ChatMessage]:
+def messages(rows: Iterable[Any]) -> list[ChatMessage]:
     """The conversation as its process has it: what a message brought of what was on its way, `read`, is only in the file."""
-    out: list[dict] = []
+    out: list[ChatMessage] = []
     for m in rows:
         if isinstance(m.get("reset"), list):
             out = list(m["reset"])
         elif "role" in m:  # else it says which model was chosen
-            out.append({k: v for k, v in m.items() if k != "read"})
+            out.append(without(m, "read"))
     return out
 
 
-def blocks(rows: Iterable[BlockInfo]) -> tuple[dict[str, BlockInfo], dict[str, BlockInfo]]:
+def blocks(rows: Iterable[LogRow]) -> tuple[dict[str, BlockInfo], dict[str, BlockInfo]]:
     """({id: block} of what is on the screen, the same of all there ever was). A later row with the same id replaces fields."""
-    shown, every = {}, {}
+    shown: dict[str, Any] = {}
+    every: dict[str, Any] = {}
     for b in rows:
         id = b.get("id")
         if isinstance(b.get("reset"), list):
@@ -80,7 +101,7 @@ def begun(blocks: Mapping[str, BlockInfo]) -> dict[str, BlockInfo]:
     return dict(sorted(blocks.items(), key=lambda x: x[1].get("nr") or []))
 
 
-NAMED = "[You are now {new}, as the user has given you another name; your folder, me.folder, has it, too]"
+NAMED = "[You are now {new}, as the user has given you another name]"
 LOST = "[ended with the old one: "  # what a new process says of the jobs of the one before
 
 
@@ -106,8 +127,8 @@ def since(every: Mapping[str, BlockInfo], kept: Container[str]) -> tuple[float |
 
 
 def upto(
-    said: list[ChatMessage], shown: list[BlockInfo], at: str | None = None
-) -> tuple[list[ChatMessage], list[BlockInfo], str]:
+    said: list[LogRow], shown: list[LogRow], at: str | None = None
+) -> tuple[list[LogRow], list[LogRow], str]:
     """(rows of messages.jsonl, rows of blocks.jsonl, text) as far as they went at block `at`, or all: before a message of the
     user, whose text comes back; after an answer and the calls it made."""
     every = blocks(shown)[1]
@@ -143,7 +164,7 @@ def upto(
     )
 
 
-def _next(row: BlockInfo) -> bool:
+def _next(row: LogRow) -> bool:
     """Does the next step begin with this row?"""
     return (
         "reset" in row
@@ -153,7 +174,7 @@ def _next(row: BlockInfo) -> bool:
     )
 
 
-def _message(said: list[ChatMessage], b: BlockInfo) -> int:
+def _message(said: list[LogRow], b: BlockInfo) -> int:
     """Where the message of a block is."""
     if (n := next((n for n, m in enumerate(said) if b["id"] in (m.get("blocks") or ())), None)) is not None:
         return n

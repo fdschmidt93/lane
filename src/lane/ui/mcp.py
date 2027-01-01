@@ -7,6 +7,7 @@ from typing import Any
 
 from rich.text import Text
 from textual.screen import ModalScreen
+from textual.widgets import Input
 
 from lane.core.wire import Request
 from lane.ui import choices
@@ -17,10 +18,6 @@ from lane.ui.defaults import first
 from lane.ui.settings import Row, Rows
 
 Server = dict[str, Any]  # a server as the "mcp" request lists it
-EXPOSURES = [
-    ("codemode", "codemode   agents call the tools in Python"),
-    ("hidden", "hidden     agents do not get the tools"),
-]
 begun: set[str] = set()  # the servers that you sign in to from here
 NEED = "needs-auth", "needs-permission", "failed"  # the states in which a server waits for you
 
@@ -66,7 +63,7 @@ class Servers(Rows):
             self.keys = ("enter", "do it"), ("esc", "back")
         else:
             if self.open:  # it was taken out of the file
-                self.open, self.words, self.query_one("#words").value = None, "", ""  # ty: ignore[missing-attribute]
+                self.open, self.words, self.query_one("#words", Input).value = None, "", ""
             self.rows, self.head = (
                 self.all(),
                 Text.assemble(
@@ -84,7 +81,7 @@ class Servers(Rows):
         for x in sorted(self.servers, key=lambda x: (x["state"] == "disabled", x["name"])):
             about = (x["error"] or x["description"]).split("\n")[0], " ".join(x["transport"].split())
             unusual = (
-                x["exposure"] != "codemode" and x["exposure"],
+                x["exposure"] == "hidden" and "tools hidden",
                 x["scope"] != "global" and x["scope"],
                 x["override"] and "project override",
             )
@@ -115,10 +112,10 @@ class Servers(Rows):
         )
         here = self.project and x["scope"] == "global" and not x["override"]
 
-        def can(name: str, value: str, what: str, **more: bool) -> None:
+        def can(name: str, value: str, what: str, **more: bool | str) -> None:
             rows.append(
                 {
-                    "id": name.replace("Enable", "Disable"),
+                    "id": name.replace("Enable", "Disable").replace("Show", "Hide"),
                     "group": "what you can do",
                     "name": name,
                     "value": value,
@@ -134,8 +131,11 @@ class Servers(Rows):
             can("Connect" if state == "off" else "Reconnect", "", "reconnect")
         if state == "connected" and x["signed"]:
             can("Sign out", "forgets the sign-in", "logout")
-        if x["enabled"]:
-            can("Exposure", x["exposure"], "exposure")
+        hidden = x["exposure"] == "hidden"
+        if x["enabled"] and hidden:
+            can("Show the tools", "agents do not get them now", "exposure", exposure="codemode")
+        elif x["enabled"]:
+            can("Hide the tools", "agents no longer get them", "exposure", exposure="hidden")
         what = "Disable" if x["enabled"] else "Enable"
         can(what, saved, what.lower())
         if here:
@@ -165,7 +165,11 @@ class Servers(Rows):
                     "name": t["name"],
                     "value": t["description"].strip().split("\n")[0],
                     "help": " ".join(t["description"].split()),
-                    "note": t["exposure"] if t["exposure"] != x["exposure"] else "",
+                    "note": ""
+                    if (t["exposure"] == "hidden") == hidden
+                    else "not hidden"
+                    if hidden
+                    else "hidden",
                 }
             )
         return rows
@@ -204,12 +208,6 @@ class Servers(Rows):
                 copy(a)
             elif a["session"] != app.current:
                 await app.show_session(a["session"])
-        elif do and do["what"] == "exposure":
-            self.choose(
-                EXPOSURES,
-                lambda value: self.act(exposure=value, **do),
-                at="hidden" if x["exposure"] == "hidden" else "codemode",
-            )
         elif do and do["what"] == "login" and x["provider"]:
             self.dismiss()
             app.run_command(f"/login {x['provider']}")

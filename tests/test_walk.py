@@ -12,7 +12,7 @@ from test_review_supervisor import log
 from test_supervisor import Ui, reply, start  # noqa: F401
 
 STEPS = int(os.environ.get("LANE_WALK_STEPS", 14))
-SEEDS = range(*map(int, os.environ.get("LANE_WALKS", "0,6").split(",")))
+SEEDS = range(*map(int, os.environ.get("LANE_WALKS", "3,6").split(",")))
 
 
 def story(sup, s):

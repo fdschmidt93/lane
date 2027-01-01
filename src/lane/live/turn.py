@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from lane.core import past
 from lane.core.live import Registry
 from lane.core.loop import Guard, Stop
-from lane.core.wire import ChatMessage, arguments
+from lane.core.wire import ChatMessage, LogRow, arguments, without
 
 from . import attention, hints, hooks, pictures, skills, state
 from .display import block
@@ -884,6 +884,8 @@ def stop(hold: bool = False, own: bool = True) -> None:
         attention.drop("think()")
         # what is there already waits for your next turn, but not messages
         attention.calm(lambda x: x["about"])
+        for e in attention.held:
+            e._calm = True
         if engine["busy"] or attention.waking():  # or a turn is about to begin
             engine["stop"].set()
             threading.Thread(target=_insist, daemon=True).start()
@@ -892,10 +894,13 @@ def stop(hold: bool = False, own: bool = True) -> None:
 def _insist() -> None:
     """Jobs are stopped by follow(). What hangs without one, in a hook or a module that loads, is stopped here."""
     n = 0
-    while engine["stop"].is_set():
+    while True:
         time.sleep(0.25)
-        n = n + 1 if engine["guards"] and not engine["job"] and not engine["asking"] else 0
-        for g in list(engine["guards"]) if n > 3 else ():
+        guards = list(engine["guards"])
+        if not engine["stop"].is_set():  # looked at after them: they may be of your next turn
+            return
+        n = n + 1 if guards and not engine["job"] and not engine["asking"] else 0
+        for g in guards if n > 3 else ():
             g.press()
 
 
@@ -961,8 +966,9 @@ def go_back(block: str, id: int | None) -> None:
             msgs.pop()
         if msgs and msgs[0]["role"] == "system" and past.name_in(msgs) != state.id:
             # it is a copy, and goes back to before it was made; perhaps to when it was another copy. Or the user has given it another name since
+            begin: ChatMessage = {"role": "system", "content": prompt.build()}
             msgs = [
-                {"role": "system", "content": prompt.build()},
+                begin,
                 *(m for m in msgs[1:] if not re.match(r"\[You are now \S+ a copy of", str(m.get("content")))),
             ]
         reset(msgs)
@@ -1005,7 +1011,7 @@ def background() -> None:
 # -- keeping it ------------------------------------------------------------------------------------------------------
 
 
-def save(path: Path, msgs: list[ChatMessage] | None = None) -> None:
+def save(path: Path, msgs: Sequence[LogRow] | None = None) -> None:
     with open(path, "w") as f:
         f.writelines(json.dumps(m) + "\n" for m in (messages if msgs is None else msgs))
 
@@ -1067,7 +1073,7 @@ def reset(msgs: list[ChatMessage]) -> None:
             min(len(messages), len(msgs)),
         )
         # these counts were with what stood before them
-        msgs = [*msgs[:same], *({k: v for k, v in m.items() if k != "tokens"} for m in msgs[same:])]
+        msgs = [*msgs[:same], *(without(m, "tokens") for m in msgs[same:])]
         messages[:] = msgs
         engine["resets"] += 1
         state.send("message", message={"reset": msgs})

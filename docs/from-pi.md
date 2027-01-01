@@ -83,7 +83,7 @@ yourself with `!` or `>` is only blocked if the guard says no.
 
 Pictures: `Ctrl+V` pastes a screenshot, `@plot.png` in a message sends a file, and a figure that a cell returns or shows goes to you and to the model, if `input` of its entry in `models.json` has `"image"`. kitty and ghostty draw them.
 
-Not there: pi's OAuth logins for subscriptions. In place of `/tree`, `/fork` and `/resume` there is one screen, `Ctrl+R`, also as `lane -r`: see "Keys" in the README.
+Not there: pi's OAuth logins for subscriptions. In place of `/tree`, `/fork` and `/resume` there is one screen, `Ctrl+R`, also as `lane -r`: see [History](using.md#history).
 
 Subagents have no types, chains or limits: `agent("task", tags="review")` starts one with everything you have, and a plan of
 several is Python. Tags take the place of phases and groups. `↓` in the message box opens the list.

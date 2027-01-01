@@ -404,7 +404,7 @@ class Web:
         }
 
     # -- blocks ----------------------------------------------------------------------------------------------------------
-    def _block(self, chat: Chat, name: str, new: BlockInfo) -> BlockInfo | None:
+    def _block(self, chat: Chat, name: str, new: BlockInfo) -> dict[str, Any] | None:
         """Agents make blocks as they like, so nothing about their fields is sure."""
         new, id = valid(new), str(new.get("id"))
         old = chat.get("block", (name, id))
@@ -416,7 +416,7 @@ class Web:
             return
         if new.get("kind") == "user" and not old and "text" not in new:
             return
-        b = {k: v for k, v in new.items() if k not in ("note", "again")}  # _delta() says that
+        b: dict[str, Any] = {k: v for k, v in new.items() if k not in ("note", "again")}  # _delta() says that
         b |= {"id": id, **self._whose(chat, name)}
         b.pop("usage", None)
         if self.allow and isinstance(b.get("took"), dict):
@@ -494,7 +494,7 @@ class Web:
 
     def _past(self, name: str) -> builtins.list[BlockInfo]:
         """The blocks of a conversation on disk. The agent could have written there."""
-        out, folder = {}, (self.root / ".lane/s").resolve() / name
+        out, folder = {}, past.folder((self.root / ".lane/s").resolve(), name)
         for path in (folder / "blocks.jsonl", *sorted((folder / "pane").glob("*.json"))):
             with contextlib.suppress(OSError), open_own(path, "rb", folder) as f:
                 f.seek(max(0, os.fstat(f.fileno()).st_size - 2**24))  # the newest part is what counts
@@ -569,7 +569,7 @@ class Web:
                 if not free:
                     raise No(429, why, "busy")
                 await self._shut(free)
-        chat.open, chat.before, chat.costs, chat.state = True, chat.about["cost"], {}, {}
+        chat.open, chat.before, chat.costs, chat.state = True, chat.about["cost"], {}, SessionInfo()
         self.family[chat.id] = chat  # before it is made, to hear everything about it
         try:
             await self.connect()
@@ -606,7 +606,7 @@ class Web:
     def _ended(self, chat: Chat, status: str = "idle") -> None:
         """Its session is gone; the next message starts it again."""
         chat.open = chat.halt = False
-        chat.unread, chat.state, chat.sent = [], {}, 0
+        chat.unread, chat.state, chat.sent = [], SessionInfo(), 0
         self.family = {n: c for n, c in self.family.items() if c is not chat}
         for i in [i for i, c in self.asks.items() if c is chat]:
             self.asks.pop(i).put("question", i, {"id": i, "over": True})
@@ -666,9 +666,11 @@ class Web:
 
     async def _halt(self, chat: Chat, **why: str) -> None:
         if chat.open and self.client:
-            # then again when it has begun
-            chat.halt = (
-                chat.sent is None or chat.state["heard"] < chat.sent and chat.state["status"] != "working"
+            # then again when it has begun; while its process starts there is nobody yet who could stop
+            s = chat.state
+            chat.halt = chat.sent is None or (
+                s["status"] != "working"
+                and (s["heard"] < chat.sent or s["status"] in ("waiting", "starting"))
             )
             for i in [i for i, c in self.asks.items() if c is chat]:
                 self.client.send("answer", id=i, answer=None)

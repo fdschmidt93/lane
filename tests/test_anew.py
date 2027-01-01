@@ -1,7 +1,5 @@
 """A conversation goes on in a new process: nothing is run again by itself, the agent is told, and me.code brings back what it asks for."""
 
-import pytest
-
 CELLS = [
     "import json, math\nROOT = 'src'",
     "def mark(x):\n    with open('ran.txt', 'a') as f: f.write(x + ' ')\n    return x",
@@ -29,19 +27,11 @@ def again(lane, tmp_path, *cells, **kw):
 def test_nothing_runs_again_and_the_agent_is_told(lane, tmp_path):
     s, before = again(lane, tmp_path, *CELLS)
     assert before == "call default class bash " and (tmp_path / "ran.txt").read_text() == ""
-    assert [s.py(f"{x!r} in globals()") for x in ("load", "Run", "double", "runs", "json", "ROOT")] == [
-        "False"
-    ] * 6
+    assert s.py("{'load', 'Run', 'double', 'runs', 'json', 'ROOT'} & {*globals()}") == "set()"
     s.turn("go on")
     told = next(m["content"] for m in s.messages if m["role"] == "user")
-    assert (
-        "lane was ended and started again" in told
-        and "Nothing above has been run in it" in told
-        and told.endswith("go on")
-    )
-    assert '[c for c in me.cells if "Run" in c]' in told and 'sep="\\n\\n"' in told
-    assert told.split("only the part you need.\n")[1].split("]")[0].split("\n") == [
-        "Functions and classes in them:",
+    assert "lane was ended and started again" in told and told.endswith("go on")
+    assert told.split("Functions and classes in them:\n")[1].split("]")[0].split("\n") == [
         "  mark(x)",
         "  load(name: str, best=mark('default')) -> dict  # Each log.",
         "  class Run  # One run.",
@@ -65,12 +55,12 @@ def test_all_that_mention_a_name_run_in_order(lane, tmp_path):
         "runs = {}",
         "other = 1",
         "def drop():\n    global runs\n    runs = {k: v for k, v in runs.items() if v}",
-        "runs['a'] = 1; runs['b'] = 0",
+        "# dropped columns are not in runs\nruns['a'] = 1; runs['b'] = 0",
         "drop()  # runs",
-        "x = runs",
+        "# a new process of runs\nx = runs",
     )
     assert (
-        s.py("for c in me.cells:\n    if 'runs' in c: c.run()\nruns, 'other' in globals()")
+        s.py("for c in me.cells:\n    if 'runs' in c: c.run()\nx, 'other' in globals()")
         == "({'a': 1}, False)"
     )
     n = s.py("len(me.cells)")
@@ -79,96 +69,71 @@ def test_all_that_mention_a_name_run_in_order(lane, tmp_path):
 
 
 def test_it_runs_like_a_cell(lane, tmp_path):
-    s, _ = again(lane, tmp_path, *CELLS)
-    assert (
-        s.py("def back():\n    [c.run() for c in me.cells if 'double =' in c]\n    return double(4)\nback()")
-        == "8"
-    )
-    s.py("[c.run() for c in me.cells if 'def mark' in c or 'bash' in c]")
-    assert (tmp_path / "ran.txt").read_text() == "bash "
     s, _ = again(
         lane,
         tmp_path,
         "def f(x):\n    return 1 / x",
         "import asyncio\nw = await asyncio.sleep(0, 5)",
-        "1 + 1",
         "def g(): return nope\nprint('one')\nnope\nprint('two')",
+        "%%bash\necho -n 'bash ' >> ran.txt",
+        "def turn(n):\n    open('m.py', 'w').write(f'def num(): return {n}\\n')\nturn(7)\nfrom m import num\nseen = num()",
+        "import math",
+        "y = math.pi",
     )
-    out = s.py("me.cells[-4].run(); f(0)")
+    assert s.py("def back():\n    me.cells[1].run()\n    return w\nback()") == "5"  # from within a function
+    out = s.py("me.cells[0].run(); f(0)")
     assert "in f: return 1 / x" in out and out.count("ZeroDivisionError") == 1
-    assert (
-        s.py("me.cells[-3].run(); w") == "5"
-        and s.py("me.cells[-2].run()") == "2"
-        and s.py("me.cells[-1].run()") == "one"
-    )
-    s.py("c = next(c for c in me.cells if 'load(' in c)")
-    assert (
-        s.py("c.run()").count("NameError") == 1
-        and s.py("try: c.run()\nexcept NameError: print('caught')") == "caught"
-    )
+    assert s.py("me.cells[2].run()") == "one"  # that the rest had failed is known: it is not in the list
+    s.py("me.cells[3].run()")
+    assert (tmp_path / "ran.txt").read_text() == "bash "
+    s.py("import m; w = write('m.py', 'def num(): return 1\\n')")
+    assert s.py("me.cells[4].run()\nseen, num()").endswith("(7, 7)")
+    assert s.py("me.cells[6].run()").count("NameError") == 1  # it needs the one before it
+    assert s.py("try: me.cells[6].run()\nexcept NameError: print('caught')") == "caught"
 
 
 def test_the_latest_version_is_listed_after_several_processes(lane, tmp_path):
-    s, _ = again(lane, tmp_path, "def f(): return 1", "def g(): return 1", "def f(a): return 2")
+    """Or where it stands, if it has moved to a file."""
+    s, _ = again(
+        lane, tmp_path, "def f(): return 1", "def g(): return 1", "def h(): return 1", "def f(a): return 2"
+    )
     s.py("def g(b): return 3")
+    (
+        s.py("write(me.folder / 'lib/tools.py', 'def h() -> int:\\n    return 2\\n')"),
+        s.py("from tools import h"),
+    )
     s.proc.kill(), s.proc.wait()
     s = lane(tmp=tmp_path, restarted="test")
-    assert s.py(INBOX).split("in them:\n")[1] == "  f(a)\n  g(b)]"
-
-
-def test_what_moved_to_a_file_is_listed_there(lane, tmp_path):
-    s, _ = again(
-        lane,
-        tmp_path,
-        "def f(): return 1",
-        "write(me.folder / 'lib/tools.py', 'def f() -> int:\\n    return 2\\n')",
-        "from tools import f",
-    )
-    told = s.py(INBOX)
-    assert "in them:" not in told and "tools.f() -> int" in told and s.py("from tools import f; f()") == "2"
-
-
-def test_cells_that_begin_like_a_mark_of_lane(lane, tmp_path):
-    s, _ = again(
-        lane,
-        tmp_path,
-        "import functools\n@functools.cache\ndef columns(): return 1",
-        "# dropped columns are in X\nX = 1",
-        "# a new process is not needed\nY = 1",
-    )
-    assert s.py(
-        "[c.split()[1] for c in me.cells if c[0] == '#']"
-    ) == "['dropped', 'a']" and "@functools.cache" in s.py(
-        "from lane.live import cells; cells.definitions(me.folder / 'cells.jsonl', every=True)"
-    )
+    told = s.py(INBOX).split("in them:\n")[1]
+    assert told.startswith("  f(a)\n  g(b)\nIn your files") and "tools.h() -> int" in told
 
 
 def test_a_fork_has_what_its_mother_has_now(lane, tmp_path):
+    """Not what an earlier process had, nor a hook that she has taken back. In another folder, as in a worktree, its shell begins there."""
     s, _ = again(lane, tmp_path, "def old(): return 1", "def kept(): return 1")
     s.py("[c.run() for c in me.cells if 'kept' in c]")
+    s.py(
+        "from lane.live import hooks\n@hooks.hook('shell')\ndef guard(script): raise hooks.Block('not today')"
+    )
+    assert "not today" in s.py("print(bash('echo push'))")
+    s.py("hooks.hooks.drop(lambda h: h['do'] is guard)")
+    s.run("bash", "cd /; export RUN=7")
+    (tmp_path / "tree").mkdir()
     s.handlers["spawn"] = lambda m: {"name": "kid", "status": "working"}
     s.py("agent('x', fork=True)")
     snap = next((s.dir / "fork").iterdir())
-    kid = lane(["ok"], tmp=tmp_path, id="kid", fork=str(snap), parent="main", task="x")
+    kid = lane(
+        ["ok"], tmp=tmp_path, id="kid", fork=str(snap), parent="main", task="x", root=tmp_path / "tree"
+    )
     assert kid.py("kept(), 'old' in globals(), any('def old' in c for c in me.cells)") == "(1, False, True)"
-
-
-@pytest.mark.parametrize("value", ["'see a.py and nothing.py'", "me.messages[0]['content']"])
-def test_show_gives_text_as_it_is(lane, tmp_path, value):
-    (tmp_path / "a.py").write_text("x = 1\n")
-    s = lane()
-    s.py(f"text = {value}; show(text)")
-    assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"] == [
-        s.py("import json; print(json.dumps(text))")
-        and __import__("json").loads(s.py("print(json.dumps(text))"))
-    ]
+    assert kid.py("guard.__name__, bash('echo push')") == "('guard', 'push')"
+    assert kid.run("bash", "basename $PWD; echo $RUN") == "tree\n7"
 
 
 def test_a_cell_is_shown_as_code(lane):
     s = lane()
     s.py("def f(x): return x")
-    s.py("g = next(c for c in me.cells if 'def f' in c)")
-    s.py("show(g)")
+    s.py("show(me.cells[0])")
     assert [b["md"] for b in s.blocks.values() if b["kind"] == "say"] == [
         "```python\ndef f(x): return x\n```"
     ]

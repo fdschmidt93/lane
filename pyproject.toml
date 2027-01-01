@@ -37,6 +37,7 @@ packages = ["src/lane"]
 
 [tool.hatch.build.targets.sdist]
 include = ["src", "docs", "examples", "LICENSE", "NOTICE"]
+exclude = ["docs/films/*.gif"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

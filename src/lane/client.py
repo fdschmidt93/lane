@@ -50,7 +50,7 @@ STANDS = {
 
 def fresh(s: SessionInfo) -> bool:
     """Has it ended, and you have not seen it yet?"""
-    return bool(s.get("done_at") and s["done_at"] > s.get("seen", 0))
+    return (s.get("done_at") or 0) > s.get("seen", 0)
 
 
 def numbered(a: Request) -> bool:
@@ -72,8 +72,8 @@ def choice(a: Request, text: str) -> str | None:
 
 def origin(name: str, sessions: Mapping[str, SessionInfo]) -> str:
     """The conversation of the user that an agent belongs to."""
-    while (s := sessions.get(name)) and s.get("parent") in sessions:
-        name = s["parent"]
+    while (s := sessions.get(name)) and (up := s.get("parent")) and up in sessions:
+        name = up
     return name
 
 

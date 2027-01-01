@@ -112,7 +112,7 @@ def kind(s: SessionInfo) -> str:
 
 def took(s: SessionInfo) -> str:
     """How long it has worked. The time stands still when it has finished."""
-    return span((s.get("done_at") or time.time()) - s["began"]) if s.get("began") else ""
+    return span((s.get("done_at") or time.time()) - began) if (began := s.get("began")) else ""
 
 
 def plain(text: str | None, n: int = 200) -> str:
@@ -184,7 +184,7 @@ def does(s: SessionInfo) -> Text:
             ),
             "dim",
         )
-    b = next(
+    b: BlockInfo = next(
         (
             b
             for b in reversed(app.blocks.get(s["name"], {}).values())
@@ -205,9 +205,9 @@ def does(s: SessionInfo) -> Text:
     )
 
 
-def whose(b: BlockInfo) -> str:
+def whose(id: str) -> str:
     """What the ids of the conversation begin with in which a block was made: a copy has those of another one."""
-    return b["id"].rsplit("-", 2)[0]
+    return id.rsplit("-", 2)[0]
 
 
 def about(s: SessionInfo) -> str:
@@ -219,7 +219,7 @@ def about(s: SessionInfo) -> str:
     )
     return plain(
         next(
-            (b["text"] for b in said_ if whose(b) == s.get("ids", s["name"])),
+            (b["text"] for b in said_ if whose(b["id"]) == s.get("ids", s["name"])),
             said_[0]["text"] if said_ else "",
         )
     )
@@ -277,7 +277,7 @@ def details(s: SessionInfo, mates: Iterable[SessionInfo] = ()) -> list[Text]:
     )
     calls = sum(b["kind"] == "tool" for b in blocks)
     facts = [tokens(used(s)), f"{calls} call{'s' * (calls != 1)}"] + (
-        [f"ended {span(time.time() - s['done_at'])} ago"] if s["status"] in ENDED and s.get("done_at") else []
+        [f"ended {span(time.time() - at)} ago"] if s["status"] in ENDED and (at := s.get("done_at")) else []
     )
     if there := [b["pane"] for b in app.pinned.get(s["name"], {}).values() if not b.get("closed")]:
         facts.append("in its pane: " + ", ".join(there))
@@ -317,17 +317,17 @@ def details(s: SessionInfo, mates: Iterable[SessionInfo] = ()) -> list[Text]:
 def below(*names: str) -> list[SessionInfo]:
     """All agents that these have started, and those started in turn."""
     out: list[SessionInfo] = []
-    names = {*names}  # ty: ignore[invalid-assignment]
-    while names:
-        new = [s for s in app.sessions.values() if s.get("parent") in names]
-        out, names = out + new, {s["name"] for s in new}  # ty: ignore[invalid-assignment]
+    above: set[str | None] = {*names}
+    while above:
+        new = [s for s in app.sessions.values() if s.get("parent") in above]
+        out, above = out + new, {s["name"] for s in new}
     return out
 
 
 def lasted(team: Iterable[SessionInfo]) -> str:
     """How long somebody of a team was at work."""
     total = end = 0
-    for a, b in sorted((s["began"], s.get("done_at") or time.time()) for s in team if s.get("began")):
+    for a, b in sorted((x, s.get("done_at") or time.time()) for s in team if (x := s.get("began"))):
         total, end = total + max(0, b - max(a, end)), max(end, b)
     return span(total) if total else ""
 
@@ -399,7 +399,7 @@ def news(rows: Rows) -> SessionInfo | None:
         and (app.said(s["name"]) or s.get("report"))
         and (s["status"] == "done" or not s.get("parent") and kind(s) == "idle")
     ]
-    new = [s for s in new if yours(s) or time.time() - s["done_at"] < NEWS]
+    new = [s for s in new if yours(s) or time.time() - (s["done_at"] or 0) < NEWS]
     return max(new, key=lambda s: (not s.get("parent"), yours(s), s["done_at"]), default=None)
 
 
@@ -820,11 +820,11 @@ def agents_line() -> tuple[Text | None, list[dict[str, Any]], str] | None:
         if app.size.width < 60
         else min(
             34,
-            max((len("#" + x[0]["tags"][0] if key else x["name"]) + 2 * d for key, x, d in shown), default=0),  # ty: ignore[invalid-argument-type]
+            max((len("#" + x[0]["tags"][0] if key else x["name"]) + 2 * d for key, x, d in shown), default=0),  # ty: ignore[invalid-argument-type, invalid-typed-dict-key]
         )
     )
     models = max(
-        (model(x[0] if key else x).cell_len for key, x, _ in shown if not key or alike(x)),  # ty: ignore[invalid-argument-type]
+        (model(x[0] if key else x).cell_len for key, x, _ in shown if not key or alike(x)),  # ty: ignore[invalid-argument-type, invalid-typed-dict-key]
         default=0,
     )
     return (
@@ -850,7 +850,8 @@ def agents_line() -> tuple[Text | None, list[dict[str, Any]], str] | None:
 def jobs_line() -> tuple[Text, list[dict[str, Any]]] | None:
     """What runs in the background of the agent on screen and of those below it, with the last that each has printed. What has ended stays
     until the agent on screen gets its next message; what ends in the others is their business. An open list has those of its agents."""
-    s, asked = app.session or {}, chosen(app.base.query_one("#dock"))
+    asked = chosen(app.base.query_one("#dock"))
+    s: SessionInfo = app.session or {}
     jobs = [(s, j) for j in sorted(s.get("jobs", []) + s.get("ended", []), key=lambda j: j["since"])] + [
         (s, j) for s in below(app.current) for j in s.get("jobs", [])
     ]
@@ -1070,9 +1071,8 @@ async def answer(args: str) -> None:
 def together(b: BlockInfo) -> list[BlockInfo]:
     """The agents that were started one directly after the other, by one call."""
     every: list[BlockInfo] = list(app.blocks.get(app.current, {}).values())
-    j: int
-    i = j = next((n for n, x in enumerate(every) if x is b), None)  # ty: ignore[invalid-assignment]
-    if i is None:
+    i = j = next((n for n, x in enumerate(every) if x is b), -1)
+    if i < 0:
         return [b]
     while i and every[i - 1]["kind"] == "agent":
         i -= 1
@@ -1128,7 +1128,7 @@ def card(b: BlockInfo) -> tuple[None, None] | tuple[Text, Padding] | tuple[Text,
     if lead is not b:
         return None, None
     if len(run) <= CARDS:
-        b["md"] = app.said(b["name"]) or b.get("task")  # what y copies and q quotes
+        b["md"] = app.said(b["name"]) or b.get("task", "")  # what y copies and q quotes
         return title(b), Padding(inside(b), (0, 0, 0, 2))
     b["md"] = "\n\n".join(f"## {x['name']}\n\n{app.said(x['name']) or x.get('task')}" for x in run)
     every = [app.sessions[x["name"]] for x in run if x["name"] in app.sessions]

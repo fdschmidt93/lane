@@ -199,14 +199,16 @@ class Live:
             raise
         finally:
             self.here.change = outer
-        gone = {id(x) for x in change.gone}
         for r in self.registries:
             with r.lock:
+                change.gone += [x for x in r if stale(x)]  # also a timer that has set itself again meanwhile
+                gone = {id(x) for x in change.gone}
                 r[:] = self.ranked(
                     [x for x in [*r, *[x for q, x in change.came if q is r]] if id(x) not in gone]
                 )
-        _close(change.gone)
-        for x in change.gone:
+        ended = list({id(x): x for x in change.gone}.values())
+        _close(ended)
+        for x in ended:
             if (
                 x["src"][0] in (None, "__main__")
                 and (what := getattr(x.get("do"), "__qualname__", "")).isidentifier()

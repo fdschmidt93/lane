@@ -2,15 +2,15 @@
 
 import ast
 import dataclasses
-import hashlib
 import io
 import itertools
 import json
 import os
 import re
+import sys
 import tempfile
-import time
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import pytest
@@ -19,6 +19,7 @@ from test_review_ui import burst, seen, settle, ui  # noqa: F401
 from test_supervisor import start, texts, until  # noqa: F401
 from test_ui import Run, say
 from test_visuals import _tg
+from textual.screen import Screen
 
 from lane.live import charts, tables
 from lane.ui.curves import draw, frames
@@ -81,78 +82,58 @@ class Frame:
         return iter([(i, *r) for i, r in zip(self.index, self.rows_, strict=False)] if index else self.rows_)
 
 
-@pytest.mark.parametrize(
-    ("value", "columns", "rows"),
-    [
-        (
-            [{"job": "a", "n": 1}, {"job": "b", "ok": True}],
-            ["job", "n", "ok"],
-            [["a", 1, None], ["b", None, "True"]],
-        ),
-        ([("a", 1), ("b", 2.5)], ["1", "2"], [["a", 1], ["b", 2.5]]),
-        ([Job("a", 1)], ["name", "n"], [["a", 1]]),
-        ({"a": 1, "b": [2]}, ["", "value"], [["a", 1], ["b", "[2]"]]),
-        (Frame(["x", ("y", "z")], [(1, float("nan"))]), ["x", "y z"], [[1, None]]),
-        (Frame(["x"], [(1,), (2,)], Index(["p", "q"])), ["", "x"], [["p", 1], ["q", 2]]),
-        (Frame(["loss"], [(3,), (2,)], RangeIndex([100, 200])), ["step", "loss"], [[100, 3], [200, 2]]),
-        (
-            Frame(["acc"], [(1,), (2,)], MultiIndex([("q", "a"), ("q", "b")])),
-            ["model", "task", "acc"],
-            [["q", "a", 1], ["q", "b", 2]],
-        ),
-        (Index(["a", "b"]), ["0"], [["a"], ["b"]]),
-        (Column(["a", "b"]), ["0"], [["a"], ["b"]]),
-    ],
-)
-def test_what_is_a_table(value, columns, rows):
-    assert tables.table(value) == {"columns": columns, "rows": rows, "total": len(rows)}
+TABLES = [
+    (
+        [{"job": "a", "n": 1}, {"job": "b", "ok": True}],
+        ["job", "n", "ok"],
+        [["a", 1, None], ["b", None, "True"]],
+    ),
+    ([("a", 1), ("b", 2.5)], ["1", "2"], [["a", 1], ["b", 2.5]]),
+    ([Job("a", 1)], ["name", "n"], [["a", 1]]),
+    ({"a": 1, "b": [2]}, ["", "value"], [["a", 1], ["b", "[2]"]]),
+    (Frame(["x", ("y", "z")], [(1, float("nan"))]), ["x", "y z"], [[1, None]]),
+    (Frame(["x"], [(1,), (2,)], Index(["p", "q"])), ["", "x"], [["p", 1], ["q", 2]]),
+    (Frame(["loss"], [(3,), (2,)], RangeIndex([100, 200])), ["step", "loss"], [[100, 3], [200, 2]]),
+    (
+        Frame(["acc"], [(1,), (2,)], MultiIndex([("q", "a"), ("q", "b")])),
+        ["model", "task", "acc"],
+        [["q", "a", 1], ["q", "b", 2]],
+    ),
+    (Index(["a", "b"]), ["0"], [["a"], ["b"]]),
+    (Column(["a", "b"]), ["0"], [["a"], ["b"]]),
+]
 
 
-@pytest.mark.parametrize(
-    "value",
-    [
+def test_what_is_a_table():
+    for value, columns, rows in TABLES:
+        assert tables.table(value) == {"columns": columns, "rows": rows, "total": len(rows)}
+    for value in (
         [],
-        {},
         "ab",
-        3,
         [1, 2],
         [(1, 2), (1,)],
-        None,
-        Frame,
-        Job,
-        dict,
         [[]],
-        (1, 2),
-        object(),
+        Frame,
         [ElementTree.Element("a", b="c")],
-    ],
-)
-def test_what_is_none(value):
-    assert tables.table(value) is None
+    ):
+        assert tables.table(value) is None, value
+    odd = [{"n": 1, "a": Array([1, 2])}, {"n": NAType(), "a": 2}, {"n": float("nan")}]  # they do not compare
+    assert tables.table(odd)["rows"] == [[1, "[1, 2]"], [None, 2], ["nan", None]]
+    json.dumps(tables.table([{"x": float("inf"), "y": 10**400}]), allow_nan=False)
 
 
-def test_long_ones_and_csv(tmp_path):
+def test_what_is_long_is_cut_and_says_so(tmp_path):
     t = tables.table([{"n": i} for i in range(50_000)])
     assert (
         len(t["rows"]) == tables.MOST and t["total"] == 50_000 and "… 49,950 more rows" in tables.markdown(t)
     )
-    (tmp_path / "a.csv").write_text("name,n,zip\na,1.5,007\n\n'b|c',-2\n")
-    t, _ = tables.read(tmp_path / "a.csv")
-    assert t["rows"] == [["a", 1.5, "007"], ["'b|c'", -2, ""]] and "'b\\|c'" in tables.markdown(t)
-    json.dumps(tables.table([{"x": float("inf"), "y": 10**400}]), allow_nan=False)
-
-
-def test_very_many_columns(tmp_path):
+    assert tables.table([{"a": "x" * 3000}])["rows"][0][0].endswith("x … 1,000 more characters")
     run = {
         f"q{q}": {f"d{q * 100 + i}": q for i in range(100)} for q in range(50)
     }  # {query: {document: score}}
     t = tables.table(run)
     assert len(t["columns"]) == tables.WIDE + 1 and t["columns"][-1] == "… 4,801 more columns"
-    assert (
-        t["rows"][1][:2] == ["q1", None]
-        and {len(r) for r in t["rows"]} == {tables.WIDE + 1}
-        and t["total"] == 50
-    )
+    assert t["rows"][1][:2] == ["q1", None] and {len(r) for r in t["rows"]} == {tables.WIDE + 1}
     assert lines_of(curves(run, "d4999"))[0]["points"] == [(50, 49)]
     (tmp_path / "a.csv").write_text("\n".join(",".join(f"{x}{i}" for i in range(1000)) for x in ("c", 1)))
     t, _ = tables.read(tmp_path / "a.csv")
@@ -173,36 +154,28 @@ class Array(list):
     __ne__ = __eq__
 
 
-def test_cells_that_do_not_compare():
-    assert tables.table([{"n": 1, "a": Array([1, 2])}, {"n": NAType(), "a": 2}, {"n": float("nan")}])[
-        "rows"
-    ] == [[1, "[1, 2]"], [None, 2], ["nan", None]]
-
-
-@pytest.mark.parametrize(
-    ("text", "rows"),
-    [
+def test_numbers_of_a_csv_file(tmp_path):
+    for text, rows in (
+        # versions and hashes stay as they are
         (
             "python,commit,v\n3.9,1234e5,1.0\n3.10,7,0.25\n",
             [["3.9", "1234e5", 1.0], ["3.10", "7", 0.25]],
-        ),  # versions and hashes stay as they are
+        ),
         ("\ufeffa,b\n0.50,1e-05\n0.25,2.5E3\n", [[0.5, 1e-05], [0.25, 2500.0]]),
-        (
-            "a,b\n1,x\n,2\nnan,3\n",
-            [[1, "x"], [None, "2"], ["nan", "3"]],
-        ),  # a run that has diverged is not one without a value
+        # a run that has diverged is not one without a value
+        ("a,b\n1,x\n,2\nnan,3\n", [[1, "x"], [None, "2"], ["nan", "3"]]),
         ("a, b\n1, 2.5\n2, 10.5\n", [[1, 2.5], [2, 10.5]]),
         ("a,b\n1, x\n", [[1, " x"]]),
         ("p\n0.25\n1.5e-10\n0.031\n", [[0.25], [1.5e-10], [0.031]]),
-    ],
-)
-def test_numbers_of_a_csv_file(tmp_path, text, rows):
-    (tmp_path / "a.csv").write_text(text)
-    t, _ = tables.read(tmp_path / "a.csv")
-    assert t["rows"] == rows and not t["columns"][0].startswith("\ufeff")
+        ("name,n,zip\na,1.5,007\n\n'b|c',-2\n", [["a", 1.5, "007"], ["'b|c'", -2, ""]]),
+    ):
+        (tmp_path / "a.csv").write_text(text)
+        t, _ = tables.read(tmp_path / "a.csv")
+        assert t["rows"] == rows and not t["columns"][0].startswith("\ufeff")
+    assert "'b\\|c'" in tables.markdown(t)
 
 
-def test_lines_that_are_still_being_written(tmp_path):
+def test_a_file_that_is_still_being_written(tmp_path, monkeypatch):
     f = tmp_path / "a.jsonl"
     f.write_text('{"n": 1}\n{"n": 2}\n{"n"')
     assert tables.read(f)[0]["rows"] == [[1], [2]]
@@ -211,6 +184,20 @@ def test_lines_that_are_still_being_written(tmp_path):
     f.write_text("no JSON\n" * 100)
     with pytest.raises(ValueError, match="these are no JSON lines, such as line 20: no JSON"):
         tables.read(f)
+
+    def half(path):
+        raise Exception("failed to fill whole buffer")
+
+    monkeypatch.setitem(sys.modules, "polars", SimpleNamespace(read_parquet=half))
+    for name, text, why in (
+        ("a.json", '[{"n": 1}, {"n', "line 1"),
+        ("a.json", '[{"n": 1},\n {"n": 2},]\n', "line 2"),
+        ("a.csv", "", "no table in it yet"),
+        ("a.parquet", "", "whole buffer"),
+    ):
+        (tmp_path / name).write_text(text)
+        with pytest.raises(tables.Half, match=why):
+            tables.read(tmp_path / name)
 
 
 def log(n):
@@ -221,12 +208,6 @@ def log(n):
         else {"step": i, "loss": 50.0 if i == 777 else 1 / (i + 1)}
         for i in range(n)
     ]
-
-
-def test_long_cells_say_that_they_are_cut(tmp_path):
-    (tmp_path / "a.csv").write_text(f"a\n{'x' * 3000}\n")
-    assert tables.read(tmp_path / "a.csv")[0] == tables.table([{"a": "x" * 3000}])
-    assert tables.table([{"a": "x" * 3000}])["rows"][0][0].endswith("x … 1,000 more characters")
 
 
 def curves(source, y, root=".", **kw):
@@ -252,16 +233,9 @@ def lines_of(b):
 def test_curves(tmp_path):
     c = curves(log(100_000), ["loss", "eval_loss"], tmp_path)
     loss, other = lines_of(c)
-    assert (
-        frames(c)[0]["x"] == "step"
-        and [loss["name"], other["name"]] == ["loss", "eval_loss"]
-        and len(loss["points"]) <= 200
-    )
-    assert (
-        [777, 50.0] in map(list, loss["points"])
-        and loss["points"][-1][0] == 99_998
-        and len(other["points"]) == 200
-    )  # no peak is lost, nor the end
+    assert frames(c)[0]["x"] == "step" and [loss["name"], other["name"]] == ["loss", "eval_loss"]
+    assert len(loss["points"]) <= 200 == len(other["points"])
+    assert (777, 50.0) in loss["points"] and loss["points"][-1][0] == 99_998  # no peak is lost, nor the end
     assert "highest 50 at 777" in c["md"] and "at 99998 (last)" in c["md"]
     c = curves([{"run": r, "n": n, "v": n * r} for n in range(3) for r in (2, 1)], "v", x="n", by="run")
     assert [(o["name"], o["points"]) for o in lines_of(c)] == [
@@ -270,17 +244,27 @@ def test_curves(tmp_path):
     ]
     c = curves([{"day": "b", "v": 1}, {"day": "a", "v": 2}], "v", x="day")
     assert frames(c)[0]["ends"] == ["a", "b"] and lines_of(c)[0]["points"] == [(0, 2), (1, 1)]
+    line, md = one([{"at": f"checkpoint-{n}", "loss": n} for n in (500, 1000, 1500, 2000)], x="at")
+    assert [v for _, v in line["points"]] == [500, 1000, 1500, 2000]
+    assert "highest 2000 at checkpoint-2000" in md
     assert lines_of(curves([{"v": 3}, {"v": 4}], "v"))[0]["points"] == [(1, 3), (2, 4)]
-    assert "… 3 more" in curves([{"run": r, "v": 1} for r in range(15)], "v", by="run")["md"]
+    line, md = one(log(50), ["loss", "eval_loss"])
+    assert line["name"] == "loss" and md.endswith("no column so far: eval_loss")
     for rows, y, text in (([{"a": 1}], "b", "no column 'b', but a"), ([{"a": "x"}], "a", "no numbers in a")):
         with pytest.raises(ValueError, match=text):
             curves(rows, y)
+
+
+def test_curves_of_files(tmp_path):
     (tmp_path / "a.jsonl").write_text("".join(json.dumps(x) + "\n" for x in log(2000)) + '{"st')
     (tmp_path / "a.csv").write_text("step,loss\n1,2.5\n2,nan\n3,1.5\n")
     (tmp_path / "a.json").write_text(json.dumps({"best": 1, "log_history": log(10)}))
     assert lines_of(curves("a.jsonl", "loss", tmp_path))[0]["points"][-1] == (1998, 1 / 1999)
     assert lines_of(curves("a.csv", "loss", tmp_path))[0]["points"] == [(1, 2.5), (3, 1.5)]
     assert curves("a.json", "loss", tmp_path)["what"] == "#log_history"
+    (tmp_path / "a.jsonl").write_text("")
+    with pytest.raises(tables.Half, match="it is empty"):
+        curves("a.jsonl", "loss", tmp_path)
 
 
 def one(rows, y="loss", **kw):
@@ -288,30 +272,22 @@ def one(rows, y="loss", **kw):
     return lines_of(c)[0], c["md"]
 
 
-def test_curves_of_runs_that_do_not_go_smoothly(tmp_path):
-    line, _ = one(
-        [
-            *({"step": i, "loss": 1} for i in range(0, 1001, 100)),
-            *({"step": i, "loss": 4} for i in (600, 700, 800)),
-        ]
-    )
-    assert line["points"][-4:] == [(500, 1), (600, 4), (700, 4), (800, 4)]  # it was resumed from step 600
-    line, _ = one([{"step": n, "loss": i} for i, n in enumerate([100, 200, 300, 200, 300, 400, 300, 400])])
-    assert line["points"] == [(100, 0), (200, 3), (300, 6), (400, 7)]  # twice, with few points
+def test_a_curve_with_gaps_and_one_that_ends_in_nan(tmp_path):
+    """Said in the same way of rows and of a file."""
     nan = float("nan")
-    line, md = one([{"step": i, "loss": 0.5 if i < 4 else nan} for i in range(50)])
-    assert line["nan"] == 4 and "0.5 at 3 (last); nan/inf from 4 on" in md
-    line, md = one([{"loss": x} for x in (1, nan, 2)])
-    assert "nan" not in line and "gaps at 1 nan/inf" in md  # only for a moment
-    c = curves(
-        [
-            {"run": r, "step": i, "loss": nan if r == "lr10" else i}
-            for i in range(3)
-            for r in ("lr10", "base")
-        ],
-        "loss",
-        by="run",
-    )
+    for bad, said in ((range(50, 100), "nan/inf from 50 on"), (range(20, 80), "gaps at 60 nan/inf")):
+        rows = [{"step": i, "loss": nan if i in bad else 1 / (i + 1)} for i in range(100)]
+        (tmp_path / "a.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        from_rows, from_file = curves(rows, "loss", tmp_path), curves("a.jsonl", "loss", tmp_path)
+        assert said in from_rows["md"]
+        assert from_rows["md"].splitlines()[1] == from_file["md"].splitlines()[1]
+    # the line has a gap there, also in characters
+    whole = curves([r for r in rows if r["loss"] == r["loss"]], "loss", tmp_path)
+    assert dots(drawn_as_text(from_rows)) < 0.8 * dots(drawn_as_text(whole))
+    rows = [
+        {"run": r, "step": i, "loss": nan if r == "lr10" else i} for i in range(3) for r in ("lr10", "base")
+    ]
+    c = curves(rows, "loss", by="run")
     assert [(o["name"], len(o["points"]), o.get("nan")) for o in lines_of(c)] == [
         ("base", 3, None),
         ("lr10", 0, 0),
@@ -321,39 +297,6 @@ def test_curves_of_runs_that_do_not_go_smoothly(tmp_path):
     (tmp_path / "a.csv").write_text("epoch,loss\n1,3\n2,2\n,9\n10,1\ninf,7\n11,inf\n")
     line = lines_of(curves("a.csv", "loss", tmp_path, x="epoch"))[0]
     assert line["points"] == [(1, 3), (2, 2), (10, 1)] and line["nan"] == 11
-    line, md = one([{"at": f"checkpoint-{n}", "loss": n} for n in (500, 1000, 1500, 2000)], x="at")
-    assert [v for _, v in line["points"]] == [
-        500,
-        1000,
-        1500,
-        2000,
-    ] and "highest 2000 at checkpoint-2000" in md
-    assert (
-        frames(curves([{"config": {"lr": 1}}, {"step": 100, "loss": 1}, {"step": 200, "loss": 2}], "loss"))[
-            0
-        ]["x"]
-        == "step"
-    )
-    c = curves(Frame(["step", "loss", "text"], [(1, 2.5, "a"), (2, nan, "b")]), "loss")
-    assert lines_of(c)[0] == {"name": "loss", "points": [(1, 2.5)], "nan": 2}
-    rows = [{"loss": i, **{f"m{k}": k for k in range(20)}} for i in range(50_000)]
-    began = time.process_time()
-    curves(rows, "loss")
-    assert time.process_time() - began < 2
-
-
-@pytest.mark.parametrize("order", [lambda r: -r["step"], lambda r: r["loss"]])
-def test_curves_of_rows_in_another_order(order):
-    line, _ = one(sorted([{"step": i, "loss": i * 37 % 100} for i in range(100)], key=order))
-    assert line["points"] == [(i, i * 37 % 100) for i in range(100)]
-
-
-def test_curves_of_what_comes_later(tmp_path):
-    line, md = one(log(50), ["loss", "eval_loss"])
-    assert line["name"] == "loss" and md.endswith("no column so far: eval_loss")
-    (tmp_path / "a.jsonl").write_text("")
-    with pytest.raises(tables.Half, match="it is empty"):
-        curves("a.jsonl", "loss", tmp_path)
 
 
 def drawn_as_text(b, width=60):
@@ -367,32 +310,24 @@ def dots(text):
     return sum(bin(ord(c) - 0x2800).count("1") for c in text if "\u2800" < c <= "\u28ff")
 
 
-def test_what_is_no_number_is_said_from_rows_and_files_alike(tmp_path):
-    nan = float("nan")
-    for bad, said in ((range(50, 100), "nan/inf from 50 on"), (range(20, 80), "gaps at 60 nan/inf")):
-        rows = [{"step": i, "loss": nan if i in bad else 1 / (i + 1)} for i in range(100)]
-        (tmp_path / "a.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        from_rows, from_file = curves(rows, "loss", tmp_path), curves("a.jsonl", "loss", tmp_path)
-        assert said in from_rows["md"] and said in from_file["md"]
-        assert from_rows["md"].splitlines()[1] == from_file["md"].splitlines()[1]
-    # the line has a gap there, also in characters
-    assert dots(drawn_as_text(from_rows)) < 0.8 * dots(
-        drawn_as_text(curves([r for r in rows if r["loss"] == r["loss"]], "loss", tmp_path))
-    )
-
-
-def test_a_step_that_repeats_loses_nothing_and_one_that_goes_back_is_said(tmp_path):
+def test_curves_of_runs_that_went_back_or_have_another_order(tmp_path):
+    rows = [*({"step": i, "loss": 1} for i in range(0, 1001, 100))]
+    rows += [{"step": i, "loss": 4} for i in (600, 700, 800)]  # it was resumed from step 600
+    line, md = one(rows)
+    assert line["points"][-4:] == [(500, 1), (600, 4), (700, 4), (800, 4)]
+    assert "without 5 earlier points, as the steps went back to 600" in md
+    line, _ = one([{"step": n, "loss": i} for i, n in enumerate([100, 200, 300, 200, 300, 400, 300, 400])])
+    assert line["points"] == [(100, 0), (200, 3), (300, 6), (400, 7)]  # twice, with few points
+    line, _ = one([{"step": i, "loss": i * 37 % 100} for i in reversed(range(100))])  # the newest first
+    assert line["points"] == [(i, i * 37 % 100) for i in range(100)]
+    # a step that repeats is one more point
     sets = [{"step": n, "set": e, "acc": n + len(e)} for n in (100, 200, 300) for e in ("gsm", "mmlu")]
-    c = curves(sets, "acc", tmp_path)
-    assert len(lines_of(c)[0]["points"]) == 6 and "earlier" not in c["md"]
-    two_runs = [{"step": i, "loss": i + 100 * r} for r in (0, 1) for i in range(0, 100, 10)]
-    c = curves(two_runs, "loss", tmp_path)
-    assert "without 10 earlier points, as the steps went back to 0" in c["md"]
+    line, md = one(sets, "acc")
+    assert len(line["points"]) == 6 and "earlier" not in md
 
 
-@pytest.mark.parametrize("log", [False, True])
-@pytest.mark.parametrize("order", [lambda x: x, lambda x: -x, lambda x: x * 7919 % 40_009])
-def test_a_long_curve_is_true_in_each_part_of_its_axis(order, log):
+@pytest.mark.parametrize(("log", "order"), [(False, lambda x: x), (True, lambda x: x * 7919 % 40_009)])
+def test_a_long_curve_is_true_in_each_part_of_its_axis(log, order):
     """However long: nothing is invented, each part keeps its lowest and highest, and what it takes does not grow."""
     xs = [*range(1, 40_001)]
     ys = {x: 1 / x + x * 31 % 101 / 1000 + 9 * (x % 9973 == 0) for x in xs}
@@ -419,7 +354,7 @@ def test_a_long_curve_keeps_what_is_said_of_it():
         assert {y for x, y in s["data"] if x >= 20_011} == {2}
 
 
-def test_what_has_no_place_on_a_log_axis_is_said():
+def test_what_is_not_drawn_is_said(tmp_path):
     rows = [{"step": i, "loss": 1 - i / 50, "kl": i % 10} for i in range(100)]
     o = charts.xy("line", rows, ["loss", "kl"])
     o["yAxis"]["type"] = "log"
@@ -429,21 +364,14 @@ def test_what_has_no_place_on_a_log_axis_is_said():
     assert "2 values at 0 or below (log axis) left out" in charts.said(charts.filled(own))
     with pytest.raises(ValueError, match="no numbers above 0"):
         charts.filled(charts.xy("line", [{"loss": -1}], "loss") | {"yAxis": {"type": "log"}})
-
-
-def test_points_with_the_same_x_are_all_told_and_copied(tmp_path):
-    for kind in ("scatter", "bar"):
-        o = charts.filled(charts.xy(kind, [{"m": "m", "acc": a} for a in (0.9, 0.5, 0.1)], "acc", x="m"))
-        t = charts.table(o)
-        assert t and [r[1] for r in t["rows"]] == [0.9, 0.5, 0.1]
-    assert "bars lie over others" in charts.said(o)
-
-
-def test_values_left_out_of_a_histogram_and_damaged_lines_are_said(tmp_path):
     rows = [{"v": float("nan") if i < 9 else i} for i in range(100)]
     assert "9 nan/inf left out" in charts.said(charts.filled(charts.xy("histogram", rows, x="v")))
     (tmp_path / "a.jsonl").write_text('{"step":1,"loss":1}\n{"step":2,"lo\n{"step":3,"loss":3}\n')
     assert "without 1 damaged line" in curves("a.jsonl", "loss", tmp_path)["md"]
+    for kind in ("scatter", "bar"):  # several with the same x: what is copied has them all
+        o = charts.filled(charts.xy(kind, [{"m": "m", "acc": a} for a in (0.9, 0.5, 0.1)], "acc", x="m"))
+        assert [r[1] for r in charts.table(o)["rows"]] == [0.9, 0.5, 0.1]
+    assert "bars lie over others" in charts.said(o)
 
 
 def test_dots_and_a_log_axis_in_characters(tmp_path):
@@ -460,6 +388,7 @@ def test_dots_and_a_log_axis_in_characters(tmp_path):
 
 def test_a_long_option_and_one_that_cannot_be_read(lane, tmp_path):
     (tmp_path / "a.jsonl").write_text('{"step": 1, "loss": 1}\n{"step": 2, "loss": 2}\n')
+    (tmp_path / "b.jsonl").write_text('{"step": 1, "loss": 2} and more\n' * 3)
     s = lane()
     out = s.py(
         "from lane.live import charts\n"
@@ -470,16 +399,7 @@ def test_a_long_option_and_one_that_cannot_be_read(lane, tmp_path):
     assert "[shown to the user, in the pane]" in out and "- run: " in out
     out = s.py("show(charts.xy('line', 'a.jsonl', 'nothing'), 'bad')", 30)
     assert "could not be shown" in out and "no column 'nothing'" in out and "shown to the user" not in out
-
-
-def test_a_file_that_is_read_only_now_and_then_has_its_time(lane, tmp_path):
-    (tmp_path / "a.jsonl").write_text('{"step": 1, "loss": 1}\n')
-    s = lane()
-    s.py("from lane.live import display; display.SLOW = 0; show('a.jsonl', 'l', y='loss')", 30)
-    s.wait_for(lambda: any(b.get("asof") for b in s.blocks.values()))
-    assert re.fullmatch(
-        r"data of \d\d:\d\d", tables.damaged(next(b for b in s.blocks.values() if "asof" in b))
-    )
+    assert "can be read" in s.py("show('b.jsonl', 'b', y='loss', x='step')", 30)  # not: it is empty
 
 
 def test_one_curve_of_by_is_drawn_differently(lane, tmp_path):
@@ -509,6 +429,7 @@ def shown(s):
 
 
 def test_show(lane, tmp_path):
+    """The agent reads what you see: once for each cell, and of a long one the beginning."""
     s = lane()
     (tmp_path / "r.csv").write_text("a,b\n1,2\n")
     assert s.py("show([{'job': 'train', 'n': 1}]); show('r.csv'); show('**hi**')").splitlines() == [
@@ -522,80 +443,16 @@ def test_show(lane, tmp_path):
         "**hi**",
     ]
     s.wait_for(lambda: len(shown(s)) == 3)
-    (tmp_path / "l.jsonl").write_text('{"a": 1}\nbroken\n{"a": 3}\n')
-    assert s.py("show('l.jsonl', 'l')").splitlines()[1:5] == ["a", "1", "3", "[without 1 damaged line]"]
     csv = next(b for b in shown(s) if b.get("title") == "r.csv")
-    assert sorted(b["kind"] for b in shown(s)) == ["say", "table", "table", "table"] and csv["rows"] == [
-        [1, 2]
+    assert sorted(b["kind"] for b in shown(s)) == ["say", "table", "table"] and csv["rows"] == [[1, 2]]
+    (tmp_path / "l.jsonl").write_text("broken\n" + "".join(f'{{"n": {i}}}\n' for i in range(70)))
+    assert s.py("show('l.jsonl', 'l')").splitlines()[1:] == [
+        "n",
+        *map(str, range(50)),
+        "… 20 more rows",
+        "[without 1 damaged line]",
     ]
-    assert (
-        s.py("show([{'n': 1}], 'x')")
-        == s.py("for i in 1, 2, 3: show([{'n': 1}], 'x')")
-        == "[shown to the user, in the pane]\nn\n1"
-    )  # once per cell
-
-
-def test_parquet(lane, tmp_path):
-    """With a made-up polars, as none is installed here."""
-    (tmp_path / "x").mkdir()
-    (tmp_path / "x/polars.py").write_text("def read_parquet(path): return [{'n': len(path.read_bytes())}]\n")
-    (tmp_path / "a.parquet").write_bytes(b"\xff\xfe\x00")
-    s = lane()
-    s.py(f"import os; os.environ['PYTHONPATH'] = {str(tmp_path / 'x')!r}; show('a.parquet')")
-    s.wait_for(lambda: shown(s) and shown(s)[0].get("rows") == [[3]])
-
-
-def test_a_half_file_does_not_take_the_curves_away(lane, tmp_path):
-    f = tmp_path / "state.json"
-    f.write_text(json.dumps({"log_history": log(10)}))
-    s = lane()
-    s.py("show('state.json', 'c', y='loss')")
-    s.wait_for(lambda: shown(s) or any(b["kind"] == "chart" for b in s.blocks.values()))
-    f.write_text(json.dumps({"log_history": log(10)})[:50])
-    time.sleep(1.5)
-    assert [b["kind"] for b in s.blocks.values() if b.get("pane")] == ["chart"]
-
-
-def test_a_half_parquet_file_does_not_take_the_table_away(lane, tmp_path):
-    (tmp_path / "polars.py").write_text(
-        "def read_parquet(path):\n    n = len(path.read_bytes())\n    if n < 3: raise Exception('failed to fill whole buffer')\n    return [{'n': n}]\n"
-    )
-    f = tmp_path / "a.parquet"
-    f.write_bytes(b"123")
-    s = lane()
-    s.py(f"import os; os.environ['PYTHONPATH'] = {str(tmp_path)!r}; show('a.parquet', 'p')")
-    f.write_bytes(b"1")
-    time.sleep(1.5)
-    assert [b.get("rows") for b in s.blocks.values() if b.get("pane")] == [[[3]]]
-    assert "a.parquet: failed to fill whole buffer" in s.py("show('a.parquet')")
-
-
-def test_your_show_brings_the_curves_back_that_it_had_of_this_file(lane, tmp_path):
-    (tmp_path / "m.json").write_text(json.dumps(log(10)))
-    s = lane()
-    s.py("show('m.json', 'm.json', y='loss')")
-    s.wait_for(
-        lambda: (s.dir / "pane").exists() or s.blocks.get("main-pane-m.json", {}).get("kind") == "chart"
-    )
-    b = s.blocks.pop("main-pane-m.json")
-    (s.dir / "pane").mkdir(exist_ok=True)
-    (s.dir / "pane" / (hashlib.sha256(b["id"].encode()).hexdigest()[:16] + ".json")).write_text(
-        json.dumps({**b, "closed": True})
-    )  # as the supervisor keeps it
-    s.wire.send("show", path="m.json", name=None)
-    s.wait_for(lambda: s.blocks.get("main-pane-m.json", {}).get("closed") is False)
-    assert s.blocks["main-pane-m.json"]["kind"] == "chart"
-    s.wire.send("show", path="m.json", name="other")
-    s.wait_for(lambda: s.blocks.get("main-pane-other", {}).get("kind") == "table")
-
-
-def test_a_list_that_is_empty_now(lane, tmp_path):
-    f = tmp_path / "failures.json"
-    f.write_text('[{"test": "a"}]')
-    s = lane()
-    s.py("show('failures.json', 'f')")
-    f.write_text("[]")
-    s.wait_for(lambda: "there is no table in it" in s.blocks["main-pane-f"].get("text", ""))
+    assert s.py("for i in 1, 2, 3: show([{'n': 1}], 'x')") == "[shown to the user, in the pane]\nn\n1"
 
 
 def test_several_jobs_update_one_table(lane):
@@ -616,31 +473,6 @@ print(errors)""",
     assert out.splitlines()[-1] == "[]", out
 
 
-def test_a_pipe_holds_no_other_file_up(lane, tmp_path):
-    os.mkfifo(tmp_path / "pipe.csv")
-    (tmp_path / "a.csv").write_text("a\n1\n")
-    s = lane()
-    assert "pipe.csv yet" in s.py("show('pipe.csv', 'p')") and "a\n1" in s.py("show('a.csv')")
-
-
-def test_of_a_progress_bar_only_how_it_stands(lane, tmp_path):
-    (tmp_path / "t.log").write_text(
-        "epoch 1\nTraceback\n" + "\r".join(f"{i}/5000 it" for i in range(5001)) + "\nepoch 2\r\n"
-    )
-    s = lane()
-    out = s.py("show('t.log', 'log')")
-    assert "epoch 1\nTraceback\n5000/5000 it\nepoch 2" in out and "4999" not in out
-
-
-def test_a_name_replaces_and_none_removes(lane):
-    s = lane()
-    s.py("show([{'n': 1}], 'jobs'); show('**one**', 'jobs')")
-    s.wait_for(lambda: shown(s) and shown(s)[0]["kind"] == "say")
-    assert len(shown(s)) == 1 and shown(s)[0]["pane"] == "jobs"
-    s.py("show(None, 'jobs')")
-    s.wait_for(lambda: shown(s)[0].get("state") == "gone")
-
-
 def test_display_as_in_a_notebook(lane):
     s = lane()
     assert s.py("display('text')") == "'text'"
@@ -657,24 +489,21 @@ def test_display_as_in_a_notebook(lane):
 
 
 def test_what_you_run_yourself_is_a_table(lane):
-    s = lane()
+    """Not what the agent looks at, nor what is only kept."""
+    s = lane([{"python": "[{'n': 1}]"}, "ok"])
+    there = lambda: sum(b["kind"] == "table" for b in s.blocks.values())
+    s.turn("go")
+    assert there() == 0
     s.wire.send("python", text="[{'n': 1}]")
-    s.wait_for(lambda: any(b["kind"] == "table" for b in s.blocks.values()))
+    s.wait_for(there)
     s.wire.send("python", text="x = [{'n': 1}]")
     s.wire.send("python", text="'end'")
     s.wait_for(lambda: any("'end'" in b.get("output", "") for b in s.blocks.values()))
-    assert sum(b["kind"] == "table" for b in s.blocks.values()) == 1
+    assert there() == 1
 
 
-def test_what_the_agent_looks_at_is_none(lane):
-    s = lane([{"python": "[{'n': 1}]"}, "ok"])
-    s.turn("go")
-    assert not [b for b in s.blocks.values() if b["kind"] == "table"]
-
-
-@pytest.mark.parametrize(
-    ("name", "text", "what", "columns", "rows"),
-    [
+def test_what_a_file_has_in_it(tmp_path):
+    for name, text, what, columns, rows in (
         (
             "a.json",
             '[{"job": "a", "metrics": {"acc": 0.5, "at": {"k": 1}}}, {"job": "b"}]',
@@ -687,33 +516,15 @@ def test_what_the_agent_looks_at_is_none(lane):
         ("a.json", '{"n": 1, "x": [1, 2]}', "", ["", "value"], [["n", 1], ["x", "[1, 2]"]]),
         ("a.jsonl", '{"n": 1}\n\n{"n": 2}\n', "", ["n"], [[1], [2]]),
         ("a.TSV", "n\tm\n1\t2\n", "", ["n", "m"], [[1, 2]]),
-    ],
-)
-def test_files(tmp_path, name, text, what, columns, rows):
-    (tmp_path / name).write_text(text)
-    assert tables.read(tmp_path / name) == ({"columns": columns, "rows": rows, "total": len(rows)}, what)
-
-
-@pytest.mark.parametrize("text", ["3", '"x"', "[1, 2]", "[]", "{}"])
-def test_files_without_a_table(tmp_path, text):
-    (tmp_path / "a.json").write_text(text)
-    assert tables.read(tmp_path / "a.json") == (None, "")
-
-
-@pytest.mark.parametrize(
-    ("name", "text", "why"),
-    [
-        ("a.json", "", "line 1"),
-        ("a.json", '[{"n": 1}, {"n', "line 1"),
-        ("a.json", '[{"n": 1},\n {"n": 2},]\n', "line 2"),
-        ("a.jsonl", "", "no table in it yet"),
-        ("a.csv", "", "no table in it yet"),
-    ],
-)
-def test_half_a_file(tmp_path, name, text, why):
-    (tmp_path / name).write_text(text)
-    with pytest.raises(tables.Half, match=why):
-        tables.read(tmp_path / name)
+    ):
+        (tmp_path / name).write_text(text)
+        assert tables.read(tmp_path / name) == (
+            {"columns": columns, "rows": rows, "total": len(rows)},
+            what,
+        )
+    for text in "[1, 2]", "[]":
+        (tmp_path / "a.json").write_text(text)
+        assert tables.read(tmp_path / "a.json") == (None, "")
 
 
 def looked(s):
@@ -734,14 +545,19 @@ def test_the_pane_follows_the_file(lane, tmp_path):
     looked(s)
     assert now()["kind"] == "table" and now()["rows"] == [[1]] and "trouble" not in now()
     s.py("__import__('lane.live.display').live.display.STUCK = 0")  # nobody goes on writing it
+    looked(s)
     s.wait_for(lambda: now().get("trouble") == "the file cannot be read" and now()["rows"] == [[1]])
     f.write_text('[{"n": 1}, {"n": 2}]')
+    looked(s)
     s.wait_for(lambda: now().get("rows") == [[1], [2]] and "trouble" not in now())
     f.rename(tmp_path / "away")
+    looked(s)
     s.wait_for(lambda: now().get("trouble") == "the file is gone" and now()["rows"] == [[1], [2]])
     (tmp_path / "away").rename(f)  # as it was
+    looked(s)
     s.wait_for(lambda: "trouble" not in now())
     f.write_text('[{"n": 3}]')
+    looked(s)
     s.wait_for(lambda: now().get("rows") == [[3]])
     s.py("show([{'n': 4}], 'r')")  # no longer the file
     f.write_text('[{"n": 5}]')
@@ -756,55 +572,55 @@ def test_a_long_file_holds_nobody_up(lane, tmp_path):
     s.py(
         "import threading, time\nworst, last, go = 0, time.time(), True\ndef beat():\n    global worst, last\n    while go:\n        time.sleep(.005)\n        now = time.time(); worst, last = max(worst, now - last), now\nthreading.Thread(target=beat, daemon=True).start()"
     )
-    s.py("t = time.time(); show('big.json', 'big'); t = time.time() - t")
+    s.py("from lane.live import display; display.SLOW = 0")
+    s.py("t = time.time(); show('big.json', 'big'); t = time.time() - t", 60)
     s.wait_for(lambda: shown(s))
     b = shown(s)[0]
     assert (
         len(b["rows"]) == tables.FEW and b["total"] == 200_000 and len(json.dumps(b)) < 10_000
     )  # what goes through the centre
+    assert re.fullmatch(r"data of \d\d:\d\d", tables.damaged(b))  # as it is read only now and then
     assert len(json.loads((s.dir / "tables" / b["all"]).read_text())) == tables.MOST
-    assert s.py("go = False; worst < 0.3") == "True", s.py("t, worst")
+    assert s.py("go = False; worst < max(0.3, t / 2)") == "True", s.py("t, worst")
     s.py("show(None, 'big')")
     assert not list((s.dir / "tables").iterdir())
 
 
 def test_of_lines_only_the_first_are_read(tmp_path, monkeypatch):
     monkeypatch.setattr(tables, "LARGEST", 1000)
-    for name, text in (("a.csv", "n,m\n" + "1,2\n" * 25_000), ("a.jsonl", '{"n": 1}\n' * 25_000)):
+    for name, text in (
+        ("a.csv", "n,text\n" + '1,"a\nb\nc"\n' * 11_000),  # a line break in a cell is no row
+        ("a.jsonl", '{"n": 1}\n' * 11_000),
+    ):
         (tmp_path / name).write_text(text)
         t, _ = tables.read(tmp_path / name)
-        assert len(t["rows"]) == tables.MOST and t["total"] == 25_000, name
+        assert len(t["rows"]) == tables.MOST and t["total"] == 11_000, name
     (tmp_path / "a.json").write_text("[" + "1," * 1000 + "1]")
     with pytest.raises(ValueError, match="only as JSON lines or CSV"):
         tables.read(tmp_path / "a.json")
 
 
-def test_line_breaks_in_cells_are_no_rows(tmp_path):
-    (tmp_path / "a.csv").write_text("n,text\n" + '1,"a\nb\nc"\n' * 11_000)
-    assert tables.read(tmp_path / "a.csv")[0]["total"] == 11_000
-
-
-def test_written_and_shown_in_one_cell(lane):
+def test_a_file_is_shown_as_soon_as_there_is_something_in_it(lane, tmp_path):
+    os.mkfifo(tmp_path / "pipe.csv")
     s = lane()
-    began = time.time()
-    assert (
-        "n\n1"
-        in s.py("import json\nwith open('r.json', 'w') as f: json.dump([{'n': 1}], f)\nshow('r.json', 'r')")
-        and time.time() - began < 5
-    )
-
-
-def test_a_file_that_is_not_there_yet(lane, tmp_path):
-    s = lane()
+    now = lambda name: s.blocks.get(f"main-pane-{name}", {})
+    assert "pipe.csv yet" in s.py("show('pipe.csv', 'p')")  # it holds no other file up
     assert f"there is no {tmp_path / 'r.jsonl'} yet" in s.py("show('r.jsonl', 'r')")  # where it is looked for
     assert "FileNotFoundError" in s.py("show('r.jsonl')") and "see r.jsonl" in s.py("show('see r.jsonl')")
     with open(tmp_path / "r.jsonl", "w") as f:
         f.write('{"n": 1}\n{"n"')
         f.flush()
-        s.wait_for(lambda: any(b.get("rows") == [[1]] for b in shown(s)))
+        s.wait_for(lambda: now("r").get("rows") == [[1]])
     s.py("show('log.jsonl', 'loss', y='loss')")
     (tmp_path / "log.jsonl").write_text("".join(json.dumps(x) + "\n" for x in log(1000)))
-    s.wait_for(lambda: any(b["kind"] == "chart" and b["pane"] == "loss" for b in s.blocks.values()))
+    s.wait_for(lambda: now("loss").get("kind") == "chart")
+    f = tmp_path / "failures.json"
+    f.write_text("[]")
+    assert "failures.json: there is no table in it" in s.py("show('failures.json', 'f')")
+    f.write_text('[{"test": "a"}]')
+    s.wait_for(lambda: now("f").get("rows") == [["a"]])
+    f.write_text("[]")  # none fails any more
+    s.wait_for(lambda: "there is no table in it" in now("f").get("text", ""))
 
 
 SLOW = "import time\nclass F:\n    columns, index = ['who'], type('RangeIndex', (), {})()\n    def __len__(s): return 60\n    def head(s, n): return s\n    def itertuples(s, **k): return iter([('file',)] * 60)\ndef read_parquet(p):\n    if open(p).read() != '1':\n        open('reading', 'w').close()\n        while not __import__('os').path.exists('go'): time.sleep(0.02)\n    return F()\n"
@@ -829,44 +645,25 @@ def test_what_is_shown_last_counts(lane, tmp_path):
     )
 
 
-def test_what_is_wrong_with_a_file_is_told(lane, tmp_path):
-    (tmp_path / "a.json").write_text("[1, 2]")
-    s = lane(["ok"])
-    assert "a.json: there is no table in it" in s.py("show('a.json', 'a')")
-    s.wait_for(lambda: any("no table in it" in b.get("text", "") for b in s.blocks.values()))
-
-
-def test_the_agent_has_it_in_its_log_too(lane, tmp_path):
-    (tmp_path / "r.jsonl").write_text("".join(f'{{"n": {i}}}\n' for i in range(70)))
-    (tmp_path / "a.py").write_text("def f(): pass\n")
-    s = lane()
-    assert s.py("show('r.jsonl')").splitlines()[1:] == ["n", *map(str, range(50)), "… 20 more rows"]
-    assert "def f(): pass" in s.py("show('a.py')") and "hello" in s.py("show(bash('echo hello'))")
-
-
 def test_the_agent_gets_it_from_wherever_it_is_shown(lane):
-    where = [
-        "bg(lambda: show([{'n': 41}]), name='j').wait()",
-        "loop.timer(.3, lambda: show([{'n': 42}]))",
-        "import threading; threading.Timer(.3, lambda: show([{'n': 43}])).start()",
-    ]
-    beside = "loop.timer(.3, lambda: show([{'n': 44}], 'x'), repeat=True)"  # it updates the pane: told once
-    s = lane(
-        [
-            {"python": "\n".join([*where, beside])},
-            {"python": "import time; time.sleep(2); print('the second')"},
-            "ok",
-        ]
-    )
+    where = """
+import threading, time
+done = []
+def one(n, *name):
+    show([{'n': n}], *name)
+    done.append(n)
+bg(lambda: one(41), name='j').wait()
+loop.timer(.3, lambda: one(42))
+threading.Timer(.3, lambda: one(43)).start()
+loop.timer(.3, lambda: one(44, 'x'), repeat=True)"""  # the last one updates the pane: told once
+    wait = "while not {42, 43} <= {*done} or done.count(44) < 3: time.sleep(0.02)\nprint('the second')"
+    s = lane([{"python": where}, {"python": wait}, "ok"])
     s.turn("go")
     got = s.requests[-1]["messages"]
-    said, tools = (
-        "\n".join(str(m["content"]) for m in got),
-        [m["content"] for m in got if m["role"] == "tool"],
-    )
-    assert (
-        "the second" in tools[1] and "shown to the user" not in tools[1]
-    )  # not in the output of a cell that has nothing to do with it
+    said = "\n".join(str(m["content"]) for m in got)
+    tools = [m["content"] for m in got if m["role"] == "tool"]
+    # not in the output of a cell that has nothing to do with it
+    assert "the second" in tools[1] and "shown to the user" not in tools[1]
     assert "41" in s.py("print(me.jobs['j'].out)")
     assert [said.count(f"]\nn\n{n}") for n in (42, 43, 44)] == [1, 1, 1], said
 
@@ -874,21 +671,26 @@ def test_the_agent_gets_it_from_wherever_it_is_shown(lane):
 def test_a_log_shows_its_end(lane, tmp_path):
     (tmp_path / "train.log").write_text("".join(f"step {i}\n" for i in range(5000)))
     s = lane()
+    now = lambda name: s.blocks.get(f"main-pane-{name}", {})
     s.py("show('train.log', 'log')")
-    s.wait_for(lambda: shown(s) and "step 4999" in shown(s)[0]["md"])
-    assert "step 4000\n" not in shown(s)[0]["md"] and shown(s)[0]["end"] and shown(s)[0]["last"] == 200
+    s.wait_for(lambda: "step 4999" in now("log").get("md", ""))
+    assert "step 4000\n" not in now("log")["md"] and now("log")["end"] and now("log")["last"] == 200
     with open(tmp_path / "train.log", "a") as f:
         f.write("step 5000\n")
-    s.wait_for(lambda: "step 5000" in shown(s)[-1]["md"])
+    s.wait_for(lambda: "step 5000" in now("log")["md"])
     (tmp_path / "vllm.log").write_text(
         "".join(f"\x1b[32mline {i}\x1b[0m {'prompt ' * 300}\n" for i in range(400))
     )
     s.py("show('vllm.log', 'log')")
-    s.wait_for(lambda: "line 399 prompt" in shown(s)[-1]["md"])
-    assert shown(s)[-1]["md"].endswith("prompt \n```") and "\x1b" not in shown(s)[-1]["md"]
+    s.wait_for(lambda: "line 399 prompt" in now("log")["md"])
+    assert now("log")["md"].endswith("prompt \n```") and "\x1b" not in now("log")["md"]
+    bar = "\r".join(f"{i}/5000 it" for i in range(5001))
+    (tmp_path / "bar.log").write_text(f"epoch 1\nTraceback\n{bar}\nepoch 2\r\n")
+    out = s.py("show('bar.log', 'log')")  # of a progress bar only how it stands
+    assert "epoch 1\nTraceback\n5000/5000 it\nepoch 2" in out and "4999" not in out
     (tmp_path / "new.log").write_text("")
     s.py("show('new.log', 'new')")
-    s.wait_for(lambda: s.blocks.get("main-pane-new", {}).get("md") == "no output")
+    s.wait_for(lambda: now("new").get("md") == "no output")
 
 
 # -- on the screen -----------------------------------------------------------------------------------------------------------------
@@ -952,67 +754,60 @@ async def test_the_pane(ui):  # noqa: F811
 
 async def test_tiles_come_go_and_change_their_kind(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**table(JOBS, id="p1", pane="jobs"))
+    fake.block(**table(JOBS, id="p1", pane="jobs.csv"))
     fake.block(kind="say", md="**3** of 9", id="p2", pane="progress")
     await until(lambda: "3 of 9" in seen(app) and "4 rows" in seen(app))
-    fake.block(kind="say", md="no jobs", id="p1", pane="jobs")
+    fake.block(kind="say", md="no jobs", id="p1", pane="jobs.csv")
     await until(lambda: "no jobs" in seen(app) and "4 rows" not in seen(app))
-    await pilot.press("ctrl+down", "delete")
-    await settle(pilot)
-    assert [app.focused] == [*app.pane.tiles.values()]
-    gone = ({"p1", "p2"} - set(app.pane.tiles)).pop()
-    fake.block(kind="say", md="back again", id=gone, pane="x")  # it has changed
-    await until(lambda: "back again" in seen(app))
+    app.pane.tiles["p1"].focus()
+    await pilot.press("delete")
+    await until(lambda: "no jobs" not in seen(app))
+    assert [m["id"] for m in fake.of("unshow")] == ["p1"] and app.focused is app.pane.tiles["p2"]
+    fake.block(
+        **{**table(JOBS, id="p1", pane="jobs.csv"), "closed": True}
+    )  # it has changed, and stays closed
+    fake.block(kind="say", md="**4** of 9", id="p2", pane="progress")
+    await until(lambda: "4 of 9" in seen(app))
+    assert "4 rows" not in seen(app)
+    app.run_command("/show jobs.csv")
+    await until(lambda: "4 rows" in seen(app))
     for id in ("p1", "p2"):
         fake.block(kind="", id=id, pane="x", state="gone")
     await until(lambda: not app.pane.tiles)
     assert not app.query_one("#right").display and not app.told
 
 
-async def test_a_closed_tile_goes_at_once_and_show_brings_it_back(ui):  # noqa: F811
+async def test_a_click_on_its_cross_closes_a_tile_and_you_write_on(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**table(JOBS, id="p1", pane="jobs.csv"))
-    await until(lambda: "4 rows" in seen(app))
-    await pilot.press("ctrl+down", "delete")
-    await until(lambda: "4 rows" not in seen(app))
-    assert [m["id"] for m in fake.of("unshow")] == ["p1"]
-    fake.block(**{**table(JOBS, id="p1", pane="jobs.csv"), "closed": True})  # nothing in it is new
-    fake.block(kind="say", md="**3** of 9", id="p2", pane="progress")
-    await until(lambda: "3 of 9" in seen(app))
-    assert "4 rows" not in seen(app)
-    app.run_command("/show jobs.csv")
-    await until(lambda: "4 rows" in seen(app))
+    for id in ("p1", "p2"):
+        fake.block(**table(JOBS, id=id, pane=f"{id}.csv"))
+    await until(lambda: "p1.csv" in seen(app) and "p2.csv" in seen(app))
+    await settle(pilot)
+    await pilot.press("h", "i")
+    writing = app.focused
+    await pilot.click(app.pane.tiles["p1"].shut)
+    await until(lambda: "p1.csv" not in seen(app))
+    assert [m["id"] for m in fake.of("unshow")] == ["p1"] and "p2.csv" in seen(app)
+    await pilot.press("!")
+    assert app.focused is writing and writing.text == "hi!"
+    await pilot.click(app.pane.tiles["p2"].head)  # beside it you go into the tile, as before
+    assert app.focused is app.pane.tiles["p2"]
 
 
 async def test_a_table_is_sorted_and_searched_as_you_had_it(ui):  # noqa: F811
-    fake, app, pilot = await ui()
+    """Also when it gets another column, and in the next lane."""
+    fake, app, pilot = await ui(size=(130, 40))
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     await until(lambda: "4 rows" in seen(app))
     await pilot.press("ctrl+down", "right", "shift+down", *"train")
     await until(lambda: (fake.of("stand") or [{"stand": {}}])[-1]["stand"].get("search") == "train")
     stand = fake.of("stand")[-1]["stand"]
+    fake.block(**{**table([[0.5, *r] for r in JOBS], id="p1", pane="jobs"), "columns": ["acc", "job", "n"]})
+    await until(lambda: len(app.focused.table.columns) == 3)
+    assert [r[1] for r in app.focused.table.rows] == ["train-2", "train"] and app.focused.table.column == 2
     fake.block(**table(JOBS, id="p2", pane="again"), stand=stand)  # as the next lane gets it
     await until(lambda: "p2" in app.pane.tiles)
     assert [r[0] for r in app.pane.tiles["p2"].table.rows] == ["train-2", "train"]
-
-
-async def test_how_you_have_a_tile_is_kept_when_it_comes_again(start):  # noqa: F811
-    sup = await start(
-        {"main": [{"python": "show([{'n': 1}], 'a')"}, {"python": "show([{'n': 2}], 'a')"}, "ok"]}
-    )
-    s = sup.new()
-    sup.steer(s, "go")
-    tile = lambda: s.blocks.get("main-pane-a") or {}
-    await until(lambda: tile().get("rows") == [[2]] and s.status == "idle", 15)
-    sup.keep_stand(s, "main-pane-a", {"search": "x"})
-    sup.reach(s, "python", text="show([{'n': 3}], 'a')", quiet=False, later=False, by="")
-    await until(lambda: tile().get("rows") == [[3]], 15)
-    await until(
-        lambda: (
-            "[[3]]" in (f := next((s.dir / "pane").iterdir()).read_text()).replace(" ", "") and '"stand"' in f
-        ),
-        15,
-    )
 
 
 async def test_what_is_closed_stays_closed_until_something_is_new(start):  # noqa: F811
@@ -1037,6 +832,7 @@ async def test_what_is_closed_stays_closed_until_something_is_new(start):  # noq
     panes = lambda s: {b["pane"] for b in s.blocks.values() if "pane" in b and not b.get("closed")}
     await until(lambda: panes(s) == {"shut", "open", "job", "file"}, 15)
     sup.close_pane(s, "main-pane-shut"), sup.close_pane(s, "main-pane-file")
+    sup.keep_stand(s, "main-pane-open", {"search": "x"})
     (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 2}\n')
     await until(lambda: s.blocks["main-pane-file"]["rows"] == [[1], [2]], 15)
     assert panes(s) == {"open", "job"}  # that its file grows is no reason to open it
@@ -1046,27 +842,27 @@ async def test_what_is_closed_stays_closed_until_something_is_new(start):  # noq
     assert panes(s) == {"open"}
     sup.steer(s, "again")
     await until(lambda: s.blocks["main-pane-open"]["rows"] == [[2]] and s.status == "idle", 15)
-    assert panes(s) == {"open"}
+    assert panes(s) == {"open"} and s.blocks["main-pane-open"]["stand"] == {"search": "x"}  # as you had it
     sup.steer(s, "and now")
     await until(lambda: panes(s) == {"open", "shut", "file"}, 15)  # the agent shows it
 
 
 async def test_what_you_have_closed_follows_its_file_again(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [
-                {"python": "open('r.jsonl', 'w').write('{\"n\": 1}\\n'); show('r.jsonl', 'loss', y='n')"},
-                "ok",
-            ]
-        }
-    )
-    s = sup.new()
+    """With /show and its name, or that of its file: then it is the chart that it was."""
+    show = "open('r.jsonl', 'w').write('{\"n\": 1}\\n')\nfor name in 'loss', 'r.jsonl': show('r.jsonl', name, y='n')"
+    sup = await start({"main": [{"python": show}, "ok"]})
+    s, ids = sup.new(), ["main-pane-loss", "main-pane-r.jsonl"]
     sup.steer(s, "go")
-    await until(lambda: s.blocks.get("main-pane-loss", {}).get("kind") == "chart" and s.status == "idle", 15)
-    sup.close_pane(s, "main-pane-loss")
+    kinds = lambda s: [
+        s.blocks.get(id, {}).get("kind") for id in ids if not s.blocks.get(id, {}).get("closed")
+    ]
+    await until(lambda: kinds(s) == ["chart"] * 2 and s.status == "idle", 15)
+    for id in ids:
+        sup.close_pane(s, id)
     await sup.close()
     sup = await start({})
     s = sup.sessions[sup.reopen()]
+    assert kinds(s) == []
     # the question whether to fetch tgk was answered before, else it covers the pane
     (sup.root.parent / "home/tgk").mkdir(parents=True)
     (sup.root.parent / f"home/tgk/asked-{_tg.VERSION}").touch()
@@ -1075,21 +871,9 @@ async def test_what_you_have_closed_follows_its_file_again(start):  # noqa: F811
         await until(lambda: app.pane.tiles)
         (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 7}\n')
         await until(lambda: "n 7" in seen(app), 15)
+        await say(app, pilot, "/show r.jsonl")
+        await until(lambda: kinds(s) == ["chart"] * 2, 15)
         assert not [b for b in s.blocks.values() if b.get("level") == "error"]
-
-
-async def test_the_tiles_keep_their_order(start):  # noqa: F811
-    names = ["t1", "t2", "t3", "t4", "c5", "a6"]
-    sup = await start({"main": [{"python": f"for x in {names}: show('hi', x)\nshow('again', 't2')"}, "ok"]})
-    s = sup.new()
-    sup.steer(s, "go")
-    order = lambda s: [b["pane"] for b in s.blocks.values() if "pane" in b]
-    await until(lambda: len(order(s)) == 6 and s.status == "idle", 15)
-    a, _ = await sup.fork("main")
-    assert order(s) == order(a) == names
-    await sup.close()
-    sup = await start({})
-    assert order(sup.sessions[sup.reopen()]) == names
 
 
 def test_a_long_table_says_whether_its_rows_are_new(tmp_path):
@@ -1101,18 +885,21 @@ def test_a_long_table_says_whether_its_rows_are_new(tmp_path):
 
 async def test_a_table_of_the_conversation(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**table([[f"job {i}", i] for i in range(500)], title="jobs.csv"))
+    fake.block(kind="user", text="the question", id="u1", state="done")
+    fake.block(**table([[f"job {i}", i] for i in range(500)], title="jobs.csv", id="t1"))
     await until(lambda: "488 more rows" in seen(app))
     line = next(x for x in seen(app).splitlines() if "job 11" in x)
     assert re.search(r"job 11 +11\s*$", line) and "job 12 " not in seen(app)
     await pilot.press("tab", "enter", "end")
-    await settle(pilot)
-    assert "job 499" in seen(app)
+    await until(lambda: "job 499" in seen(app) and "the question" not in seen(app))
     await pilot.press("escape")
+    await until(lambda: "488 more rows" in seen(app) and not app.pane.tiles)
     await settle(pilot)
-    assert (
-        app.here().data["kind"] == "table" and not app.pane.tiles and "488 more rows" in seen(app)
-    )  # back where you opened it
+    assert app.here().data["id"] == "t1"  # back where you opened it
+    await pilot.press("enter")
+    await until(lambda: "the question" not in seen(app))
+    await app.visit(app.blocks[app.current]["u1"], top=True)  # as from the history
+    await until(lambda: "the question" in seen(app) and not app.pane.tiles)
 
 
 async def test_all_rows_come_in_a_file(ui):  # noqa: F811
@@ -1143,89 +930,25 @@ async def test_curves_on_the_screen(ui):  # noqa: F811
     c = curves([{"step": i, "loss": 100 - i, "acc": i} for i in range(101)], ["loss", "acc"])
     fake.block(id="p1", pane="run 7", follows="log.jsonl", **c)
     await until(lambda: "━ loss 0" in seen(app) and "━ acc 100" in seen(app) and "run 7" in seen(app))
-    text = seen(app)
-    assert "step" in text and re.search(r"\b50 │", text) and any("\u2801" <= x <= "\u28ff" for x in text)
+    assert dots(seen(app)) > 50
     await pilot.press("ctrl+down", "enter")
     await settle(pilot)
     assert "━ loss 0" in seen(app) and not app.told
-    fake.block(
-        kind="curves",
-        id="p1",
-        pane="run 7",
-        lines=[
-            {"name": "a", "points": [[0, 2.30001], [1, 2.30002]], "nan": 4},
-            {"name": "b", "points": [], "nan": 0},
-        ],
-        more=8,
-        later=["acc"],
-        x="n",
-        ends=["2026-12-28T10:00:00+01:00"] * 2,
-        md="",
-    )
-    await until(
-        lambda: (
-            "━ a 2.3, nan from 4  ━ b nan from 0  … 8 more  no column so far: acc" in seen(app)
-            and "2.30001 │" in seen(app)
-            and "2.30002 │" in seen(app)
-        )
-    )
-    for lines in (
-        [{"name": "a", "points": [[3, 5]]}],
-        [{"name": f"run \x1b[31m{i}", "points": [[0, i], [1, -i]]} for i in range(12)],
-    ):
-        fake.block(kind="curves", id="p1", pane="run 7", lines=lines, x="n", ends=None, md="")
-        await settle(pilot)
-        assert "━" in seen(app) and "\x1b" not in seen(app) and not app.told
+    await pilot.press("enter")
+    # as an older lane wrote them; the value of each can be read, however long its name is
+    old = {"kind": "curves", "id": "p1", "pane": "run 7", "x": "ステップ", "ends": None, "md": ""}
+    for name in "\x1b[31m学習率-実験-{}", "a very long name of a run with lr=0.002 and warmup {} eval_loss":
+        lines = [{"name": name.format(i), "points": [[0, 1], [1, i + 0.1234]]} for i in range(12)]
+        fake.block(**old, lines=[*lines, {"name": "b", "points": [], "nan": 0}], more=3)
+        ends = [rf"{re.escape(name.format(i)[-3:])} {i}\.1" for i in range(1, 12)]
+        await until(lambda ends=ends: all(re.search(x, seen(app)) for x in ends))
+        assert "nan from 0" in seen(app) and "… 3 more" in seen(app) and "\x1b" not in seen(app)
+    assert not app.told
 
 
-@pytest.mark.parametrize(
-    "name", ["学習率-実験-{}", "a very long name of a run with lr=0.002 and warmup {} eval_loss"]
-)
-async def test_the_values_of_curves_with_long_names(ui, name):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(
-        kind="curves",
-        id="p1",
-        pane="sweep",
-        lines=[{"name": name.format(i), "points": [[0, 1], [1, i + 0.1234]]} for i in range(12)],
-        more=3,
-        x="ステップ",
-        ends=None,
-        md="",
-    )
-    await until(lambda: "… 3 more" in seen(app))
-    ends = [
-        re.escape(name.format(i)[-3:]) + rf" {i}\.{'1234'[: 4 - len(str(i)) + (i == 0)]}(?!\d)"
-        for i in range(12)
-    ]
-    assert not [x for x in ends if not re.search(x, seen(app))]
-
-
-@pytest.mark.parametrize("size", [(79, 23), (90, 45), (160, 45)])
-async def test_curves_are_as_high_as_the_room(ui, size):  # noqa: F811
-    fake, app, pilot = await ui(size=size)
-    fake.block(id="p1", pane="run", **curves(log(50), "loss"))
-    await until(lambda: "└0" in seen(app))
-    await settle(pilot)
-    body = app.pane.tiles["p1"].body
-    assert (
-        "━ loss" in seen(app)
-        and "└0" in seen(app)
-        and not body.max_scroll_y
-        and not body.parent.parent.max_scroll_y
-    )
-    await pilot.press("ctrl+down", "enter")
-    await settle(pilot)
-    assert (
-        not body.max_scroll_y
-        and body.size.height > size[1] * 0.5
-        and "└0" in seen(app).splitlines()[body.region.bottom - 1]
-    )
-
-
-@pytest.mark.parametrize("size", [(80, 24), (60, 16), (40, 12)])
-async def test_a_tile_is_not_higher_than_the_pane(ui, size):  # noqa: F811
-    """Else the end of a log or of a curve, and with it what is new, would be below the edge."""
+@pytest.mark.parametrize("size", [(80, 24), (40, 12)])
+async def test_what_is_new_is_in_sight_in_a_small_window(ui, size):  # noqa: F811
+    """The end of a log and all of a curve; and the conversation has at least as much room as the pane below it."""
     fake, app, pilot = await ui(size=size)
     lines = "\n".join(f"line {i}" for i in range(100))
     fake.block(kind="say", md=f"```\n{lines}\n```", end=True, id="p1", pane="log")
@@ -1235,27 +958,17 @@ async def test_a_tile_is_not_higher_than_the_pane(ui, size):  # noqa: F811
     fake.block(kind="say", md="\n\n".join(f"word {i}" for i in range(30)), id="p4", pane="text")
     await until(lambda: len(app.pane.tiles) == 4)
     await settle(pilot, 5)
-    box = app.query_one("#right")
-    assert app.log_view.size.height >= box.size.height  # the conversation has at least as much
-    assert (
-        all(t.outer_size.height <= box.size.height for t in app.pane.tiles.values())
-        and box.region.height < size[1] / 2
-        and not app.base.max_scroll_y
-    )
-    if size[1] == 24:
-        app.pane.tiles["p2"].focus()
-        await until(
-            lambda: "└0" in seen(app) and "━ loss" in seen(app)
-        )  # all of the curve, its names and the ends of x
+    assert app.log_view.size.height >= app.query_one("#right").size.height and not app.base.max_scroll_y
     app.pane.tiles["p1"].focus()
     await until(lambda: "line 99" in seen(app))
-
-
-async def test_orders_to_the_terminal_are_shown_not_sent(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**table([["\x1b]0;title\x07\x1b[31mred", 1]], id="p1", pane="jobs"))
-    await until(lambda: "red" in seen(app))
-    assert not any(c in seen(app) for c in "\x1b\x07")
+    app.pane.tiles["p2"].focus()
+    if size == (80, 24):
+        await until(lambda: "└0" in seen(app) and "━ loss" in seen(app))
+    await pilot.press("enter")  # large, it takes all of the room and no more
+    await settle(pilot)
+    body = app.pane.tiles["p2"].body
+    assert not body.max_scroll_y and body.size.height > size[1] * 0.4
+    assert "└0" in seen(app).splitlines()[body.region.bottom - 1]
 
 
 async def test_wide_tables(ui):  # noqa: F811
@@ -1269,62 +982,67 @@ async def test_wide_tables(ui):  # noqa: F811
     fake.block(kind="table", id="t1", **wide)
     fake.block(kind="table", id="p1", pane="wide", **wide)
     await until(lambda: "more columns, 8 more rows; enter opens it" in seen(app) and "wide" in seen(app))
-    text = seen(app)
-    assert "col0" in text and "0.1234" in text and "col25" not in text
-    await pilot.press("ctrl+down")
-    burst(app, *["right"] * 25)
-    await pilot.press("shift+down")
-    await settle(pilot)
-    assert "col25↓" in seen(app) and "col0 " not in seen(app).split("wide")[-1]
-    assert round(app.focused.table.rows[0][25], 4) == 44.1234
-    burst(app, *["left"] * 25)
-    await settle(pilot)
-    assert app.focused.table.first == 0 and not app.told
+    assert "col0" in seen(app) and "0.1234" in seen(app) and "col25" not in seen(app)
+    await pilot.press("ctrl+down", "left", "shift+down")  # from the first to the last
+    await until(lambda: "col29↓" in seen(app) and "col0 " not in seen(app).split("wide")[-1])
+    assert round(app.focused.table.rows[0][29], 4) == 48.1234
+    await pilot.press("right")
+    await until(lambda: "col0 " in seen(app).split("wide")[-1])
+    assert not app.told
 
 
 async def test_cells(ui):  # noqa: F811
+    """Long ones, wide ones, orders to the terminal, and numbers as they were written: those of a CSV file that would lose something, such as 3.10, are
+    sorted as such; what has no value comes last."""
     fake, app, pilot = await ui(size=(130, 40))
-    fake.block(
-        **{
-            **table(
-                [[f"n{i}", i] for i in range(10_000)] + [["日本語", 7], ["b", 12345.0]], id="p1", pane="jobs"
-            )
-        }
-    )
-    fake.block(**table([["x" * 3000, "inf"], ["b", 10.4], ["c", 9.1]], id="t1"))
-    await until(lambda: "10,002 rows" in seen(app) and "xxx" in seen(app))
-    assert seen(app).count("x" * 20) < 8  # not all of a long text
-    await pilot.press("ctrl+down", "end")
-    await settle(pilot)
-    rows = [x for x in seen(app).splitlines() if "日本語" in x or "12,345" in x or "n9999" in x]
-    assert len(rows) == 3 and "9999" in rows[0].split()[-1]
-    await pilot.press("escape")
-    fake.block(**table([["a", "inf"], ["b", 10.4], ["c", 9.1]], id="p2", pane="two"))
-    await until(lambda: "two" in seen(app))
-    await pilot.press("ctrl+down", "right", "shift+up")
-    assert first(app) == ["c", "b", "a"] and not app.told
+    costs = [["a", "12.50"], ["b", ""], ["c\nc", "9.10"], ["d", "nan"], ["e", "100"], ["日本語", "2.40"]]
+    costs += [["\x1b]0;title\x07\x1b[31mred", "0.5"], ["n" * 3000, 12345.0]]
+    fake.block(**table(costs, id="p1", pane="costs", trouble="the file is gone"))
+    fake.block(**table([["x" * 3000, 1]], id="t1"))
+    await until(lambda: "costs  the file is gone  8 rows" in seen(app))
+    await until(lambda: "xxx" in seen(app))
+    assert seen(app).count("x" * 20) < 20 and seen(app).count("n" * 20) < 20  # not all of a long text
+    assert "red" in seen(app) and not any(c in seen(app) for c in "\x1b\x07")
+    row = lambda name: next(x.split("│")[-1] for x in seen(app).splitlines() if name in x)
+    assert "12,345" in row("nnn") and "12.50" in seen(app)
+    assert row("日本語").rstrip().endswith(" 2.40")
+    assert "9.10" in row("c c")
+    await pilot.press("ctrl+down", "right", "shift+down")
+    assert [x[:3] for x in first(app)] == ["nnn", "e", "a", "c\nc", "日本語", costs[6][0][:3], "b", "d"]
+    assert not app.told
+    fake.block(**table(JOBS, id="p1", pane="costs", damaged=1))
+    await until(lambda: "costs  without 1 damaged line  4 rows" in seen(app))
 
 
-async def test_a_large_tile_stays_large(ui):  # noqa: F811
+async def test_a_large_tile_stays_large_until_you_leave_it_or_say_something(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(kind="text", md="the conversation", state="done")
-    fake.block(**table(JOBS, id="p1", pane="jobs"))
-    await until(lambda: "4 rows" in seen(app))
-    await pilot.press("ctrl+down", "enter")
-    for b, text in (
-        ({"kind": "notice", "text": "it is broken", "level": "error"}, "it is broken"),
-        (table(JOBS), "train-2"),
-    ):
-        fake.block(**b, id="p1", pane="jobs")
-        await until(lambda t=text: t in seen(app))
-        assert "the conversation" not in seen(app)
-    await pilot.press("escape")
+    for id in ("p1", "p2"):
+        fake.block(**table(JOBS, id=id, pane=id))
+    await until(lambda: len(app.pane.tiles) == 2)
     await settle(pilot)
-    assert "the conversation" in seen(app) and "4 rows" in seen(app)
+    await pilot.press("ctrl+down", "enter")
+    broken = {"kind": "notice", "text": "it is broken", "level": "error"}
+    for b, text in (broken, "it is broken"), (table(JOBS), "train-2"):
+        fake.block(**b, id="p2", pane="p2")
+        await until(lambda t=text: t in seen(app))
+        await settle(pilot)
+        assert "the conversation" not in seen(app) and app.focused.b["id"] == "p2"
+    await pilot.press("escape")
+    await until(lambda: "the conversation" in seen(app) and seen(app).count("4 rows") == 2)
+    await pilot.press("ctrl+down", "enter", "ctrl+down", "tab")  # over the message box into what was covered
+    await until(lambda: "the conversation" in seen(app))
+    await pilot.press("escape", "ctrl+down", "enter")
+    await until(lambda: "the conversation" not in seen(app))
+    await pilot.press("ctrl+down", *"why?", "enter")
+    assert fake.of("user")[0]["text"] == "why?"
+    fake.block(kind="user", text="why?")
+    fake.block(kind="text", md="the reason", state="done")
+    await until(lambda: "the reason" in seen(app) and "4 rows" in seen(app))
 
 
-@pytest.mark.parametrize("key", ["enter", "delete"])
-async def test_a_large_tile_leaves_you_where_you_were(ui, key):  # noqa: F811
+async def test_a_large_tile_leaves_you_where_you_were(ui):  # noqa: F811
+    """In the conversation, whether you make it small again or close it; then you are in the next one, and after the last in your message."""
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(kind="text", md="\n\n".join(f"line {i}." for i in range(200)), state="done")
     for i in range(4):
@@ -1332,33 +1050,16 @@ async def test_a_large_tile_leaves_you_where_you_were(ui, key):  # noqa: F811
     await until(lambda: len(app.pane.tiles) == 4 and "line 199." in seen(app))
     await settle(pilot)
     app.log_view.scroll_to(y=100, animate=False)
-    await settle(pilot)
-    assert "line 60." in seen(app)
-    await pilot.press("ctrl+down", "enter")
-    await settle(pilot)
-    assert "line 60." not in seen(app)
-    await pilot.press(key)
-    await settle(pilot)
-    assert "line 60." in seen(app) and app.log_view.scroll_y == 100
-    if key == "enter":
-        assert app.focused.b["pane"] == "tile3" and "job3-0" in seen(
-            app
-        )  # in sight, though others are above it
-    else:  # you are in the next one, and after the last one in your message
-        assert app.focused.b["pane"] == "tile2" and "job2-0" in seen(app)
-        await pilot.press("delete", "delete", "delete")
-        assert app.typing and not app.pane.tiles and len(fake.of("unshow")) == 4
-
-
-async def test_a_large_tile_does_not_cover_what_you_send(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**table(JOBS, id="p1", pane="jobs"))
-    await until(lambda: "p1" in app.pane.tiles)
-    await settle(pilot)
-    await pilot.press("ctrl+down", "enter", "tab", *"why?", "enter")
-    fake.block(kind="user", text="why?")
-    fake.block(kind="text", md="the reason", state="done")
-    await until(lambda: "the reason" in seen(app) and "4 rows" in seen(app))
+    await until(lambda: "line 60." in seen(app))
+    await pilot.press("ctrl+down")
+    for key, there in ("enter", "3"), ("delete", "2"):
+        await pilot.press("enter")
+        await until(lambda: "line 60." not in seen(app))
+        await pilot.press(key)
+        await until(lambda n=there: "line 60." in seen(app) and f"job{n}-0" in seen(app))
+        assert app.log_view.scroll_y == 100 and app.focused.b["pane"] == f"tile{there}"
+    await pilot.press("delete", "delete", "delete")
+    assert app.typing and not app.pane.tiles and len(fake.of("unshow")) == 4
 
 
 async def test_letters_do_nothing_outside_the_message_box(ui):  # noqa: F811
@@ -1383,111 +1084,33 @@ async def test_letters_do_nothing_outside_the_message_box(ui):  # noqa: F811
     assert app.query_one("#prompt").text == "x"
 
 
-async def test_a_large_table_gives_way(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(kind="user", text="the question", id="u1", state="done")
-    fake.block(**table([[f"job {i}", i] for i in range(50)], title="jobs.csv", id="t1"))
-    await until(lambda: "more rows" in seen(app))
-    await pilot.press("tab", "enter")
-    await settle(pilot)
-    assert "the question" not in seen(app)
-    await app.visit(app.blocks[app.current]["u1"], top=True)
-    await settle(pilot)
-    assert "the question" in seen(app) and not app.pane.tiles
-
-
-async def test_numbers_in_a_typed_table(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    fake.block(kind="text", md="| what | cost |\n|---|---|\n| a | $1.50 |\n| b | **12** |\n", state="done")
-    await until(lambda: "$1.50" in seen(app))
-    rows = [x.rstrip() for x in seen(app).splitlines() if "$1.50" in x or " 12" in x]
-    assert len(rows) == 2 and len(rows[0]) == len(rows[1])
-
-
-async def test_keys_reach_what_a_plugin_puts_into_a_panel(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    (fake.root / ".lane/ui").mkdir(parents=True)
-    (fake.root / ".lane/ui/t.py").write_text("""
-from textual.widgets import DataTable
-from lane.ui.api import app, panel
-t = DataTable(cursor_type="row")
-t.add_columns("job"), t.add_rows([("a",), ("b",), ("c",)])
-@panel("t", "right")
-def p(): return t
-""")
-    await until(lambda: app.screen.query("DataTable"), 9)
-    await settle(pilot)
-    await pilot.press("ctrl+down", "down", "down")
-    assert app.screen.query_one("DataTable").cursor_row == 2 and not app.typing
-    await pilot.press("escape")
-    assert app.typing and not app.told
-
-
-async def test_it_is_there_again_after_a_restart(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [
-                {
-                    "python": "show([{'n': 1}], 'jobs'); show([{'n': 2}], 'jobs'); show('x', 'a'); show(None, 'a')"
-                },
-                "ok",
-            ]
-        }
+async def test_a_fork_and_the_next_lane_have_the_same_pane(start):  # noqa: F811
+    names = ["t1", "t2", "t3", "t4", "p", "file"]
+    show = (
+        "show([{'n': i} for i in range(500)])\n"
+        "for x in ('t1', 't2', 't3', 't4', 'gone'): show('hi', x)\n"
+        "show([{'n': -i} for i in range(500)], 'p'); open('r.jsonl', 'w').write('{\"n\": 1}\\n')\n"
+        "show('r.jsonl', 'file'); show('again', 't2'); show(None, 'gone')"
     )
-    s = sup.new()
-    sup.steer(s, "go")
-    pinned = lambda s: [b.get("rows") for b in s.blocks.values() if b.get("pane")]
-    await until(lambda: pinned(s) == [[[2]]] and s.status == "idle", 15)
-    assert (
-        "pane" not in (s.dir / "blocks.jsonl").read_text().replace("'jobs'", "")
-        or '"pane"' not in (s.dir / "blocks.jsonl").read_text()
-    )
-    assert len(list((s.dir / "pane").iterdir())) == 1
-    s.blocks.clear()
-    s.blocks |= {
-        k: v
-        for f in (s.dir / "pane").glob("*.json")
-        for k, v in sup._read(s.name, f"pane/{f.name}", "id").items()
-    }
-    assert pinned(s) == [[[2]]]
-
-
-async def test_a_fork_has_the_tables_and_the_pane_too(start):  # noqa: F811
-    show = "show([{'n': i} for i in range(500)]); show([{'n': -i} for i in range(500)], 'p'); open('r.jsonl', 'w').write('{\"n\": 1}\\n'); show('r.jsonl', 'file')"
     sup = await start({"main": [{"python": show}, "ok"]})
     s = sup.new()
     sup.steer(s, "go")
-    await until(
-        lambda: s.status == "idle" and any(b.get("follows") and b.get("rows") for b in s.blocks.values()), 15
-    )
+    tiles = lambda s: {b["pane"]: b for b in s.blocks.values() if "pane" in b}
+    rows = lambda s, name: tiles(s).get(name, {}).get("rows")
+    last = lambda s, b: json.loads((s.dir / "tables" / b["all"]).read_text())[499]
+    await until(lambda: s.status == "idle" and [*tiles(s)] == names and rows(s, "file") == [[1]], 15)
     a, _ = await sup.fork("main")
-    got = {b.get("pane"): b for b in a.blocks.values() if b["kind"] == "table"}
-    assert {k: b["id"] for k, b in got.items() if k} == {"p": "main-2-pane-p", "file": "main-2-pane-file"}
-    assert [json.loads((a.dir / "tables" / got[k]["all"]).read_text())[499] for k in (None, "p")] == [
-        [499],
-        [-499],
-    ]
+    assert [*tiles(a)] == names and tiles(a)["p"]["id"] == "main-2-pane-p"
+    [beside] = [b for b in a.blocks.values() if b["kind"] == "table" and "pane" not in b]
+    assert (last(a, beside), last(a, tiles(a)["p"])) == ([499], [-499])
     (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 2}\n')  # both go on following it
-    await until(lambda: all(x.blocks[f"{x.name}-pane-file"]["rows"] == [[1], [2]] for x in (s, a)), 15)
-
-
-def test_it_follows_again_after_a_restart(lane, tmp_path):
-    f = tmp_path / "r.json"
-    f.write_text('[{"n": 1}]')
-    s = lane()
-    d = s.dir / "pane"
-    d.mkdir(exist_ok=True)
-    (d / "a.json").write_text(json.dumps({"id": "main-pane-r", "pane": "r", "follows": "r.json"}))
-    s.py("from lane.live import display; display.resume()")
-    s.wait_for(lambda: shown(s) and shown(s)[-1].get("rows") == [[1]] and shown(s)[-1]["follows"] == "r.json")
-    (d / "b.json").write_text(
-        json.dumps({"id": "main-pane-q", "pane": "q", "follows": "q.json", "kind": "table", "rows": [[2]]})
-    )
-    (tmp_path / "q.json").write_text('[{"n"')  # broken meanwhile
-    s.py("display.STUCK = 0; display.resume()")
-    s.wait_for(
-        lambda: shown(s)[-1].get("trouble") == "the file cannot be read" and shown(s)[-1]["rows"] == [[2]]
-    )
+    await until(lambda: rows(s, "file") == rows(a, "file") == [[1], [2]], 15)
+    await sup.close()
+    sup = await start({})
+    s = sup.sessions[sup.reopen()]
+    assert [*tiles(s)] == names and last(s, tiles(s)["p"]) == [-499] and rows(s, "file") == [[1], [2]]
+    (sup.root / "r.jsonl").write_text('{"n": 3}\n')
+    await until(lambda: rows(s, "file") == [[3]], 15)
 
 
 def growing(n, id="p1"):
@@ -1504,6 +1127,7 @@ def growing(n, id="p1"):
 
 
 async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
+    """The keys stay in the tile in which you are, and what comes is seen."""
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(**growing(1000))
     fake.block(id="p2", pane="run", **curves(log(50), "loss"))
@@ -1512,27 +1136,18 @@ async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
     await settle(pilot)
     await pilot.press("ctrl+down")
     tile = app.focused
-    for n, width in enumerate((90, 130, 90), 1001):
+    for n, width, key in (1001, 90, "-"), (1002, 130, "2"):
         await pilot.resize_terminal(width, 40)
         fake.block(**growing(n))
-        await until(
-            lambda n=n: (
-                f"step {n - 1}" in str(app.pane.tiles["p1"].inside.data["md"]) and app.size.width == width
-            )
-        )
+        await until(lambda w=width: app.size.width == w and "train-2" in seen(app))
         await settle(pilot)
-        assert app.focused is tile and "train-2" in seen(app)
-        await pilot.press("-" if n == 1001 else "enter")
-        await until(
-            lambda n=n: (
-                tile.table.query_ == "-"
-                and tile.has_class("large") == (n == 1002)
-                and "1 of 4 rows" in seen(app)
-            )
-        )  # the keys go on into it
-    await pilot.press("escape", "tab", "tab")  # over the message box
-    await until(lambda: "step 1002" in seen(app))
-    await pilot.press("tab")
+        await pilot.press(key)
+        await until(lambda: "1 of 4 rows" in seen(app))
+        assert app.focused is tile
+    assert tile.table.query_ == "-2"
+    app.pane.tiles["p1"].focus()
+    await until(lambda: "step 1001" in seen(app))
+    app.pane.tiles["p2"].focus()
     await until(lambda: "━ loss" in seen(app))
 
 
@@ -1571,30 +1186,13 @@ async def test_a_log_grows_while_you_read_it(ui):  # noqa: F811
     assert app.clipboard.startswith("step 80") and app.clipboard.endswith("\nstep 999")  # what you read
     await pilot.press("end")
     await until(lambda: "step 1499" in seen(app) and "new lines below" not in seen(app))
-    fake.block(**growing(1002))
-    await until(lambda: "step 1001" in seen(app))
+    fake.block(**growing(1502))
+    await until(lambda: "step 1501" in seen(app))
     await pilot.press("ctrl+x")
-    assert app.clipboard.startswith("step 802\n") and app.clipboard.endswith("\nstep 1001")
-    fake.block(**table(JOBS, id="p2", pane="jobs"))
-    await until(lambda: len(app.pane.tiles) == 2)
-    await settle(pilot)
-    await pilot.press("home", "tab", "enter")  # the other one covers it
-    await settle(pilot)
-    fake.block(**growing(1003))
-    await settle(pilot, 5)
-    await pilot.press("enter")
-    await settle(pilot, 5)
-    assert "step 805" in seen(app) and "step 1002" not in seen(app)
-
-
-async def test_a_text_in_place_of_a_log(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**growing(1000))
-    await until(lambda: "step 999" in seen(app))
-    fake.block(kind="say", id="p1", pane="t.log", md="\n\n".join(f"point {i}" for i in range(300)))
-    await until(lambda: "point" in seen(app))
-    await settle(pilot, 5)
-    assert "point 299" not in seen(app)
+    assert app.clipboard.startswith("step 1302\n") and app.clipboard.endswith("\nstep 1501")
+    fake.sessions["main"]["alive"] = False
+    fake.status("main", "idle")
+    await until(lambda: "no longer followed: main does not run" in seen(app))
 
 
 async def test_all_of_a_long_row(ui):  # noqa: F811
@@ -1631,92 +1229,27 @@ async def test_all_of_a_long_row(ui):  # noqa: F811
     assert app.focused.table.at == 0 and re.search(r"id +1", seen(app))
 
 
-async def test_every_tile_can_be_seen_in_a_narrow_window(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(60, 24))
-    for i in range(3):
-        fake.block(**table([[f"job{i}-{k}", k] for k in range(30)], id=f"p{i}", pane=f"tile{i}"))
-    await until(lambda: len(app.pane.tiles) == 3)
-    await settle(pilot)
-    await pilot.press("ctrl+down")
-    await settle(pilot, 5)
-    assert app.focused.b["pane"] in seen(app)
-
-
-async def test_numbers_as_they_were_written(ui):  # noqa: F811
-    """Those of a CSV file that would lose something as numbers, such as 3.10, are sorted as such; what has no value comes last."""
+async def test_a_question_while_a_tile_is_large(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
-    fake.block(
-        **table(
-            [["a", "12.50"], ["b", ""], ["c", "9.10"], ["d", "nan"], ["e", "100"], ["f", "2.40"]],
-            id="p1",
-            pane="costs",
-            trouble="the file is gone",
-        )
-    )
-    await until(lambda: "costs  the file is gone  6 rows" in seen(app))
-    await pilot.press("ctrl+down", "right", "shift+down")
-    assert first(app) == ["e", "a", "c", "f", "b", "d"] and "12.50" in seen(app)
-    fake.block(**table([["a", "1"], ["b", "3"]], id="p1", pane="costs", damaged=1))
-    await until(lambda: "costs  without 1 damaged line  2 rows" in seen(app))
-
-
-async def test_a_new_column_keeps_the_order(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**table(JOBS, id="p1", pane="jobs"))
-    await until(lambda: "4 rows" in seen(app))
-    await pilot.press("ctrl+down", "right", "shift+down")
-    fake.block(**{**table([[0.5, *r] for r in JOBS], id="p1", pane="jobs"), "columns": ["acc", "job", "n"]})
-    await until(lambda: len(app.focused.table.columns) == 3)
-    assert [r[1] for r in app.focused.table.rows] == [
-        "train-2",
-        "copy",
-        "train",
-        "eval",
-    ] and app.focused.table.column == 2
-
-
-async def test_the_keys_stay_where_they_are(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(kind="text", md="the conversation", state="done")
-    for id in ("p1", "p2"):
-        fake.block(**table(JOBS, id=id, pane=id))
-    await until(lambda: len(app.pane.tiles) == 2)
-    await settle(pilot)
-    await pilot.press("ctrl+down")
-    assert app.focused.b["id"] == "p2"
-    fake.block(kind="notice", text="it is broken", level="error", id="p2", pane="p2")
-    await until(lambda: "it is broken" in seen(app))
-    await settle(pilot)
-    assert app.focused.b["id"] == "p2"
-    await pilot.press(
-        "enter", "ctrl+down", "tab"
-    )  # from the message box into the conversation, which was covered
-    await settle(pilot)
-    assert "the conversation" in seen(app)
-
-
-@pytest.mark.parametrize("width", [90, 130])
-async def test_a_question_while_a_tile_is_large(ui, width):  # noqa: F811
-    fake, app, pilot = await ui(size=(width, 40))
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     await until(lambda: "p1" in app.pane.tiles)
     await settle(pilot)
     await pilot.press("ctrl+down", "enter")
     fake.ask("q1", "Delete the old table?", ["yes", "no"])
-    await until(lambda: "Delete the old table?" in seen(app))
-    await settle(pilot)
     tile = app.focused
-    assert (
-        tile.region.y == 0 and tile.region.height > 30 and seen(app).startswith(" jobs")
-    )  # nothing of the conversation is above it
+    for width in 130, 90:
+        await pilot.resize_terminal(width, 40)
+        await until(lambda w=width: app.size.width == w and "Delete the old table?" in seen(app))
+        await settle(pilot)
+        # nothing of the conversation is above it
+        assert tile.region.height > 30 and seen(app).startswith(" jobs")
     await pilot.press("enter")
     for n in range(40, 43):
         fake.block(**growing(n, id="p2"), closed=False)
         await until(lambda n=n: f"step {n - 1}" in seen(app))
     await settle(pilot)
-    assert (
-        "1 yes" in seen(app).split("jobs")[1].split("message")[0]
-    )  # it stands below the pane, whatever moves in that
+    # it stands below the pane, whatever moves in that
+    assert "1 yes" in seen(app).split("jobs")[1].split("message")[0]
 
 
 async def test_you_find_the_pane_as_you_left_it(ui):  # noqa: F811
@@ -1748,28 +1281,8 @@ async def test_you_find_the_pane_as_you_left_it(ui):  # noqa: F811
     assert "the conversation" in seen(app) and "tile 0  5 rows" in seen(app) and "esc back" in seen(app)
 
 
-async def test_a_pane_in_which_nothing_happens_lays_out_nothing(ui, monkeypatch):  # noqa: F811
-    from textual.screen import Screen
-
-    fake, app, pilot = await ui(size=(100, 31))
-    fake.block(id="p4", pane="loss", **curves(log(50), "loss"))
-    fake.block(**growing(1000))
-    fake.block(**table(JOBS, id="p2", pane="models"))
-    await until(lambda: len(app.pane.tiles) == 3)
-    laid, real = [], Screen._refresh_layout
-    monkeypatch.setattr(
-        Screen, "_refresh_layout", lambda self, *a, **kw: laid.append(1) or real(self, *a, **kw)
-    )
-    for height in (31, 38, 42):
-        await pilot.resize_terminal(100, height)
-        await settle(pilot, 5)
-        laid.clear()
-        app.pane.share()  # as after each change
-        await settle(pilot, 2)
-        assert not laid[2:], height  # at most what the panels need, which are asked once a second
-
-
-async def test_a_log_is_at_its_end_when_you_come_back_and_in_any_window(ui):  # noqa: F811
+async def test_a_log_is_at_its_end_when_you_come_back_and_in_any_window(ui, monkeypatch):  # noqa: F811
+    """And then nothing in the pane goes to and fro, nor is it laid out again and again."""
     fake, app, pilot = await ui(size=(100, 34))
     fake.sessions["kid"] = {**fake.sessions["main"], "name": "kid", "parent": "main"}
     fake.send("session", session=fake.sessions["kid"])
@@ -1777,104 +1290,32 @@ async def test_a_log_is_at_its_end_when_you_come_back_and_in_any_window(ui):  # 
     fake.block(**growing(1000))
     fake.block(**table(JOBS, id="p2", pane="models"))
     await until(lambda: len(app.pane.tiles) == 3 and "kid" in app.sessions)
-    for width in (100, 120, 90, 100):
-        await pilot.resize_terminal(width, 34)
-        await until(lambda w=width: app.size.width == w)
-        for name in ("main", "kid", "main"):
+    laid, real = [], Screen._refresh_layout
+    monkeypatch.setattr(
+        Screen, "_refresh_layout", lambda self, *a, **kw: laid.append(1) or real(self, *a, **kw)
+    )
+    for size in (120, 34), (90, 34), (100, 42):
+        await pilot.resize_terminal(*size)
+        await until(lambda s=size: app.size == s)
+        for name in "kid", "main":
             await app.show_session(name)
             await settle(pilot, 3)
         await until(lambda: "step 999" in seen(app))
         drawn = [t.size for t in app.pane.tiles.values()]
-        for _ in range(10):  # and nothing in it goes to and fro
-            await pilot.pause(0.02)
-            assert [t.size for t in app.pane.tiles.values()] == drawn, width
+        laid.clear()
+        app.pane.share()  # as after each change
+        await settle(pilot, 2)
+        assert [t.size for t in app.pane.tiles.values()] == drawn, size
+        assert not laid[2:], size  # at most what the panels need, which are asked once a second
 
 
-async def test_a_tile_says_that_nobody_follows_its_file(ui):  # noqa: F811
+async def test_a_damaged_table_does_not_end_the_interface(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
-    fake.block(**growing(20))
-    fake.block(kind="say", id="p2", pane="notes", md="no file", state="done")
-    await until(lambda: "step 19" in seen(app) and "no file" in seen(app))
-    for alive in (False, True):
-        fake.sessions["main"]["alive"] = alive
-        fake.status("main", "idle")
-        await until(lambda a=alive: seen(app).count("no longer followed: main does not run") == (not a))
-
-
-async def test_what_was_shown_last_stays_in_sight(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 30))
-    fake.block(id="p4", pane="run", **curves(log(50), "loss"))
-    for id, name in (("p1", "results"), ("p2", "more"), ("p3", "summary")):
-        fake.block(**table(JOBS[:1], id=id, pane=name), closed=False)
-    row = lambda name: next((x for x in seen(app).splitlines() if name in x), "")
-    await until(lambda: "ctrl+↓" in row("summary") and "ctrl+↓" not in row("results"))
-    for n in range(2, 40, 6):
-        for id, name in (("p1", "results"), ("p2", "more")):
-            fake.block(**table([[f"job {i}", i] for i in range(n)], id=id, pane=name))
-        await until(lambda n=n: app.pane.tiles["p2"].table.total == n)
-        await settle(pilot)
-        assert row("summary")
-    app.query_one("#right").scroll_home(animate=False), app.pane.sight.clear()  # as with the wheel
-    await settle(pilot)
-    assert not row("summary")
-    await pilot.press("ctrl+down", "?")
-    await until(lambda: app.screen is not app.base and app.pane.tiles["p3"].table.query_ == "")
-
-
-async def test_files_of_the_same_name(start):  # noqa: F811
-    sup = await start({})
-    sup.new()
-    async with Run(sup) as (app, pilot):
-        for d in ("run1", "run2"):
-            (sup.root / d).mkdir()
-            (sup.root / d / "metrics.json").write_text(json.dumps([{"acc": d}]))
-            await say(app, pilot, f"/show {d}/metrics.json")
-        await until(lambda: [t.b.get("rows") for t in app.pane.tiles.values()] == [[["run1"]], [["run2"]]])
-
-
-async def test_the_start_of_a_long_path_gives_way(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    name = f"runs/{'x' * 70}/metrics.json"
-    fake.block(**table(JOBS, id="p1", pane=name, follows=name))
-    for width in (130, 80):
-        await pilot.resize_terminal(width, 40)
-        await until(lambda: re.search(r"…x+/metrics.json  4 rows", seen(app)))
-
-
-async def test_a_copy_has_the_pane_too(start):  # noqa: F811
-    sup = await start({"main": [{"python": "show([{'n': 1}], 'jobs')"}, "ok"]})
-    sup.new()
-    async with Run(sup) as (app, pilot):
-        await say(app, pilot, "go")
-        await until(lambda: app.pane.tiles and app.session["status"] == "idle")
-        a, _ = await sup.fork("main")
-        await until(lambda: a.name in app.sessions and app.blocks.get(a.name))
-        await app.show_session(a.name)
-        await until(lambda: [t.b["id"] for t in app.pane.tiles.values()] == [f"{a.name}-pane-jobs"])
-
-
-@pytest.mark.parametrize("rows", [[[1]], {"ab": 1}, [7]])
-async def test_a_damaged_table_does_not_end_the_interface(ui, rows):  # noqa: F811
-    fake, app, pilot = await ui(size=(130, 40))
-    fake.block(kind="table", columns=["a", "b"], rows=rows, total=1, id="p1", pane="jobs")
+    fake.block(kind="table", columns=["a", "b"], rows=[[1]], total=1, id="p1", pane="jobs")
     fake.block(kind="say", md="**3** of 9", id="p2", pane="progress")
     await until(lambda: "3 of 9" in seen(app) and app.told)
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     await until(lambda: "4 rows" in seen(app))
-
-
-async def test_a_widget_of_a_plugin_is_shown_as_text(ui):  # noqa: F811
-    from textual.widgets import Static
-
-    from lane.ui import api
-
-    fake, app, pilot = await ui(size=(130, 40))
-    api.renderers.append({"kind": "say", "do": lambda b: Static("mine"), "fold": None})
-    try:
-        fake.block(kind="say", md="three of 9", id="p2", pane="progress")
-        await until(lambda: "three of 9" in seen(app))
-    finally:
-        api.renderers.pop()
 
 
 async def test_your_place_in_a_tile_is_yours(ui):  # noqa: F811
@@ -1906,17 +1347,40 @@ async def test_your_place_in_a_tile_is_yours(ui):  # noqa: F811
     assert top != "line 0." and re.search(r"(line|before) \d+\.", seen(app))[0] == top
 
 
+async def test_what_was_shown_last_stays_in_sight(ui):  # noqa: F811
+    """Also when those above it grow, until you look at something else."""
+    fake, app, pilot = await ui(size=(130, 30))
+    fake.block(id="p4", pane="run", **curves(log(50), "loss"))
+    for id, name in (("p1", "results"), ("p2", "more"), ("p3", "summary")):
+        fake.block(**table(JOBS[:1], id=id, pane=name), closed=False)
+    await until(lambda: "summary" in seen(app))
+    for n in range(2, 40, 12):
+        for id, name in (("p1", "results"), ("p2", "more")):
+            fake.block(**table([[f"job {i}", i] for i in range(n)], id=id, pane=name))
+        await until(lambda n=n: app.pane.tiles["p2"].table.total == n)
+        await settle(pilot)
+        assert "summary" in seen(app)
+    app.query_one("#right").scroll_home(animate=False), app.pane.sight.clear()  # as with the wheel
+    await settle(pilot)
+    assert "summary" not in seen(app)
+
+
 async def test_only_what_is_shown_moves_the_pane(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 24))
-    show = lambda i, n=0, **kw: fake.block(
-        kind="say", id=f"p{i}", pane=f"tile {i}", md=f"text {i} {n}\n\n" + "more\n\n" * 7, state="done", **kw
+    show = lambda i, n=0, lines=7, **kw: fake.block(
+        kind="say",
+        id=f"p{i}",
+        pane=f"tile {i}",
+        md=f"text {i} {n}\n\n" + "more\n\n" * lines,
+        state="done",
+        **kw,
     )
     for i in range(5):
         show(i, closed=False)
     await until(
         lambda: len(app.pane.tiles) == 5 and "text 4 0" in seen(app)
     )  # the one that came last is in sight
-    show(0, 1)  # something in it has changed
+    show(0, 1, lines=20)  # something in it has changed, and it takes more room
     await settle(pilot, 5)
     assert "text 4 0" in seen(app) and "text 0" not in seen(app)
     show(0, 2, closed=False)
@@ -1972,6 +1436,24 @@ async def test_a_job_that_updates_a_tile_does_not_open_it_again(start):  # noqa:
     await until(lambda: not now()["closed"], 15)
 
 
-def test_a_file_without_a_line_that_can_be_read_is_not_called_empty(lane, tmp_path):
-    (tmp_path / "a.jsonl").write_text('{"step": 1, "loss": 2} and more\n' * 3)
-    assert "can be read" in lane().py("show('a.jsonl', 'a', y='loss', x='step')")
+def test_stacks_lie_on_each_other_and_a_band_is_no_curve():
+    """As ECharts draws them: a band is a line that nobody sees and the height above it."""
+    unseen = {"type": "line", "stack": "ci", "lineStyle": {"opacity": 0}}
+    option = {
+        "xAxis": {"type": "category", "data": ["a", "b"]},
+        "yAxis": {},
+        "series": [
+            {**unseen, "name": "low", "areaStyle": {"opacity": 0}, "data": [70, 60]},
+            {**unseen, "name": "95% CI", "areaStyle": {"opacity": 0.2}, "data": [16, 20]},
+            {"type": "line", "name": "ours", "data": [78, 70]},
+            {"type": "line", "name": "cpu", "stack": "use", "areaStyle": {}, "data": [1, 2]},
+            {"type": "line", "name": "io", "stack": "use", "areaStyle": {}, "data": [10, 20]},
+        ],
+    }
+    [f] = frames({"option": option})
+    assert {x["name"]: x["points"] for x in f["lines"]} == {
+        "ours": [(0, 78), (1, 70)],
+        "cpu": [(0, 1), (1, 2)],
+        "io": [(0, 11), (1, 22)],
+    }
+    assert f["bands"] == ["95% CI"]

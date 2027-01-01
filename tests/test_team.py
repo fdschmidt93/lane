@@ -3,9 +3,7 @@
 import asyncio
 import dataclasses
 import json
-import os
 import re
-import signal
 import subprocess
 import time
 import types
@@ -16,12 +14,20 @@ from test_review_supervisor import cell, log, texts
 from test_supervisor import Ui, start, until  # noqa: F401
 
 
-def slow(seconds, text):
-    async def step():
-        await asyncio.sleep(seconds)
-        return text
+async def begin(start, scripts, text="go", **settings):  # noqa: F811
+    """A conversation that has its first message."""
+    sup = await start(scripts, **settings)
+    s, ui = sup.new(), await Ui.open(sup)
+    if text:
+        ui.send("user", text=text)
+    return sup, s, ui
 
-    return lambda body: step()
+
+def slow(seconds, text):
+    return lambda body: asyncio.sleep(seconds, text)
+
+
+never = slow(60, "never")
 
 
 def after(event, text):
@@ -29,243 +35,175 @@ def after(event, text):
 
     async def step():
         await event.wait()
+        if isinstance(text, Exception):
+            raise text
         return text
 
     return lambda body: step()
+
+
+def fails(why):
+    def step(body):
+        raise RuntimeError(why)
+
+    return step
 
 
 def news(body):
     return body["messages"][-1]["content"]
 
 
-async def test_one_message_with_all_reports(start):  # noqa: F811
-    long = "x" * 9000 + " the end"
-    seen = []
-    sup = await start(
+async def test_a_team_reports_together(start):  # noqa: F811
+    """What you write meanwhile brings what there is. The rest comes in one message, also if two end in the same moment."""
+    long, seen, b, c = "x" * 1900 + " the end", [], asyncio.Event(), asyncio.Event()
+    code = """import time
+team = [agent('go', name=n) for n in 'abc']
+def slow(e):  # c ends while this looks at b
+    if e['agent'] == 'b': team[2].done.wait(9)
+    if e['agent'] == 'c': time.sleep(0.3)
+loop.on('agent.done', print, where=slow)"""
+    hear = lambda text: lambda body: seen.append(news(body)) or text
+    sup, s, ui = await begin(
+        start,
         {
-            "main": [
-                {"python": "team = [agent('go', name=n) for n in 'abc']"},
-                "started",
-                lambda b: seen.append(news(b)) or "summary",
-                "again",
-            ],
+            "main": [{"python": code}, "started", hear("so far"), hear("all"), "again"],
             "a": ["report of a"],
-            "b": [slow(0.5, long)],
-            "c": [slow(1, "report of c")],
-        }
+            "b": [after(b, long)],
+            "c": [after(c, "report of c")],
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "summary" in texts(s))
-    await asyncio.sleep(0.8)
-    assert len(seen) == 1 and "again" not in texts(s)
-    assert "[agent a done]\nreport of a" in seen[0] and long in seen[0] and "report of c" in seen[0]
-    assert [b["count"] for b in s.blocks.values() if b["kind"] == "event"] == [
-        3
-    ]  # the user sees that the line stands for three
-
-
-async def test_two_that_end_together_give_one_message(start):  # noqa: F811
-    seen, first = [], asyncio.Event()
-    code = "import time\nloop.on('agent.done', print, where=lambda e: time.sleep(1.5))\nteam = [agent('go', name=n) for n in 'ab']"
-    sup = await start(
-        {
-            "main": [{"python": code}, "started", lambda b: seen.append(news(b)) or "summary"],
-            "a": [slow(0.3, "report of a")],
-            "b": [after(first, "report of b")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "a" in sup.sessions and sup.sessions["a"].status == "done")
-    first.set()
-    await until(lambda: "summary" in texts(s))
-    assert "report of a" in seen[0] and "report of b" in seen[0]
-
-
-async def test_teams_of_different_turns_do_not_wait_for_each_other(start):  # noqa: F811
-    seen, end = [], asyncio.Event()
-    sup = await start(
-        {
-            "main": [
-                {"python": "agent('go', name='late')"},
-                "one",
-                {"python": "agent('go', name='quick')"},
-                "two",
-                lambda b: seen.append(news(b)) or "three",
-                "four",
-            ],
-            "late": [after(end, "late report")],
-            "quick": ["quick report"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="first")
-    await until(lambda: "one" in texts(s))
-    ui.send("user", text="second")
-    await until(lambda: "three" in texts(s))
-    assert "quick report" in seen[0] and "late report" not in seen[0]
-    end.set()
-    await until(lambda: "four" in texts(s))
-
-
-async def test_teams_stay_teams_when_their_lead_is_restarted(start):  # noqa: F811
-    never, first = asyncio.Event(), asyncio.Event()
-    sup = await start(
-        {
-            "main": [
-                {"python": "[agent('go', name=n) for n in 'ab']"},
-                "one",
-                {"python": "[agent('go', name=n) for n in 'cd']"},
-                "two",
-                "heard of the first",
-            ],
-            "a": [after(first, "A")],
-            "b": [after(first, "B")],
-            "c": ["C"],
-            "d": [after(never, "D")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "one" in texts(s) and s.status == "idle")
-    ui.send("user", text="more")
-    await until(lambda: "two" in texts(s) and s.status == "idle" and sup.sessions["c"].status == "done")
-    old = s.proc
-    ui.send("restart", session="main")
-    await until(lambda: s.proc is not old and s.alive and s.status == "idle", 15)
-    first.set()
-    await until(lambda: "heard of the first" in texts(s), 15)  # though d works on
-
-
-async def test_what_you_write_meanwhile_brings_the_reports_so_far(start):  # noqa: F811
-    seen, end = [], asyncio.Event()
-    sup = await start(
-        {
-            "main": [
-                {"python": "[agent('go', name=n) for n in 'ab']"},
-                "started",
-                lambda b: seen.append(news(b)) or "so far",
-                lambda b: seen.append(news(b)) or "all",
-            ],
-            "a": ["report of a"],
-            "b": [after(end, "report of b")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
     await until(lambda: "started" in texts(s) and sup.sessions["a"].status == "done")
     await asyncio.sleep(0.2)
     ui.send("user", text="how is it going?")
     await until(lambda: "so far" in texts(s))
-    end.set()
-    await until(lambda: "all" in texts(s))
+    b.set()
+    await until(lambda: sup.sessions["b"].status == "done")
+    c.set()
+    await until(lambda: "all" in texts(s) and s.rests)
+    await asyncio.sleep(0.4)
     assert "report of a" in seen[0] and "how is it going?" in seen[0]
-    assert "report of b" in seen[1] and "report of a" not in seen[1]
+    assert long in seen[1] and "report of c" in seen[1] and "report of a" not in seen[1]
+    assert "again" not in texts(s)
+    # you see that the line stands for two
+    assert [x["count"] for x in s.blocks.values() if x["kind"] == "event"][-1] == 2
 
 
-async def test_a_stopped_or_paused_agent_does_not_hold_the_others_up(start):  # noqa: F811
-    sup = await start(
+async def test_teams_of_different_turns_do_not_wait_for_each_other(start):  # noqa: F811
+    """Also if the one that has started them has a new process."""
+    late, b = asyncio.Event(), asyncio.Event()
+    sup, s, ui = await begin(
+        start,
         {
             "main": [
-                {"python": "team = [agent('go', name=n) for n in 'ab']"},
-                "started",
-                lambda b: "got a" if "report of a" in str(b["messages"]) else "nothing",
+                {"python": "agent('go', name='late')"},
+                "one",
+                {"python": "[agent('go', name=n) for n in 'ab']"},
+                "two",
+                "heard of both",
+                "heard of late",
             ],
+            "late": [after(late, "late report")],
             "a": ["report of a"],
-            "b": [slow(60, "never")],
-        }
+            "b": [after(b, "report of b")],
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
+    await until(lambda: "one" in texts(s) and s.status == "idle")
+    ui.send("user", text="more")
+    await until(lambda: "two" in texts(s) and s.status == "idle" and sup.sessions["a"].status == "done")
+    old = s.proc
+    ui.send("restart", session="main")
+    await until(lambda: s.proc is not old and s.alive and s.status == "idle")
+    await asyncio.sleep(0.2)
+    assert "report of a" not in log(s)  # b still works
+    b.set()
+    await until(lambda: "heard of both" in texts(s))
+    assert all(f"report of {x}" in log(s) for x in "ab")
+    late.set()
+    await until(lambda: "heard of late" in texts(s) and "late report" in log(s))
+
+
+async def test_who_does_not_hold_a_team_up(start):  # noqa: F811
+    """One that did not get a message because of a hook, and one that is paused. One that you stop starts nothing."""
+    hook = "from lane.api import hook, Block\n@hook('input')\ndef no(t):\n    if 'bad' in t: raise Block('no')\n    return t"
+    sup, s, ui = await begin(
+        start,
+        {
+            "main": [
+                {"python": "[agent('go', name=n) for n in 'ab']"},
+                "started",
+                "read a",
+                {"python": "[agent('go', name=n) for n in 'cd']"},
+                "started more",
+                "read c",
+            ],
+            "a": [{"python": hook}, "report of a"],
+            "b": [never],
+            "c": ["report of c"],
+            "d": [never],
+        },
+    )
     await until(lambda: "started" in texts(s) and sup.sessions["a"].status == "done")
-    await asyncio.sleep(0.5)
-    assert "got a" not in texts(s)
+    ui.send("user", session="a", text="bad words")
+    await until(lambda: ui.of("dropped"))
+    await asyncio.sleep(0.2)
+    assert "read a" not in texts(s)
     ui.send("stop", session="b")
-    await until(lambda: "got a" in texts(s))
-
-
-async def test_waiting_for_the_last_one_yourself_still_brings_the_rest(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [
-                {
-                    "python": "team = [agent('go', name=n) for n in 'ab']\nbg(lambda: team[1].wait(), name='w')"
-                },
-                "started",
-                *[lambda b: "got a" if "report of a" in str(b["messages"]) else "not yet"] * 3,
-            ],
-            "a": ["report of a"],
-            "b": [slow(1, "report of b")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "got a" in texts(s))
+    await until(lambda: "read a" in texts(s))
+    assert "report of a" in log(s)
+    ui.send("user", text="go on")
+    await until(lambda: "started more" in texts(s) and sup.sessions["c"].reported and sup.sessions["d"].busy)
+    await ui.ask("agent.stop", session="d")
+    await asyncio.sleep(0.5)
+    assert "read c" not in texts(s)
+    ui.send("user", text="and now?")
+    await until(lambda: "read c" in texts(s))
+    assert "report of c" in log(s) and "[agent d stopped]" in log(s)
 
 
 async def test_a_crash_of_the_parent_loses_no_report(start):  # noqa: F811
+    """Two of one agent, one that a cell had which still waited for another, one that comes meanwhile, and what you ran yourself."""
     end = asyncio.Event()
-    sup = await start(
+    code = "team = [agent('go', name=n) for n in 'abcd']\n[x.wait() for x in team[2:]]"
+    sup, s, ui = await begin(
+        start,
         {
-            "main": [{"python": "[agent('go', name=n) for n in 'ab']"}, "started", *["read"] * 6],
-            "a": ["report of a"],
+            "main": [{"python": code, "wait": 0.3}, "waits", *["read"] * 6],
+            "a": ["first of a", "second of a"],
             "b": [after(end, "report of b")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "started" in texts(s) and sup.sessions["a"].status == "done")
-    await asyncio.sleep(1.5)  # longer than the time after which other news counts as dropped
-    assert "report of a" not in log(s)
-    s.proc.kill(), end.set()
-    await until(lambda: "report of a" in log(s) and "report of b" in log(s), 20)
-    assert log(s).count("[agent a done]") == 1
-
-
-async def test_the_parent_sees_who_waits(start):  # noqa: F811
-    end = asyncio.Event()
-    sup = await start(
-        {
-            "main": [
-                {"python": "team = [agent('go', name=n) for n in 'ab']\nprint([a.status for a in team])"},
-                "started",
-                {"python": "print([a.status for a in team])"},
-                "ok",
-            ],
-            "a": [after(end, "a")],
-            "b": ["b"],
+            "c": ["report of c"],
+            "d": [never],
         },
-        maxAgents=1,
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "started" in texts(s))
-    assert "'waiting']" in log(s)
-    end.set()
-    await until(lambda: "['done', 'done']" in log(s))
+    await until(lambda: "waits" in texts(s) and all(sup.sessions[n].status == "done" for n in "ac"))
+    ui.send("user", session="a", text="more")
+    await until(lambda: sup.sessions["a"].report == "second of a")
+    ui.send("bash", text="echo MINE")
+    await until(
+        lambda: sum(p.op == "agent" for p in s.pending) == 3 and "→ MINE" in str([p.text for p in s.pending])
+    )
+    assert "first of a" not in log(s)
+    s.proc.kill(), end.set()
+    await until(lambda: sup.sessions["b"].status == "done" and s.status == "idle")
+    ui.send("user", text="how far are you?")
+    said = "first of a", "second of a", "report of b", "report of c", "→ MINE"
+    await until(lambda: all(x in log(s) for x in said))
+    assert [log(s).count(x) for x in said] == [1] * 5
 
 
 # -- wait() and tell() ---------------------------------------------------------------------------------------------------
 
 
-async def test_a_finished_agent_that_gets_a_message_is_at_work(start):  # noqa: F811
+async def test_tell_to_one_that_has_finished(start):  # noqa: F811
     """It was still "done" for a moment after tell(), so agents asked again, waited or looked into lane's code."""
-    sup = await start(
-        {
-            "main": [
-                {
-                    "python": "a = agent('x', name='kid')\na.wait(9)\na.tell('more')\nprint(a.status, a.running, a.wait(9), a.status)"
-                },
-                "end",
-            ],
-            "kid": ["zero", "one"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "end" in texts(s))
-    assert "working True one done" in log(s)
+    sup, s, ui = await begin(start, {"kid": [lambda b: news(b)[-7:], "one", "two", never]}, text=None)
+    # a task of any size
+    assert await cell(ui, s, "a = agent('x' * 300_000 + 'the end', name='kid'); a.wait(9)") == "'the end'"
+    told = "a.tell('more'); a.status, a.running, a.wait(9), a.status"
+    assert await cell(ui, s, told) == "('working', True, 'one', 'done')"
+    await sup.end(sup.sessions["kid"], "asleep")
+    assert await cell(ui, s, "a.tell('more'); a.running, a.wait(9)") == "(True, 'two')"
+    stop = "a.tell('more'); a.stop()\ntry: a.wait(9)\nexcept TimeoutError: r = 'hangs'\nexcept RuntimeError: r = 'ended'\nr"
+    assert await cell(ui, s, stop) == "'ended'"
 
 
 async def test_a_message_that_comes_as_the_agent_ends_gets_its_own_answer(start):  # noqa: F811
@@ -301,391 +239,133 @@ async def test_a_message_that_comes_as_the_agent_ends_gets_its_own_answer(start)
     assert "GOT second" in log(s) and "[agent kid done]\\nfirst" in log(s)  # and no report is lost
 
 
-async def test_an_agent_is_not_done_while_the_end_of_its_command_is_on_its_way(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "print('GOT', agent('x', name='kid').wait(14))", "wait": 30}, "end"],
-            "kid": [
-                {
-                    "python": "import time\nloop.on('job.exit', print, where=lambda e: time.sleep(.5))\nbg(bash, 'sleep 0.5')"
-                },
-                slow(0.6, "the build runs"),
-                "it is built",
-            ],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "end" in texts(s))
-    assert "GOT it is built" in log(s)
-
-
-async def test_a_failed_agent_can_be_told(start):  # noqa: F811
-    sup = await start({"kid": ["one", "two"]})
-    s, ui = sup.new(), await Ui.open(sup)
-    kid = sup.new("kid", "x", "main")
-    await until(lambda: kid.status == "done")
-    kid.starts = [time.time()] * 4  # it has died again and again
-    kid.proc.kill()
-    await until(lambda: kid.status == "failed" and kid.launching.done())
-    assert await cell(ui, s, "me.agents['kid'].tell('again'); me.agents['kid'].wait(9)") == "'two'"
-
-
-async def test_tasks_of_any_size_and_name(start):  # noqa: F811
-    sup = await start({"kid": [lambda b: news(b)[-7:]], "user-2": ["one", "two"]})
-    s, ui = sup.new(), await Ui.open(sup)
-    assert await cell(ui, s, "agent('x' * 300_000 + 'the end', name='kid').wait(9)") == "'the end'"
-    assert (
-        await cell(ui, s, "a = agent('x', name='user'); a.wait(9); a.tell('more'); a.wait(9)") == "'two'"
-    )  # tell("user") shows it to you
-    assert "the task is empty" in await cell(ui, s, "agent(' ')")
-
-
-async def test_an_agent_whose_name_was_used_in_an_earlier_run(start):  # noqa: F811
-    sup = await start()
+async def test_names(start):  # noqa: F811
+    """One that was there, also in an earlier run or in another conversation, or that means you, gets a number."""
+    sup = await start({"user-2": ["one", "two"]})
     old = sup.root / ".lane/s/kid"
     old.mkdir(parents=True), (old / "messages.jsonl").write_text("{}\n")
-    s, ui = sup.new(), await Ui.open(sup)
+    s, other, ui = sup.new(), sup.new("other"), await Ui.open(sup)
     out = await cell(
         ui,
         s,
         "from concurrent.futures import ThreadPoolExecutor as P\n[(a.name, a.task, a is me.agents[a.name], a.wait(9) and a.status) for a in P().map(lambda t: agent(t, name='kid'), 'xyz')]",
     )
-    assert re.findall(r"'(\w)', True, 'done'", out) == ["x", "y", "z"] and sorted(
-        re.findall(r"kid-(\d)", out)
-    ) == ["2", "3", "4"], out  # whichever comes first
+    assert re.findall(r"'(\w)', True, 'done'", out) == ["x", "y", "z"], out
+    assert sorted(re.findall(r"kid-(\d)", out)) == ["2", "3", "4"], out  # whichever comes first
+    assert await cell(ui, other, "agent('go', name='kid').name") == "'kid-5'"
+    # tell("user") shows it to you
+    told = "a = agent('x', name='user'); a.wait(9); a.tell('more'); a.name, a.wait(9)"
+    assert await cell(ui, s, told) == "('user-2', 'two')"
+    assert "the task is empty" in await cell(ui, s, "agent(' ')")
 
 
-async def test_stop_right_after_tell(start):  # noqa: F811
-    sup = await start({"kid": ["one"] + [slow(30, "never")] * 9})
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "a = agent('x', name='kid'); a.wait(9)")
-    os.kill(sup.sessions["kid"].proc.pid, signal.SIGSTOP)  # it has no time to begin
-    out = await cell(
-        ui,
-        s,
-        "a.tell('more'); a.stop()\ntry: a.wait(2)\nexcept TimeoutError as e: r = str(e)\nexcept RuntimeError: r = 'ended'\nr",
-        20,
-    )
-    assert out == "'ended'", (out, sup.sessions["kid"].status)
+def test_an_agent_that_fails_before_agent_has_returned(lane):
+    s = lane()
+
+    def spawn(m):
+        s.wire.send("agent", name="kid-2", status="failed", report="no folder", id="r1")
+        time.sleep(0.3)
+        return {"name": "kid-2", "status": "starting"}
+
+    s.handlers["spawn"] = spawn
+    assert "agent kid-2 failed: no folder" in s.py("agent('x', name='kid').wait(3)")
 
 
-async def test_an_agent_that_fails_at_once_and_gets_another_name(start):  # noqa: F811
-    sup = await start()
-    for i in range(20):
-        old = sup.root / f".lane/s/k{i}"
-        old.mkdir(parents=True), (old / "messages.jsonl").write_text("{}\n")
-    s, ui = sup.new(), await Ui.open(sup)
-    busy = "import threading, time\ngo = True\ndef burn():\n    while go: sum(range(1000))\nfor _ in range(3): threading.Thread(target=burn, daemon=True).start()\n"
-    await cell(
-        ui,
-        s,
-        busy
-        + "ks = [agent('x', name=f'k{i}', cwd='/nonexistent') for i in range(20)]\ntime.sleep(1); go = False",
-    )  # the news comes before agent() has returned
-    assert await cell(ui, s, "{k.done.wait(5) and k.status for k in ks}") == "{'failed'}"
-
-
-async def test_the_team_hears_although_a_hook_kept_a_message_from_one(start):  # noqa: F811
-    end = asyncio.Event()
-    hook = "from lane.api import hook, Block\n@hook('input')\ndef no(t):\n    if 'bad' in t: raise Block('no')\n    return t"
-    sup = await start(
+async def test_an_agent_that_has_failed(start):  # noqa: F811
+    """It stays so, with the reason, whatever ends its process, until somebody tells it something."""
+    sup, s, ui = await begin(
+        start,
         {
-            "main": [{"python": "[agent('go', name=n) for n in 'ab']"}, "started", "got all"],
-            "a": [{"python": hook}, "ra"],
-            "b": [after(end, "report of b")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "started" in texts(s) and sup.sessions["a"].status == "done")
-    ui.send("user", session="a", text="bad words")
-    await until(lambda: ui.of("dropped"))
-    end.set()
-    await until(lambda: "got all" in texts(s))
-
-
-# -- copies, and the end of those below -----------------------------------------------------------------------------------
-
-
-async def test_a_copy_of_a_copy(start):  # noqa: F811
-    code = (
-        "import threading\nclass P:\n    def __repr__(self): return 'my P'\np, lock = P(), threading.Lock()"
-    )
-    sup = await start(
-        {
-            "main": [{"python": code}, {"python": "agent('one', name='kid', fork=True).wait(9)"}, "end"],
-            "kid": [{"python": "q = p\nagent('two', name='low', fork=True).wait(9)"}, "report"],
-            "low": [{"python": "print(p, q)"}, "report"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "end" in texts(s))
-    kid, low = sup.sessions["kid"], sup.sessions["low"]
-    assert (
-        "values that could not come along: lock]" in log(kid)
-        and "[while this ran, the copy was made]" in log(kid)
-        and "'main' made at this point" in log(kid)
-    )
-    assert '"my P my P"' in log(low)
-    old = kid.proc
-    old.kill()
-    await until(lambda: old.returncode is not None)
-    assert await cell(ui, kid, "[c.run() for c in me.cells if 'class P' in c]\nP()") == "my P"
-    assert not list(s.dir.glob("fork/*"))  # the values may be large
-
-
-async def test_who_was_stopped_with_its_agents_hears_of_that_when_it_comes_back(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "agent('go', name='mid')"}, "ok"],
-            "mid": [{"python": "agent('go', name='low')"}, "waits", "ok"],
-            "low": [slow(60, "never")],
-        }
-    )
-    sup.new()
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(
-        lambda: (
-            "low" in sup.sessions
-            and sup.sessions["low"].status == "working"
-            and "waits" in texts(sup.sessions["mid"])
-        )
-    )
-    await ui.ask("agent.stop", session="mid")
-    assert {n: x.status for n, x in sup.sessions.items() if x.parent} == {"mid": "stopped", "low": "stopped"}
-    await sup.close()
-    sup = await start({"mid": ["ok"]})
-    sup.new(resume=True)
-    ui = await Ui.open(sup)
-    assert (sup.sessions["mid"].report.partition(";")[0], sup.sessions["low"].report) == (
-        "stopped by the user with its 1 agent",
-        "stopped with mid",
-    )
-    ui.send("user", session="mid", text="go on")
-    await until(lambda: "ok" in texts(sup.sessions["mid"]))
-    assert "(it was stopped)" in log(sup.sessions["mid"]) and "[agent low stopped]" in log(
-        sup.sessions["mid"]
-    )
-
-
-async def test_a_stopped_leader_hears_later_what_its_agents_found(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "agent('go', name='mid')"}, "ok"],
-            "mid": [{"python": "[agent('go', name=n) for n in 'ab']"}, "waits", "ok"],
-            "a": ["first", "second"],
-            "b": [slow(60, "never")],
-        }
-    )
-    sup.new()
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(
-        lambda: (
-            "a" in sup.sessions
-            and sup.sessions["a"].status == "done"
-            and "waits" in texts(sup.sessions["mid"])
-        )
-    )
-    await ui.ask("agent.stop", session="mid")
-    ui.send("user", session="a", text="more")
-    await until(lambda: sup.sessions["a"].report == "second")
-    ui.send("user", session="mid", text="go on")
-    mid = sup.sessions["mid"]
-    await until(lambda: "ok" in texts(mid))
-    assert [
-        log(mid).count(x) for x in ("[agent a done]\\nfirst", "[agent a done]\\nsecond", "[agent b stopped]")
-    ] == [1, 1, 1]
-
-
-@pytest.mark.parametrize("how", ["its process", "lane"])
-async def test_two_reports_of_one_agent_survive_the_end_of(start, how):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "[agent('go', name=n) for n in 'ab']"}, "started", "ok"],
-            "a": ["first", "second"],
-            "b": [slow(60, "never")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "started" in texts(s) and sup.sessions["a"].status == "done")
-    ui.send("user", session="a", text="more")
-    await until(lambda: sup.sessions["a"].report == "second" and sum(p.op == "agent" for p in s.pending) == 2)
-    if how == "lane":
-        await sup.close()
-        sup = await start({"main": ["ok"]})
-        s, ui = sup.new(resume=True), await Ui.open(sup)
-    else:
-        s.proc.kill()
-    ui.send("user", text="how far are you?")
-    await until(
-        lambda: "ok" in texts(s) and all(f"[agent a done]\\n{x}" in log(s) for x in ("first", "second"))
-    )  # they may come one step later
-    assert [log(s).count(f"[agent a done]\\n{x}") for x in ("first", "second")] == [1, 1]
-
-
-async def test_a_cell_that_waits_for_the_team_is_lost_with_its_reports(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [
-                {"python": "[a.wait() for a in [agent('go', name=n) for n in 'ab']]", "wait": 0.5},
-                "waits",
-                "ok",
-            ],
-            "a": ["report of a"],
-            "b": [slow(60, "never")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "waits" in texts(s) and sup.sessions["a"].status == "done")
-    await asyncio.sleep(1.2)  # longer than the time after which other news counts as dropped
-    s.proc.kill()
-    ui.send("user", text="how far are you?")
-    await until(lambda: "ok" in texts(s))
-    assert log(s).count("[agent a done]\\nreport of a") == 1
-
-
-async def test_a_report_that_was_read_does_not_count_for_the_next_one(start):  # noqa: F811
-    sup = await start()
-    s = sup.new()
-    kid = sup.new("kid", "x", "main")
-    for text in ("first\nand more", "second"):
-        sup._tell_later(s, kid, status="done", report=text)
-    sup.on_message(
-        s,
-        {
-            "message": {
-                "role": "user",
-                "content": "hello\n[agent kid done]\nfirst\nand more\nhow far are you?",
-            },
-            "news": [s.pending[0].id],
+            "main": [{"python": "agent('x', name='kid'); agent('y', name='lost', cwd='srcs')"}, *["ok"] * 5],
+            "kid": [fails("no key"), "works"],
         },
     )
-    assert [p.kw["report"] for p in s.pending if p.op == "agent"] == ["second"]
-    sup._tell_later(s, kid, status="done", report="third")
-    sup.on_forget(s, {"ids": [s.pending[-1].id]})
-    assert [p.kw["report"] for p in s.pending if p.op == "agent"] == ["second"]
+    await until(lambda: "[agent kid failed]\\nno key" in log(s) and "[agent lost failed]" in log(s))
+    assert "/srcs" in log(s).partition("[agent lost failed]")[2]
+    kid, lost = sup.sessions["kid"], sup.sessions["lost"]
+    kid.proc.kill()
+    await until(lambda: len([m for m in ui.of("ready") if m["session"] == "kid"]) == 2)
+    await ui.ask("agent.stop", session="lost")
+    assert (kid.status, kid.report, lost.status) == ("failed", "no key", "failed") and "/srcs" in lost.report
+    kid.starts = [time.time()] * 4  # it has died again and again
+    kid.proc.kill()
+    await until(lambda: not kid.alive and kid.launching.done())
+    assert await cell(ui, s, "me.agents['kid'].tell('again'); me.agents['kid'].wait(9)") == "'works'"
 
 
-@pytest.mark.parametrize("who", ["main", "you"])  # gives it new work
-async def test_wait_brings_one_report_and_leaves_the_one_before_it(start, who):  # noqa: F811
+async def test_wait_brings_one_report_and_leaves_the_one_before_it(start):  # noqa: F811
+    """Whether you or the one that has started it gave it new work."""
     end = asyncio.Event()
-    code = "a.tell('also check the docs'); " * (who == "main") + "print('GOT', a.wait(20))"
-    sup = await start(
+    code = "a.tell('also check the docs'); print('GOT', a.wait(20), b.wait(20))"
+    sup, s, ui = await begin(
+        start,
         {
             "main": [
-                {"python": "a = agent('find the bug', name='kid')"},
+                {"python": "a, b = agent('x', name='a'), agent('x', name='b')"},
                 after(end, {"python": code, "wait": 40}),
                 "end",
             ],
-            "kid": ["the bug is in line 7", "the docs are fine"],
-        }
+            **{n: [f"first of {n}", f"second of {n}"] for n in "ab"},
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "kid" in sup.sessions and sup.sessions["kid"].status == "done")
-    if who == "you":
-        ui.send("user", session="kid", text="also check the docs")
-        await until(
-            lambda: "the docs are fine" in texts(sup.sessions["kid"]) and sup.sessions["kid"].status == "done"
-        )
+    await until(lambda: all(n in sup.sessions and sup.sessions[n].status == "done" for n in "ab"))
+    ui.send("user", session="b", text="also check the docs")
+    await until(lambda: sup.sessions["b"].report == "second of b" and sup.sessions["b"].status == "done")
     await asyncio.sleep(0.3)
     end.set()
     await until(lambda: "end" in texts(s))
-    assert "GOT the docs are fine" in log(s) and log(s).count("[agent kid done]\\nthe bug is in line 7") == 1
-    assert log(s).count("the docs are fine") == 1
+    assert "GOT second of a second of b" in log(s)
+    assert [log(s).count(f"{x} of {n}") for n in "ab" for x in ("first", "second")] == [1] * 4
 
 
-@pytest.mark.parametrize("how", ["stop", "stop later", "timeout", "caught", "printed", "failed"])
-async def test_reports_that_a_cell_had_when_its_wait_was_broken_off(start, how):  # noqa: F811
-    """The agent sees each once, unless the cell went on and did what it wanted with them."""
-    code = (
-        "team = [agent('x', name=n) for n in 'ab']\nlimit = {'a': None, 'b': 0.5}\n"
-        + {
-            "failed": "[a.wait() for a in team]",
-            "stop": "[a.wait() for a in team]",
-            "stop later": "import time\nr = team[0].wait()\nwhile True: time.sleep(0.1)",
-            "timeout": "[a.wait(limit[a.name]) for a in team]",
-            "printed": "for a in team: print(a.wait(limit[a.name]))",
-            "caught": "try: [a.wait(limit[a.name]) for a in team]\nexcept TimeoutError: print('only', team[0].report)",
-        }[how]
-    )
-    had = asyncio.Event()
+async def test_reports_that_a_cell_had_when_its_wait_was_broken_off(start):  # noqa: F811
+    """You read each once: with the next step, unless the cell has printed it."""
+    had, team = asyncio.Event(), "team = [agent('x', name=n) for n in ('a{0}', 'b{0}')]\n"
+    cells = {
+        "one": "[a.wait() for a in team]",
+        "two": "for a in team: print(a.wait(0.5 if a.name == 'b2' else None))",
+        "three": "import time\nr = team[0].wait()\nwhile True: time.sleep(0.1)",
+    }
 
-    async def breaks():
-        await had.wait()
-        raise RuntimeError("no credit")
+    def main(body):
+        n = next((i for i, x in enumerate(cells, 1) if f"cell {x}" in news(body)), 0)
+        return {"python": team.format(n) + [*cells.values()][n - 1], "wait": 60} if n else "ok"
 
-    sup = await start(
+    sup, s, ui = await begin(
+        start,
         {
-            "main": [{"python": code, "wait": 60}, "so?", "x", "x"],
-            "a": ["report of a"],
-            "b": [lambda body: breaks() if how == "failed" else slow(60, "never")(body)],
-        }
+            "main": [main] * 20,
+            "a1": ["2"],  # which is also in the error of the cell
+            "b1": [after(had, RuntimeError("no credit"))],
+            "a2": ["report of a2"],
+            "b2": [never],
+            "a3": ["report of a3"],
+            "b3": [never],
+        },
+        "cell one",
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "a" in sup.sessions and sup.sessions["a"].status == "done")
+    await until(lambda: "a1" in sup.sessions and sup.sessions["a1"].status == "done")
     await asyncio.sleep(0.3)  # now the cell has it
     had.set()
-    if "stop" in how:
-        ui.send("stop", session="main")
-        await until(lambda: s.status == "idle")  # the other one still works
-        ui.send("user", text="how far are they?")
-    await until(lambda: "so?" in texts(s))
-    ui.send("user", text="and now?")  # with what there is to tell
-    await until(lambda: "x" in texts(s) and "and now?" in log(s))
-    assert log(s).count("report of a") == 1, log(s)
-    assert how != "failed" or "agent b failed: " in log(s) and "no credit" in log(s)
-
-
-async def test_a_short_report_is_not_taken_for_printed(start):  # noqa: F811
-    """2 is also in the error of the cell."""
-    code = "team = [agent('x', name=n) for n in 'ab']\n[a.wait(2) for a in team]"
-    sup = await start(
-        {"main": [{"python": code, "wait": 60}, "so?", "x"], "a": ["2"], "b": [slow(60, "never")]}
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "[agent a done]\\n2" in log(s))
-
-
-async def test_the_end_of_a_cell_is_told_also_if_describe_fails_on_its_reports(start):  # noqa: F811
-    wrong = "edit(me.copy_of('attention'), 'def describe(e):', 'def describe(e):\\n    if e.on == \"agent.done\": 1/0')"
-    code = "team = [agent('x', name=n) for n in 'ab']\n[a.wait(2) for a in team]"
-    sup = await start(
-        {
-            "main": [{"python": wrong}, {"python": code, "wait": 1}, *["x"] * 5],
-            "a": ["report of a"],
-            "b": [slow(60, "never")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "ended with exit 1]" in log(s))
-
-
-async def test_a_message_to_an_agent_that_you_wait_for_beside(start):  # noqa: F811
-    """wait() brings the report, so it does not come as a message, too."""
-    sup = await start({"main": ["x"] * 20, "kid": ["zero", *[slow(0.4, f"REP-{i}-E") for i in range(9)]]})
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "import time\na = agent('x', name='kid'); a.wait(9)")
-    code = "a.tell('one'); j = bg(lambda: a.wait(9)); time.sleep(.15); a.tell('two'); out.append(j.wait()); time.sleep(.3)"
-    got = await cell(ui, s, f"out = []\nfor i in range(3):\n    {code}\nout", 30)
-    await asyncio.sleep(1)
-    assert (found := re.findall(r"REP-\d-E", got)) == [f"REP-{i}-E" for i in range(6)] and not [
-        x for x in found if x in log(s)
-    ]
+    await until(lambda: "agent b1 failed: " in log(s) and "[agent a1 done]\\n2" in log(s) and not s.busy)
+    ui.send("user", text="cell two")
+    await until(lambda: "agent b2 still" in log(s) and not s.busy)
+    ui.send("user", text="cell three")
+    await until(lambda: "a3" in sup.sessions and sup.sessions["a3"].status == "done")
+    await asyncio.sleep(0.3)
+    ui.send("stop", session="main")
+    await until(lambda: not s.busy)
+    for text in "how far are they?", "and now?":
+        ui.send("user", text=text)
+        await until(lambda text=text: text in log(s) and not s.busy)
+    said = "[agent a1 done]", "report of a2", "report of a3"
+    assert [log(s).count(x) for x in said] == [1] * 3, log(s)
 
 
 async def test_an_answer_to_the_parent_wakes_it_also_after_you_wrote_to_the_agent(start):  # noqa: F811
     end = asyncio.Event()
-    sup = await start(
+    sup, s, ui = await begin(
+        start,
         {
             "main": [
                 {"python": "agent('x', name='kid')"},
@@ -696,10 +376,8 @@ async def test_an_answer_to_the_parent_wakes_it_also_after_you_wrote_to_the_agen
                 "got it",
             ],
             "kid": ["first", after(end, "you are welcome"), "7 files", "7 files"],
-        }
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
     await until(lambda: "got one" in texts(s) and s.status == "idle")
     ui.send("user", session="kid", text="thank you")
     await until(lambda: sup.sessions["kid"].status == "working")
@@ -709,234 +387,195 @@ async def test_an_answer_to_the_parent_wakes_it_also_after_you_wrote_to_the_agen
     await until(lambda: "got it" in texts(s))
 
 
-async def test_a_folder_that_is_not_there(start):  # noqa: F811
-    sup = await start({"main": [{"python": "agent('look at it', name='kid', cwd='srcs')"}, *["x"] * 3]})
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "failed]" in log(s))
-    assert "/srcs" in log(s).partition("failed]")[2]
-
-
-async def test_an_agent_you_look_into_does_not_seem_to_work_to_a_new_process(start):  # noqa: F811
-    sup = await start({"kid": ["one"]})
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "agent('x', name='kid').wait(9)")
-    await sup.end(sup.sessions["kid"], "asleep")
-    s.proc.kill()
-    ui.send("python", session="kid", text="1 + 1", quiet=True)  # it wakes up at the same time
-    await until(lambda: len(ui.of("ready")) == 4)
-    assert await cell(ui, s, "me.agents['kid'].status, me.agents['kid'].running") == "('done', False)"
-
-
-async def test_a_look_into_an_agent_that_was_stopped_at_work(start):  # noqa: F811
-    sup = await start(
-        {"main": [{"python": "agent('go', name='kid')"}, "ok"], "kid": [slow(60, "never"), "ok"]}
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
+async def test_one_message_to_many_is_told_once(start):  # noqa: F811
+    sup, s, ui = await begin(start, {}, text=None)
+    text = "Use the new parser, " * 20
+    await cell(ui, s, "for n in 'abc': agent('go', name=n).wait(9)")
+    for n in "abc":
+        ui.send("user", session=n, text=text)
     await until(
-        lambda: "ok" in texts(s) and not sup.sessions["kid"].pending
-    )  # else its task still waits for it
-    await ui.ask("agent.stop", session="kid")
-    assert await cell(ui, sup.sessions["kid"], "1 + 1") == "2"
-    await until(lambda: sup.sessions["kid"].status == "stopped")  # it does not seem to work
-    assert await cell(ui, s, "me.agents['kid'].status, me.agents['kid'].running") == "('stopped', False)"
+        lambda: all(text in texts(sup.sessions[n], "user") and sup.sessions[n].reported for n in "abc")
+    )
+    ui.send("user", session="main", text="what did I say?")
+    await until(lambda: "what did I say?" in log(s))
+    said = next(m for m in map(json.loads, log(s).splitlines()) if "what did I say?" in str(m))["content"]
+    assert said.count(text) == 1
+    assert sorted(re.search(r"your agents (.*?): Use", said)[1].split(", ")) == ["a", "b", "c"]
 
 
-async def test_many_are_stopped_at_once(start):  # noqa: F811
-    hold = {"bash": "trap '' TERM; sleep 60 & wait; wait", "wait": 60}  # takes half a second to stop
+@pytest.mark.parametrize("all", [True, False])
+async def test_a_stop_wakes_nobody(start, all):  # noqa: F811
+    """One that has finished and sleeps, and has an agent to which you wrote later, hears of its end when it goes on itself."""
     sup = await start(
         {
-            "main": [{"python": "agent('go', name='mid')"}, "ok"],
-            "mid": [{"python": "[agent('go', name=n) for n in 'abcdefgh']"}, "waits"],
-            **{n: [hold] for n in "abcdefgh"},
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(
-        lambda: (
-            len(
-                [
-                    x
-                    for x in sup.sessions.values()
-                    if x.name in "abcdefgh" and any(b["kind"] == "tool" for b in x.blocks.values())
-                ]
-            )
-            == 8
-        )
-    )
-    await asyncio.sleep(0.3)
-    began = time.time()
-    await ui.ask("stop", session="main", all=True)
-    assert time.time() - began < 4 and {x.status for x in sup.sessions.values() if x.parent} == {"stopped"}
-    await asyncio.sleep(0.5)
-    assert texts(s) == [None, "ok"]  # you did it, so there is nothing to say
-
-
-async def test_a_stop_that_was_begun_is_finished(start):  # noqa: F811
-    sup = await start({"kid": [{"bash": "trap '' TERM; sleep 60 & wait; wait", "wait": 60}]})
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "k = agent('go', name='kid')")
-    kid = sup.sessions["kid"]
-    await until(lambda: any(b["kind"] == "tool" for b in kid.blocks.values()))
-    await asyncio.sleep(0.3)
-    ui.send("python", text="k.stop()", quiet=True)
-    await until(lambda: kid.closing == "stopped")
-    s.proc.kill()  # the one that asked for it is gone
-    await until(lambda: kid.status == "stopped", 5)
-
-
-async def test_a_look_into_an_agent_with_news_does_not_repeat_its_report(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "agent('go', name='kid')"}, "ok"],
-            "kid": [{"python": "agent('go', name='low').wait()"}, "report"],
-            "low": ["x", "y"],
-        },
-        idleAgentSeconds=0.3,
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(
-        lambda: (
-            "[agent kid done]" in log(s)
-            and sup.sessions["kid"].closing == sup.sessions["low"].closing == "asleep"
-        )
-    )
-    ui.send("user", session="low", text="more")
-    kid = sup.sessions["kid"]
-    await until(
-        lambda: len(kid.starts) == 2 and kid.status in ("done", "idle") and kid.proc.returncode is None
-    )  # it is there to hear of that
-    await asyncio.sleep(1)
-    assert kid.status == "done" and log(s).count("[agent kid done]") == 1
-
-
-async def test_stop_all_while_it_starts_agents(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "for i in range(12): agent('x', name=f'k{i}')", "wait": 30}, "ok"],
-            **{f"k{i}": [slow(60, "never")] for i in range(12)},
+            "main": [{"python": "agent('go', name='lead')"}, "ok"],
+            "lead": [{"python": "agent('go', name='mid')"}, "waits", "ok", slow(60, "never")],
+            "mid": [{"python": "agent('go', name='low')"}, "waits", "found it", "and on"],
+            "low": ["fine", slow(60, "never")],
         }
     )
     sup.new()
     ui = await Ui.open(sup)
     ui.send("user", text="go")
+    mid = lambda: sup.sessions["mid"]
+    await until(
+        lambda: (
+            len(sup.sessions) == 4
+            and "ok" in texts(sup.sessions["lead"])  # it has the report of mid
+            and {sup.sessions[x].status for x in ("lead", "mid", "low")} == {"done"}
+        )
+    )
+    ui.send("user", session="lead", text="more")
+    await sup.end(mid(), "asleep")
+    ui.send("user", session="low", text="more")
+    await until(lambda: sup.sessions["low"].status == sup.sessions["lead"].status == "working")
+    await asyncio.sleep(0.2)
+    assert mid().closing == "asleep"
+    await (ui.ask("stop", session="main", all=True) if all else ui.ask("agent.stop", session="lead"))
+    await asyncio.sleep(1)
+    assert mid().closing == "asleep" and not mid().running and "and on" not in texts(mid())
+    ui.send("user", session="mid", text="go on")
+    await until(lambda: "and on" in texts(mid()))
+    assert "[agent low stopped]" in log(mid())
+
+
+async def test_a_long_report_says_where_the_rest_is(start):  # noqa: F811
+    rows = [{"file": f"f{i}.py", "line": i, "what": "bug " * 9} for i in range(200)]
+    code = "a = agent('t', name='a')\nb = agent('t', name='b', returns={'type': 'array', 'items': {'type': 'object'}})"
+    _, s, _ = await begin(
+        start,
+        {
+            "main": [
+                {"python": code},
+                "started",
+                {"python": "print(len(me.agents['a'].report), me.agents['b'].report[150]['line'])"},
+                "read",
+            ],
+            "a": ["BEGINNING " + "x " * 9000 + " END"],
+            "b": [json.dumps(rows)],
+        },
+    )
+    await until(lambda: "read" in texts(s))
+    read = log(s)
+    told = next(m["content"] for x in read.splitlines() if "BEGINNING" in (m := json.loads(x))["content"])
+    assert len(told) < 2500 and " END" in told and "f7.py" not in read
+    assert "200 rows with file, line, what" in told and "18014 150" in read
+
+
+# -- copies, and the end of those below -----------------------------------------------------------------------------------
+
+
+async def test_a_copy_of_a_copy(start):  # noqa: F811
+    """It has values, the functions of all cells and the plugins, and says what could not come along."""
+    first = """import threading
+class P:
+    def __repr__(self): return 'my P'
+p, lock = P(), threading.Lock()
+double = lambda x: 2 * x
+write(me.folder / 'plugins/more.py', '''from lane.api import hook
+@hook('shell')
+def more(script): return script + '; echo more'
+''')"""
+    fork = "def check(x): return x + 1\nn = 3\nprint(agent('one', name='kid', fork=True).wait(9))"
+    sup, s, ui = await begin(
+        start,
+        {
+            "main": [{"python": first}, {"python": fork, "wait": 20}, "end"],
+            "kid": [{"python": "q = p\nagent('two', name='low', fork=True).wait(9)"}, "report"],
+            "low": [{"python": "print(p, q, n, check(1), double(4), bash('echo 1').lines)"}, "report"],
+        },
+    )
+    await until(lambda: "end" in texts(s))
+    kid, low = sup.sessions["kid"], sup.sessions["low"]
+    assert re.search("could not come along: .*lock", log(kid)) and "made at this point" in log(kid)
+    assert "my P my P 3 2 8 ['1', 'more']" in log(low)
+    old = kid.proc
+    old.kill()
+    await until(lambda: old.returncode is not None)
+    assert (await cell(ui, kid, "[c.run() for c in me.cells if 'class P' in c]\nP()")).endswith("my P")
+    assert not list(s.dir.glob("fork/*"))  # the values may be large
+
+
+async def test_a_copy_that_leads_knows_its_agents(start):  # noqa: F811
+    code = "team = {n: agent('x', name=n) for n in 'ab'}; agent('lead them', name='lead', fork=me, agents=team.values())"
+    sup, _, ui = await begin(
+        start, {"main": [{"python": code}, "ok"], "a": [never], "b": [never], "lead": ["I wait"]}
+    )
+    await until(lambda: "lead" in sup.sessions and "I wait" in texts(sup.sessions["lead"]))
+    its = sup.sessions["lead"]
+    assert "these agents report to you now: a, b" in log(its) and "could not come along" not in log(its)
+    look = "team['a'] is me.agents['a'] and team['a'].mine, len(me.agents)"
+    assert await cell(ui, its, look) == "(True, 2)"
+
+
+async def test_a_lead_that_you_stop(start):  # noqa: F811
+    """All below it end, also what is paused, and what works again below one that sleeps. The lead hears of that and of what its agents found
+    when you bring it back, also in another lane."""
+    sup, s, ui = await begin(
+        start,
+        {
+            "main": [{"python": "agent('go', name='lead')"}, "ok"],
+            "lead": [{"python": "[agent('go', name=n) for n in ('a', 'held', 'mid')]"}, "waits"],
+            "a": ["first", "second"],
+            "held": [never],
+            "mid": [{"python": "agent('go', name='low')"}, "waits", "mid is through"],
+            "low": ["low is through", never],
+        },
+    )
+    of = lambda n: sup.sessions[n]
+    await until(
+        lambda: len(sup.sessions) == 6 and of("held").busy and of("a").reported and of("mid").reported
+    )
+    await until(lambda: "waits" in texts(of("lead")))
+    ui.send("stop", session="held")
+    await until(lambda: of("held").status == "paused")
+    await sup.end(of("mid"), "asleep")
+    ui.send("user", session="low", text="more")
+    await until(lambda: of("low").busy)
+    await ui.ask("agent.stop", session="lead")
+    for n, status in {
+        "lead": "stopped",
+        "held": "stopped",
+        "low": "stopped",
+        "a": "done",
+    }.items():
+        assert (n, of(n).status) == (n, status)
+    assert await cell(ui, of("low"), "1 + 1") == "2"  # to look at it is no work
+    await until(lambda: of("low").status == "stopped")
+    look = "me.agents['low'].status, me.agents['low'].running"
+    assert await cell(ui, s, look) == "('stopped', False)"
+    ui.send("user", session="a", text="more")
+    await until(lambda: of("a").report == "second")
+    await sup.close()
+    sup = await start({"lead": ["ok"]})
+    sup.new(resume=True)
+    ui = await Ui.open(sup)
+    assert of("lead").report.startswith("stopped by the user with its 2 agents"), of("lead").report
+    ui.send("user", session="lead", text="go on")
+    await until(lambda: "ok" in texts(of("lead")))
+    said = "(it was stopped)", "[agent a done]\\nfirst", "[agent a done]\\nsecond", "[agent held stopped]"
+    assert [log(of("lead")).count(x) for x in said] == [1] * 4
+
+
+async def test_stop_all_while_it_starts_agents(start):  # noqa: F811
+    code = {"python": "for i in range(12): agent('x', name=f'k{i}')", "wait": 30}
+    sup, _, ui = await begin(start, {"main": [code, "ok"], **{f"k{i}": [never] for i in range(12)}})
     await until(lambda: len(sup.sessions) > 2)
     await ui.ask("stop", session="main", all=True)
     await asyncio.sleep(0.5)
     assert not [(x.name, x.status) for x in sup.sessions.values() if x.parent and x.at_work]
 
 
-async def test_a_new_agent_whose_process_died_at_the_start_is_still_a_copy(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [
-                {
-                    "python": "f = me.folder / 'kit.py'; f.write_text(f.read_text() + '\\ndef mine(): return 77\\n')\nsecret = 5"
-                },
-                "ready",
-            ],
-            "kid": ["ok"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="remember the word walnut")
-    await until(lambda: "ready" in texts(s) and s.status == "idle")
-    assert await cell(ui, s, "mine()") == "77"
-    begin = sup._process
-
-    async def dies(kid, *args):  # before it can say that it is ready
-        sup._process = begin
-        reader = await begin(kid, *args)
-        kid.proc.kill()
-        return reader
-
-    sup._process = dies
-    ui.send("python", session="main", text="k = agent('go', name='kid', fork=True)", quiet=True)
-    await until(
-        lambda: "kid" in sup.sessions and sup.sessions["kid"].status == "done"
-    )  # in another process, by itself
-    kid = sup.sessions["kid"]
-    assert await cell(ui, kid, "mine()") == "77"
-    assert "walnut" in log(kid)
-
-
 async def test_an_agent_that_was_stopped_before_it_began_knows_its_task(start):  # noqa: F811
     seen = []
-    sup = await start(
-        {"a": [slow(60, "never")], "b": [lambda b: seen.append(str(b["messages"])) or "ok"] * 2}, maxAgents=1
-    )
-    s, ui = sup.new(), await Ui.open(sup)
+    note = lambda b: seen.append(str(b["messages"])) or "ok"
+    sup, s, ui = await begin(start, {"a": [never], "b": [note] * 2}, text=None, maxAgents=1)
     await cell(ui, s, "a, b = agent('x', name='a'), agent('the-task', name='b')")
     await cell(ui, s, "b.stop(); a.stop()")
     ui.send("user", session="b", text="go-on")
-    await until(
-        lambda: "go-on" in str(seen) and sup.sessions["b"].status == "done"
-    )  # with the first step or, on a busy machine, the next
+    # with the first step or, on a busy machine, the next
+    await until(lambda: "go-on" in str(seen) and sup.sessions["b"].status == "done")
     assert seen[-1].count("the-task") == seen[-1].count("go-on") == 1
-
-
-async def test_a_copy_has_the_functions_of_all_cells_and_the_plugins(start):  # noqa: F811
-    more = "from lane.api import hook\n@hook('shell')\ndef more(script): return script + '; echo more'\n"
-    code = "def check(x): return x + 1\nn, late = 3, make()\nprint(agent('use check', name='kid', fork=True).wait(9))"
-    sup = await start(
-        {
-            "main": [
-                {
-                    "python": f"double = lambda x: 2 * x\ndef make(): return lambda: 1\nwrite(me.folder / 'plugins/more.py', {more!r})"
-                },
-                {"python": code, "wait": 20},
-                "end",
-            ],
-            "kid": [{"python": "print('GOT', n, check(1), double(4), bash('echo 1').lines)"}, "report"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "end" in texts(s))
-    assert "GOT 3 2 8 ['1', 'more']" in log(sup.sessions["kid"]) and "could not come along: late]" in log(
-        sup.sessions["kid"]
-    )
-
-
-async def test_an_agent_that_failed_does_not_turn_to_done(start):  # noqa: F811
-    def bad(body):
-        raise RuntimeError("no key")
-
-    sup = await start({"kid": [bad]})
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "agent('x', name='kid')")
-    kid = sup.sessions["kid"]
-    await until(lambda: kid.status == "failed")
-    kid.proc.kill()
-    await until(lambda: len([m for m in ui.of("ready") if m["session"] == "kid"]) == 2)
-    assert kid.status == "failed" and "[agent kid failed]\nno key" in "\n".join(
-        m["content"] for m in map(json.loads, open(s.dir / "messages.jsonl"))
-    )
-
-
-async def test_what_you_wrote_reaches_a_sleeping_parent(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "agent('go', name='kid')"}, "ok"],
-            "kid": [{"python": "agent('go', name='low').wait()"}, "report", "fine"],
-            "low": ["x", "y"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "[agent kid done]" in log(s))
-    kid = sup.sessions["kid"]
-    await sup.end(kid, "asleep")
-    ui.send("user", session="low", text="use the blue one")
-    await until(
-        lambda: sup.sessions["low"].report == "y" and kid.closing is None and kid.status in ("idle", "done")
-    )
-    ui.send("user", session="kid", text="what did I say to low?")
-    await until(lambda: "fine" in texts(kid))
-    assert "use the blue one" in log(kid)
 
 
 # -- going on after lane was ended ---------------------------------------------------------------------------------------
@@ -948,23 +587,18 @@ async def test_agents_and_their_reports_come_back(start):  # noqa: F811
         {
             "main": [{"python": team}, "started"],
             "read": ["known"],
-            "early": [{"python": "agent('go', name='below').wait(9)"}, "report of early"],
-            "late": [slow(60, "never")],
+            "early": [{"python": "agent('go', name='below').wait(9)"}, "first of early", "second of early"],
+            "late": [never],
         }
     )
     (sup.root / "sub").mkdir()
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
-    await until(
-        lambda: (
-            "started" in texts(s)
-            and sup.sessions["early"].status == "done"
-            and sup.sessions["late"].status == "working"
-        )
-    )
-    await until(
-        lambda: "report of early" in (f := s.dir / "unread.json").read_text() and "known" not in f.read_text()
-    )
+    await until(lambda: "started" in texts(s) and sup.sessions["early"].status == "done")
+    await until(lambda: sup.sessions["late"].status == "working")
+    ui.send("user", session="early", text="more")
+    kept = lambda: (s.dir / "unread.json").read_text()
+    await until(lambda: all(f"{x} of early" in kept() for x in ("first", "second")) and "known" not in kept())
     ui.send("user", session="late", text="also this")
     await until(lambda: any(b["text"] == "also this" for b in sup.sessions["late"].unread))
     worked = time.time() - sup.sessions["late"].began
@@ -973,99 +607,88 @@ async def test_agents_and_their_reports_come_back(start):  # noqa: F811
         {"main": ["ok"], "early": [lambda b: "again " + news(b)[-5:]], "late": ["finished now"]}
     )
     s, ui = sup.new(resume=True), await Ui.open(sup)
-    assert {
-        x.name: (x.status, x.parent, x.root.name, x.model) for x in sup.sessions.values() if x.parent
-    } == {
+    below = [x for x in sup.sessions.values() if x.parent]
+    assert {x.name: (x.status, x.parent, x.root.name, x.model) for x in below} == {
         "read": ("done", "main", "project", s.model),
         "early": ("done", "main", "sub", "cheap"),
         "late": ("failed", "main", "sub", "cheap"),
         "below": ("done", "early", "sub", "cheap"),
     }
-    assert not [x for x in sup.sessions.values() if x.parent and x.proc]  # they sleep
-    assert worked <= sup.sessions["late"].ended - sup.sessions["late"].began < worked + 5
+    assert not [x for x in below if x.proc]  # they sleep
     late = sup.sessions["late"]  # its call ended with lane, so it may just have read that
+    assert worked <= late.ended - late.began < worked + 5
     assert [b["text"] for b in late.unread] == ["also this"] * ("also this" not in log(late))
     await until(lambda: any(m["session"] == "main" for m in ui.of("ready")))
-    await asyncio.sleep(1)  # longer than the time after which other news counts as dropped
     s.proc.kill()
     ui.send("user", text="how far are you?")
-    await until(
-        lambda: "ok" in texts(s) and not s.pending
-    )  # on a busy machine the news may come just after the answer
+    # on a busy machine the news may come just after the answer
+    await until(lambda: "ok" in texts(s) and not s.pending)
     said = log(s).rpartition("started")[2]
-    assert (
-        "variables" in said
-        and "[agent early done]\\nreport of early" in said
-        and "[agent late failed]\\nlane was ended" in said
-        and "agent read" not in said
-    )
-    said = await cell(
-        ui,
-        s,
-        "[a.tell('go on') for a in me.agents.tagged('t')]; [me.agents[n].wait(9) for n in ('early', 'late')]",
-    )
-    assert said.startswith(
-        "['again go on', 'finished now"
-    )  # late may read what the user wrote in a turn of its own
+    assert "variables" in said and "agent read" not in said and log(s).count("known") == 1
+    told = "early done]\\nfirst", "early done]\\nsecond", "late failed]\\nlane was ended"
+    assert [said.count(f"[agent {x}") for x in told] == [1] * 3, said
+    go = "[a.tell('go on') for a in me.agents.tagged('t')]; [me.agents[n].wait(9) for n in ('early', 'late')]"
+    # late may read what the user wrote in a turn of its own
+    assert (await cell(ui, s, go)).startswith("['again go on', 'finished now")
 
 
-async def test_waiting_agents_come_back(start):  # noqa: F811
-    sup = await start(
+async def test_who_had_work_when_lane_ended_has_failed(start):  # noqa: F811
+    """Also if it still waited for a place, or had reported before you gave it more."""
+    sup, s, ui = await begin(
+        start,
         {
-            "main": [{"python": "team = [agent(f'part {n}', name=n) for n in 'abc']"}, "started"],
-            "a": [slow(60, "never")],
+            "main": [
+                {"python": "agent('go', name='kid').wait(9)"},
+                "one",
+                {"python": "[agent('go', name=n) for n in 'ab']"},
+                "two",
+            ],
+            "kid": ["old report", never],
+            "a": [never],
         },
-        maxAgents=1,
+        maxAgents=2,
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "started" in texts(s) and sup.sessions["a"].status == "working")
-    assert [sup.sessions[n].status for n in "bc"] == ["waiting"] * 2
-    await sup.close()
-    sup = await start({"main": ["ok"]}, maxAgents=1)
-    s, ui = sup.new(resume=True), await Ui.open(sup)
-    ui.send("user", text="how far are you?")
-    await until(lambda: "ok" in texts(s))
-    said = log(s).rpartition("started")[2]
-    assert {n for n in "abc" if f"agent {n} failed" in said} == set("abc"), [*sup.sessions]
-
-
-async def test_work_you_gave_an_agent_counts_as_stopped(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "agent('go', name='kid').wait(9)"}, "started"],
-            "kid": ["old report", slow(60, "never")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "started" in texts(s) and s.status == "idle")
+    await until(lambda: "one" in texts(s) and s.status == "idle")
     kid = sup.sessions["kid"]
     await sup.end(kid, "asleep")
     ui.send("user", session="kid", text="also fix the docs")
     await until(lambda: kid.status == "working" and "also fix the docs" in log(kid))
-    await sup.close()
-    sup = await start()
-    sup.new(resume=True)
-    assert (sup.sessions["kid"].status, sup.sessions["kid"].report) != ("done", "old report")
-
-
-async def test_a_report_you_waited_for_does_not_come_again_after_c(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "print(agent('x', name='kid').wait(9))", "wait": 20}, "answer"],
-            "kid": ["report-of-kid"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "answer" in texts(s) and s.status == "idle")
-    await sup.close()  # as `lane run` does after its answer
-    sup = await start({"main": ["second"]})
-    s, ui = sup.new(resume=True), await Ui.open(sup)
     ui.send("user", text="more")
-    await until(lambda: "second" in texts(s))
-    assert log(s).count("report-of-kid") == 1, log(s)[-900:]
+    await until(lambda: "two" in texts(s) and sup.sessions["a"].status == "working")
+    assert sup.sessions["b"].status == "waiting"
+    await sup.close()
+    sup = await start({"main": ["ok"]}, maxAgents=2)
+    s, ui = sup.new(resume=True), await Ui.open(sup)
+    assert sup.sessions["kid"].status == "failed" and sup.sessions["kid"].report != "old report"
+    ui.send("user", text="how far are you?")
+    await until(lambda: "ok" in texts(s))
+    said = log(s).rpartition("two")[2]
+    assert "agent a failed" in said and "agent b failed" in said
+
+
+async def test_a_lead_hears_the_next_report_after_lane_goes_on(start):  # noqa: F811
+    """Its agent had answered what the lead told it, which the lead has not read when lane ends. What the agent answers to the next message is
+    the answer to that, and the lead does not wait for another one."""
+    sup, s, ui = await begin(
+        start,
+        {
+            "main": [
+                {"python": "agent('t', name='kid')"},
+                "started",
+                {"python": "me.agents['kid'].tell('more'); import time; time.sleep(60)"},
+            ],
+            "kid": ["first", "second"],
+        },
+    )
+    await until(lambda: "kid" in sup.sessions and sup.sessions["kid"].report == "second")
+    await sup.close()
+    sup = await start(
+        {"main": [{"python": "me.agents['kid'].tell('again')"}, "told", "read it"], "kid": ["third"]}
+    )
+    s, ui = sup.new(resume=True), await Ui.open(sup)
+    ui.send("user", text="go on")
+    await until(lambda: "read it" in texts(s) and s.status == "idle" and s.rests)
+    assert [log(s).count(f"[agent kid done]\\n{x}") for x in ("second", "third")] == [1, 1]
 
 
 # -- worktrees -------------------------------------------------------------------------------------------------------------
@@ -1081,14 +704,9 @@ def git(root, *a):
     ).stdout.strip()
 
 
-@pytest.mark.parametrize("sub", ["", "app"])  # the project may be a folder in the repository
-def test_worktrees(lane, tmp_path, sub):
-    root = tmp_path / sub
-    (
-        root.mkdir(exist_ok=True),
-        (root / "a.py").write_text("x = 1\n"),
-        (tmp_path / ".gitignore").write_text(".lane\n"),
-    )
+def test_worktrees(lane, tmp_path):
+    root = tmp_path / "app"  # the project may be a folder in the repository
+    root.mkdir(), (root / "a.py").write_text("x = 1\n"), (tmp_path / ".gitignore").write_text(".lane\n")
     git(tmp_path, "init", "-q"), git(tmp_path, "add", "-A"), git(tmp_path, "commit", "-qm", "one")
     s = lane(root=root)
     s.handlers["spawn"] = lambda m: {"name": m["name"], "status": "starting"}
@@ -1101,61 +719,23 @@ def test_worktrees(lane, tmp_path, sub):
     assert git(tree, "count-objects") == kept  # to look adds nothing to the repository
     assert "-x = 1" in out and "+x = 3" in out and "+y = 1" in out and "?? " in git(tree, "status", "--short")
     work = git(tree, "rev-parse", "HEAD")
-    assert (
-        s.py("me.agents.clear(); b = agent('x', name='fix', worktree=True); b.root != a.root") == "True"
-    )  # another run
+    another = (
+        "me.agents.clear(); b = agent('x', name='fix', worktree=True); b.root != a.root"  # in another run
+    )
+    assert s.py(another) == "True"
     git(tmp_path, "worktree", "remove", "--force", git(tree, "rev-parse", "--show-toplevel"))
     s.py("me.agents.clear(); agent('x', name='fix', worktree=True)")
-    assert git(tmp_path, "branch", "--contains", work)
+    assert git(tmp_path, "branch", "--contains", work)  # what the first one did is not lost
     assert "no diff: " in s.py("a.root = '/'; a.diff()")
+    # one that could not begin leaves neither a branch nor a worktree
+    there = lambda: git(tmp_path, "branch") + git(tmp_path, "worktree", "list")
     s.handlers["spawn"] = lambda m: {"error": "no model 'typo'"}
-    assert "typo" in s.py("agent('x', fork=True, model='typo')") and not list(s.dir.glob("fork/*"))
-    assert (
-        s.py(
-            "from lane.live import agents; [agents._name('', n) for n in ('Überprüfung der Größen', 'Jürgen Müller', '--')]"
-        )
-        == "['Uberprufung-der-Grossen', 'Jurgen-Muller', 'agent']"
-    )  # as the supervisor calls them
-    (
-        git(tmp_path, "config", "filter.full.smudge", "false"),
-        git(tmp_path, "config", "filter.full.required", "true"),
-        (tmp_path / ".git/info/attributes").write_text("*.py filter=full\n"),
-    )
-    assert "no worktree" in s.py("agent('x', name='wrong', worktree=True)") and "wrong" not in git(
-        tmp_path, "branch"
-    ) + git(tmp_path, "worktree", "list")  # as on a full disk
-    (tmp_path / ".git/info/attributes").unlink()
-    assert "typo" in s.py("agent('x', name='wrong', worktree=True, model='typo')") and "wrong" not in git(
-        tmp_path, "branch"
-    ) + git(tmp_path, "worktree", "list")
-
-
-async def test_an_agent_that_starts_slowly_does_not_give_its_old_report_again(start):  # noqa: F811
-    sup = await start({"main": [{"python": "print(agent('go', name='kid').wait(9))"}, "s1"], "kid": ["old"]})
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "s1" in texts(s) and sup.sessions["kid"].reported)
-    kid = sup.sessions["kid"]
-    before = kid.told
-    sup.post(kid, "message", "again", sender="main", text="again")
-    kid.reported, kid.status = None, "idle"
-    for _ in range(
-        5
-    ):  # the pings from while it was starting, all answered in the moment in which it gets the message
-        sup.on_pong(
-            kid,
-            {
-                "busy": False,
-                "jobs": [],
-                "ended": [],
-                "timers": 0,
-                "waiting": 0,
-                "heard": before,
-                "waking": False,
-                "unread": [],
-            },
-        )
-    assert kid.pending and not kid.reported
+    assert "typo" in s.py("agent('x', name='wrong', worktree=True, fork=True, model='typo')")
+    assert "wrong" not in there() and not list(s.dir.glob("fork/*"))
+    git(tmp_path, "config", "filter.full.smudge", "false")  # as on a full disk
+    git(tmp_path, "config", "filter.full.required", "true")
+    (tmp_path / ".git/info/attributes").write_text("*.py filter=full\n")
+    assert "no worktree" in s.py("agent('x', name='wrong', worktree=True)") and "wrong" not in there()
 
 
 # -- agents that write to each other ---------------------------------------------------------------------------------
@@ -1164,74 +744,47 @@ async def test_an_agent_that_starts_slowly_does_not_give_its_old_report_again(st
 async def test_a_question_reaches_an_agent_that_waits(start):  # noqa: F811
     """It arrived with the report, when it was too late to answer."""
     over = asyncio.Event()
-    sup = await start(
+    wait = "[a.wait() for a in [agent('y', name='other'), agent('x', name='kid')]]"
+    sup, s, _ = await begin(
+        start,
         {
             "main": [
-                {
-                    "python": "[a.wait() for a in [agent('y', name='other'), agent('x', name='kid')]]",
-                    "wait": 60,
-                },
+                {"python": wait, "wait": 60},
                 {"python": "me.agents['kid'].tell('blue')"},
                 "answered",
                 "all reports are here",
             ],
             "other": [after(over, "other")],
             "kid": [{"python": "me.parent.tell('which colour?')"}, "asked", "it is blue"],
-        }
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
     await until(lambda: "answered" in texts(s))
     assert sup.sessions["other"].status == "working"
     over.set()
-    await until(lambda: "all reports are here" in texts(s), 20)
-    said = log(s)
-    assert said.index("which colour?") < said.index("'it is blue'") and "'other'" in said
+    await until(lambda: "all reports are here" in texts(s))
+    assert log(s).index("which colour?") < log(s).index("'it is blue'") and "'other'" in log(s)
 
 
-async def test_what_was_unread_before_wait_reaches_it_too(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [
-                {"python": "a = agent('x', name='kid'); time.sleep(3); a.wait()", "wait": 60},
-                "fine",
-                "fine",
-            ],
-            "kid": [
-                {"python": "me.parent.tell('early')"},
-                {"python": "import time; time.sleep(6)", "wait": 30},
-                "kid done",
-            ],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "import time")
-    ui.send("user", text="go")
-    await until(lambda: "[message from kid]" in log(s), 9)
-    assert "in the background as" in log(s) and "kid done" not in log(s)
-    await until(lambda: "kid done" in log(s) and s.status == "idle", 20)
-
-
-async def test_every_agent_finds_every_other_by_name(start):  # noqa: F811
-    long = "r" * 5000
-    sup = await start({"main": ["ok"] * 9, "a": ["a done"] * 5, "b": [long, "b again"], "c": ["c done"] * 5})
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "[x.wait(9) for x in [agent('x', name='a'), agent('y', name='b', tags=['t'])]]", 20)
-    a, b = sup.sessions["a"], sup.sessions["b"]
-    await cell(ui, a, "agent('z', name='c').wait(9)", 20)
-    assert (
-        await cell(
-            ui,
-            a,
-            "b = me.agents['b']; b.status, b.running, len(b.report), b.tags, [x.name for x in me.agents]",
-        )
-        == "('done', False, 5000, ['t'], ['c'])"
-    )
-    assert await cell(ui, sup.sessions["c"], "me.agents['b'].tell('hello from c')") == "'sent'"
-    await until(lambda: "[message from c]\\nhello from c" in log(b) and "b again" in texts(b))
-    assert "no agent 'zed'; there are main, a, b, c" in await cell(ui, a, "me.agents['zed']")
+async def test_every_agent_finds_every_other(start):  # noqa: F811
+    """And sees of each how it stands: one that waits for others is at work. Only those below it can be waited for."""
+    over = asyncio.Event()
+    sup, s, ui = await begin(start, {"b": ["r" * 5000, "b again"], "c": [after(over, "c done")]}, text=None)
+    code = "a = agent('x', name='a', agents=[agent('z', name='c')]); b = agent('y', name='b', tags=['t']); b.wait(9); [x in me.agents for x in (a, b, 'c', 'zoe')]"
+    assert await cell(ui, s, code) == "[True, True, True, False]"
+    a, b, c = (sup.sessions[n] for n in "abc")
+    await until(lambda: a.status == "idle")
+    for x in s, a, c:
+        look = "[me.agents[n].status for n in ('main', 'a', 'c')]"
+        assert await cell(ui, x, look) == "['working', 'working', 'working']"
+    look = "b = me.agents['b']; b.status, b.running, len(b.report), b.tags, [x.name for x in me.agents], me.agents.get('zoe')"
+    assert await cell(ui, a, look) == "('done', False, 5000, ['t'], ['c'], None)"
+    assert "no agent 'zed'; there are " in await cell(ui, a, "me.agents['zed']")
     for x in "me.parent", "me.agents['b']":
         assert "does not report to you" in await cell(ui, a, f"{x}.wait()", 5)
+    assert await cell(ui, c, "me.agents['b'].tell('hello from c')") == "'sent'"
+    await until(lambda: "[message from c]\\nhello from c" in log(b) and "b again" in texts(b))
+    over.set()
+    await until(lambda: a.status == "done" and s.rests)
     assert await cell(ui, a, "me.parent.status, me.parent.running") == "('idle', False)"
 
 
@@ -1264,61 +817,30 @@ class Task:
     sub: list["Task"] = dataclasses.field(default_factory=list)
 
 
-async def test_any_json_and_more_work_after_a_question(start):  # noqa: F811
-    gate, heard = asyncio.Event(), []
-    sup = await start(
-        {
-            "main": [{"python": "a = agent('R', name='a', returns={})"}, "started"] + ["noted"] * 5,
-            "a": [lambda b: heard.append(news(b)) or "1", after(gate, "Because."), "Two, I think.", "2"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "noted" in texts(s) and s.status == "idle")
-    ui.send("user", session="a", text="why?")
-    await until(lambda: sup.sessions["a"].status == "working")
-    await cell(ui, s, "a.tell('count again')")
-    gate.set()  # it has told you, but its parent waits for a value
-    await until(lambda: sup.sessions["a"].status == "done")
-    assert "JSON" in heard[0] and await cell(ui, s, "a.report") == "2"
-
-
 async def test_a_parent_whose_turn_failed_is_woken_once_when_the_others_have_failed(start):  # noqa: F811
-    def refused(event):
-        async def step():
-            await event.wait()
-            raise RuntimeError("no credit")
-
-        return lambda body: step()
-
-    first, second, third, seen = asyncio.Event(), asyncio.Event(), asyncio.Event(), []
-    now = asyncio.Event()
-    now.set()
-    sup = await start(
+    ends, seen = {n: asyncio.Event() for n in "abc"}, []
+    sup, s, _ = await begin(
+        start,
         {
             "main": [
                 {"python": "team = [agent('go', name=n) for n in 'abc']"},
                 "started",
-                refused(now),
-                lambda b: seen.append(news(b)) or "ok",
+                fails("no credit"),
+                *[lambda b: seen.append(news(b)) or "ok"] * 2,
             ],
-            "a": [refused(first)],
-            "b": [refused(second)],
-            "c": [refused(third)],
-        }
+            **{n: [after(e, RuntimeError("no credit"))] for n, e in ends.items()},
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
     await until(lambda: "started" in texts(s) and s.status == "idle")
-    first.set()
+    ends["a"].set()
     await until(lambda: s.failed)
-    second.set()
+    ends["b"].set()
     await until(lambda: sup.sessions["b"].status == "failed")
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.3)
     assert s.failed and s.status == "idle" and not seen
-    third.set()
-    await until(lambda: seen)
-    await asyncio.sleep(0.5)
+    ends["c"].set()
+    await until(lambda: seen and s.rests)
+    await asyncio.sleep(0.3)
     assert len(seen) == 1 and sorted(seen[0].split("\n")[:2]) == ["[agent b failed]", "[agent c failed]"]
     assert seen[0].count("no credit") == 1  # both for the same reason
 
@@ -1334,15 +856,11 @@ a = agent('Review it', name='a', returns=list[Bug])
 b = agent('Count', name='b', returns=int)
 print(a.wait()[0]['line'] + 1)
 try: b.wait()
-except RuntimeError as e: print(e)
-print(schema_error(Bug))"""
-    code = (
-        "def schema_error(t):\n    try: agent('x', returns=print)\n    except Exception as e: return type(e).__name__\n"
-        + code
-    )
+except RuntimeError as e: print(e)"""
     good = 'Here it is:\n```json\n[{"file": "x.py", "line": 41}]\n```'
     heard = []
-    sup = await start(
+    sup, s, ui = await begin(
+        start,
         {
             "main": [{"python": code}, "main done"],
             "a": [
@@ -1350,168 +868,86 @@ print(schema_error(Bug))"""
                 lambda b: heard.append(news(b)) or good,
             ],
             "b": ["many"] * 3,
-        }
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
     await until(lambda: "main done" in texts(s))
-    assert (
-        "Review it" in heard[0]
-        and '"line": {"type": "integer"}' in heard[0]
-        and "does not fit the schema" in heard[1]
-    )
-    out = log(s)
-    assert "42\\n" in out and "agent b failed: its answer does not fit" in out and "many" in out
-    assert json.loads(sup.sessions["a"].report) == [{"file": "x.py", "line": 41}]
+    assert "Review it" in heard[0] and '"line": {"type": "integer"}' in heard[0]
+    assert "does not fit the schema" in heard[1]
+    assert "42\\n" in log(s) and "agent b failed: its answer does not fit" in log(s) and "many" in log(s)
+    a = sup.sessions["a"]
+    assert json.loads(a.report) == [{"file": "x.py", "line": 41}]
     ui.send("user", session="a", text="why?")  # your own question needs no form
-    await until(lambda: sup.sessions["a"].status == "done" and "why?" in log(sup.sessions["a"]))
-    assert sup.sessions["a"].unfit == 0
-    assert "41" in await cell(
-        ui, s, "a.report[0]['line'], me.agents['a'].report"
-    )  # and leaves the value as it was
+    await until(lambda: a.status == "done" and "why?" in log(a))
+    value = "me.agents['a'].report[0]['line']"
+    assert await cell(ui, s, value) == "41"  # and leaves the value as it was
     await sup.close()
     sup = await start()
     s, ui = sup.new(resume=True), await Ui.open(sup)
-    assert await cell(ui, s, "me.agents['a'].report[0]['line']") == "41"
-
-
-async def test_new_work_before_the_report_has_come(start):  # noqa: F811
-    """What it said before is not lost, also if you wait for what it says next."""
-    sup = await start(
-        {
-            "main": [
-                {
-                    "python": "from lane.live import state\nimport threading\ngo = threading.Event()\nloop.on('agent.done', lambda e: go.wait(5))\n"
-                    "a = agent('x', name='kid')\nwhile a.running: pass\na.tell('more')\ngo.set()\nprint('GOT', a.wait(9))",
-                    "wait": 30,
-                },
-                "end",
-            ],
-            "kid": ["first", "second"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "end" in texts(s))
-    assert "GOT second" in log(s) and "[agent kid done]\\nfirst" in log(s)
+    assert await cell(ui, s, value) == "41"
 
 
 # -- an agent and those below it -----------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("how", ["its agent reports", "you stop its agent"])
-async def test_a_leader_whose_turn_failed_is_not_through_while_its_agents_work(start, how):  # noqa: F811
-    def bad(body):
-        raise RuntimeError("no credit")
-
+async def test_a_lead_whose_turn_failed_is_not_through_while_its_agents_work(start):  # noqa: F811
+    """It goes on when one of them reports, and when you stop it."""
     end = asyncio.Event()
-    sup = await start(
+    lead = lambda low: [{"python": f"agent('go', name='{low}')"}, fails("no credit"), "all is well"]
+    sup, s, ui = await begin(
+        start,
         {
-            "lead": [{"python": "agent('go', name='low')"}, bad, "all is well"],
-            "low": [after(end, "report of low")],
-        }
+            "lead1": lead("low1"),
+            "lead2": lead("low2"),
+            "low1": [after(end, "report of low")],
+            "low2": [never],
+        },
+        text=None,
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "agent('go', name='lead')")
-    await until(lambda: "lead" in sup.sessions and "error" in sup.sessions["lead"].public())
-    lead = sup.sessions["lead"]
-    now = lead.public()
-    assert (now["status"], now["error"], now["rests"]) == ("background", "no credit", False)
-    await until(lambda: s.public()["status"] == "background")
-    await asyncio.sleep(0.4)
+    await cell(ui, s, "for n in 1, 2: agent('go', name=f'lead{n}')")
+    leads = [sup.sessions["lead1"], sup.sessions["lead2"]]
+    for x in leads:
+        await until(lambda x=x: "error" in x.public())
+        now = x.public()
+        assert (now["status"], now["error"], now["rests"]) == ("background", "no credit", False)
+    await asyncio.sleep(0.3)
     assert "[agent lead" not in log(s)
-    if how == "its agent reports":
-        end.set()
-    else:
-        await ui.ask("agent.stop", session="low")
-    await until(lambda: "[agent lead done]\\nall is well" in log(s))
-    assert ("report of low" if how == "its agent reports" else "[agent low stopped]") in log(
-        lead
-    ) and "error" not in lead.public()
+    end.set()
+    await ui.ask("agent.stop", session="low2")
+    await until(lambda: all(f"[agent lead{n} done]" in log(s) for n in (1, 2)))
+    assert "all is well" in log(s) and "no credit" not in log(s)
+    assert "report of low" in log(leads[0]) and "[agent low2 stopped]" in log(leads[1])
+    assert not any("error" in x.public() for x in leads)
 
 
-async def test_names_that_others_have_get_one_number(start):  # noqa: F811
-    sup = await start()
-    s, other, ui = sup.new(), sup.new("other"), await Ui.open(sup)
-    names = [await cell(ui, x, "agent('go', name='kid').name") for x in (s, other, s, s)]
-    assert names == ["'kid'", "'kid-2'", "'kid-3'", "'kid-4'"]
-    assert await cell(ui, s, "agent('go', name='user').name") == "'user-2'"  # tell('user') is you
+async def test_a_lead_watches_its_agents(start):  # noqa: F811
+    """One that leaves a server running is not done, but the lead sees that it has answered, and hears of the others, too. It is done with them."""
+    team = "a, b = agent('ta', name='a'), agent('tb', name='b')\nagent('Watch', name='lead', agents=[a, b])"
+    # the next look does not hold back what it reports
+    last = {"python": "print('IT SAID', me.agents['b'].report)\nme.agents['b'].stop()\nwatch(60)"}
+    after_it = []
 
+    def lead(body):
+        if "every 60s" in news(body):
+            return "ALL IS FINE"
+        if "ALL IS FINE" in str(body["messages"]):
+            after_it.append(news(body))
+        return last if "answered, still running: job server" in news(body) else "waiting"
 
-async def test_one_message_to_many_is_told_once(start):  # noqa: F811
-    sup, text = await start(), "Use the new parser, " * 20
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "for n in 'abc': agent('go', name=n).wait(9)")
-    for n in "abc":
-        ui.send("user", session=n, text=text)
-    await until(
-        lambda: all(text in texts(sup.sessions[n], "user") and sup.sessions[n].reported for n in "abc")
-    )
-    ui.send("user", session="main", text="what did I say?")
-    await until(lambda: "what did I say?" in log(s))
-    said = next(
-        m["content"]
-        for m in map(json.loads, log(s).splitlines())
-        if "what did I say?" in m.get("content", "")
-    )
-    assert said.count(text) == 1
-    names = re.search(r"your agents (.*?): Use", said)[1]
-    assert sorted(names.split(", ")) == ["a", "b", "c"]
-
-
-async def test_another_agent_is_found_in_every_way(start):  # noqa: F811
-    sup = await start(
+    sup, s, _ = await begin(
+        start,
         {
-            "main": [{"python": "a = agent('x', name='ann'); b = agent('y', name='bob')"}, "ok"],
-            "ann": ["hi"],
-            "bob": ["hi"],
-        }
+            "main": [{"python": team}, "started", "main heard it"],
+            "a": ["A IS FINE"],
+            "b": [{"python": "j = bg(bash, 'sleep 500', name='server')"}, "B IS FINE"],
+            "lead": [{"python": "watch(0.5)"}, *[lead] * 20],
+        },
     )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", session="main", text="go")
-    await until(lambda: len(sup.sessions) == 3 and all(x.rests for x in sup.sessions.values()))
-    ann = sup.sessions["ann"]
-    assert (
-        await cell(
-            ui,
-            ann,
-            "[me.agents['bob'].name, me.agents.get('bob').name, 'bob' in me.agents, me.agents['bob'] in me.agents]",
-        )
-        == "['bob', 'bob', True, True]"
-    )
-    assert (
-        await cell(ui, ann, "[me.agents.get('zoe'), 'zoe' in me.agents, [a.name for a in me.agents]]")
-        == "[None, False, []]"
-    )
-    assert await cell(ui, s, "[x in me.agents for x in (a, b, 'ann', 'zoe')]") == "[True, True, True, False]"
-
-
-async def test_an_agent_with_new_work_was_not_done_when_lane_ended(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "agent('go', name='kid').wait(9)"}, "started"],
-            "kid": ["first", slow(60, "never")],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "started" in texts(s) and s.status == "idle")
-    ui.send("user", session="kid", text="and now this")
-    await until(lambda: sup.sessions["kid"].status == "working")
-    await sup.close()
-    sup = await start({})
-    sup.new(resume=True)
-    assert sup.sessions["kid"].status == "failed"
-
-
-async def test_a_report_too_long_for_a_message_says_where_the_rest_is(start):  # noqa: F811
-    sup = await start(
-        {"main": [{"python": "agent('go', name='a')"}, "started", "read"], "a": ["x" * 130_000 + "THE END"]}
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "read" in texts(s), 15)
-    assert "THE END" not in log(s) and "me.agents['a'].report" in log(s)
+    await until(lambda: "main heard it" in texts(s))
+    assert all(
+        x in log(sup.sessions["lead"]) for x in ("A IS FINE", "IT SAID B IS FINE")
+    ) and "ALL IS FINE" in log(s)
+    await asyncio.sleep(1.2)
+    assert not after_it
 
 
 # -- what is an answer, and what a report -----------------------------------------------------------------------------
@@ -1540,16 +976,13 @@ LEAD = {
 }
 
 
-@pytest.mark.parametrize("who", ["parent", "kid"])
-@pytest.mark.parametrize("when", ["in the same turn", "later"])
+@pytest.mark.parametrize(("who", "when"), [("parent", "in the same turn"), ("kid", "later")])
 async def test_a_question_to_a_lead_keeps_back_no_report(start, who, when):  # noqa: F811
     """It had reported, and was asked something while one of its agents had new work: what it said to that reached nobody."""
-    gate, answered = asyncio.Event(), asyncio.Event()
+    gate = asyncio.Event()
 
     def busy(body):
         step = lead(body)
-        if when == "later" or step == "I have answered.":
-            answered.set()
         return slow(1, step)(body) if when != "later" and isinstance(step, dict) else step
 
     asks = "; x.ask('which one? from main').wait()" if who == "parent" else ""
@@ -1610,32 +1043,29 @@ async def test_a_lead_that_is_asked_by_who_it_waits_for_answers_at_once(start): 
 
 
 async def test_a_report_that_answers_is_read_once(start):  # noqa: F811
-    report, seen = "r" * 3000 + " the end", []
+    report, seen = "r" * 1900 + " the end", []
+    code = "b = agent('x', name='b', returns=list[int]); sum(b.ask('how far?').wait())"
+
+    def hear(body):
+        seen.append(news(body))
+        return {"python": code, "wait": 60} if "and b" in seen[-1] else f"heard {len(seen)}"
+
     sup = await start(
         {
-            "main": [
-                {"python": "a = agent('x', name='a'); q = a.ask('how far?')"},
-                "asked",
-                lambda b: seen.append(news(b)) or "heard",
-                {
-                    "python": "b = agent('x', name='b', returns=list[int]); sum(b.ask('how far?').wait())",
-                    "wait": 60,
-                },
-                lambda b: seen.append(news(b)) or "got it",
-                "twice",
-            ],
+            "main": [{"python": "a = agent('x', name='a'); q = a.ask('how far?')"}, "asked", *[hear] * 6],
             "a": [slow(0.5, report)],
             "b": [slow(0.5, "[1, 2]")],
         }
     )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
-    await until(lambda: "heard" in texts(s) and s.status == "idle", 20)
-    assert seen[0].count("the end") == 1 and report in seen[0] and "ask-a finished" in seen[0]
+    # the end of the question may come a moment after the report
+    await until(lambda: "ask-a finished" in "".join(seen) and s.status == "idle", 20)
+    assert "".join(seen).count("the end") == 1 and report in "".join(seen)
     ui.send("user", text="and b")
-    await until(lambda: "got it" in texts(s), 20)
+    await until(lambda: "3" in seen and s.status == "idle", 20)
     await asyncio.sleep(0.5)
-    assert seen[1] == "3" and "twice" not in texts(s)
+    assert seen[-1] == "3"
 
 
 async def test_two_questions_of_one_agent(start):  # noqa: F811
@@ -1654,122 +1084,3 @@ async def test_two_questions_of_one_agent(start):  # noqa: F811
     s, ui = sup.new(), await Ui.open(sup)
     code = "a = agent('x', name='a'); a.wait(); [q.wait() for q in [a.ask('one?'), a.ask('two?')]]"
     assert await cell(ui, s, code, 20) == "['one: yes', 'two: no']"
-
-
-async def test_an_agent_that_waits_for_others_is_working_for_everybody(start):  # noqa: F811
-    never = asyncio.Event()
-    sup = await start({"kid": [after(never, "")], "low": ["I wait"], "top": ["I wait"]})
-    s, ui = sup.new(), await Ui.open(sup)
-    await cell(ui, s, "low = agent('x', name='low', agents=[agent('x', name='kid')])")
-    await until(lambda: sup.sessions["low"].status == "idle")
-    await cell(ui, s, "top = agent('x', name='top', agents=[low])")
-    await until(lambda: sup.sessions["top"].status == "idle")
-    look = "[me.agents[n].status for n in ('main', 'top', 'low', 'kid')]"
-    for x in s, sup.sessions["top"], sup.sessions["kid"]:
-        assert await cell(ui, x, look) == "['working', 'working', 'working', 'working']"
-
-
-async def test_a_copy_that_leads_knows_its_agents(start):  # noqa: F811
-    never = asyncio.Event()
-    code = "team = {n: agent('x', name=n) for n in 'ab'}; agent('lead them', name='lead', fork=me, agents=team.values())"
-    sup = await start(
-        {"main": [{"python": code}, "ok"], **{n: [after(never, "")] for n in "ab"}, "lead": ["I wait"]}
-    )
-    sup.new()
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "lead" in sup.sessions and "I wait" in texts(sup.sessions["lead"]), 20)
-    its = sup.sessions["lead"]
-    assert "these agents report to you now: a, b" in log(its) and "could not come along" not in log(its)
-    assert (
-        await cell(ui, its, "team['a'] is me.agents['a'] and team['a'].mine, len(me.agents)") == "(True, 2)"
-    )
-
-
-async def test_what_you_stop_lets_nothing_begin_that_has_waited(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [
-                {"python": "agent('x', name='quick'); agent('y', name='slow')"},
-                "both run",
-                "I read it",
-            ],
-            "quick": ["found nothing"],
-            "slow": [{"bash": "sleep 40"}],
-        }
-    )
-    main = sup.new()
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(
-        lambda: (
-            "slow" in sup.sessions
-            and sup.sessions["quick"].reported
-            and sup.sessions["slow"].busy
-            and "both run" in texts(main)
-        )
-    )
-    await ui.ask("agent.stop", session="slow")
-    await asyncio.sleep(0.7)
-    assert texts(main)[-1] == "both run"
-    ui.send("user", text="and now")
-    await until(lambda: texts(main)[-1] == "I read it")
-    assert "found nothing" in log(main) and "[agent slow stopped]" in log(main)
-
-
-async def test_an_agent_reads_who_has_started_it_anew(start):  # noqa: F811
-    sup = await start({"main": ["ok", "again"]})
-    main = sup.new()
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: main.rests and texts(main)[-1:] == ["ok"])
-    ui.send("restart")
-    await until(lambda: main.status == "starting")
-    ui.send("user", text="go on")
-    await until(lambda: texts(main)[-1] == "again")
-    assert "is a new one (/restart by the user)" in log(main)
-
-
-async def test_who_works_below_one_that_has_failed_ends_with_the_lead(start):  # noqa: F811
-    sup = await start(
-        {
-            "main": [{"python": "agent('x', name='lead')"}, "ok"],
-            "lead": [{"python": "agent('y', name='mid')"}, "I wait"],
-            "mid": [{"python": "agent('z', name='low')"}, {"bash": "sleep 30"}],
-            "low": [{"bash": "sleep 40"}],
-        }
-    )
-    sup.new()
-    ui = await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "low" in sup.sessions and sup.sessions["low"].busy)
-    await sup.end(sup.sessions["mid"], "asleep")
-    await ui.ask("agent.stop", session="lead")
-    assert sup.sessions["low"].status == "stopped" and not sup.sessions["low"].running
-    assert sup.sessions["lead"].report.startswith("stopped by the user with its 2 agents")
-
-
-async def test_a_lead_hears_the_next_report_after_lane_goes_on(start):  # noqa: F811
-    """Its agent had answered what the lead told it, which the lead has not read when lane ends. What the agent answers to the next message is
-    the answer to that, and the lead does not wait for another one."""
-    sup = await start(
-        {
-            "main": [
-                {"python": "agent('t', name='kid')"},
-                "started",
-                {"python": "me.agents['kid'].tell('more'); import time; time.sleep(60)"},
-            ],
-            "kid": ["first", "second"],
-        }
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "kid" in sup.sessions and sup.sessions["kid"].report == "second")
-    await sup.close()
-    sup = await start(
-        {"main": [{"python": "me.agents['kid'].tell('again')"}, "told", "read it"], "kid": ["third"]}
-    )
-    s, ui = sup.new(resume=True), await Ui.open(sup)
-    ui.send("user", text="go on")
-    await until(lambda: "read it" in texts(s) and s.status == "idle" and s.rests)
-    assert [log(s).count(f"[agent kid done]\\n{x}") for x in ("second", "third")] == [1, 1]

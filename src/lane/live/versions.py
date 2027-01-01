@@ -424,8 +424,8 @@ def _undone(before: bytes, after: bytes, now: bytes) -> str:
 def difference(a: bytes, b: bytes) -> str:
     if a == LOST:
         return LOST.decode()
-    a, b = (x.decode(errors="replace").splitlines() for x in (a, b))  # ty: ignore[invalid-assignment]
-    return _short([*difflib.unified_diff(a, b, n=0, lineterm="")][2:])  # ty: ignore[invalid-argument-type]
+    was, now = (x.decode(errors="replace").splitlines() for x in (a, b))
+    return _short([*difflib.unified_diff(was, now, n=0, lineterm="")][2:])
 
 
 def _short(rows: list[str], most: int = 20) -> str:

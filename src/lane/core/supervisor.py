@@ -40,7 +40,7 @@ from . import box, config, desktop, mcp_config, past, procs, version
 from .box import open_own
 from .connection import Client
 from .mother import Child, Mother
-from .wire import BlockInfo, ModelInfo, Request, SessionInfo, valid
+from .wire import BlockInfo, LogRow, ModelInfo, Request, SessionInfo, valid
 
 if TYPE_CHECKING:
     import mcp_types
@@ -139,10 +139,20 @@ def _lock(folder: Path) -> int | None:
 
 
 def _set_aside(folder: Path) -> None:
-    to = folder.with_name(f"{folder.name}.{time.strftime('%Y%m%d-%H%M%S')}")
+    to = folder.with_name(f"{past.called(folder)}.{time.strftime('%Y%m%d-%H%M%S')}")
     while to.exists():
         to = to.with_name(f"{to.name}+")
     folder.rename(to)
+    _call(folder, folder.name)
+
+
+def _call(folder: Path, name: str) -> None:
+    """Write down the name of the conversation in this folder, see past.called()."""
+    f = folder.with_name(f"{folder.name}.name")
+    if name == folder.name:
+        return f.unlink(missing_ok=True)
+    (new := f.with_name(f".{f.name}")).write_text(name, encoding="utf-8")
+    new.replace(f)
 
 
 def _size(body: dict[str, Any]) -> int:
@@ -233,7 +243,7 @@ class Session:
         self.parent = parent
         self.task = task
         self.conf = conf
-        self.dir = sup.home / "s" / name  # that stays as long as it is open, see Supervisor.rename()
+        self.dir = past.folder(sup.home / "s", name)  # that stays, whatever it is called
         self.ids = name  # what the ids of its blocks begin with, the name it was made with
         self.was: list[str] = []  # names it had since it was opened
         self.status = "waiting"
@@ -381,6 +391,7 @@ class Session:
             "parent": self.parent,
             "task": (self.task or "")[:200],
             "root": str(self.root),
+            "folder": self.dir.name,
             "model": name,
             "alone": not m or bool(self.sup.fake_model) or self.sup.registry.alone(m),
             "thinking": level(m, self.thinking) if m else self.thinking,
@@ -631,7 +642,11 @@ class Supervisor:
                     ) from None
             self.lock.truncate(0)
             print(os.getpid(), file=self.lock, flush=True)
-        self._settle()
+        for x in [x for x in (self.home / "s").iterdir() if x.is_symlink()]:
+            # so an older lane, which was killed, gave another name
+            if (d := x.with_name(Path(os.readlink(x)).name)).is_dir() and not d.is_symlink():
+                _call(d, x.name.lstrip("."))
+                x.unlink()
         self.log(
             f"lane {await asyncio.to_thread(version.version)} starts, Python {sys.version.split()[0]}, {sys.platform}"
         )
@@ -841,10 +856,13 @@ class Supervisor:
     # -- sessions ------------------------------------------------------------------------------------------
     def _folder(self, name: str) -> Path:
         """The folder of a conversation. It is made if there is none."""
-        d = self.home / "s" / name
-        if os.path.realpath(d) != str(self.real / "s" / name):
+        d = self._at(name)
+        if os.path.realpath(d) != str(self.real / "s" / d.name):
             raise RuntimeError(f"{d} leads to another place; remove it")
-        self._make(d)
+        if not d.exists():
+            self._make(d.parent)
+            _call(d, name)
+            self._make(d)
         return d
 
     def _claim(self, base: str, fresh: bool) -> tuple[str, int]:
@@ -852,11 +870,10 @@ class Supervisor:
         that of an agent, left alone. None is called "all", which means all of them, or "user"."""
         name, n = base, 2
         while True:
-            d = self.home / "s" / name
+            d = self._at(name)
             if (
                 name.lower() not in ("all", "user")
                 and name not in self.sessions
-                and not d.is_symlink()
                 and not ((d / "messages.jsonl").exists() and (fresh or self._an_agents(name)))
             ):
                 d = self._folder(name)
@@ -871,15 +888,16 @@ class Supervisor:
 
     def _an_agents(self, name: str) -> bool:
         """Is this the name of an agent that another one has started?"""
+        its = self._at(name).name
         return any(
-            x.get("name") == name
+            x.get("name") == its
             for f in (self.home / "s").glob("*/agents.jsonl")
             for x in self._rows(f.parent.name, f.name)
         )
 
     def _at(self, name: str) -> Path:
         """The folder of a conversation, open or not."""
-        return s.dir if (s := self.sessions.get(name)) else self.home / "s" / name
+        return s.dir if (s := self.sessions.get(name)) else past.folder(self.home / "s", name)
 
     def _reclaim(self, name: str) -> int:
         """The lock of the folder of a conversation that goes on."""
@@ -895,10 +913,7 @@ class Supervisor:
                     else "`lane`; go on with it there, or end it with /close"
                 )
             )
-        if self._at(name).is_symlink():
-            self._settle()
-        lock = None if self._at(name).is_symlink() else _lock(d := self._folder(name))
-        if lock is None:
+        if (lock := _lock(d := self._folder(name))) is None:
             raise RuntimeError(f"the conversation {name} is open in another program")
         old = (
             None
@@ -908,6 +923,7 @@ class Supervisor:
         # a lane that was opened and closed again since must not hide it
         if old and (last := _lock(old)) is not None:
             _set_aside(d)
+            _call(d, name)
             old.rename(d)
             os.close(lock)
             return last
@@ -1035,7 +1051,7 @@ class Supervisor:
             self.ui = {k: v for k, v in self.ui.items() if not k.startswith(f"{name}:")}
         if resume:
             self._keep_again(s, sent)
-        for a in self._read(name, "agents.jsonl", "name").values() if resume else ():
+        for a in self._started(name).values() if resume else ():
             # deleted, or open elsewhere
             with contextlib.suppress(LookupError, OSError, RuntimeError, TypeError, ValueError):
                 self._bring_back(s, a)
@@ -1067,7 +1083,7 @@ class Supervisor:
         """The conversations of the user, without those of an editor or a program."""
         return [s for s in self.sessions.values() if not (s.parent or s.host or s.editor)]
 
-    def _touched(self, s: Session) -> int:
+    def _touched(self, s: Session) -> float:
         """When the user did something last in this conversation or with an agent of it; 0: never."""
         # they may have gone back to before all they had said
         return max(
@@ -1085,9 +1101,9 @@ class Supervisor:
         """Would something of its work be cut off if it ended now?"""
         return s.status == "working" or bool(s.timers or s.calls_for and not s.halt)
 
-    def _counts(self, s: Session) -> int:
+    def _counts(self, s: Session) -> bool:
         """Is this a conversation of the user, or an agent of one, in which they have done something?"""
-        return self.top(s) in self._yours() and self._touched(self.top(s))
+        return self.top(s) in self._yours() and self._touched(self.top(s)) > 0
 
     def in_use(self, s: Session) -> bool:
         """Does lane stay for it, also without a window? For what the user has said something in, until they end it."""
@@ -1111,12 +1127,13 @@ class Supervisor:
         """Write down which conversations the user has open, for reopen(). One in which they have done nothing yet is left out."""
         self.private or config.sandbox(self.root, self.asked_for())
         self.wanted = None  # by now another one is
-        names = [s.name for s in self._yours() if self._touched(s)]
+        its = [s.dir.name for s in self._yours() if self._touched(s)]
+        now = {
+            "open": [*its, *(self._at(n).name for n in self.missed)],
+            "last": self._latest().dir.name if its else None,
+        }
         with contextlib.suppress(OSError):
-            self._write_open({"open": [*names, *self.missed], "last": self._latest().name if names else None})
-
-    def _write_open(self, now: dict[str, Any]) -> None:
-        self._replace(self.home / "s" / "open.json", json.dumps(now).encode())
+            self._replace(self.home / "s" / "open.json", json.dumps(now).encode())
 
     def reopen(self) -> str:
         """lane -c: the conversations that were open when lane ended are open again. Returns the name of the one seen last. In a lane
@@ -1154,36 +1171,36 @@ class Supervisor:
     def _were_open(self) -> tuple[list[str], str | None]:
         """(names, the one used last) of the conversations that were open when lane ended."""
         try:
-            kept = self._whole_of("open.json")
+            kept = self._whole_of((there := self.home / "s") / "open.json")
             names = [
-                n
+                past.called(there / n)
                 for n in kept["open"]
                 if re.fullmatch(r"[A-Za-z0-9_-]+", n)
                 and any(
-                    d.is_file()
-                    for x in ("", ".*")
+                    (d / f).is_file()
+                    for name in (past.called(there / n),)
+                    for d in (self._at(name), *there.glob(f"{name}.*"))
                     for f in ("blocks.jsonl", "unread.json")
-                    for d in (self.home / "s").glob(f"{n}{x}/{f}")
                 )
             ]
-            last = kept["last"]
+            last = kept["last"] and past.called(there / kept["last"])
             names = names or kept["open"] and ["main"]
         except (OSError, TypeError, LookupError):  # none yet, or damaged
             return ["main"], None
         return names, last
 
-    def _rows(self, name: str, file: str) -> list[dict[str, Any]]:
+    def _rows(self, name: str, file: str) -> list[Any]:
         """The lines of a file of any conversation, also those that could not be written yet."""
         s, out = self.sessions.get(name), []
         late = list(s.unsaved.get(file, ())) if s else ()
-        if (self.home / "s" / name / file).exists():
-            with self.file(self.home / "s" / name / file, "r") as f:
+        if (path := self._at(name) / file).exists():
+            with self.file(path, "r") as f:
                 out = list(past.rows(f))
         return [*out, *past.rows(late)]
 
     def _begun(self, name: str, *roles: str) -> bool:
         """Has a conversation any messages, or any of these roles?"""
-        with contextlib.suppress(OSError), self.file(self.home / "s" / name / "messages.jsonl", "r") as f:
+        with contextlib.suppress(OSError), self.file(self._at(name) / "messages.jsonl", "r") as f:
             return any(
                 "reset" in m or (m.get("role") in roles if roles else "role" in m) for m in past.rows(f)
             )
@@ -1193,13 +1210,12 @@ class Supervisor:
         """All blocks that a conversation ever had."""
         return past.blocks(self._rows(name, "blocks.jsonl"))[1]
 
-    def _past(self, name: str, at: str | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    def _past(self, name: str, at: str | None) -> tuple[list[LogRow], list[LogRow], str]:
         return past.upto(self._rows(name, "messages.jsonl"), self._rows(name, "blocks.jsonl"), at)
 
     def rename(self, s: Session, name: str) -> str:
-        """Another name for `s`. Its process, its jobs and the sandbox need the folder that they began in, so that stays, and a link with the new name
-        leads to it, until nobody has the conversation open: see _settle(). If lane is killed meanwhile, the link says what is so, and all else follows it."""
-        new, old, top, there = box.plain(name), s.name, self.top(s), self.home / "s"
+        """Another name for `s`. Its folder stays as it is, and so does all that is written down, which speaks of folders: see past.called()."""
+        new, old, top = box.plain(name), s.name, self.top(s)
         if new == "agent" != name.strip().lower():  # what is left of a text without a letter
             raise ValueError(f"{name!r} is no name: it takes letters, digits, - and _")
         if new.lower() in ("all", "user"):
@@ -1214,12 +1230,11 @@ class Supervisor:
             )
         if top.closing not in (None, "asleep"):
             raise RuntimeError(f"{old} is being closed")
-        if new != s.dir.name:
+        try:
             self._vacate(new)
-            try:
-                (there / new).symlink_to(s.dir.name)
-            except OSError as e:
-                raise RuntimeError(f"{old} cannot be called {new}: {e.strerror}") from None
+            _call(s.dir, new)
+        except OSError as e:
+            raise RuntimeError(f"{old} cannot be called {new}: {e.strerror}") from None
         put = lambda x: new if x == old else x
         self.sessions = {put(n): x for n, x in self.sessions.items()}
         s.name, s.was = new, [n for n in (*s.was, old) if n != new]
@@ -1255,13 +1270,8 @@ class Supervisor:
             ):
                 self.block(x, {"id": card["id"], "name": new})
         if up := self.sessions.get(s.parent):
-            self.write(up, "agents.jsonl", {"name": new, "was": old})
             self._tell_name(up, s, old, "[your agent {old} is called {new} now]")
         self._tell_name(s, s, old, past.NAMED)
-        if self._counts(s):
-            self._note_open()
-        if old != s.dir.name:
-            (there / old).unlink(missing_ok=True)
         return new
 
     def _tell_name(self, to: Session, s: Session, old: str, text: str) -> None:
@@ -1282,78 +1292,16 @@ class Supervisor:
 
     def _vacate(self, name: str) -> None:
         """Is this name free? A folder that lane has made for it, and in which nobody has said anything, is set aside."""
-        d = self.home / "s" / name
+        d = self._at(name)
         if name in self.sessions:
             raise RuntimeError(f"the name {name} is taken")
-        if of := next((x.name for x in self.sessions.values() if x.dir == d), None):
-            raise RuntimeError(
-                f"the name {name} is taken until {of} is closed, which was called so before and still has the folder of this name"
-            )
-        if d.is_symlink() or d.exists() and (_used(d) or self._an_agents(name)):
+        if d.exists() and (_used(d) or self._an_agents(name)):
             raise RuntimeError(f"the name {name} is taken by a conversation in the history")
         if d.exists():
             if (lock := _lock(d)) is None:
                 raise RuntimeError(f"the name {name} is taken by a conversation in another program")
             _set_aside(d)
             os.close(lock)
-
-    def _settle(self) -> None:
-        """Give the folders of renamed conversations their new names, if nobody has them open. lane may be killed at each step: the next one that starts does
-        what is left. The link is out of the way first, with a dot before its name, and goes last."""
-        there, plain, links = self.home / "s", re.compile(r"\.?[\w-]+", re.A), {}
-        for x in [there / x.name for x in os.scandir(there) if x.is_symlink()]:
-            if plain.fullmatch(x.name) and plain.fullmatch(os.readlink(x)):
-                links.setdefault(os.readlink(x), []).append(x)
-        for old, its in links.items():
-            # two if it was killed in rename(): the last one counts
-            d, link = there / old, max(its, key=lambda x: (x.name[0] == ".", x.lstat().st_mtime_ns))
-            new = there / link.name.lstrip(".")
-            # a new agent still reads there
-            copied = any(
-                not s.begun and str(s.conf.get("lib") or "").startswith(f"{d}/")
-                for s in self.sessions.values()
-            )
-            with contextlib.suppress(OSError):
-                lock = _lock(d) if d.exists() else None
-                try:
-                    if d.exists():
-                        if lock is None or copied:
-                            continue
-                        link = link.rename(there / f".{new.name}")
-                        d.rename(new)
-                    if new.is_dir():
-                        self._follow_names(new, {old, *(x.name.lstrip(".") for x in its)} - {new.name})
-                finally:
-                    lock is None or os.close(lock)
-                for x in [x for x in its if x.name.lstrip(".") != new.name] + [link]:
-                    x.unlink(missing_ok=True)
-
-    def _follow_names(self, folder: Path, was: set[str]) -> None:
-        """What is written down under the names that this conversation had. Most often rename() has done all of it."""
-        there, new = folder.parent, folder.name
-        with contextlib.suppress(OSError, TypeError, LookupError):
-            kept = self._whole_of("open.json")
-            now = {
-                "open": [new if n in was else n for n in kept["open"]],
-                "last": new if kept["last"] in was else kept["last"],
-            }
-            if now != kept:
-                self._write_open(now)
-        for f in [f for f in there.glob("*/agents.jsonl") if not f.parent.is_symlink()]:
-            # who has started it
-            if (its := self._read(f.parent.name, f.name, "name").keys()) & {new, *was}:
-                cards = [
-                    {"id": i, "name": new}
-                    for i, b in self._ever(f.parent.name).items()
-                    if b.get("kind") == "agent" and b.get("name") in was
-                ]
-                for file, rows in (
-                    (f, [{"name": new, "was": old} for old in was & its]),
-                    (f.with_name("blocks.jsonl"), cards[-1:]),
-                ):
-                    if rows:
-                        with self.file(file) as out:
-                            out.writelines(json.dumps(x) + "\n" for x in rows)
 
     def request(self, s: Session, op: str, **kw: Any) -> asyncio.Future:
         """Ask a session to do something for the user. Returns a future, which has what came of it when it is done."""
@@ -1413,7 +1361,7 @@ class Supervisor:
         name = old.partition(".")[0]
         base = re.sub(r"-\d+$", "", name)  # main of main-2, but lr-3 is a name of its own
         a = self.new(
-            "btw" if aside else base if (self.home / "s" / base).exists() else name,
+            "btw" if aside else base if self._at(base).exists() else name,
             root=s and s.root,  # ty: ignore[invalid-argument-type]
             source=old,
             aside=bool(aside),
@@ -1474,17 +1422,12 @@ class Supervisor:
 
     def history(self, name: str | None = None) -> list[dict[str, Any]]:
         """What was said in one conversation, or in all of this project, also what was cut."""
-        every = [*(self.home / "s").iterdir()]
-        now = {os.readlink(d): d.name for d in every if d.is_symlink()}  # see rename()
-        folders = (
-            [name]
-            if name
-            else sorted(now.get(d.name, d.name) for d in every if d.is_dir() and not d.is_symlink())
-        )
+        every = (d for d in (self.home / "s").iterdir() if d.is_dir() and not d.is_symlink())
+        names = [name] if name else sorted(map(past.called, every))
         kids, out = set(), []
-        for n in folders:
+        for n in names:
             with contextlib.suppress(OSError):
-                kids |= self._read(n, "agents.jsonl", "name").keys()
+                kids |= self._started(n).keys()
                 shown, every = past.blocks(self._rows(n, "blocks.jsonl"))
                 said = [
                     {k: b[k] for k in ("id", "kind", "text", "md", "time", "state") if k in b}
@@ -1498,7 +1441,7 @@ class Supervisor:
 
     def _read(self, name: str, file: str, key: str) -> dict[str, dict[str, Any]]:
         """{key: dict} of a file with one dict per line, of which a later one with the same key replaces fields, and all of them if it has a
-        "task": then an agent has begun. "was": it had this name until then. "news": the reports of an agent that it had not been told when
+        "task": then an agent has begun. "was", of an older lane: it had this name until then. "news": the reports of an agent that it had not been told when
         a lane before this one ended, which wrote down here if it was "told"."""
         out: dict[str, dict[str, Any]] = {}
         for x in self._rows(name, file):
@@ -1520,9 +1463,17 @@ class Supervisor:
                 out[x[key]] = {**(x.get("was") and out.pop(x["was"], None) or out.get(x[key], {})), **x}
         return out
 
+    def _started(self, name: str) -> dict[str, dict[str, Any]]:
+        """{name: dict} of the agents that this one has started, as _note() has written them down."""
+        out: dict[str, dict[str, Any]] = {}
+        for folder, x in self._read(name, "agents.jsonl", "name").items():
+            n = past.called(self.home / "s" / folder)
+            out[n] = {**out.get(n, {}), **x, "name": n}
+        return out
+
     def _read_pane(self, name: str) -> dict[str, BlockInfo]:
         """{id: block} of what is in the pane, in the order in which it came there."""
-        out = {
+        out: dict[str, Any] = {
             k: b
             for f in sorted((self._at(name) / "pane").glob("*.json"))
             for k, b in self._read(name, f"pane/{f.name}", "id").items()
@@ -1537,23 +1488,24 @@ class Supervisor:
     def _bring_back(self, s: Session, old: dict[str, Any]) -> None:
         """An agent that `s` had when lane ended, but none that was closed. It sleeps until it gets a message; `s` reads with its next step what
         it was not told yet."""
-        if old.get("closed") or not (self.home / "s" / old["name"]).is_dir():
+        if old.get("closed") or not self._at(old["name"]).is_dir():
             return
         # a lane before this one may not have said it
-        its = self._at(old["like"]) if old.get("like") else s.dir
+        its = self.home / "s" / old["like"] if old.get("like") else s.dir
         # copies are made if it had not begun
         conf: dict[str, Any] = {
             "lib": str(its / "lib"),
-            **{k: old.get(k) for k in ("tags", "model", "thinking", "fork", "returns", "like", "turn")},
+            **{k: old.get(k) for k in ("tags", "model", "thinking", "fork", "returns", "turn")},
+            "like": old.get("like") and past.called(its),
         }
         if conf["fork"]:
-            # the folder may have got another name
+            # the project may have been moved
             conf["fork"] = str(
                 its / "fork" / copy.name if (copy := Path(conf["fork"])).parent.name == "fork" else its
             )
         a = self.new(old["name"], old["task"], s.name, old["root"], resume=True, **conf)
         a.status, a.report, a.data = old.get("status"), old.get("report"), old.get("data")  # ty: ignore[invalid-assignment]
-        times = [b["time"] for b in a.blocks.values() if b.get("time")] + [a.left] * bool(a.left)
+        times = [t for t in (*(b.get("time") for b in a.blocks.values()), a.left) if t]
         a.began, a.ended = (
             (old.get("began"), old["ended"])
             if old.get("ended")
@@ -1583,9 +1535,9 @@ class Supervisor:
         self._note_pending(s)
 
     def _note(self, a: Session, **fields: Any) -> None:
-        """Keep how an agent stands with the conversation of the one that started it, for _bring_back()."""
+        """Keep how an agent stands with the conversation of the one that started it, for _bring_back(). Its folder stands for it, as names change."""
         if a.parent in self.sessions:
-            self.write(self.sessions[a.parent], "agents.jsonl", {"name": a.name, **fields})
+            self.write(self.sessions[a.parent], "agents.jsonl", {"name": a.dir.name, **fields})
 
     def _keep_state(self, s: Session) -> None:
         """Write down in state.json how a conversation stands, whenever that has changed: the clients hear of each change, and so it passes here.
@@ -1611,18 +1563,18 @@ class Supervisor:
         }
         self.put(s, "state.json", its)
 
-    def _whole_of(self, name: str, file: str = "") -> Any:
-        """What is in a file that is replaced as a whole, of a conversation, open or not, or beside them; None: nothing, or it is damaged."""
+    def _whole_of(self, path: Path) -> Any:
+        """What is in a file that is replaced as a whole, of a conversation or beside them; None: nothing, or it is damaged."""
         with (
             contextlib.suppress(OSError, ValueError, RecursionError),
-            self.file(self._at(name) / file, "r") as f,
+            self.file(path, "r") as f,
         ):
             return json.load(f)
 
     def _state(self, name: str) -> dict[str, Any] | None:
         """What _keep_state() has written, or None: there is none, or somebody has damaged it."""
         with contextlib.suppress(ValueError, TypeError, LookupError):
-            x = self._whole_of(name, "state.json")
+            x = self._whole_of(self._at(name) / "state.json")
             for k in "began", "ended", "seen":
                 x[k] = x[k] and float(x[k])
             model, level = x["used"] or (None, None)
@@ -2034,7 +1986,7 @@ class Supervisor:
     def _take_up(self, s: Session) -> None:
         """Go on where now.json says that lane ended."""
         with contextlib.suppress(OSError, ValueError, TypeError, LookupError):  # none, or damaged
-            now = s.files["now.json"] = self._whole_of(s.name, "now.json")
+            now = s.files["now.json"] = self._whole_of(s.dir / "now.json")
             s.left = (s.dir / "now.json").lstat().st_mtime  # see _watch()
             s.lost, s.jobs_ended = (
                 [*map(str, now["jobs"])],
@@ -2227,8 +2179,6 @@ class Supervisor:
                 if host:
                     self.ui = {k: v for k, v in self.ui.items() if not k.startswith(f"{x.name}:")}
                 self.tell_clients("gone", name=x.name, spent=self.cost)
-                if x.name != x.dir.name:
-                    self._settle()
         if used:
             self._note_open()
         self._fill()
@@ -2514,7 +2464,7 @@ class Supervisor:
         by_user, s.by_user = s.by_user, False
         if parent and known:
             parent.send("agent", known=True, **self._news(s))
-        elif parent and parent.closing in (None, "asleep"):
+        elif parent and (parent.closing is None or parent.closing == "asleep" and not parent.halt):
             news = self._news(s)
             self.post(parent, "agent", news["report"], by_user=by_user, **news)
         elif parent:
@@ -2582,7 +2532,7 @@ class Supervisor:
         """The rows that _note_pending() has written before lane ended. What is in the conversation was read, whatever they say."""
         out: list[Any] = []
         with contextlib.suppress(TypeError, AttributeError):  # damaged: the agent could have written there
-            out += self._whole_of(s.name, "unread.json") or ()
+            out += self._whole_of(s.dir / "unread.json") or ()
         out, read = [x for x in out if isinstance(x, dict)], {}
         for m in self._rows(s.name, "messages.jsonl") if out else ():
             read |= m.get("read") or {}
@@ -2743,7 +2693,8 @@ class Supervisor:
             self._note_now(s)
         for p in its:
             # here, where the agent reads it
-            self.block(s, {k: v for k, v in p.block.items() if k != "state"})
+            (b := p.block.copy()).pop("state", None)
+            self.block(s, b)
             parent = self.sessions.get(s.parent)
             if not parent:
                 s.halt = False  # what you had said before the stop is answered after it
@@ -2793,7 +2744,7 @@ class Supervisor:
             same=(names, did, text),
         )
 
-    def write(self, s: Session, name: str, row: dict[str, Any] | list[dict[str, Any]]) -> int:
+    def write(self, s: Session, name: str, row: LogRow | list[Any]) -> int:
         """Append a row to a file of its conversation; one that is no .jsonl has only this row, and until that is written the one before. What cannot
         be written, as on a full disk, stays in s.unsaved until it can: _watch() tries again. Returns the bytes of the row."""
         rows = s.unsaved.setdefault(name, [])
@@ -3201,14 +3152,14 @@ class Supervisor:
         old = self.sessions[c.parent]  # ty: ignore[invalid-argument-type]
         if old is up:
             return
-        its = self._read(old.name, "agents.jsonl", "name").get(c.name, {})
+        its = self._started(old.name).get(c.name, {})
         self._note(c, moved=True)
         self._arrived(old, [p.id for p in old.pending if p.op == "agent" and p.kw["name"] == c.name])
         old.send("left", name=c.name)
         c.parent = up.name
         for p in [p for p in c.pending if p.task]:
             p.kw["sender"] = up.name
-        self._note(c, **{k: v for k, v in its.items() if k not in ("name", "was", "news", "told")})
+        self._note(c, **{k: v for k, v in its.items() if k not in ("name", "news", "told")})
         c.send("parent", name=up.name)
         up.send("agent", known=True, **self._news(c))
         if c.reported:
@@ -3383,7 +3334,7 @@ class Supervisor:
         """End a conversation, if it is open, and set its folder aside."""
         if name in self.sessions:
             await self.drop(self.sessions[name])
-        if re.fullmatch(r"[\w-]+", name) and (self.home / "s" / name).is_dir():
+        if re.fullmatch(r"[\w-]+", name) and self._at(name).is_dir():
             d = self._folder(name)
             if (lock := _lock(d)) is None:
                 raise RuntimeError(f"the conversation {name} is open in another program")
@@ -3396,6 +3347,8 @@ class Supervisor:
             for p in self.open(x):
                 self.unread(x, p.op, p.text, p.id)
             x.pending, x.once = [p for p in x.pending if p.op in ("agent", "news") or p.task], []
+            # the end of those below does not wake one that sleeps
+            x.halt = x.halt or x.closing == "asleep"
             self._unread(x)
         its = sum(not x.reported for x in self.family(s)[1:])
         await self.end(s, "stopped")
@@ -3695,7 +3648,9 @@ class Supervisor:
             return
         if b := s.blocks.get(bid):  # who connects now gets it as the others have it
             b.pop("note", None), b.pop("again", None)
-            b |= {k: more[k] for k in ("note", "again") if k in more}
+            for k in "note", "again":
+                if k in more:
+                    b[k] = more[k]
             for k, to in (("text", "md"), ("reasoning", "reasoning")):
                 if k in more or "reset" in more:
                     b[to] = ("" if "reset" in more else b.get(to) or "") + more.get(k, "")

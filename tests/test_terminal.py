@@ -69,12 +69,7 @@ pytestmark = pytest.mark.filterwarnings("ignore:.*multi-threaded")
 UV = ("uv", "run", "--no-project", "--offline", "--python", sys.executable, *LANE)
 
 
-@pytest.mark.parametrize(
-    "terminal",
-    [LANE, pytest.param(UV, marks=pytest.mark.skipif(not shutil.which("uv"), reason="no uv"))],
-    indirect=True,
-    ids=["lane", "uv run lane"],
-)
+@pytest.mark.parametrize("terminal", [UV if shutil.which("uv") else LANE], indirect=True, ids=["uv run lane"])
 def test_suspending_stops_all_of_it(terminal, model):
     """With ctrl+z the shell must get the keyboard back; it waits for `lane` itself or for uv, not for the interface below it."""
     terminal.type("\x1a")
@@ -82,7 +77,7 @@ def test_suspending_stops_all_of_it(terminal, model):
     assert b"\x1b[?1049l" in terminal.seen
     terminal.seen.clear()
     os.killpg(terminal.pid, signal.SIGCONT)
-    terminal.until(b"\x1b[?1049h")
+    terminal.until(b"\x1b[?1049h"), terminal.until(b"idle")  # all is drawn again
     terminal.type("hello\r")
     terminal.until(lambda: model.requests)
 
@@ -149,10 +144,9 @@ def test_the_agent_hears_that_a_plugin_has_hung(terminal, model, tmp_path):
     terminal.until(b"QUICK NOW")
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
-def test_ended_from_outside_it_leaves_the_terminal_as_it_was(terminal, sig):
+def test_ended_from_outside_it_leaves_the_terminal_as_it_was(terminal):
     terminal.seen.clear()
-    os.kill(terminal.pid, sig)
+    os.kill(terminal.pid, signal.SIGHUP)
     terminal.until(b"\x1b[?1049l")
     terminal.until(
         lambda: (

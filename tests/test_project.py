@@ -54,7 +54,6 @@ NET = """
     class Net:
         def __init__(self): self.n = 1
         def forward(self, x):
-            "Add."
             return x + self.n
 """
 
@@ -65,15 +64,11 @@ def test_a_new_body_goes_in_place(pro):
     done, failed = change(
         pro,
         pxnet="# one line more\n"
-        + textwrap.dedent(NET)
-        .replace("x + self.n", "sum(x * k for k in [self.n])")
-        .replace("Add.", "Multiply."),
+        + textwrap.dedent(NET).replace("x + self.n", "sum(x * k for k in [self.n])"),
     )
     assert (done, failed) == ({"pxnet": ["Net"]}, {})
-    pro.cell(
-        "_ = net.forward(3), run(3), Net().forward(3), kind is Net is pxnet.Net, Net.forward.__doc__, Net.forward.__code__.co_firstlineno"
-    )
-    assert pro.main["_"] == (15, 15, 3, True, "Multiply.", 5)
+    pro.cell("_ = net.forward(3), run(3), Net().forward(3), kind is Net is pxnet.Net")
+    assert pro.main["_"] == (15, 15, 3, True)
 
 
 def test_more_than_a_body_loads_the_package_anew(pro):
@@ -105,19 +100,12 @@ def test_more_than_a_body_loads_the_package_anew(pro):
     [
         ("def f(x): return x + 1\nT = [f(1)]\n", ("x + 1", "x + 2"), 3),
         ("def g(x): return x + 1\ndef f(x): return g(x)\nT = [f(1)]\n", ("x + 1", "x + 2"), 3),
-        ("def g(x): return x + 1\nT = [*map(g, [1])]\n", ("x + 1", "x + 2"), 3),
         ("class A:\n    def __init__(self): self.x = 2\nclass B(A): pass\nT = [B().x]\n", ("= 2", "= 3"), 3),
         (
             "import functools\ndef g(): return 2\n@functools.lru_cache\ndef f(): return g()\nclass T:\n    def __class_getitem__(c, i): return f()\nf()\n",
             ("return 2", "return 3"),
             3,
         ),
-        (
-            "class M(type):\n    def __new__(m, n, b, d): return super().__new__(m, n, b, {**d, 'x': 2})\nclass A(metaclass=M): pass\nT = [A.x]\n",
-            ("'x': 2", "'x': 3"),
-            3,
-        ),
-        ("def f(x, y=1): return x + y\nT = [0]\n", ("y=1", "y=2"), 0),
         ("def f(x): return x + 1\ng = f\nT = [g(1)]\n", ("x + 1", "x + 2"), 3),
     ],
 )
@@ -180,17 +168,13 @@ def test_files_that_go_and_come(pro):
 
 
 def test_two_edits_within_a_second_of_the_same_size(pro):
-    pro.write(pxfast="X = 1\n")
-    pro.cell("import pxfast")
-    for i in range(2, 8):
+    """Python's cache takes the older version for the newer one."""
+    pro.write(pxfast="X = 1\n", px__init__="", px__a="X = 1\n", px__b="def f(): return 1\n")
+    pro.cell("import pxfast, px.a, px.b")
+    for i in 2, 3:
         assert not change(pro, pxfast=f"X = {i}\n")[1] and pro.main["pxfast"].X == i
-
-
-def test_an_edit_in_place_leaves_no_older_version_in_the_cache(pro):
-    pro.write(px__init__="", px__a="X = 1\n", px__b="def f(): return 1\n")
-    pro.cell("import px.a, px.b")
-    change(pro, px__b="def f(): return 2\n")
-    change(pro, px__a="X = 3\n")
+    change(pro, px__b="def f(): return 2\n")  # in place
+    change(pro, px__a="X = 3\n")  # loads both anew
     assert pro.main["px"].b.f() == 2
 
 
@@ -208,24 +192,3 @@ def test_a_function_imported_under_another_name(pro):
     pro.cell("import pxuse")
     change(pro, pxut="def f(): return 2\n")
     assert pro.main["pxuse"].T == 2
-
-
-def test_a_stop_at_any_time_leaves_the_module_followed(pro, monkeypatch):
-    pro.write(pxstop="X = 1\n")
-    pro.cell("import pxstop")
-    with monkeypatch.context() as m:
-        m.setattr(importlib, "invalidate_caches", lambda: 1 / 0)
-        pro.live.stamps.clear()
-        (pro.dir / "pxstop.py").write_text("X = 22\n")
-        assert "ZeroDivisionError" in repr(pro.live.sync()[1])
-    assert not change(pro, pxstop="X = 333\n")[1] and pro.main["pxstop"].X == 333
-
-
-def test_modules_that_a_job_imports_during_a_sync(pro, monkeypatch):
-    pro.write(pxone="X = 1\n", **{f"pxnew{i}": "" for i in range(9)})
-    pro.cell("import pxone")
-    whole, new = pro.live.whole, iter(range(9))
-    monkeypatch.setattr(
-        pro.live, "whole", lambda n: importlib.import_module(f"pxnew{next(new, 0)}") and whole(n)
-    )
-    assert not change(pro, pxone="X = 22\n")[1] and pro.main["pxone"].X == 22

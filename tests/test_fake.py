@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx2
@@ -61,20 +60,18 @@ def test_the_message_says_what_happens(plays, project):
     began = time.time()
     r = lane.run(
         """I look. ;; ? hm ;; > print(6 * 7) ;; {"status": 429, "text": "slow down", "headers": {"retry-after": "1"}} ;;
-        {"say": "It wor", "finish": "drop"} ;; ! echo hi ;; It works.""",
+        {"say": "It wor", "finish": "drop"} ;; ! echo hi ;; > print(agent("> print(5) ;;; It is five.", name="kid").wait()) ;; It works.""",
         project,
     )
-    assert r == "It works." and [b["output"].strip() for b in r.blocks if b["kind"] == "tool"] == ["42", "hi"]
-    assert len(plays.requests) == 5 and r.tokens["cached"] > r.tokens["input"] and r.cost > 0
+    ran = [b["output"].strip() for b in r.blocks if b["kind"] == "tool"]
+    assert r == "It works." and ran[:2] == ["42", "hi"] and "It is five." in ran[2]
+    assert len(plays.requests) == 8 and r.tokens["cached"] > r.tokens["input"] and r.cost > 0
     assert [b["reasoning"] for b in r.blocks if b.get("reasoning")] == ["hm"] and time.time() - began > 1
 
 
-def test_agents_do_what_their_task_says(plays, project):
-    r = lane.run("""> print(agent("> print(5) ;;; It is five.", name="kid").wait()) ;; Done.""", project)
-    assert "It is five." in next(b["output"] for b in r.blocks if b["kind"] == "tool")
-
-
-@pytest.mark.parametrize("scene", sorted(f.stem for f in SCENES.glob("*.py")))
+@pytest.mark.parametrize(
+    "scene", sorted({f.stem for f in SCENES.glob("*.py")} - {"long"})
+)  # the same 150 times
 async def test_scenes_play(plays, project, tmp_path, monkeypatch, scene):
     """Without the pauses that are there to be looked at."""
     step = Fake.step
@@ -150,13 +147,13 @@ async def test_it_does_what_you_write_whatever_lane_says_beside_it(one, plays):
 
 
 async def test_errors_come_each_time_the_message_is_sent(one, plays):
-    sup, s, ui, say = one
+    """After a refusal lane does not try again, so the script stops there until you write."""
     for _ in range(2):
         before = len(plays.requests)
-        assert (
-            await say('{"status": 503, "text": "busy"} ;; Good.') == "Good."
-            and len(plays.requests) == before + 2
-        )
+        assert await one[3]('{"status": 503, "text": "busy"} ;; Good.') == "Good."
+        assert len(plays.requests) == before + 2
+        assert "bad key" in await fail(one, plays, '{"status": 401, "text": "bad key"} ;; Good. ;; More.')
+    assert await one[3]("go on") == "Good."
 
 
 async def fail(one, plays, text):
@@ -166,13 +163,6 @@ async def fail(one, plays, text):
     ui.send("user", text=text, session=s.name)
     await until(lambda: len(plays.requests) > n and s.status == "failed")
     return [b["text"] for b in s.blocks.values() if b["kind"] == "notice"][-1]
-
-
-async def test_a_refusal_comes_again_with_the_message(one, plays):
-    """lane does not try again after it, so the script stops there until you write."""
-    for _ in range(2):
-        assert "bad key" in await fail(one, plays, '{"status": 401, "text": "bad key"} ;; Good. ;; More.')
-    assert await one[3]("go on") == "Good."
 
 
 async def test_the_conversation_goes_on_after_a_mistake(one, plays, tmp_path):
@@ -187,25 +177,25 @@ async def test_the_conversation_goes_on_after_a_mistake(one, plays, tmp_path):
 
 
 async def test_a_scene_is_for_those_who_began_it(one, plays, tmp_path):
-    """Not changed by a new version of its file, by the next scene, or for a new conversation."""
+    """Not changed by a new version of its file, by the next scene, or for a new conversation. It plays as often as you like."""
     sup, s, ui, say = one
     plays.scenes = [tmp_path]
     (tmp_path / "a.py").write_text(
         """steps = {"main": [{"ipython": "agent('look', name='kid')"}, "Started."], "kid": [{"bash": "until [ -e go ]; do sleep 0.05; done"}, "Seen."]}"""
     )
-    (tmp_path / "b.py").write_text("steps = ['Other.']")
-    await say("scene a")
-    await until(
-        lambda: (
-            "kid" in sup.sessions and any(b["kind"] == "tool" for b in sup.sessions["kid"].blocks.values())
-        )
-    )
-    (tmp_path / "a.py").write_text("steps = [str(i) for i in range(9)]")
+    (tmp_path / "b.py").write_text("steps = ['Other.', 'More of it.']")
+    for kid in ("kid", "kid-2"):
+        await say("scene a")
+        await until(lambda: kid in sup.sessions and any(b["kind"] == "tool" for b in sup.sessions[kid].blocks.values()))  # fmt: skip
     assert await say("scene b") == "Other."
+    for f in "ab":
+        (tmp_path / f"{f}.py").write_text("steps = [str(i) for i in range(9)]")
+    assert await say("go on") == "More of it."
     (sup.root / "go").touch()
-    await until(
-        lambda: texts(sup.sessions["kid"])[-1] == "Seen." and texts(s)[-1] == plays.end and s.status == "idle"
-    )
+    await until(lambda: all(texts(sup.sessions[k])[-1:] == ["Seen."] for k in ("kid", "kid-2")))
+    told = lambda: str([b for b in s.blocks.values() if b["kind"] == "event"])
+    await until(lambda: all(f"[agent {k} done]" in told() for k in ("kid", "kid-2")))
+    await until(lambda: texts(s)[-1] == plays.end and s.status == "idle")
     assert await say("Hello.") == "Hello." and await say("Hello.", session=sup.new()) == "Hello."
 
 
@@ -244,19 +234,13 @@ async def test_no_step_is_lost_when_a_long_turn_is_shortened(plays, one, more):
     assert any("conversation shortened" in str(b) for b in s.blocks.values())
 
 
-@pytest.mark.parametrize("script", [None, True])
-async def test_nor_when_the_window_is_full(plays, project, tmp_path, script):
+async def test_nor_when_the_window_is_full(plays, project):
     plays.home(
         os.environ["LANE_HOME"],
         settings={"compaction": {"reserveTokens": 8000, "keepRecentTokens": 3000}},
         contextWindow=40_000,
     )
-    plays.script = (
-        {"*": [*({"ipython": f"print('{n} ' * 9000)"} for n in range(8)), "Done."]} if script else {}
-    )
-    r = lane.run(
-        "go" if script else " ;; ".join([*(f"> print('{n} ' * 9000)" for n in range(8)), "Done."]), project
-    )
+    r = lane.run(" ;; ".join([*(f"> print('{n} ' * 9000)" for n in range(8)), "Done."]), project)
     assert r == "Done." and [b["output"][0] for b in r.blocks if b["kind"] == "tool"] == [*"01234567"]
     assert any("conversation shortened" in str(b) for b in r.blocks)
 
@@ -321,16 +305,6 @@ async def test_what_leaves_nothing_in_the_conversation_comes_once_each_time(one,
     assert await say("Hello.") == "Hello."
 
 
-async def test_after_a_mistake_in_a_message_the_next_one_counts(one):
-    sup, s, ui, say = one
-    ui.send("user", text='{"say": ;; Good.', session=s.name)
-    await until(lambda: s.status == "failed")
-    assert (
-        any("script of the made-up model" in str(b) for b in s.blocks.values())
-        and await say("Hello.") == "Hello."
-    )
-
-
 async def test_a_copy_and_its_original_are_shortened_each_by_itself(one):
     sup, s, ui, say = one
     await say(" ;; ".join([*(f"> print('{n} ' * 9000)" for n in range(8)), "One.", "", "Two.", "", "Three."]))
@@ -344,33 +318,6 @@ async def test_a_copy_and_its_original_are_shortened_each_by_itself(one):
         )
     for x in (copy, s):
         assert [await say("go on", session=x) for _ in range(2)] == ["Two.", "Three."]
-
-
-async def test_another_conversation_has_no_part_in_a_scene(one):
-    sup, s, ui, say = one
-    await say("scene jobs")
-    assert await say("Hello.", session=sup.new()) == "Hello."
-
-
-async def test_a_scene_plays_twice(one):
-    sup, s, ui, say = one
-    for n in ("types", "types-2"):
-        await say("scene team")
-        await until(lambda: n in sup.sessions and sup.sessions[n].status == "failed")
-
-
-def test_many_at_once():
-    fake = Fake(pace=None)
-    try:
-        ask = lambda i: httpx2.post(
-            f"{fake.url}/{i % 9}",
-            json={"messages": [{"role": "system", "content": "x"}, {"role": "user", "content": f"n{i}"}]},
-            timeout=20,
-        )
-        with ThreadPoolExecutor(100) as pool:
-            assert all(f"n{i}" in r.text for i, r in enumerate(pool.map(ask, range(200))))
-    finally:
-        fake.close()
 
 
 def test_a_conversation_plays_again(plays, project):

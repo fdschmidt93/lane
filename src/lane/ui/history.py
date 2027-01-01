@@ -57,7 +57,7 @@ def entry(
 def said(name: str, blocks: Iterable[BlockInfo], **more: Any) -> list[Row]:
     """The rows of a conversation."""
     return [
-        entry(name, b, **{"cut": b.get("cut", False), **more})
+        entry(name, b, **{"cut": b.get("cut", False), **more})  # ty: ignore[invalid-argument-type]
         for b in blocks
         if b["kind"] in ("user", "text")
         and b.get("text" if b["kind"] == "user" else "md")
@@ -204,7 +204,12 @@ class History(Search):
         # a copy has the same blocks: a search finds them once, where they still are, on screen, open, or where they were said
         for r in sorted(
             (r for x in all_ for r in x),
-            key=lambda r: (r["cut"], r["name"] != app.current, not r["open"], whose(r) != known(r["ids"])),
+            key=lambda r: (
+                r["cut"],
+                r["name"] != app.current,
+                not r["open"],
+                whose(r["id"]) != known(r["ids"]),
+            ),
         ):
             r["again"] = best.setdefault(r["id"], r) is not r
         rows = [
@@ -229,7 +234,7 @@ class History(Search):
 
     @property
     def at(self) -> tuple[str, str] | None:
-        return self.row and self.row["at"]  # ty: ignore[invalid-explicit-return]
+        return self.row["at"] if self.row else None
 
     def find(self, query: str, stay: bool = False) -> None:
         """List what has these words. The best is chosen, or with `stay` what was chosen before."""
@@ -353,7 +358,7 @@ class History(Search):
             Input
         ).border_title = f" {'all conversations' if self.everywhere else 'this conversation'}{some} "
         keys = ((k, what if wide else what.split(" ")[0]) for k, _, what in self.keys())
-        self.query_one("#keys").update(keys_line(keys, 3 if wide else 2))  # ty: ignore[missing-attribute]
+        self.query_one("#keys", Static).update(keys_line(keys, 3 if wide else 2))
         self.call_after_refresh(self.preview, self.at, self.words)
 
     def one(self, r: Row, chosen: bool, width: int) -> Text:
@@ -403,11 +408,11 @@ class History(Search):
 
     def preview(self, at: list[int] | tuple[str, str] | None, query: str) -> None:
         """The chosen message, from the first match on."""
-        if (at, query) != (self.at, self.words) or not self.is_attached:  # you went on meanwhile
+        if (at, query) != (self.at, self.words) or not self.query("#preview"):  # you went on meanwhile
             return
         r, view, words = self.row, self.query_one("#preview"), query.lower().split()
         if not r:
-            return self.query_one("#said").update("")  # ty: ignore[missing-attribute]
+            return self.query_one("#said", Static).update("")
         width, (above, below) = max(10, view.size.width - 2), self.pair(r)
         out, above, below = (
             self.drawn(r, part(r["text"], words, 10_000), width),
@@ -421,7 +426,7 @@ class History(Search):
             out.stylize("black on yellow", a, b)
         for x in (above, below):
             x and x.stylize("dim")
-        self.query_one("#said").update(Text("\n").join([x for x in (above, out, below) if x]))  # ty: ignore[missing-attribute, invalid-argument-type]
+        self.query_one("#said", Static).update(Text("\n").join([x for x in (above, out, below) if x]))  # ty: ignore[invalid-argument-type]
         top = (above.plain.count("\n") + 1 if above else 0) + (
             out.plain.count("\n", 0, min(spots)[0]) if spots else 0
         )

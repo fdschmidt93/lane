@@ -35,22 +35,13 @@ def test_a_script_whose_folder_is_gone_does_not_run(s, tmp_path, by):
     run("mkdir -p build; cd build; touch junk")
     shutil.rmtree(tmp_path / "build")
     out = run("rm -rf *; echo ran")
-    assert (
-        out.startswith(
-            f"[tool failed]\nFileNotFoundError: the folder {tmp_path / 'build'} is gone. Nothing was run"
-        )
-        and len(out.splitlines()) == 2
-    )
+    gone = f"FileNotFoundError: the folder {tmp_path / 'build'} is gone. Nothing was run"
+    assert out.startswith(f"[tool failed]\n{gone}") and len(out.splitlines()) == 2
     assert (tmp_path / "thesis.md").exists() and run("pwd") == str(tmp_path)  # as it said
-
-
-def test_where_a_script_starts_if_its_folder_is_a_link_or_has_an_odd_name(s, tmp_path):
-    (tmp_path / "real").mkdir(), (tmp_path / "link").symlink_to("real")
-    s.run("bash", "cd link; mkdir ' a '")
-    assert (
-        s.run("bash", "pwd; cd ' a '") == f"{tmp_path}/link"
-        and s.run("bash", "pwd; cd - >/dev/null; pwd") == f"{tmp_path}/link/ a \n{tmp_path}/link"
-    )
+    (tmp_path / "real").mkdir(), (tmp_path / "link").symlink_to("real")  # these are there
+    run("cd link; mkdir ' a '")
+    assert run("pwd; cd ' a '") == f"{tmp_path}/link"
+    assert run("pwd; cd - >/dev/null; pwd") == f"{tmp_path}/link/ a \n{tmp_path}/link"
 
 
 def test_python_in_a_folder_that_is_gone(s, tmp_path):
@@ -198,28 +189,18 @@ FULL = "import resource; was = resource.getrlimit(resource.RLIMIT_FSIZE); resour
 
 
 @linux
-def test_a_file_with_another_name_is_whole_after_a_full_disk(s, tmp_path):
-    f, old = tmp_path / "f.txt", "first\n" + "line\n" * 5000 + "LAST\n"
-    f.write_text(old), (tmp_path / "same.txt").hardlink_to(f)
-    assert (
-        "OSError" in s.py(FULL.format(len(old) - 100, "edit('f.txt', 'first', 'the very first')"))
-        and f.read_text() == old
-    )
-    assert (
-        "OSError" in s.py(FULL.format(len(old) + 5, "edit('f.txt', 'first', 'the very first')"))
-        and f.read_text() == old
-    )
-    s.py("edit('f.txt', 'first', 'the very first')"), s.py("edit('f.txt', 'line\\n' * 5000, '')")
-    assert (
-        f.read_text() == (tmp_path / "same.txt").read_text() == "the very first\nLAST\n"
-        and f.stat().st_nlink == 2
-    )
-
-
-@linux
-def test_a_picture_shown_on_a_full_disk_can_be_shown_again(s, tmp_path):
+def test_a_file_is_whole_after_a_full_disk(s, tmp_path):
+    """One that has another name, and a picture that is shown once more."""
     from test_pictures import png
 
+    f, old = tmp_path / "f.txt", "first\n" + "line\n" * 5000 + "LAST\n"
+    f.write_text(old), (tmp_path / "same.txt").hardlink_to(f)
+    for room in -100, 5:
+        assert "OSError" in s.py(FULL.format(len(old) + room, "edit('f.txt', 'first', 'the very first')"))
+        assert f.read_text() == old
+    s.py("edit('f.txt', 'first', 'the very first')"), s.py("edit('f.txt', 'line\\n' * 5000, '')")
+    assert f.read_text() == (tmp_path / "same.txt").read_text() == "the very first\nLAST\n"
+    assert f.stat().st_nlink == 2
     (tmp_path / "a.png").write_bytes(data := png(300, 300) + b"x" * 5000)
     assert "OSError" in s.py(FULL.format(1000, "show('a.png')"))
     s.py("show('a.png')")

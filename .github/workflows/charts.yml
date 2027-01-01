@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap ripgrep libgl1 libegl1 libgl1-mesa-dri fonts-dejavu-core
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap ripgrep libgl1 libegl1 libgl1-mesa-dri libpulse0 fonts-dejavu-core
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0  # for the wall, as in check.yml
       - run: uv sync
       - uses: actions/cache@v6

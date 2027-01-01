@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from lane.core import past
-from lane.core.wire import ChatMessage, arguments
+from lane.core.wire import ChatMessage, arguments, without
 
 from . import hooks, state
 from .me import at_work
@@ -38,7 +38,7 @@ minds: list[str] = []  # what the user wants you to mind in it
 def tokens(msgs: Iterable[ChatMessage]) -> int:
     """A rough count; good enough to decide when. In bytes, as other scripts take more tokens per character."""
     msgs = list(msgs)
-    sent = ({k: v for k, v in m.items() if k != "said"} for m in msgs)
+    sent = (without(m, "said") for m in msgs)
     return (
         1500 * sum(len(m.get("images") or []) for m in msgs)
         + sum(len(json.dumps(m, ensure_ascii=False).encode(errors="replace")) for m in sent) // 4
@@ -274,7 +274,7 @@ def _shorter(msgs: list[ChatMessage], keep: int) -> list[ChatMessage]:
     from . import prompt
 
     head = 1 if msgs and msgs[0]["role"] == "system" else 0
-    system = [
+    system: list[ChatMessage] = [
         {"role": "system", "content": prompt.build()}
     ] * head  # kit.py and the libraries as they are now
     fits = max(limits()["at"], window() // 2)
@@ -330,7 +330,7 @@ def _less(m: ChatMessage, most: float = math.inf, thought: float = math.inf) -> 
     from . import turn
 
     cut = lambda text, n: turn.view(text, limit=n) if len(text or "") > n else text
-    new = {**m, "content": cut(m.get("content"), most)}
+    new: ChatMessage = {**m, "content": cut(m.get("content"), most)}
     if m.get("reasoning_content"):
         new["reasoning_content"] = cut(m["reasoning_content"], thought)
     if m.get("tool_calls"):
@@ -342,7 +342,7 @@ def _less(m: ChatMessage, most: float = math.inf, thought: float = math.inf) -> 
         ]
     if new == {"content": None, **m} and _parts(m)[2] <= most:
         return m
-    return {k: v for k, v in new.items() if k != "native"}
+    return without(new, "native")
 
 
 def _shorter_call(text: str, most: int) -> str:

@@ -54,9 +54,11 @@ def dressed(
                 "trigger": "item" if kinds <= {"scatter"} else "axis",
                 "confine": True,
                 "transitionDuration": 0,
-                "axisPointer": {"link": [{"xAxisIndex": "all"}]},
             },
         )
+        xs = [str(a.get("name")) for a in many(o.get("xAxis"))]
+        if alike := [[i for i, x in enumerate(xs) if x == name] for name, n in Counter(xs).items() if n > 1]:
+            o.setdefault("axisPointer", {"link": [{"xAxisIndex": some} for some in alike]})
         o.setdefault("dataZoom", [{"type": "inside", "xAxisIndex": "all"}])
     else:
         o.setdefault("tooltip", {"confine": True, "transitionDuration": 0})
@@ -160,14 +162,16 @@ def _alone(data: object) -> bool:
 
 
 def _axis(a: Mapping[str, Any], x: bool, heat: bool, kinds: set[str]) -> dict[str, Any]:
+    type = a.get("type") or ("category" if a.get("data") else "value")
+    slots = type == "category" and a.get("boundaryGap") is not False  # each name in the middle of its own
     d = {
         "nameTextStyle": {"fontSize": 13},
         "axisLabel": {
             "fontSize": 13,
             "hideOverlap": True,
-            **({"alignMinLabel": "left", "alignMaxLabel": "right"} if x and not heat else {}),
+            **({"alignMinLabel": "left", "alignMaxLabel": "right"} if x and not slots else {}),
         },
-        "type": a.get("type") or ("category" if a.get("data") else "value"),
+        "type": type,
     }
     if d["type"] in ("value", "log"):
         d |= {"scale": "bar" not in kinds, "splitLine": {"show": not x, "lineStyle": {"opacity": 0.6}}}

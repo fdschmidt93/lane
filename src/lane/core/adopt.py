@@ -122,14 +122,18 @@ def shift(code: CodeType, delta: int, path: str) -> CodeType:
     )
 
 
-def functions_in(obj: Any) -> Iterator[types.FunctionType]:
-    """Plain functions inside a function, method wrapper or class (for keeping line numbers right)."""
+def functions_in(obj: Any, seen: tuple[Any, ...] = ()) -> Iterator[types.FunctionType]:
+    """Plain functions inside a function, the wrapper of a decorator or a class (for keeping line numbers right)."""
     if isinstance(obj, (staticmethod, classmethod)):
         obj = obj.__func__
     if not isinstance(obj, type) and getattr(obj, "__wrapped__", None) is not None:
         yield from functions_in(obj.__wrapped__)
     if isinstance(obj, types.FunctionType):
         yield obj
+        for c in obj.__closure__ or ():  # a wrapper that does not say what it wraps
+            with contextlib.suppress(ValueError):  # an empty one
+                if isinstance(f := c.cell_contents, types.FunctionType) and not any(f is x for x in seen):
+                    yield from functions_in(f, (*seen, obj))
     elif isinstance(obj, property):
         yield from (f for f in (obj.fget, obj.fset, obj.fdel) if isinstance(f, types.FunctionType))
     elif isinstance(obj, type):

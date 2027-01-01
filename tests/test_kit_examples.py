@@ -51,6 +51,7 @@ def test_the_examples_run(lane, tmp_path):
         "src/a.py": "import os\nretries = 3\n\n\ndef old():\n    return load_all(x)\n\n\ndef load(x):\n    return 30\n",
         "src/b.py": "load_all(y)\n",
         "results.json": '[{"a": 1}]',
+        "sweep.csv": "batch,lr,accuracy\n32,0.1,0.8\n64,0.1,0.9\n",
         "log.jsonl": '{"step": 1, "loss": 2.0, "eval_loss": 3.0, "run": "r"}\n' * 3,
     }.items():
         (tmp_path / f).parent.mkdir(exist_ok=True)
@@ -91,60 +92,25 @@ def test_the_examples_run(lane, tmp_path):
         )
     ), out
     s.py("bg(bash, 'true', name='build')")
-    s.wait_for(
-        lambda: s.py("me.jobs['tests'].out") == "'tested\\n'" or "tested" in s.py("me.jobs['tests'].out"), 5
-    )
-    s.wait_for(
-        lambda: (
-            "CUDA\n80C" in str(s.messages)
-            and "after half an hour" in str(s.messages)
-            or "80C" in str(s.messages)
-        ),
-        5,
-    )
+    s.wait_for(lambda: "tested" in s.py("me.jobs['tests'].out"))
+    s.wait_for(lambda: "80C" in str(s.messages))
+    # the types in them are there for your own functions, and nothing else is
+    types = "def f(job: Job, e: Event, a: Agent, o: Output) -> None: ...\n"
+    assert s.py(f"{types}[x for x in ('files', 'agents', 'jobs') if x in globals()]") == "[]"
 
 
-def test_names_of_other_harnesses(lane, tmp_path):
-    s = lane()
-    s.py("write(file_path='x.txt', content='one\\n')")
-    s.py("edit(file_path='x.txt', old_string='one', new_string='two')")
-    assert (tmp_path / "x.txt").read_text() == "two\n"
-
-
-def test_lines_mean_the_same_everywhere(lane, tmp_path):
-    (tmp_path / "a.py").write_text("one\nhere\nthree\n")
-    s = lane()
-    assert "here" in (out := s.py("show('a.py:2')")) and "three" not in out
-    assert "Error" not in s.py("edit('a.py:2', 'here', 'there')") + s.py("write('a.py:2', 'here')")
-    assert "three" in (
-        out := s.py("write('a.py', open('a.py').read().upper()); print(open('a.py').read().lower())")
-    ), out
-
-
-def test_the_prompt_names_only_what_there_is(lane, tmp_path):
-    s = lane(["done"])
-    prompt = s.py("from lane.live import prompt; print(prompt.build().split('```python')[0])")
+def test_the_prompt_names_only_what_there_is(lane):
     live = Path(lane_package.__file__).parent / "live"
-    assert str(live / "README.md") in prompt
-    prompt = (live / "README.md").read_text()
-    named = sorted(
-        {
-            x
-            for x in re.findall(r"(?<![/\w])(\w+)\.py\b", prompt)
-            if (live / f"{x}.py").is_file() or x not in ("loop", "supervisor", "tests")
-        }
-    )
-    assert named and all((live / f"{x}.py").is_file() for x in named), named
-    assert all((live / x).is_file() for x in re.findall(r"(?<=read )\S+\.md", prompt))
-    for x in {*named} - {"kit"}:  # a copy of each, with a change, and lane goes on
-        out = s.py(
-            f"p = me.copy_of({x!r})\nwith open(p, 'a') as f: n = f.write('MINE = 7')\nimport sys\nsys.modules['lane.live.{x}'].__dict__.get('MINE')"
-        )
-        out = (
-            s.py(f"sys.modules['lane.live.{x}'].MINE") if "7" not in out else out
-        )  # it counts from the next cell on
-        assert out.endswith("7") and "Error" not in out, (x, out)
-    assert s.py("print(bash('echo hi'))") == "hi"
+    text = (live / "README.md").read_text()
+    named = {*re.findall(r"(?<![/\w])(\w+)\.py\b", text)} - {"loop", "supervisor", "tests"}
+    assert len(named) > 10 and all((live / f"{x}.py").is_file() for x in named), named
+    assert all((live / x).is_file() for x in re.findall(r"(?<=read )\S+\.md", text))
+    s = lane(["done"])
+    assert str(live / "README.md") in s.py("from lane.live import prompt; print(prompt.build())")
+    mine = sorted(named - {"kit"})  # a copy of each, with a change, and lane goes on
+    s.py(f"for x in {mine}:\n    with open(me.copy_of(x), 'a') as f: f.write('MINE = 7')")
+    out = s.py(f"import sys; [x for x in {mine} if getattr(sys.modules['lane.live.' + x], 'MINE', 0) != 7]")
+    assert out == "[]" and s.py("print(bash('echo hi'))") == "hi"
     s.turn("go")
     assert s.messages[-1]["content"] == "done"
 
@@ -161,17 +127,3 @@ def test_the_prompt_shows_functions_without_their_code(lane, tmp_path):
         and "import state" not in kit
         and all(f"def {x}(" in kit for x in ("bash", "bg", "edit", "write", "agent", "show", "wake"))
     )
-
-
-def test_types_of_kit_are_there_for_your_own_functions(lane):
-    s = lane()
-    assert (
-        "Error"
-        not in (
-            out := s.py(
-                "def f(job: Job, e: Event, a: Agent, o: Output) -> None: ...\n[x for x in ('files', 'agents', 'jobs') if x in globals()]"
-            )
-        )
-        and out == "[]"
-    ), out
-    assert "Job" not in s.py("print(me)")

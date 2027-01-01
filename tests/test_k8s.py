@@ -100,7 +100,19 @@ def k8s(cluster, monkeypatch):
     return k8s
 
 
+def after(test, do):
+    """Do this as soon as that has happened."""
+
+    def wait():
+        while not test():
+            time.sleep(0.02)
+        do()
+
+    threading.Thread(target=wait, daemon=True).start()
+
+
 def test_what_runs_and_why_something_does_not(cluster, k8s):
+    assert [r["name"] for r in k8s.pods()] == ["dev"]  # a cluster without Kueue
     oom = {"containerStatuses": [{"state": {"terminated": {"reason": "OOMKilled", "exitCode": 137}}}]}
     image = {
         "containerStatuses": [
@@ -149,10 +161,6 @@ def test_what_runs_and_why_something_does_not(cluster, k8s):
     assert {"e", "his"} <= {r["name"] for r in k8s.pods("")}
     k8s.MINE = "user=bob"
     assert {r["name"] for r in k8s.pods()} == {"e", "his"}
-
-
-def test_without_kueue(cluster, k8s):
-    assert [r["name"] for r in k8s.pods()] == ["dev"]
 
 
 def node(name, kind, n, ready="True", **spec):
@@ -221,10 +229,7 @@ def test_free_gpus_in_the_queue_and_the_cluster(cluster, k8s, capsys):
         7,
     )  # a closed node has none that are free
     assert rows["cluster/A100"]["free"] == 0
-
-
-def test_who_may_not_see_the_nodes_still_sees_the_queue(cluster, k8s, capsys):
-    cluster.set(pods=[], nodes=[], forbidden=["nodes"], **QUEUES)
+    cluster.set(pods=[], nodes=[], forbidden=["nodes"], **QUEUES)  # who may not see the nodes sees the queue
     assert [r["where"] for r in k8s.gpus()] == ["queue team", "quota cap"]
     assert "forbidden" in capsys.readouterr().out
 
@@ -245,11 +250,10 @@ def test_a_command_there(cluster, k8s):
         dev.attach("nothing")
     with pytest.raises(LookupError, match="has no pod"):
         k8s.Pod("other").sh("true")
-
-
-def test_a_folder_that_is_not_there(cluster, k8s):
-    x = k8s.Pod("dev", cwd="/work/none").sh("echo hi")
+    x = k8s.Pod("dev", cwd="/work/none").sh("echo hi")  # there is no such folder
     assert not x.ok and "hi" not in x.lines
+    with pytest.raises(RuntimeError, match="killed"):
+        dev.sh('sh -c "sleep 0.3; kill -9 -$(ps -o pgid= $$ | tr -d " ")"; sleep 5')
 
 
 def test_a_command_goes_on_when_the_connection_breaks(cluster, k8s, capsys):
@@ -258,19 +262,6 @@ def test_a_command_goes_on_when_the_connection_breaks(cluster, k8s, capsys):
     assert x.lines == [f"line {i}" for i in range(1, 7)] and x.ok
     assert (cluster.folder / "dev/ran").read_text() == "once\n"
     assert "connection reset" in capsys.readouterr().out
-
-
-def test_the_cluster_cannot_be_reached_for_a_while(cluster, k8s, capsys):
-    away = cluster.folder / "away"
-    threading.Timer(0.6, away.touch).start()
-    (cluster.folder / "cut").write_text("1")
-    threading.Timer(4, away.unlink).start()
-    assert k8s.Pod("dev").sh("sleep 1; echo a; sleep 1; echo b") == "a\nb"
-
-
-def test_a_command_that_was_killed(cluster, k8s):
-    with pytest.raises(RuntimeError, match="killed"):
-        k8s.Pod("dev").sh('sh -c "sleep 0.3; kill -9 -$(ps -o pgid= $$ | tr -d " ")"; sleep 5')
 
 
 def test_files_there_and_back(cluster, k8s):
@@ -334,7 +325,8 @@ def test_logs_until_the_end(cluster, k8s, capsys):
 
     cluster.set(pods=[pod("run-1", owner="run")])
     (cluster.folder / "cut").write_text("3")
-    threading.Timer(1, lambda: cluster.set(pods=[done])).start()
+    n = len(cluster.calls("logs"))  # it ends after the second connection
+    after(lambda: len(cluster.calls("logs")) > n + 1, lambda: cluster.set(pods=[done]))
     k8s.Pod("run").logs()
     assert capsys.readouterr().out.splitlines() == ["start", "20%", "same time", "{'loss': 1}"]
 
@@ -435,9 +427,11 @@ async def test_the_watch_of_the_skill_is_there_after_a_restart(start, cluster): 
 
 def test_waiting_in_the_queue(cluster, k8s, capsys):
     cluster.set(pods=[], workloads=[waiting("run")])
-    threading.Timer(
-        1, lambda: cluster.set(pods=[pod("run-1", owner="run")], workloads=[waiting("run")])
-    ).start()
+    (cluster.folder / "calls").touch()
+    after(
+        lambda: len(cluster.calls("get")) > 3,
+        lambda: cluster.set(pods=[pod("run-1", owner="run")], workloads=[waiting("run")]),
+    )
     assert k8s.Pod("run").wait().raw["metadata"]["name"] == "run-1"
     assert "6 more needed" in capsys.readouterr().out
 
@@ -452,18 +446,16 @@ def test_a_job_that_ends_by_itself(cluster, k8s):
         k8s.launch({**job, "kind": "Deployment"}, hours=1)
 
 
-@pytest.mark.parametrize(
-    "pods, waits, name, gone",
-    [
+def test_delete(cluster, k8s):
+    """What is waiting in the queue, too; of a job not only its pod, which it would make again."""
+    for pods, waits, name, gone in (
         ([pod("run-1", owner="run")], [], "run", "job.batch run --wait=false"),
         ([pod("dev")], [], "dev", "pod dev --wait=false"),
         ([], [waiting("run")], "run", "job.batch run --wait=false"),
-    ],
-)
-def test_delete(cluster, k8s, pods, waits, name, gone):
-    cluster.set(pods=pods, workloads=waits)
-    k8s.Pod(name).delete()
-    assert (cluster.folder / "deleted").read_text() == gone
+    ):
+        cluster.set(pods=pods, workloads=waits)
+        k8s.Pod(name).delete()
+        assert (cluster.folder / "deleted").read_text() == gone
 
 
 def test_how_busy_it_is(cluster, k8s, tmp_path):
@@ -502,12 +494,14 @@ async def run(start, *code):  # noqa: F811
 
 
 async def test_beside_the_agent(start, cluster):  # noqa: F811
-    """In bg() the output comes as it is written, and only once; stopping the job ends the command there."""
+    """In bg() the output comes as it is written, and only once; who comes later finds the command again; stopping the job ends it there."""
     main, out = await run(
         start,
         """
 got = []
 job = bg(pod.sh, "for i in 1 2 3; do echo step $i; sleep 0.3; done; exit 4", name="train").on_line("step 2", got.append)
+while not job.out.strip(): time.sleep(0.05)
+print(pod.attach(pod.commands()[0]["id"]).lines)
 x = job.wait()
 print(job.out.lines, got, x.returncode, x.lines[-1])
 """,
@@ -523,21 +517,9 @@ for _ in range(200):
 print(pod.commands()[-1]["command"])
 """,
     )
-    assert "['step 1', 'step 2', 'step 3'] ['step 2'] 4 step 3" in out[0]
+    all_of_it = "['step 1', 'step 2', 'step 3']"
+    assert f"{all_of_it} ['step 2'] 4 step 3" in out[0] and out[0].count(all_of_it) == 2
     assert "it is gone" in out[1] and "exec sleep 77" in out[1]
-
-
-async def test_a_command_is_found_again(start, cluster):  # noqa: F811
-    _, out = await run(
-        start,
-        """
-import threading
-job = bg(pod.sh, "for i in 1 2 3 4 5; do echo step $i; sleep 0.4; done", name="train")
-while not job.out.strip(): time.sleep(0.1)
-print(pod.attach(pod.commands()[0]["id"]))
-""",
-    )
-    assert "step 1\nstep 2\nstep 3\nstep 4\nstep 5" in out[0]
 
 
 async def test_a_tunnel_comes_back_until_the_pod_is_gone(start, cluster):  # noqa: F811

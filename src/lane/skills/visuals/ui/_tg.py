@@ -63,6 +63,16 @@ def version(tg: str, changed: float) -> str | None:
         )
 
 
+def lacks(tg: str | Path) -> str | None:
+    """Which libraries of the system its browser needs and does not find: itself it only says that it has ended."""
+    host, out = Path(tg).resolve().parents[1] / "libexec/tgk/runtime/libexec/tgk-ladybird-host", ""
+    if sys.platform == "linux" and host.is_file():
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            out = subprocess.run(["ldd", host], capture_output=True, text=True, timeout=5).stdout
+    lost = sorted({*re.findall(r"(\S+) => not found", out)})
+    return f"{', '.join(lost)} not installed" if lost else None
+
+
 def offered() -> str | None:
     """The archive for this computer, None if there is none."""
     return next(

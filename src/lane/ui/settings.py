@@ -101,11 +101,11 @@ class Rows(Search):
     def fit(
         rows: Iterable[Row], words: str, where: Sequence[str] = ("group", "name", "value", "more")
     ) -> list[Row]:
-        words = words.lower().split()  # ty: ignore[invalid-assignment]
+        each = words.lower().split()
         return [
             r
             for r in rows
-            if all(places(w, " ".join(str(r.get(k, "")) for k in where).lower()) for w in words)
+            if all(places(w, " ".join(str(r.get(k, "")) for k in where).lower()) for w in each)
         ]
 
     def hits(self) -> tuple[list[Row], Row | None]:
@@ -127,7 +127,7 @@ class Rows(Search):
         if self.do and (chosen or self.options is None):
             app.call(
                 self.answer,
-                self.query_one("#field").value if self.options is None else chosen["id"],  # ty: ignore[missing-attribute]
+                self.query_one("#field", Input).value if self.options is None else chosen["id"],
                 what="settings",
             )
         elif chosen and not self.do:
@@ -163,8 +163,8 @@ class Rows(Search):
 
     def write(self, text: str, do: Answer) -> None:
         self.row, self.do, self.before, self.was = self.hits()[1], do, self.words, text
-        field = self.query_one("#field")
-        field.value, field.cursor_position, field.display = text, len(text), True  # ty: ignore[missing-attribute]
+        field = self.query_one("#field", Input)
+        field.value, field.cursor_position, field.display = text, len(text), True
         field.focus()
         self.query_one("#words").disabled = True  # else other rows would come under the field
         self.draw()
@@ -273,11 +273,11 @@ class Rows(Search):
             if self.do
             else self.keys
         )
-        self.query_one("#about").update(  # ty: ignore[missing-attribute]
+        self.query_one("#about", Static).update(
             Text(about.get("help", "")).append(f"  {about.get('more', '')}", "dim")
         )
-        self.query_one("#head").update(self.head)  # ty: ignore[missing-attribute]
-        self.query_one("#keys").update(keys_line(keys))  # ty: ignore[missing-attribute]
+        self.query_one("#head", Static).update(self.head)
+        self.query_one("#keys", Static).update(keys_line(keys))
 
 
 # -- /help -----------------------------------------------------------------------------------------------------

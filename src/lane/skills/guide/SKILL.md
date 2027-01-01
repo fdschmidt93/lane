@@ -21,22 +21,8 @@ Show it with two cells: load something of theirs into a variable, then answer a 
 
 # 2. Moving around
 
-There are four places. The line above the message box, and the last line of the list below it, show the keys of where you are.
-
-| Keys | What you see |
-|---|---|
-| `Tab` | From the empty message box into the conversation, and with another `Tab` on into what stands beside it. `esc back` |
-| `Shift+↑` | The message before, yours or the answer; also from the message box, whatever is in it |
-| `↑` `↑` | One block after the other: thoughts, calls, answers |
-| `Enter` | Opens a block, and closes it |
-| `Z` | Only your messages and the answers, `everything` with the same key again |
-| `Z` `y` | Copies the block you are in; `q` quotes it in your message |
-| `Esc` | Back to the message box |
-| `↓` | The list below: `agents`, and their `jobs`. You begin at the agent you are in, with what it has used: `input` |
-| `Alt+T` `Ctrl+P` | How much you think; which model you are |
-| `Esc` `Ctrl+O` | Opens the last call; again all, again none. `Ctrl+T` does that with the thinking |
-
-Let them go through your last answer with these. What an agent puts beside the conversation is the fourth place: show them a table of theirs: `Tab` goes there from the conversation, `Ctrl+↓` from everywhere.
+`/tour` shows that better than words: lane in a made-up project, with cards that say what each part of the screen is for and what to press. It takes three
+minutes, and then they are back here. Ask what was unclear. `/help` has all keys.
 
 # 3. Working together
 

@@ -671,7 +671,7 @@ class Board(Search):
             return
         self.list.refresh()
         root, view = self.list.row, self.query_one("#preview")
-        self.query_one("#said").update(  # ty: ignore[missing-attribute]
+        self.query_one("#said", Static).update(
             self.about(root, max(10, view.size.width - 2), max(5, view.size.height))
             if root
             else Text(

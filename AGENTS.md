@@ -14,9 +14,11 @@ Run lane's code only like this: there it has no network and an empty home, so no
 - No test calls a model. `tests/conftest.py` has a session on its own (`lane`), whose model says what the test wrote; `tests/test_supervisor.py` a supervisor with
   sessions (`start`), `tests/test_review_ui.py` the interface with agents that are made up (`ui`). New tests take these.
 - A test says what somebody would notice, not how a text is worded.
+- For a fault that was found, extend the test that should have seen it, before you write a new one. It waits for what it needs, never for a time.
 - `lane.fake` is a made-up model for tests, the desk and plugins: it says what a script or the message tells it, also errors and broken connections.
 - To see and use the interface: `tools/desk/desk.py`, real kitty windows on a display that nobody sees, with a made-up model. `tools/desk/crowd.py 300`
-  shows hundreds of made-up agents; `tools/desk/tracker.py` is a made-up MCP server with a sign-in.
+  shows hundreds of made-up agents; `tools/desk/tracker.py` is a made-up MCP server with a sign-in. `tools/desk/film.py` records the GIFs of the
+  README anew, when what they show has changed.
 - In real terminals: `tools/ways.py` does the same things in kitty, tmux and herdr, also over ssh, and prints a table. For changes to keys, clipboard, colours,
   pictures, notifications and to how lane starts and ends; `-k copy` or `ssh-herdr` for a part. `tools/ways.py get` fetches the programs once.
 - How well models do with lane: `lane bench`, see docs/bench.md. That costs money: ask first.

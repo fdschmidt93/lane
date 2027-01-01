@@ -337,15 +337,15 @@ def sync(live: Live, names: set[str]) -> tuple[dict[str, list[str]], dict[str, B
     if (
         None not in bodies.values()
         and not _ran(
-            [f for b in bodies.values() for f in b],  # ty: ignore[not-iterable]
+            [f for b in bodies.values() if b for f in b],
             [texts.get(n, live.units[n].source) for n in mine],
         )
         and _in_place(live, texts)
     ):
         for n, t in texts.items():
             live._loaded(n, live.units[n].path, t, stamps[n])
-            if bodies[n]:
-                done[n] = sorted({c or f for f, c in bodies[n]})  # ty: ignore[not-iterable]
+            if new := bodies[n]:
+                done[n] = sorted({c or f for f, c in new})
         return done, failed
     try:
         tops, old = _again(live, texts, mine)

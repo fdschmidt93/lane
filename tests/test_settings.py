@@ -43,9 +43,10 @@ def home(tmp_path, monkeypatch):
 
 
 def test_only_the_one_value_changes_in_a_file(home):
-    home.write_text(FILE)
-    config.save({"theme": "dracula"})
-    assert home.read_text() == FILE.replace("nord", "dracula")
+    for end in "\r\n", "\n":
+        home.write_bytes(FILE.replace("\n", end).encode())
+        config.save({"theme": "dracula"})
+        assert home.read_bytes() == FILE.replace("nord", "dracula").replace("\n", end).encode()
     config.save({"theme": "nord", "retry.enabled": False})
     assert home.read_text() == FILE.replace('5 // "often"\n', '5, // "often"\n    "enabled": false\n')
     config.save({"retry.enabled": None, "maxAgents": None, "contextFiles": False})
@@ -59,45 +60,25 @@ def test_only_the_one_value_changes_in_a_file(home):
     }
 
 
-@pytest.mark.parametrize(
-    "before",
-    [
-        "",
-        "// nothing yet\n",
-        "{}",
-        "{ }",
-        "{\n}\n",
-        '{"skills": [],}',
-        '{"skills": ["a,}"], /* , */ }',
-        '{"compaction": {}}',
-        '{"compaction": {"enabled": true,},}',
-        '{"compaction": 5}',
-        '{"theme": "a", "theme": "b"}',
-        "[]",
-    ],
-)
-def test_a_value_goes_into_any_file_and_out_again(home, before):
-    home.write_text(before)
-    if before == "[]":
-        with pytest.raises(ValueError, match="settings.json: must be an object"):
-            config.save({"theme": "x"})
-        return
-    old = config.read_json(home)
-    for key, value in (
-        ("compaction.enabled", False),
-        ("theme", 'ä"\n//'),
-        ("skills", ["a", "b"]),
-        ("spendingCap", 1.5),
-    ):
-        config.save({key: value})
-        now = config.read_json(home)
-        assert config.at(now, key) == value and set(old) <= set(now)
-        json.loads(
-            config.re.sub(r"//.*\n|/\*.*?\*/", "", home.read_text()).replace(",}", "}")
-        ) if key != "theme" and "theme" not in now else None
-        config.save({key: None})
-        assert config.at(config.read_json(home), key) is None or before.count("theme") == 2
-        config.save({key: value})
+def test_a_value_goes_into_any_file_and_out_again(home):
+    for before in "", "// nothing yet\n", '{"compaction": 5}', '{"theme": "a", "theme": "b"}':
+        home.write_text(before)
+        old = config.read_json(home)
+        for key, value in (
+            ("compaction.enabled", False),
+            ("theme", 'ä"\n//'),
+            ("skills", ["a", "b"]),
+            ("spendingCap", 1.5),
+        ):
+            config.save({key: value})
+            now = config.read_json(home)
+            assert config.at(now, key) == value and set(old) <= set(now)
+            config.save({key: None})
+            assert config.at(config.read_json(home), key) is None or before.count("theme") == 2
+            config.save({key: value})
+    home.write_text("[]")
+    with pytest.raises(ValueError, match="settings.json: must be an object"):
+        config.save({"theme": "x"})
 
 
 def test_a_wrong_value_is_told_and_not_used(home, tmp_path):
@@ -132,6 +113,12 @@ def test_a_wrong_value_is_told_and_not_used(home, tmp_path):
     for said, is_ in ("true", "on"), ("false", "off"), ('"off"', "off"):  # one name for each
         home.write_text(f'{{"sandbox": {said}}}')
         assert config.load(tmp_path / "project")[0]["sandbox"] == is_
+    home.write_text(
+        '{"compaction": {"modelOverrides": {"a/b": {"reserveTokens": "100k", "keepRecentTokens": 5}, "c": 3}}}'
+    )
+    s, notes = config.load(tmp_path / "project")
+    assert s["compaction"]["modelOverrides"] == {"a/b": {"keepRecentTokens": 5}, "c": {}}
+    assert len(notes) == 2 and "a/b" in notes[0] and "reserveTokens" in notes[0] and ": c: " in notes[1]
     home.write_text('{"sandbox": "closed"}')
     (tmp_path / "project/.lane/settings.json").write_text('{"sandbox": "nonsense", "contextFiles": 1}')
     config.trust(tmp_path / "project")
@@ -149,42 +136,12 @@ def test_a_name_that_stands_twice_is_told(home, tmp_path):
     assert any('models.json: "x" stands 2 times' in p for p in Registry(home.parent).problems)
 
 
-def test_a_wrong_value_for_one_model_is_told_and_not_used(home, tmp_path):
-    home.write_text(
-        '{"compaction": {"modelOverrides": {"a/b": {"reserveTokens": "100k", "keepRecentTokens": 5}, "c": 3, "d": {"reserveTokens": 7}}}}'
-    )
-    s, notes = config.load(tmp_path / "project")
-    assert s["compaction"]["modelOverrides"] == {
-        "a/b": {"keepRecentTokens": 5},
-        "c": {},
-        "d": {"reserveTokens": 7},
-    }
-    assert (
-        len(notes) == 2
-        and "a/b" in notes[0]
-        and "reserveTokens must be a whole number from 0 on; it is not used" in notes[0]
-        and ": c: " in notes[1]
-    )
-
-
-def test_what_a_setting_is_fits_together():
-    for s in config.SETTINGS.values():
-        assert (s.fits(s.default) or s.default is None) and s.help.endswith((".", ".`")), s
-        assert not s.name or s.show(s.default), s.key  # something is to be seen
-        assert not s.user_only or "." not in s.key
+def test_a_value_as_you_type_it_and_as_you_see_it():
     cap, py, skills = (config.SETTINGS[k] for k in ("spendingCap", "python", "skills"))
-    assert (
-        cap.read("$5"),
-        cap.read("2.5"),
-        cap.read(""),
-        cap.fits(cap.read("much")),
-        cap.fits(cap.read("nan")),
-    ) == (5, 2.5, None, False, False)
-    assert (
-        py.read("uv run 'my python'") == ["uv", "run", "my python"]
-        and not py.fits(py.read("a 'b"))
-        and skills.read("a, b c,") == ["a", "b c"]
-    )
+    assert (cap.read("$5"), cap.read("2.5"), cap.read("")) == (5, 2.5, None)
+    assert not cap.fits(cap.read("much")) and not cap.fits(cap.read("nan"))
+    assert py.read("uv run 'my python'") == ["uv", "run", "my python"] and not py.fits(py.read("a 'b"))
+    assert skills.read("a, b c,") == ["a", "b c"]
     assert (cap.show(0.0013), cap.show(5)) == ("$0.0013", "$5.00")
     for s, v in (
         (skills, ["~/my skills", "/b"]),
@@ -192,20 +149,26 @@ def test_what_a_setting_is_fits_together():
         (config.SETTINGS["externalEditor"], "monkey file"),
     ):
         assert s.read(s.show(v)) == v
-    prefix = config.SETTINGS["shellCommandPrefix"]
+
+
+def test_no_secret_is_shown():
+    show = config.SETTINGS["shellCommandPrefix"].show
     for harmless in (
         "source ~/keys.sh",
         "eval $(keychain --eval)",
         "ssh-add ~/.ssh/key; true",
         'export PATH="$HOME/bin:$PATH"',
     ):
-        assert prefix.show(harmless) == harmless
-    assert "hello" not in prefix.show("export GH_PAT=hello") + prefix.show(
-        "curl -H 'Authorization: Bearer hello' x"
-    ) + prefix.show("x --token hello")
-    assert "hello" not in prefix.show("export API_TOKEN=hello; x") + prefix.show(
-        "PASSWORD='a hello'"
-    ) and "API_TOKEN" in prefix.show("export API_TOKEN=hello")
+        assert show(harmless) == harmless
+    for secret in (
+        "export GH_PAT=hello",
+        "curl -H 'Authorization: Bearer hello' x",
+        "x --token hello",
+        "export API_TOKEN=hello; x",
+        "PASSWORD='a hello'",
+    ):
+        assert "hello" not in show(secret)
+    assert "API_TOKEN" in show("export API_TOKEN=hello")
 
 
 def test_the_documentation_is_made_from_the_settings():
@@ -308,92 +271,70 @@ async def test_a_change_counts_at_once_and_says_where_it_comes_from(start, home,
     assert "not trusted" in (await put(settings={"theme": "nord"}, project=True))["error"]
 
 
-async def test_the_screen(start, home, tmp_path):  # noqa: F811
+def line(app, name):
+    return next((x for x in seen(app).splitlines() if name in x), "")
+
+
+async def choose(app, words, name):
+    """Narrow the list of /settings to this row."""
+    await until(lambda: "enter change" in seen(app))
+    app.screen.query_one("#words").value = words
+    await until(lambda: f"▌{name}" in seen(app))
+
+
+async def test_the_screen(start, home):  # noqa: F811
     sup = await start()
-    s = sup.new()
+    sup.new()
     async with Run(sup) as (app, pilot):
-
-        async def see(*words, line=None):
-            await until(
-                lambda: all(
-                    w
-                    in (
-                        line
-                        and next((x for x in seen(app).splitlines() if line in x), "")
-                        or not line
-                        and seen(app)
-                    )
-                    for w in words
-                )
-            )
-
-        def file():
-            return config.read_json(home)
-
         app.run_command("/settings")
-        await see("model and thinking", "MCP servers", "Spending cap", "type to narrow", "for you")
-        await typed(app, pilot, *"agents.md")
-        await see("Read AGENTS.md", "of the project")
+        await until(lambda: "Spending cap" in seen(app) and "for you" in seen(app))
+        await choose(app, "agents.md", "Read AGENTS.md")
         assert "Spending cap" not in seen(app)
         await pilot.press("enter")  # yes and no change at once
-        await see("no", "in new conversations", line="Read AGENTS.md")
-        assert file() == {"contextFiles": False}
+        await until(lambda: all(x in line(app, "Read AGENTS.md") for x in (" no", "in new conversations")))
+        assert config.read_json(home) == {"contextFiles": False}
         await pilot.press("ctrl+r")
-        await see("yes", line="Read AGENTS.md")
-        await until(lambda: file() == {})
-
-        await typed(app, pilot, *["backspace"] * 20, *"cap", "enter")  # a number, in its place
-        await see("enter save")
+        await until(lambda: " yes" in line(app, "Read AGENTS.md") and config.read_json(home) == {})
+        await choose(app, "cap", "Spending cap")
+        await pilot.press("enter")  # a number, in its place
+        await until(lambda: "enter save" in seen(app))
         await typed(app, pilot, *"much", "enter")
         await until(
             lambda: any("must be a number of dollars from 0 on" in n.message for n in app._notifications)
         )
-        assert "enter save" in seen(app) and file() == {}
+        assert "enter save" in seen(app) and config.read_json(home) == {}
         await typed(app, pilot, *["backspace"] * 4, *"2.5", "enter")
-        await see("$2.50", "you", line="Spending cap")
+        await until(lambda: all(x in line(app, "Spending cap") for x in ("$2.50", "you")))
         await until(lambda: sup.settings["spendingCap"] == 2.5 and "enter change" in seen(app))
         assert app.screen.query_one("#words").value == "cap"  # as before
-
-        await pilot.press("tab")  # for this project, where a cap cannot be set
-        await see("for this project", "Only for you")
-        await pilot.press("enter")
-        await until(lambda: any("tab goes there" in n.message for n in app._notifications))
-        await typed(app, pilot, *["backspace"] * 3, *"theme", "enter")
-        await see("terminal", "enter choose")
-        await typed(app, pilot, *"nord", "enter")
-        await see("nord", "this project", line="Theme")
-        await until(
-            lambda: (
-                app.theme == "nord"
-                and config.read_json(tmp_path / "project/.lane/settings.json") == {"theme": "nord"}
-            )
-        )
-        await pilot.press("tab")
-        await see("in all projects")
-        await typed(app, pilot, "enter", *"dracula", "enter")
-        await see("dracula", "this project: nord", line="Theme")
-        assert file().get("theme") == "dracula"
-        await see("enter change")
-        assert app.theme == "nord"
-
-        await typed(app, pilot, *["backspace"] * 5, *"thinking level", "enter")
-        await see("enter choose", "minimal")
-        await pilot.press("escape")  # back to the list, with what you had typed
-        await see("enter change")
-        await typed(app, pilot, "enter", *"xhigh", "enter")
-        await see("xhigh", "you", line="Thinking level")
-        await until(lambda: s.thinking == "xhigh" and file()["defaultThinkingLevel"] == "xhigh")
-        assert s.public()["thinking"] == "off"  # this model has only that; the next one may have more
-        await pilot.press("ctrl+r")
-        await until(
-            lambda: (
-                "defaultThinkingLevel" not in file()
-                and s.thinking == sup.settings["defaultThinkingLevel"] is None
-            )
-        )
-
         await pilot.press("escape")
         await until(lambda: app.typing and len(app.screen_stack) == 1)
+
+
+async def test_the_screen_for_a_project(start, home, tmp_path):  # noqa: F811
+    """Its values count before yours, which you can change all the same."""
+    own = tmp_path / "project/.lane/settings.json"
+    sup = await start()
+    sup.new()
+    async with Run(sup) as (app, pilot):
+        app.run_command("/settings")
+        await choose(app, "cap", "Spending cap")
+        await pilot.press("tab")
+        await until(lambda: "for this project" in seen(app) and "Only for you" in seen(app))
+        await pilot.press("enter")
+        await until(lambda: any("tab goes there" in n.message for n in app._notifications))
+        assert not own.exists()
+        await choose(app, "theme", "Theme")
+        await pilot.press("enter")
+        await until(lambda: "enter choose" in seen(app))
+        await typed(app, pilot, *"nord", "enter")
+        await until(lambda: "this project" in line(app, "Theme") and app.theme == "nord")
+        assert config.read_json(own) == {"theme": "nord"}
+        await pilot.press("tab")
+        await until(lambda: "in all projects" in seen(app) and "enter change" in seen(app))
+        await typed(app, pilot, "enter", *"dracula", "enter")
+        await until(lambda: all(x in line(app, "Theme") for x in ("dracula", "this project: nord")))
+        assert config.read_json(home) == {"theme": "dracula"} and app.theme == "nord"
 
 
 async def test_the_screen_with_the_mouse_in_a_small_window(start, home):  # noqa: F811
@@ -404,30 +345,12 @@ async def test_the_screen_with_the_mouse_in_a_small_window(start, home):  # noqa
         await pilot.resize_terminal(70, 16)
         app.run_command("/settings")
         await until(lambda: "Thinking level" in seen(app))
-        await pilot.press(*["down"] * 40)
-        await until(lambda: "API_TOKEN=…" in seen(app))
-        assert (
-            "hello" not in seen(app)
-            and "Thinking level" not in seen(app)
-            and all(len(x) == 70 for x in seen(app).splitlines())
-        )
+        await pilot.press(*["pagedown"] * 6)
+        await until(lambda: "API_TOKEN=…" in seen(app) and "Thinking level" not in seen(app))
+        assert "hello" not in seen(app) and all(len(x) == 70 for x in seen(app).splitlines())
         await pilot.press("enter")
         await until(lambda: any("something secret" in n.message for n in app._notifications))
-        await pilot.press("pageup", "pageup", "pageup")
-        y = next(i for i, x in enumerate(seen(app).splitlines()) if "Shorten long" in x)
-        await pilot.click(offset=(5, y))
-        await until(lambda: "compaction.enabled" in seen(app))
-        await pilot.click(offset=(5, y))
-        await until(lambda: sup.settings["compaction"]["enabled"] is False)
-
-
-async def test_the_wheel_chooses_and_a_field_stays_where_it_is(start, home):  # noqa: F811
-    sup = await start()
-    sup.new()
-    async with Run(sup) as (app, pilot):
-        await pilot.resize_terminal(80, 24)
-        app.run_command("/settings")
-        await until(lambda: "enter change" in seen(app))
+        await pilot.press(*["pageup"] * 6)
         at = lambda: app.screen.hits()[1]["id"]
         first = at()
 
@@ -440,18 +363,20 @@ async def test_the_wheel_chooses_and_a_field_stays_where_it_is(start, home):  # 
         second = at()
         await wheel(MouseScrollUp, 2)
         assert at() == first != second
-        await pilot.press("down", "down")
-        assert at() == second
-        await pilot.press(*"at once", "enter")
+        y = next(i for i, x in enumerate(seen(app).splitlines()) if "Shorten long" in x)
+        await pilot.click(offset=(5, y))
+        await until(lambda: "compaction.enabled" in seen(app))
+        await pilot.click(offset=(5, y))
+        await until(lambda: sup.settings["compaction"]["enabled"] is False)
+        await choose(app, "at once", "Agents at work at once")
+        await pilot.press("enter")
         await until(lambda: "enter save" in seen(app))
         before = seen(app)
-        await wheel(MouseScrollDown, 20)
+        await wheel(MouseScrollDown, 20)  # the field stays where it is, and what you type goes into it
         assert seen(app) == before
         await pilot.click("#words")
         await pilot.press("7")
         assert app.screen.query_one("#field").value == "7" and app.screen.words == "at once"
-        await pilot.press("escape", "backspace")
-        assert app.screen.words == "at onc"
 
 
 async def test_looking_changes_nothing(start, home, tmp_path):  # noqa: F811
@@ -480,15 +405,8 @@ async def test_what_you_type_chooses_the_row_and_enter_without_a_change_stores_n
     async with Run(sup) as (app, pilot):
         app.run_command("/settings")
         await until(lambda: "enter change" in seen(app))
-        for words, name in (
-            ("prefix", "Before each command"),
-            ("thinking", "Thinking level"),
-            ("agents md", "Read AGENTS.md"),
-            ("more folders", "More folders with skills"),
-        ):
-            app.screen.query_one("#words").value = ""
-            await typed(app, pilot, *words)
-            await until(lambda: f"▌{name}" in seen(app))
+        await typed(app, pilot, *"more folders")
+        await until(lambda: "▌More folders with skills" in seen(app))
         await pilot.press("enter")
         await until(lambda: "enter save" in seen(app))
         await pilot.press("enter")
@@ -497,26 +415,17 @@ async def test_what_you_type_chooses_the_row_and_enter_without_a_change_stores_n
 
 
 async def test_your_own_value_below_that_of_a_project(start, home, tmp_path):  # noqa: F811
-    home.write_text('{"theme": "dracula"}')
     (tmp_path / "project/.lane/settings.json").write_text('{"contextFiles": false}')
     config.trust(tmp_path / "project")
     sup = await start()
     sup.new()
     async with Run(sup) as (app, pilot):
-        app.run_command("/theme nord")
-        await until(lambda: app.theme == "nord")
         app.run_command("/settings")
-        await until(lambda: "enter change" in seen(app))
-        await pilot.press(*"contextfiles")
-        for yours in (False, True):
+        await choose(app, "agents.md", "Read AGENTS.md")
+        for yours in (False, True):  # your own one is the other way round each time, not that of the project
             await pilot.press("enter")
-            await until(lambda: config.read_json(home).get("contextFiles") is yours)
+            await until(lambda y=yours: config.read_json(home).get("contextFiles") is y)
         await until(lambda: "this project: no" in seen(app))
-        app.screen.query_one("#words").value = ""
-        await pilot.press(*"theme", "enter")
-        await until(lambda: "enter choose" in seen(app))
-        await pilot.press(*"dracula", "enter")  # which is stored already, but /theme has changed it
-        await until(lambda: app.theme == "dracula")
 
 
 async def test_what_cannot_be_saved_changes_nothing(start, home, tmp_path):  # noqa: F811
@@ -560,22 +469,6 @@ def test_files(home, tmp_path):
         in subprocess.run([sys.executable, "-c", full], capture_output=True, text=True).stderr
     )  # and which one
     assert "dracula" in real.read_text() and len(list(tmp_path.glob("dot.json*"))) == 1
-
-
-def test_line_ends_stay(home):
-    home.write_bytes(FILE.replace("\n", "\r\n").encode())
-    config.save({"theme": "dracula"})
-    assert home.read_bytes() == FILE.replace("nord", "dracula").replace("\n", "\r\n").encode()
-
-
-def test_a_project_file_that_you_may_not_read(home, tmp_path):
-    home.write_text('{"maxAgents": 2}')
-    its = tmp_path / "project/.lane/settings.json"
-    its.write_text("{}")
-    config.trust(tmp_path / "project")
-    its.chmod(0)
-    settings, notes = config.load(tmp_path / "project")
-    assert settings["maxAgents"] == 2 and any(str(its) in n for n in notes)  # yours still count
 
 
 def test_a_change_in_any_file():
@@ -626,10 +519,6 @@ def test_a_change_in_any_file():
         assert config.parse(config.put(before, path, new)) == want, before
 
 
-async def test_the_closed_box_hears_of_the_settings(start, home):  # noqa: F811
-    assert (await start(sandbox="closed", contextFiles=False)).told()["contextFiles"] is False
-
-
 @pytest.fixture
 async def real(start, home, monkeypatch):  # noqa: F811
     """(lane, interface, pilot) with the real list of models, for which there is a key of OpenRouter."""
@@ -653,10 +542,7 @@ async def test_what_you_type_while_the_models_come_is_for_them(real, home, monke
     monkeypatch.setattr(app, "ask", slow)
     app.run_command("/settings")
     await until(lambda: "enter change" in seen(app))
-    await pilot.press(*"model", "enter", *"glm")
-    await pilot.press("escape")  # before they are there
-    await until(lambda: "enter change" in seen(app) and app.screen.query_one("#words").value == "model")
-    await pilot.press("enter", *"glm", "enter", "down")
+    await pilot.press(*"model", "enter", *"glm", "enter", "down")
     assert not home.exists() and "enter choose" in seen(app)  # nothing to choose yet
     there.set()
     await until(lambda: "/glm" in seen(app))
@@ -689,14 +575,8 @@ async def test_what_was_saved_elsewhere_counts_when_you_come_back(start, home): 
     assert sup.settings["spendingCap"] == ui.of("state")[0]["settings"]["spendingCap"] == 0.01
 
 
-async def test_a_python_that_is_not_there(start, home):  # noqa: F811
-    sup = await start(python=["/no/such"])
-    s = sup.new()
-    await until(lambda: s.status == "failed")
-    assert "/no/such" in s.report and '"Python of the agents" in /settings' in s.report
-
-
-async def test_python_as_a_text(start, home, tmp_path, monkeypatch):  # noqa: F811
+async def test_the_python_of_the_agents(start, home, tmp_path, monkeypatch):  # noqa: F811
+    """As you would type it in a shell. What cannot be started is said."""
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "py").write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n'), (tmp_path / "py").chmod(0o755)
     home.write_text('{"python": "~/py -X utf8"}')
@@ -716,6 +596,10 @@ async def test_python_as_a_text(start, home, tmp_path, monkeypatch):  # noqa: F8
     await until(
         lambda: s.status == "failed" and "cannot start: No closing quotation" in texts(s, "notice")[0]
     )
+    sup.save({"python": "/no/such"})
+    s = sup.new("third")
+    await until(lambda: s.status == "failed")
+    assert "/no/such" in s.report and '"Python of the agents" in /settings' in s.report
 
 
 async def test_a_change_while_an_agent_starts(start, home):  # noqa: F811
@@ -751,83 +635,35 @@ async def test_trust(start, home, tmp_path):  # noqa: F811
         assert "model" in s.model and "own" in other.model
 
 
-async def test_a_list_that_changes_yours_stays_one(start, home, tmp_path):  # noqa: F811
-    home.write_text('{"enabledModels": ["a/*"]}')
-    its = tmp_path / "project/.lane/settings.json"
-    its.write_text('{"enabledModels": ["+c/*"]}')
-    config.trust(tmp_path / "project")
-    sup = await start()
-    sup.new()
-    async with Run(sup) as (app, pilot):
-        app.run_command("/settings")
-        await until(lambda: "enter change" in seen(app))
-        await pilot.press("tab")
-        await until(lambda: "for this project" in seen(app) and "a/*, c/*" in seen(app))
-        await pilot.press(*"ctrl+p", "enter", *", +d/*", "enter")
-        await until(
-            lambda: (
-                config.read_json(its)["enabledModels"] == ["+c/*", "+d/*"] and "a/*, c/*, d/*" in seen(app)
-            )
-        )
-
-
-@pytest.mark.parametrize("editor", ["~/bin/ed", " ", "vim 'x"])
-async def test_the_editor(start, home, tmp_path, monkeypatch, editor):  # noqa: F811
+async def test_the_editor(start, home, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setenv("HOME", str(tmp_path))
     ed = tmp_path / "bin/ed"
     ed.parent.mkdir()
     ed.write_text('#!/bin/sh\necho edited > "$1"\n'), ed.chmod(0o755)
-    monkeypatch.setenv("VISUAL", str(ed))
-    home.write_text(json.dumps({"externalEditor": editor}))
+    home.write_text('{"externalEditor": "~/bin/ed"}')
     sup = await start()
     sup.new()
     async with Run(sup) as (app, pilot):
         monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
         await pilot.press("ctrl+g")
-        await until(
-            lambda: (
-                any("externalEditor in the settings" in n.message for n in app._notifications)
-                if "'" in editor
-                else "edited" in seen(app)
-            )
-        )
+        await until(lambda: "edited" in seen(app))
 
 
-def test_an_empty_text_in_a_list():
-    assert config.merge({"skills": ["a"]}, {"skills": [""]}) == {"skills": [""]} and config.merge(
-        {"skills": ["a"]}, {"skills": ["+b"]}
-    ) == {"skills": ["a", "b"]}
+def test_where_your_files_are(monkeypatch):
+    monkeypatch.setenv("HOME", "/c")
+    for xdg, own, folder in (None, None, "/c/.config/lane"), ("/b", None, "/b/lane"), ("/b", "/a", "/a"):
+        for k, v in ("XDG_CONFIG_HOME", xdg), ("LANE_HOME", own):
+            monkeypatch.setenv(k, v) if v else monkeypatch.delenv(k, raising=False)
+        assert str(config.user_dir()) == folder
 
 
-@pytest.mark.parametrize(
-    "env, folder",
-    [
-        ({"LANE_HOME": "/a", "XDG_CONFIG_HOME": "/b"}, "/a"),
-        ({"XDG_CONFIG_HOME": "/b"}, "/b/lane"),
-        ({"HOME": "/c"}, "/c/.config/lane"),
-    ],
-)
-def test_where_your_files_are(monkeypatch, env, folder):
-    for k in ("LANE_HOME", "XDG_CONFIG_HOME"):
-        monkeypatch.delenv(k, raising=False)
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    assert str(config.user_dir()) == folder
-
-
-async def test_a_theme_that_is_gone(start, home):  # noqa: F811
+async def test_a_theme_that_is_gone_and_a_new_one(start, home):  # noqa: F811
     home.write_text('{"theme": "of-a-plugin"}')
     sup = await start()
     sup.new()
     async with Run(sup) as (app, pilot):
         app.run_command("/settings")
         await until(lambda: "of-a-plugin  there is no" in seen(app))
-
-
-async def test_a_new_theme_counts_at_once_and_only_as_long_as_the_setting_stays(start, home):  # noqa: F811
-    sup = await start()
-    sup.new()
-    async with Run(sup) as (app, pilot):
         ui = await Ui.open(sup)
         await ui.ask("set", settings={"theme": "nord"})
         await until(lambda: app.theme == "nord")

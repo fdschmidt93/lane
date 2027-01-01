@@ -114,8 +114,8 @@ LAYERS = {  # what begins it, and comes back to it if it runs; the keys that lea
 FILES = {  # in the home folder of lane's computer
     ".bashrc": 'PS1="${HERDR_ENV:+in herdr}${TMUX:+in tmux}"; PS1="${PS1:-here}$ "; HISTFILE=\n',
     ".bash_profile": ". ~/.bashrc\n",
-    ".tmux.conf": "\n".join(re.findall(r"`(set -g [^`]+)`", (ROOT / "README.md").read_text()))
-    if (ROOT / "README.md").exists()
+    ".tmux.conf": "\n".join(re.findall(r"`(set -g [^`]+)`", (ROOT / "docs/using.md").read_text()))
+    if (ROOT / "docs/using.md").exists()
     else "",  # what we tell people to set
     ".config/herdr/config.toml": 'onboarding = false\n[update]\nversion_check = false\nmanifest_check = false\n[ui.toast]\ndelivery = "terminal"\n',
     ".config/lane/ui/listen.py": '''"""While ~/keys is there, keys are written into it and do nothing."""
@@ -305,7 +305,8 @@ class Way:
             self.window.kill(), self.window.wait()
 
     def lane(self) -> None:
-        if self.prompt(self.text()):
+        # not one look: tmux may just draw all of it anew
+        if self.prompt(self.see(lambda t: self.prompt(t) or LANE.search(t))):
             self.type("lane\r")
         self.see(LANE, 20)
 
@@ -699,7 +700,7 @@ def resizing(w: Way) -> None:
         while now != before:
             time.sleep(0.5)
             now, before = w.text(), now
-        return [re.sub(r"\d+s|\$[\d.]+", "", x).rstrip() for x in now.splitlines()]
+        return [re.sub(r"\d+s|\$[\d.]+|\d\d:\d\d", "", x).rstrip() for x in now.splitlines()]
 
     text = " ".join(f"word{n}" for n in range(1, 120)) + " end."
     w.says(text, pace=500)
@@ -920,7 +921,6 @@ KNOWN = [  # (the layers with which it is so, check, whose fault it is and where
         f"herdr does not answer programs that ask for the clipboard: {HERDR_ISSUES}/3136",
     ),
     ("tmux", "a picture", "lane only names the file there; inside of \\ePtmux; it would come through"),
-    ("herdr", "a picture", "lane only names the file in herdr, as it sees no kitty; herdr would hand it on"),
 ]
 
 

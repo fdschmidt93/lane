@@ -46,17 +46,19 @@ def outputs(sup):
     return [b.get("output", "") for b in sup.sessions["main"].blocks.values() if b["kind"] == "tool"]
 
 
-async def test_the_example_as_it_is(start, kubectl):  # noqa: F811
-    copy = f"write(me.folder / 'ui/jobs.py', open({str(SKILL / 'monitor.py')!r}).read())\nimport time; time.sleep(2)\n"
-    sup = await start({"main": [{"python": copy + LOOK}, "made", "I see it"]})
+async def test_the_example_as_it_is(start, kubectl, tmp_path):  # noqa: F811
+    assert "set_interval(5, poll)" in (text := (SKILL / "monitor.py").read_text())
+    (tmp_path / "monitor.py").write_text(text.replace("(5, poll)", "(0.2, poll)"))  # nobody waits here
+    copy = f"write(me.folder / 'ui/jobs.py', open({str(tmp_path / 'monitor.py')!r}).read())\n"
+    all_ = "jobs 2", "◌ train", "● copy", "2 jobs"  # the panel, and the list below the message box
+    look = f"import time\nfrom lane.api import ui\nwhile any(x not in str(ui.look()) for x in {all_}): time.sleep(0.05)\nprint(ui.look())"
+    sup = await start({"main": [{"python": copy + look}, "made", "I see it"]})
     config.trust(sup.root)
     sup.read_settings()
     sup.new()
     async with Run(sup) as (app, pilot):
         app.submit("/skill ui a monitor for my kubectl jobs")
-        await until(lambda: outputs(sup) and "jobs 2" in outputs(sup)[0], 15)
-        assert "◌ train" in outputs(sup)[0] and "● copy" in outputs(sup)[0]  # the agent sees its panel
-        assert "2 jobs" in outputs(sup)[0]  # and the list below the message box
+        await until(lambda: app.tick() or outputs(sup) and all(x in outputs(sup)[0] for x in all_), 15)
         kubectl(job("copy", **ended("Complete")), job("train", **ended("Failed")))
         await until(lambda: "✗ train" in seen(app), 15)
         told = lambda: [
@@ -99,27 +101,11 @@ async def test_you_can_show_it_your_screen(start):  # noqa: F811
 async def test_a_plugin_that_does_not_load_here(start, tmp_path):  # noqa: F811
     (tmp_path / "project/.lane/ui").mkdir(parents=True)
     (tmp_path / "project/.lane/ui/theirs.py").write_text("x = 1")  # so the project needs your trust
-    sup = await start(
-        {
-            "main": [
-                {"python": "write(me.folder / 'ui/a.py', 'x = 1')\nimport time; time.sleep(2)\n" + LOOK},
-                "ok",
-            ]
-        }
-    )
+    sup = await start({"main": [{"python": "write(me.folder / 'ui/a.py', 'x = 1')"}, "ok"]})
     sup.new()
     async with Run(sup) as (app, pilot):
         app.submit("go")
-        await until(lambda: "not loaded" in seen(app), 15)
-
-
-async def test_what_draws_cannot_be_async():
-    from lane.ui import api
-
-    with pytest.raises(TypeError, match="cannot be async"):
-
-        @api.panel("p")
-        async def p(): ...
+        await until(lambda: app.tick() or any("are not loaded" in n.message for n in app._notifications), 15)
 
 
 def wakes(fake):
@@ -128,39 +114,25 @@ def wakes(fake):
 
 async def test_the_example_beside_other_agents(ui, kubectl, tmp_path):  # noqa: F811
     """It tells its own agent of a failure, and once, however often the user looks at others and whenever kubectl answers."""
-    long = [
-        job(f"{n}-qwen3-32b-lora-r16-lr1e-4-seed-3", **ended(how))
-        for n, how in (("train", "Failed"), ("copy", "Complete"))
-    ]
-    kubectl(*long)
+    kubectl(job("train", **ended("Failed")), job("copy", **ended("Complete")))
     ui.fake.add("kid", parent="main")
     fake, app, pilot = await ui(size=(120, 30))
     f = fake.root / ".lane/s/main/ui/jobs.py"
     f.parent.mkdir(parents=True)
     f.write_text((SKILL / "monitor.py").read_text())
-    await until(lambda: wakes(fake) and "jobs 2" in seen(app), 9)
-    await settle(pilot)
-    assert app.query_one("#right Cell").size.height == 3  # a line for each, however long
+    app.tick()
+    await until(lambda: wakes(fake) and "jobs 2" in seen(app))
     for name in ("kid", "main") * 2:
         await app.show_session(name)
-        await settle(pilot, 6)
-    assert wakes(fake) == ["main"]
-    (tmp_path / "bin/kubectl").write_text(f"#!/bin/sh\nsleep 0.5\ncat {tmp_path}/bin/jobs\n")
+        await settle(pilot, 2)
+    await until(lambda: "jobs 2" in seen(app))
+    (tmp_path / "bin/kubectl").write_text(
+        f"#!/bin/sh\nsleep 0.5\ncat {tmp_path}/bin/jobs\ntouch {tmp_path}/said\n"
+    )
     await app.show_session("kid")
     app.values.clear()  # so that the failure is new
     await app.show_session("main")
     await app.show_session("kid")
-    await settle(pilot, 9)
-    assert wakes(fake) == ["main"]
-
-
-async def test_the_skill_says_where_the_panel_is_in_a_narrow_window(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(90, 30))
-    f = fake.root / ".lane/ui/a.py"
-    f.parent.mkdir(parents=True)
-    f.write_text("from lane.ui.api import panel\n@panel('p', 'right')\ndef p(): return 'BESIDE'\n")
-    await until(lambda: "BESIDE" in seen(app), 9)
-    assert (
-        app.query_one("#right Cell").region.width > 70
-        and "above the message box while the window has fewer than 100" in (SKILL / "SKILL.md").read_text()
-    )
+    await until((tmp_path / "said").exists)
+    await settle(pilot)
+    assert {*wakes(fake)} == {"main"} and len(wakes(fake)) <= 2

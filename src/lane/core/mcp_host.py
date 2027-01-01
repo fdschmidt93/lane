@@ -542,6 +542,9 @@ class Connection:
                     or (self.code or 0) >= 500
                     and self.code != 501
                     or find(e, httpx2.RequestError)
+                    and not find(
+                        e, httpx2.LocalProtocolError
+                    )  # what cannot be sent, such as a header with a line break
                 ):
                     await anyio.sleep(waits.pop(0))
                 elif (
@@ -1302,7 +1305,7 @@ class McpHost:
             said = "failed" if x["state"] == "failed" else x["status"].replace(" · ", ", ")
             said += f", run {x['login']}" if x["state"] == "needs-auth" else ""
             rows += [
-                f"{x['name']}: {said} ({x['exposure']})",
+                f"{x['name']}: {said}{', tools hidden' * (x['exposure'] == 'hidden')}",
                 *(f"    {y}" for y in (x["error"] or "").splitlines()),
             ]
         rows += [f"config error: {e}" for e in self.load()[1]]

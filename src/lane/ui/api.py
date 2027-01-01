@@ -23,7 +23,9 @@ live = Live()
 live.add_root(
     os.path.dirname(__file__)
 )  # all that is imported from here on follows its file, also what app.py uses
-renderers, keys, panels, docks, commands, styles, watchers, timers = (Registry(live) for _ in range(8))
+renderers, fences, keys, panels, docks, commands, styles, watchers, timers = (
+    Registry(live) for _ in range(9)
+)
 
 NAMES = {
     "esc": "escape",
@@ -71,7 +73,9 @@ app = _App()
 def _put(registry: Registry, same: tuple[str, ...], **item: Any) -> Callable:
     """The newest entry wins, but none of a package over yours; an entry of the same file with the same name is replaced."""
     mine = live.current and live.current[0]
-    if any(registry is r for r in (renderers, panels, docks)) and inspect.iscoroutinefunction(item["do"]):
+    if any(registry is r for r in (renderers, fences, panels, docks)) and inspect.iscoroutinefunction(
+        item["do"]
+    ):
         raise TypeError(
             f"{item['do'].__name__}() draws, so it cannot be async; app.set_interval(5, f) runs a function that is"
         )
@@ -83,6 +87,12 @@ def _put(registry: Registry, same: tuple[str, ...], **item: Any) -> Callable:
 def render(kind: str, fold: bool | None = None) -> Callable[[Callable], Callable]:
     """@render("tool") def f(b): return a renderable, (title, body) or (title, body, fold). fold=True starts folded. "*" matches every kind."""
     return lambda fn: _put(renderers, ("kind",), kind=kind, fold=fold, do=fn)
+
+
+def fence(lang: str) -> Callable[[Callable], Callable]:
+    """@fence("mermaid") def f(code): what Markdown shows in place of a finished block of code in this language, from Rich; None: the code. A formula that stands
+    alone is one in "math". What the user copies of it is the text as it was written. app.draw_anew(code) draws it once more, when there is more to show."""
+    return lambda fn: _put(fences, ("lang",), lang=lang, do=fn)
 
 
 def key(

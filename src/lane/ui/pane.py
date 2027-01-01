@@ -8,7 +8,7 @@ import json
 import os
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,7 +17,7 @@ from rich.console import Console, ConsoleOptions
 from rich.table import Table as Lines
 from rich.text import Text
 from textual import events
-from textual.containers import Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.scalar import Scalar
 from textual.strip import Strip
 from textual.widget import Widget
@@ -101,7 +101,7 @@ def fitting(wide: Sequence[int], room: int) -> int:
 class Few:
     """A table in the conversation, for Rich: its first rows, the columns there is room for, and how many more there are."""
 
-    def __init__(self, b: BlockInfo, most: int = 12) -> None:
+    def __init__(self, b: Mapping[str, Any], most: int = 12) -> None:
         self.b, self.rows = b, b["rows"][:most]
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> Iterator[Lines | Text]:
@@ -184,10 +184,13 @@ class Rows(Choices):
                 if self.numeric[i]
                 else (lambda n: str(self.all[n][i]).lower())
             )
-            given = {
+            given: dict[int, Any] = {
                 n: k for n in some if self.all[n][i] not in (None, "") and (k := key(n)) == k
             }  # nan is not
-            some = [*sorted(given, key=given.get, reverse=down), *(n for n in some if n not in given)]  # ty: ignore[no-matching-overload]
+            some = [
+                *sorted(given, key=lambda n: given[n], reverse=down),
+                *(n for n in some if n not in given),
+            ]
         self.order, at = [*some], 0
         if stay is not None and (
             self.at or self.parent and self.parent.has_class("large")
@@ -313,8 +316,21 @@ def own(x: object) -> str:
     return type(x).__name__ if isinstance(x, Widget) and hasattr(x, "room") else ""
 
 
+class Shut(Static):
+    """Closes the tile. Where you are stays as it is: you may be writing."""
+
+    ALLOW_SELECT = False
+    app: LaneApp
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.app.pane.close(next(x for x in self.ancestors if isinstance(x, Tile)))
+
+
 class Tile(Vertical, can_focus=True):
     """A title and what is shown under it."""
+
+    FOCUS_ON_CLICK = False  # on_click decides, as the × is no way in
 
     if TYPE_CHECKING:
         app: LaneApp
@@ -329,7 +345,7 @@ class Tile(Vertical, can_focus=True):
     def __init__(self, app: LaneApp, b: BlockInfo) -> None:
         super().__init__(classes="tile")
         self.app_, self.agent = app, app.current  # before it is mounted, too
-        self.head = Static(markup=False, classes="head")
+        self.head, self.shut = Static(markup=False), Shut(" × ")
         self.body: Rows | Scrolled = None  # ty: ignore[invalid-assignment]
         self.b: BlockInfo = {}
         self.inside = Page(markup=False)
@@ -339,7 +355,9 @@ class Tile(Vertical, can_focus=True):
         self.fill(b)
 
     def compose(self) -> Iterator[Widget]:
-        yield self.head
+        with Horizontal(classes="head"):
+            yield self.head
+            yield self.shut
         if self.table:
             yield self.body
         else:
@@ -350,10 +368,11 @@ class Tile(Vertical, can_focus=True):
 
     def fill(self, b: BlockInfo) -> bool:
         """Show this now. False: it is of another kind, or something else draws it by now, and it needs another tile."""
-        table, looks = b["kind"] == "table", b["kind"] != "table" and api.app.look(b)
+        table = b["kind"] == "table"
+        looks = None if table else api.app.look(b)
         if self.b and (
             (self.b["kind"] == "table") != table
-            or not table
+            or looks
             and (own(looks[1]) != own(self.live) or self.live and self.b["kind"] != b["kind"])
         ):
             return False
@@ -433,7 +452,7 @@ class Tile(Vertical, can_focus=True):
         home = self.app_.home
         try:
             with open_own(
-                home / "s" / self.agent / "tables" / Path(b["all"]).name,
+                self.app_.folder(self.agent) / "tables" / Path(b["all"]).name,
                 "r",
                 Path(os.path.realpath(home)),
             ) as f:
@@ -518,7 +537,7 @@ class Tile(Vertical, can_focus=True):
         if self.held:
             more.append("  new lines below", "not bold dim")
         if self.size and name == self.b.get("follows"):
-            name = cut(name, max(20, self.size.width - more.cell_len), end=True)
+            name = cut(name, max(20, self.size.width - more.cell_len - 3), end=True)  # 3: the ×
         if not self.has_focus and self is self.app.pane.goal:
             more.append("  ctrl+↓", "not bold dim")
         self.head.update(Text(name, "bold", no_wrap=True, overflow="ellipsis").append_text(more))
@@ -771,7 +790,7 @@ class Pane:
             )
             t.plot_in(h - 2)
             room -= h
-        for n, t in enumerate(sorted(need, key=need.get)):  # ty: ignore[no-matching-overload]
+        for n, t in enumerate(sorted(need, key=lambda t: need[t])):
             h = max(
                 LEAST, room // (len(need) - n)
             )  # one that needs less may grow so far, and then this is asked again

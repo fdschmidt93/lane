@@ -38,11 +38,11 @@ aab8 aabe aabf aac1 fe20-fe26 10a0f 10a38 1d185-1d189 1d1aa-1d1ad 1d242-1d244"""
 
 
 def drawable() -> bool:
-    """Does this terminal know the placeholders? tmux and screen do not hand them on."""
+    """Does this terminal know the placeholders? herdr draws what they stand for, tmux and screen do not hand them on."""
     e = os.environ
     return (
         not e.get("TMUX")
-        and ("KITTY_WINDOW_ID" in e or e.get("TERM") in ("xterm-kitty", "xterm-ghostty"))
+        and ("KITTY_WINDOW_ID" in e or "HERDR_ENV" in e or e.get("TERM") in ("xterm-kitty", "xterm-ghostty"))
         and "STY" not in e
     )
 
@@ -112,23 +112,30 @@ def give(
     ready: Callable[[], object] | None = None,
 ) -> None:
     """Give the terminal this PNG, as base64, under a number that is not on the screen; what is drawn next may name it. Never inside of ?2026h and l, which say that a picture
-    of the screen is not complete yet: kitty 0.51 then loses all pictures for as long as data comes, as it does with one whose number gets new data. ready() is called when the terminal has it, at once in one that has never said so."""
+    of the screen is not complete yet: kitty 0.51 then loses all pictures for as long as data comes, as it does with one whose number gets new data. ready() is called when the terminal has it, at once in one that does not say so."""
     parts = [data[i : i + 4096] for i in range(0, len(data), 4096)]
     head = f"a=T,U=1,q={0 if ready else 2},f=100,i={id},c={cols},r={rows},"
     app.to_terminal(
         "".join(f"\x1b_G{head * (not i)}m={int(i < len(parts) - 1)};{x}\x1b\\" for i, x in enumerate(parts))
     )
-    if ready and app.confirms:
+    if ready and app.confirms is not False:
         app.given[id] = ready
-        app.set_timer(5, lambda: given(app, id, ready))  # it may be another terminal by now
+        app.set_timer(5, lambda: late(app, id, ready))
     elif ready:
         ready()
 
 
-def given(app: LaneApp | _App, id: int, ready: Callable[[], object] | None = None) -> None:
+def given(app: LaneApp | _App, id: int) -> None:
     """The terminal has this picture, or nobody waits for its word any longer."""
-    if id in app.given and ready in (None, app.given[id]):
+    if id in app.given:
         app.given.pop(id)()
+
+
+def late(app: LaneApp | _App, id: int, ready: Callable[[], object]) -> None:
+    """A terminal that has never said that it has a picture does not do so, and one that has may be another by now."""
+    if app.given.get(id) is ready:
+        app.confirms = app.confirms or False
+        given(app, id)
 
 
 def line(id: int, y: int, cols: int) -> Segment:
@@ -139,11 +146,12 @@ def line(id: int, y: int, cols: int) -> Segment:
     )  # one of 256, as these colours reach the terminal as they are, also where TERM promises no more
 
 
-def send(app: LaneApp | _App, path: str, cols: int, rows: int) -> int:
-    """Give the terminal the picture in this size, once; returns its number."""
+def send(app: LaneApp | _App, path: str, cols: int, rows: int, data: str = "") -> int:
+    """Give the terminal the picture in this size, once; returns its number. data: the PNG as base64, if `path` is only a name for it."""
     if (path, cols, rows) not in app.pictures:  # ty: ignore[unsupported-operator]
-        with open(path, "rb") as f:
-            data = base64.standard_b64encode(f.read()).decode()
+        if not data:
+            with open(path, "rb") as f:
+                data = base64.standard_b64encode(f.read()).decode()
         app.pictures[path, cols, rows] = number(app)  # ty: ignore[invalid-assignment]
         give(app, app.pictures[path, cols, rows], data, cols, rows)
     return app.pictures[path, cols, rows]

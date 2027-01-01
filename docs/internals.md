@@ -87,8 +87,8 @@ when the user goes back, with the ids of the blocks that are left.
 `tokens` in a reply is the length of the conversation up to there, as the provider has counted it. A line
 `{"of": ids, "usage": …}` in `blocks.jsonl` is a call that has no block, such as one that was tried again or asked for notes. That is all there
 is to resuming and forking from a message, also from before a shortening or in a part that was cut.
-The log of a copy begins with that of the original. The folder gets another name when the conversation does, so nothing in these files needs
-it: what the agent reads names a file of its own as `me.folder / "…"`, and `jobs.jsonl` has paths from the folder.
+The log of a copy begins with that of the original. What the agent reads names a file of its own
+as `me.folder / "…"`, and `jobs.jsonl` has paths from the folder, as a project can be moved.
 
 `now.json` in the same folder has what these files do not have yet: `{"busy": does it work?, "blocks": those that are not through, "jobs": the names of those
 that run, "ended": those that have ended since its last message, "sandbox": the one it has, if any}`, of a reply that is streamed what has come of it, at most two seconds old. So nothing is missing if lane is killed: when the conversation goes on, such blocks
@@ -109,12 +109,12 @@ that, the terminal says which conversations are not whole, and with the next `la
 `seen` (below), if its last turn has failed, why (`failed`, `trouble`), and whether the user has `stopped` it (true, or `"paused"` with `/pause`). The supervisor writes it whenever it tells the clients of a change (`_keep_state()`), so `lane -c` shows what the
 screen showed, whatever still came of a request before. A conversation in which nothing was said or chosen has none, and begins with the default of then. An older lane wrote rows with the model into `messages.jsonl`.
 
-The folder of a conversation is called like it. When it gets another name (`Supervisor.rename()`), its process, its jobs and the sandbox still need the folder in which
-they began, so that stays, and a link with the new name leads to it. Once nobody has the conversation open, or when lane starts, the folder gets the name (`_settle()`), and
-until then nothing else can have the old one. If lane is killed meanwhile, the link says what is so, and what is written down elsewhere follows it. `ids` in `state.json` is
-what the ids of its blocks begin with, the first name it had. A new process looks in the conversation whether the agent knows its name and its folder.
+A conversation stays in the folder in which it began, which has its first name. If the user gives it another one (`Supervisor.rename()`), that is in a file beside
+the folder, `main.name`; a new `main` after that is in `main-2`. `past.folder()` and `past.called()` lead from one to the other, and what is written down, as in `open.json` and
+`agents.jsonl`, speaks of folders. `ids` in `state.json` is what the ids of its blocks begin with, the first name it had. A new process looks in the conversation whether the
+agent knows its name.
 
-`open.json` beside these folders has the names of the conversations that the user has `open`, and which one was on the screen `last`. The sandbox that the command line asked for, which `lane -c` keeps, is in `sandbox.json` beside your settings, where no agent in a sandbox can write. A window that opens gets
+`open.json` beside these folders has the folders of the conversations that the user has `open`, and which one was on the screen `last`. The sandbox that the command line asked for, which `lane -c` keeps, is in `sandbox.json` beside your settings, where no agent in a sandbox can write. A window that opens gets
 the name of that one with the `state`, however it was opened. `lane -c` (the op `reopen`) opens them again and shows that one. Those of an editor or a program are not in it, one that `/close` has ended is no longer in it,
 and one in which the user has done nothing yet changes nothing: `lane -c` ends it if it still runs.
 
@@ -302,7 +302,7 @@ A block with `pane`, a name, comes from `show(value, name)` and stands beside th
 the same for a name, `<ids>-pane-<name>`. Each time it comes it replaces the earlier one as a whole, also by another kind. With
 `state: "gone"` it is to be removed, with `closed: true` the user has closed it (`unshow {session, id}`); it stays so while only its file changes, and opens when it is shown again, which says `closed: false`. `stand` is how the user has it: `{zoom, hidden}` of a chart, `{search, sort: [column, down?]}` of a table. `follows` is the file it shows; it comes
 again when that changes, at most once a second, and with `trouble`, a text for the title, if the file is gone or stays unreadable: the rest is then what was read last. `of`
-says which curves of the file: `{y, x?, by?}`, else it is empty or null. Of a log it is the end (`end: true`), `last` lines of it if there are more. `damaged`: so many of its lines could not be read. `time` says in which order they stand. These blocks are not in `blocks.jsonl`: each has a file in `pane/` as it is now.
+says which curves of the file: `{y, x?, by?}`, else it is empty or null. Of a log it is the end (`end: true`), `last` lines of it if there are more. `damaged`: so many of its lines could not be read. `without` is a text that says which values a chart lacks. `asof` is the time of the file, `HH:MM`, if reading it takes so long that the tile may show an older one. `time` says in which order they stand. These blocks are not in `blocks.jsonl`: each has a file in `pane/` as it is now.
 Going back leaves them as they are.
 
 Blocks are valid JSON: `NaN` and `Infinity`, which Python would write, arrive as texts. Outside the pane an id is never used again, also not after a
@@ -328,6 +328,10 @@ Four things others count on, each held by a test that is named after it in `test
 tg draws all charts in turn in one page (`_charts.py`, which also says what in it goes with which issue of tgk), so many cost no more than one. Each picture has the number of its drawing in its first line, and lane takes
 no other: tg may still send the one before, or an empty one after a change of size. Pages have a browser each, of which one lives; it sees the project without the network, or the web without files. The
 pictures go to the terminal as `give()` in `ui/images.py` says; the order there is what keeps them from flickering.
+
+Formulas and diagrams are not blocks but part of the Markdown of an answer. `ui/formulas.py` finds them and says simple ones in letters; what a plugin has registered with `@fence(language)` may draw the others,
+and the text they stand for goes along in the style (`written`), so that it is what is copied. `_set.py` is the page in which KaTeX and Mermaid, both in `_set/`, draw one after the other. What
+they drew is kept in `~/.config/lane/drawn`, each until nobody has seen it for 30 days: a conversation that you open again needs no browser for it.
 
 ## Agents and questions
 

@@ -3,7 +3,6 @@
 import asyncio
 import json
 
-import pytest
 from test_agents_ui import Run, log, screen
 from test_keys import status
 from test_supervisor import Ui, start, until  # noqa: F401
@@ -36,40 +35,42 @@ def waits(s):
 
 
 async def test_commands_of_the_interface_wait_too(start):  # noqa: F811
-    levels = []
+    """Also /quit: you leave when the work is done."""
+    levels, left = [], []
     sup = await start(
-        {"main": [WORK, "first", lambda b: levels.append(sup.sessions["main"].thinking) or "second"]}
+        {
+            "main": [
+                WORK,
+                "first",
+                lambda b: levels.append(sup.sessions["main"].thinking) or "second",
+                WORK,
+                "third",
+            ]
+        }
     )
     s = sup.new()
     async with Run(sup) as (app, pilot):
+        app.exit = lambda *a, **kw: left.append(texts(s))
         await send(app, pilot, "go", "enter")
         await working(s)
-        (
-            await send(app, pilot, "/thinking low"),
-            await send(app, pilot, "and now?"),
-            await send(app, pilot, "/new other"),
-        )
-        await until(lambda: waits(s) == ["/thinking low", "and now?", "/new other"])
-        await asyncio.sleep(0.3)
+        lines = ["/thinking low", "and now?", "/new other"]
+        for line in lines:
+            await send(app, pilot, line)
+        await until(lambda: waits(s) == lines)
+        await asyncio.sleep(0.2)
         assert s.thinking != "low" and app.current == "main"
         (sup.root / "go").touch()
         await until(lambda: app.current == "other" and not s.unread)
         assert levels == ["low"] and texts(s) == ["first", "second"]
-
-
-async def test_leaving_waits_until_the_work_is_done(start):  # noqa: F811
-    sup = await start({"main": [WORK, "first"]})
-    s = sup.new()
-    async with Run(sup) as (app, pilot):
-        left = []
-        app.exit = lambda *a, **kw: left.append(texts(s))
-        await send(app, pilot, "go", "enter")
+        (sup.root / "go").unlink()
+        await app.show_session("main")
+        await send(app, pilot, "go on", "enter")
         await working(s)
         await send(app, pilot, "/quit")
         await until(lambda: waits(s) == ["/quit"])
         (sup.root / "go").touch()
         await until(lambda: left)
-        assert left[0] == ["first"]
+        assert left[0] == ["first", "second", "third"]
 
 
 async def test_a_command_waits_until_you_see_its_conversation(start):  # noqa: F811
@@ -93,8 +94,8 @@ async def test_a_command_waits_until_you_see_its_conversation(start):  # noqa: F
 
 
 async def test_messages_that_wait_are_answered_together(start):  # noqa: F811
-    """Up to the next command, which runs in between."""
-    sup = await start({"main": [WORK, "answer A", "answer B", "answer C"]})
+    """Up to the next command, which runs in between. A stop ends the turn, so the next one is due."""
+    sup = await start({"main": [WORK, "answer A", "answer B", "answer C", WORK, "answer D"]})
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", text="go")
     await working(s)
@@ -110,6 +111,13 @@ async def test_messages_that_wait_are_answered_together(start):  # noqa: F811
         for x in ("answer A", "apples", "pears", "answer B", "the user ran bash", "plums", "answer C")
     ]
     assert places == sorted(places)
+    (sup.root / "go").unlink()
+    ui.send("user", text="once more")
+    await working(s)
+    ui.send("user", text="then this", later=True)
+    await until(lambda: s.unread)
+    ui.send("stop")
+    await until(lambda: texts(s)[-1] == "answer D" and not s.unread and s.rests)
 
 
 async def test_the_rest_is_answered_when_a_hook_stops_the_last(start, tmp_path):  # noqa: F811
@@ -145,7 +153,7 @@ async def test_what_waits_when_you_pause_waits_on(start):  # noqa: F811
     await until(lambda: len(s.unread) == 3)
     ui.send("stop", hold=True)
     await until(lambda: s.status == "paused")
-    await asyncio.sleep(1)
+    await asyncio.sleep(0.3)
     assert (
         waits(s) == ["also this", "!echo ran > ran", "at the end"]
         and s.status == "paused"
@@ -165,17 +173,6 @@ async def test_what_waits_when_you_pause_waits_on(start):  # noqa: F811
         for x in ("also this", "go on", "and quickly", "went on", "the user ran bash", "at the end")
     ]
     assert places == sorted(places) and out.count("also this") == 1
-
-
-async def test_after_a_stop_the_next_one_is_due(start):  # noqa: F811
-    sup = await start({"main": [WORK, "answer"]})
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await working(s)
-    ui.send("user", text="then this", later=True)
-    await until(lambda: s.unread)
-    ui.send("stop")
-    await until(lambda: texts(s) == ["answer"] and not s.unread and s.rests)
 
 
 async def test_later_stays_later_when_its_process_dies(start):  # noqa: F811
@@ -206,7 +203,7 @@ async def test_opening_it_again_starts_nothing(start):  # noqa: F811
     sup.reopen()
     s, ui = sup.sessions["main"], await Ui.open(sup)
     await until(lambda: s.status == "paused")
-    await asyncio.sleep(0.5)
+    await asyncio.sleep(0.3)
     assert waits(s) == ["and this"] and not texts(s) and not (sup.root / "ran").exists()
     assert [b["text"] for b in s.blocks.values() if b.get("state") == "withdrawn"] == ["!echo ran > ran"]
     app = LaneApp(str(sup.socket))
@@ -222,6 +219,7 @@ async def test_opening_it_again_starts_nothing(start):  # noqa: F811
 
 
 async def test_arrow_up_takes_back_what_you_sent_last(start):  # noqa: F811
+    """A command alone, messages together, and above what you are writing."""
     sup = await start({"main": [WORK, "done"]})
     s = sup.new()
     async with Run(sup) as (app, pilot):
@@ -231,33 +229,20 @@ async def test_arrow_up_takes_back_what_you_sent_last(start):  # noqa: F811
         for x in "one", "!ls", "two", "three":
             await send(app, pilot, x)
         await until(lambda: len(s.unread) == 4)
-        for back, left in ("two\nthree", ["one", "!ls"]), ("!ls", ["one"]), ("one", []):
+        box.text = "and four"
+        await pilot.press("ctrl+home", "up")
+        await until(lambda: box.text == "two\nthree\nand four" and waits(s) == ["one", "!ls"])
+        await pilot.press("ctrl+home", "up", "up")
+        await pilot.pause(0.2)
+        assert box.text == "two\nthree\nand four" and len(waits(s)) == 2  # with other text it is no command
+        box.text = ""
+        for back, left in ("!ls", ["one"]), ("one", []):
             await pilot.press("up")
             await until(lambda back=back: box.text == back)
             assert waits(s) == left
             box.text = ""
         (sup.root / "go").touch()
         await until(lambda: texts(s) == ["done"])
-
-
-async def test_what_you_take_back_stands_where_you_wrote_it(start):  # noqa: F811
-    sup = await start({"main": [WORK, "done"]})
-    s = sup.new()
-    async with Run(sup) as (app, pilot):
-        box = app.query_one(Prompt)
-        await send(app, pilot, "go", "enter")
-        await working(s)
-        for x in "!ls", "one":
-            await send(app, pilot, x)
-        await until(lambda: len(s.unread) == 2)
-        box.text = "and two"
-        await pilot.press("ctrl+home", "up")
-        await until(lambda: box.text == "one\nand two" and waits(s) == ["!ls"])
-        await pilot.press("ctrl+home", "up", "up")
-        await pilot.pause(0.3)
-        assert box.text == "one\nand two" and waits(s) == [
-            "!ls"
-        ]  # with other text it would be another command
 
 
 async def test_a_command_that_waits_for_a_window_holds_up_nobody_else(start):  # noqa: F811
@@ -279,27 +264,25 @@ async def test_a_command_that_waits_for_a_window_holds_up_nobody_else(start):  #
     assert waits(kid) == ["/thinking low"]
 
 
-@pytest.mark.parametrize("later", [False, True])
-async def test_esc_ends_a_hook_that_hangs_with_your_message(start, tmp_path, later):  # noqa: F811
+async def test_esc_ends_a_hook_that_hangs_with_your_message(start, tmp_path):  # noqa: F811
     d = tmp_path / "home/plugins"
     d.mkdir(parents=True)
     (d / "hangs.py").write_text(
-        "import time\nfrom lane.api import hook\n@hook('input')\ndef f(text):\n    if 'HANG' in text: time.sleep(60)\n"
+        "import time\nfrom lane.api import hook\n@hook('input')\ndef f(text):\n    while 'HANG' in text:\n        open('hangs', 'w').close(); time.sleep(0.05)\n"
     )
-    sup = await start({"main": ["hi", "answer"]})
+    sup = await start({"main": ["hi", "answer", "another"]})
     s = sup.new()
     async with Run(sup) as (app, pilot):
         await send(app, pilot, "hello", "enter")
         await until(lambda: texts(s) == ["hi"])
-        (
-            await send(app, pilot, "one HANG", "alt+enter" if later else "enter"),
-            await send(app, pilot, "two", "enter"),
-        )
-        await until(lambda: len(s.unread) == 2)
-        await pilot.pause(0.5)
-        await pilot.press("escape")
-        await until(lambda: texts(s) == ["hi", "answer"] and not s.unread)
-        assert [b["text"] for b in s.blocks.values() if b.get("state") == "withdrawn"] == ["one HANG"]
+        for key, heard in ("enter", ["hi", "answer"]), ("alt+enter", ["hi", "answer", "another"]):
+            await send(app, pilot, f"{key} HANG", key), await send(app, pilot, "two", "enter")
+            await until(lambda: len(s.unread) == 2 and (sup.root / "hangs").exists())
+            await pilot.press("escape")
+            await until(lambda heard=heard: texts(s) == heard and not s.unread and s.rests)
+            (sup.root / "hangs").unlink()
+        gone = [b["text"] for b in s.blocks.values() if b.get("state") == "withdrawn"]
+        assert gone == ["enter HANG", "alt+enter HANG"]
 
 
 async def test_arrow_up_goes_to_the_agent_you_wrote_to_last(start):  # noqa: F811
@@ -332,10 +315,11 @@ async def test_arrow_up_goes_to_the_agent_you_wrote_to_last(start):  # noqa: F81
 
 
 async def test_the_one_that_started_an_agent_hears_what_that_has_read(start):  # noqa: F811
+    """What an ended agent has never read stands there, and nobody hears of it."""
     sup = await start(
         {
             "main": [{"python": "a = agent('x', name='kid')\na.wait(60)"}, "main done"],
-            "kid": [WORK, "kid done"],
+            "kid": [WORK, {"bash": "until test -e go2; do sleep 0.05; done"}],
         }
     )
     s, ui = sup.new(), await Ui.open(sup)
@@ -344,27 +328,15 @@ async def test_the_one_that_started_an_agent_hears_what_that_has_read(start):  #
     kid = sup.sessions["kid"]
     await working(kid)
     ui.send("user", session="kid", text="use the new one")
-    await asyncio.sleep(0.3)
+    await until(lambda: kid.unread)
     (sup.root / "go").touch()
-    await until(lambda: texts(s) == ["main done"])
-    assert "[the user wrote to your agent kid: use the new one]" in log(s)
-
-
-async def test_a_message_that_an_ended_agent_never_read_stands_there(start):  # noqa: F811
-    sup = await start(
-        {"main": [{"python": "a = agent('x', name='kid')\na.wait(60)"}, "main done"], "kid": [WORK]}
-    )
-    s, ui = sup.new(), await Ui.open(sup)
-    ui.send("user", text="go")
-    await until(lambda: "kid" in sup.sessions)
-    kid = sup.sessions["kid"]
-    await working(kid)
+    await until(lambda: not kid.unread and sum(b.get("tool") == "bash" for b in kid.blocks.values()) == 2)
     ui.send("user", session="kid", text="precious words", later=True)
     await until(lambda: kid.unread)
     await ui.ask("agent.stop", session="kid")
     assert [b["text"] for b in kid.blocks.values() if b.get("state") == "withdrawn"] == ["precious words"]
     await until(lambda: texts(s) == ["main done"])
-    assert "precious words" not in log(s)
+    assert "[the user wrote to your agent kid: use the new one]" in log(s) and "precious" not in log(s)
 
 
 async def test_enter_again_is_offered_when_it_works(start):  # noqa: F811
@@ -404,7 +376,7 @@ async def test_esc_stops_what_you_run_yourself(start):  # noqa: F811
 
 async def test_what_is_taken_back_just_when_it_is_about_to_be_read(start):  # noqa: F811
     """The session has it already, but asks before the agent reads it."""
-    sup = await start({"main": [{"python": "import time; time.sleep(1)"}, "done", "after that"]})
+    sup = await start({"main": [WORK, "done", "after that"]})
     s, ui, back = sup.new(), await Ui.open(sup), []
     read = sup.on_read
 
@@ -415,9 +387,11 @@ async def test_what_is_taken_back_just_when_it_is_about_to_be_read(start):  # no
 
     sup.on_read = on_read
     ui.send("user", text="go")
-    await until(lambda: s.status == "working" and any(b.get("tool") for b in s.blocks.values()))
+    await working(s)
     ui.send("user", text="a mistake")
-    await until(lambda: back and s.status == "idle", 15)
+    await until(lambda: s.unread)
+    (sup.root / "go").touch()
+    await until(lambda: back and s.status == "idle")
     assert "a mistake" not in log(s)
 
 

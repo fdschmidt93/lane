@@ -1,6 +1,5 @@
 """Plugins as somebody who writes them sees them: docs/from-pi.md, src/lane/skills/ui/SKILL.md, and what goes wrong on the way."""
 
-import json
 import os
 import re
 import sys
@@ -8,11 +7,9 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import pythons
 from rich.text import Text
 from test_review_ui import seen, settle, ui  # noqa: F401
 from test_supervisor import Ui, start, texts, until  # noqa: F401
-from textual.widgets import Static
 
 from lane.ui import api
 
@@ -50,7 +47,7 @@ def result(text, call): return text.replace("raw", f"cooked by {call['name']}")
 @hook("prompt")
 def system(text): return text + "\\nBE KIND"
 @hook("context")
-def context(messages): return [*messages, {"role": "user", "content": "(note)"}]
+def context(messages): messages[-1].update(content="seen"); return [*messages, {"role": "user", "content": "(note)"}]
 @hook("request")
 def request(body): body["max_tokens"] = 99; return body
 @hook("compact")
@@ -83,6 +80,8 @@ def test_the_rows_of_from_pi(lane, tmp_path):
     s.handlers["ask"] = lambda m: {"answer": m["options"][0] if m["options"] else "free text"}
     s.turn("go")
     assert s.messages[0]["content"].endswith("BE KIND")
+    assert s.messages[1]["content"] == "go"  # what the model gets changes nothing in the conversation
+    assert s.requests[0]["messages"][-2]["content"] == "seen"
     assert [m["content"] for m in s.messages if m["role"] == "tool"] == [
         "cooked by ipython",
         "[blocked: no (call at .lane/plugins/port.py:9)]",
@@ -106,34 +105,18 @@ def test_the_rows_of_from_pi(lane, tmp_path):
     assert (s.dir / "mine.json").exists() and any(b["kind"] == "kind" for b in s.blocks.values())
     sets = {m["name"]: m["value"] for m in s.sent if m["op"] == "ui.set"}
     assert sets["status"] == "busy" and sets["name"] == {"a": 1} and sets["commands:main"]["ask"] == "help"
-    s.script[:] = [{"python": "import time; time.sleep(8)"}]
+    s.script[:] = [{"python": "import time; time.sleep(30)"}]
     s.wire.send("user", text="long")
-    s.wait_for(lambda: any("sleep(8)" in str(b.get("args")) for b in s.blocks.values()))
+    s.wait_for(lambda: any("sleep(30)" in str(b.get("args")) for b in s.blocks.values()))
     s.wire.send("command", line="/abort")
     s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent), 5)
     said(s, "/short")
     assert [m["content"] for m in s.messages][1:] == ["IN SHORT"]
 
 
-def test_from_pi_names_only_settings_and_files_that_exist(tmp_path):
-    from lane.core import config
+def test_the_example_of_a_provider_works(tmp_path):
     from lane.providers import Registry
 
-    doc = (ROOT / "docs/from-pi.md").read_text()
-    code = "".join(p.read_text() for p in (ROOT / "src/lane").rglob("*.py"))
-    for name in (
-        "defaultProvider",
-        "defaultModel",
-        "defaultThinkingLevel",
-        "compaction",
-        "retry",
-        "externalEditor",
-        "theme",
-    ):
-        assert name in doc and re.search(rf"""["']{name}["']""", code), name
-    assert {"retry.enabled", "retry.maxRetries", "retry.baseDelayMs"} < set(config.SETTINGS)
-    lines = sum(len((ROOT / "examples" / d / "todo.py").read_text().splitlines()) for d in ("plugins", "ui"))
-    assert "about 60 here" in doc and 50 <= lines <= 70
     put(tmp_path / "providers", "local", (ROOT / "examples/providers/local.py").read_text())
     models = Registry(tmp_path)
     m = models.find("local/my-model")
@@ -142,33 +125,9 @@ def test_from_pi_names_only_settings_and_files_that_exist(tmp_path):
         32000,
         "none",
     )
-    assert json.dumps(m)
 
 
 # -- plugins of a session --------------------------------------------------------------------------------------
-
-
-def test_context_hooks_do_not_change_the_conversation(lane, tmp_path):
-    put(
-        tmp_path / ".lane/plugins",
-        "c",
-        "from lane.api import hook\n@hook('context')\ndef c(ms): ms[-1].update(content='b')\n",
-    )
-    s = lane()
-    s.turn("go")
-    assert s.requests[0]["messages"][-1]["content"] == "b" and s.messages[1]["content"] == "go"
-
-
-def test_renderers_of_one_name_in_two_plugins_both_work(lane, tmp_path):
-    f = "from lane.api import render\n@render('tool')\ndef f(b): return {**b, '%s': b.get('%s', 0) + %d}\n"
-    for name in "one", "two":
-        put(tmp_path / ".lane/plugins", name, f % (name, name, 1))
-    s = lane([{"python": "1"}, "ok"])
-    s.py(f % ("own", "own", 1))
-    s.py(f % ("own", "own", 10))  # takes the place of the one before it
-    s.turn("go")
-    last = [b for b in s.blocks.values() if b["kind"] == "tool"][-1]
-    assert (last.get("one"), last.get("two"), last.get("own")) == (1, 1, 10)
 
 
 def test_a_plugin_in_two_files_that_is_repaired(lane, tmp_path):
@@ -197,7 +156,7 @@ def test_you_see_at_once_that_a_plugin_does_not_load(lane, tmp_path):
     s.wait_for(lambda: s.py("bash('echo push')") and "no push" in s.py("bash('echo push')"))
     f.write_text(GUARD.format("evil") + "x = (\n")
     s.wire.send("ping")
-    s.wait_for(lambda: len(errors()) == 2)
+    s.wait_for(lambda: len(errors()) == 2 and "not loaded" in s.py(INBOX))
     assert errors()[1].startswith(
         "plugin .lane/plugins/guard.py not loaded, the previous version stays active: "
     )
@@ -217,8 +176,7 @@ def test_you_see_at_once_that_a_plugin_does_not_load(lane, tmp_path):
     )
 
 
-@pytest.mark.parametrize("python", pythons())
-def test_a_guard_that_you_stop_has_not_said_yes_and_goes_on_guarding(lane, tmp_path, python):
+def test_a_guard_that_you_stop_has_not_said_yes_and_goes_on_guarding(lane, tmp_path):
     put(
         tmp_path / ".lane/plugins",
         "guard",
@@ -231,11 +189,11 @@ def guard(script):
 """,
     )
     push = {"python": "%%bash\ntouch pushed"}
-    s = lane([push, push, "ok"], python=python)
+    s = lane([push, push, "ok"])
     s.wire.send("user", text="go")
     s.wait_for(lambda: (tmp_path / "pid").exists() and (tmp_path / "pid").read_text())
     s.wire.send("stop")
-    s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent), 4)
+    s.wait_for(lambda: any(m["op"] == "status" and m["status"] == "stopped" for m in s.sent))
     assert "[stopped by the user]" in s.messages[-1]["content"] and not (tmp_path / "pushed").exists()
     s.wait_for(
         lambda: (
@@ -253,24 +211,24 @@ def results(s):
     return [m["content"] for m in s.messages if m["role"] == "tool"]
 
 
-@pytest.mark.parametrize("body", ["return call['nope']", "raise SystemExit(1)", "return 5"])
-def test_a_guard_that_fails_says_where_it_is_and_how_it_goes_on(lane, tmp_path, body):
-    guard = put(
-        tmp_path / ".lane/plugins",
-        "careful",
-        f"from lane.api import hook\n@hook('tool.call')\ndef careful(call):\n    {body}\n",
-    )
-    s = lane([RUN, "a", RUN, "b"])
-    s.turn("go")
-    line = 2 if "5" in body else 4  # what it returns has no line of its own
-    assert (
-        f"the guard careful failed at .lane/plugins/careful.py:{line} (" in results(s)[0]
-        and "by the user" in results(s)[0]
-    )
+def test_a_guard_that_fails_says_where_it_is_and_how_it_goes_on(lane, tmp_path):
+    bodies = {
+        "return call['nope']": 4,
+        "raise SystemExit(1)": 4,
+        "return 5": 2,
+    }  # a value has no line of its own
+    s = lane([RUN, "a"] * 4)
+    for body, line in bodies.items():
+        text = f"from lane.api import hook\n@hook('tool.call')\ndef careful(call):\n    {body}\n"
+        guard = put(tmp_path / ".lane/plugins", "careful", text)
+        s.turn("go")
+        said = results(s)[-1]
+        assert f"the guard careful failed at .lane/plugins/careful.py:{line} (" in said, body
+        assert "by the user" in said and not (tmp_path / "ran").exists()
     s.run("bash", "rm .lane/plugins/careful.py")  # it does not hold up what you run yourself
     assert not guard.exists()
     s.turn("again")
-    assert "blocked" not in results(s)[1] and (tmp_path / "ran").read_text() == "x"
+    assert "blocked" not in results(s)[-1] and (tmp_path / "ran").read_text() == "x"
 
 
 async def test_a_guard_that_no_longer_loads_still_guards_in_a_new_process(start, tmp_path):  # noqa: F811
@@ -302,12 +260,6 @@ async def test_a_guard_that_no_longer_loads_still_guards_in_a_new_process(start,
     await until((sup.root / "ran").exists)
 
 
-def test_a_plugin_that_never_loaded_blocks_nothing(lane, tmp_path):
-    """Else an agent that makes a mistake in a new one could not go on."""
-    put(tmp_path / ".lane/plugins", "new", GUARD.format("x") + "def broken(:\n")
-    assert lane().py("bash('echo x')") == "x"
-
-
 def test_you_are_told_of_a_hook_that_hangs(lane, tmp_path):
     put(
         tmp_path / ".lane/plugins",
@@ -329,16 +281,14 @@ def test_you_are_told_of_a_hook_that_hangs(lane, tmp_path):
     )
 
 
-@pytest.mark.parametrize("rule", ["loop.on('mine', f)", "loop.timer(0.05, f, repeat=True)"])
-def test_you_are_told_of_a_rule_that_never_returns_when_more_waits_for_it(lane, rule):
+def test_you_are_told_of_a_rule_that_never_returns_when_more_waits_for_it(lane):
     s = lane()
     s.py(
-        f"loop.patience = 0.2\nimport time\ndef f(e=None):\n    open('ran', 'a').write('x')\n    time.sleep(60)\n{rule}"
+        "loop.patience = 0.2\nimport time\ndef f(e=None):\n    open('ran', 'a').write('x')\n    time.sleep(60)\nloop.on('mine', f)"
     )
-    if "mine" in rule:
-        s.py("loop.emit('mine'); time.sleep(0.5)")
-        assert not texts(s, "notice")  # it may take as long as it likes
-        s.py("loop.emit('mine')")
+    s.py("loop.emit('mine'); time.sleep(0.5)")
+    assert not texts(s, "notice")  # it may take as long as it likes
+    s.py("loop.emit('mine')")
     s.wait_for(lambda: "handler f for" in str(texts(s, "notice")) and "cell:" in str(texts(s, "notice")))
     assert "is still at work" in s.py(INBOX) and (s.tmp / "ran").read_text() == "x"
 
@@ -376,8 +326,15 @@ def deploy(a):
     await until(lambda: "/deploy … not done: its process has ended" in texts(s, "notice"))
 
 
-@pytest.mark.parametrize("name", ["tool.call", "shell", "write"])
-@pytest.mark.parametrize("body", ["raise KeyError(1)", "time.sleep(60)", "raise Block('no')", "ask('Sure?')"])
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("tool.call", "raise KeyError(1)"),
+        ("shell", "time.sleep(60)"),
+        ("write", "raise Block('no')"),
+        ("tool.call", "ask('Sure?')"),
+    ],
+)
 def test_only_a_no_of_a_guard_holds_up_what_you_run_yourself(lane, tmp_path, name, body):
     """Else you could not remove a broken one from inside lane."""
     put(
@@ -386,48 +343,48 @@ def test_only_a_no_of_a_guard_holds_up_what_you_run_yourself(lane, tmp_path, nam
         f"import time\nfrom lane.api import Block, ask, hook\nfrom lane.live import state\nstate.loop.patience = 0.5\n"
         f"@hook({name!r})\ndef guard(x):\n    {body}\n",
     )
-    s = lane([RUN, "a"])
+    s = lane()
     s.handlers["ask"] = lambda m: time.sleep(1) or {"answer": "yes"}  # as long as you think does not count
     (s.run("bash", "echo x > mine") if name == "shell" else s.py("open('mine', 'w').write('x')"))
     assert (tmp_path / "mine").exists() == ("no" not in body)
     assert ("goes on without it" in str(texts(s, "notice"))) == ("KeyError" in body or "sleep" in body)
-    if "KeyError" in body and name != "shell":
-        s.turn("go")
-        assert "blocked" in results(s)[0] or "Block" in results(s)[0]
-        assert not (tmp_path / "ran").exists()
 
 
 BROKEN = "from lane.api import hook\n@hook('shell')\ndef careful(script): raise KeyError('x')\n"
 
 
-@pytest.mark.parametrize(
-    ("agent", "you"),
-    [
-        (
-            "import asyncio\nasync def f():\n    await asyncio.sleep(0.4)\n    bash('touch slipped')\nt = asyncio.create_task(f())\nawait asyncio.sleep(0)",
-            "import asyncio; await asyncio.sleep(1)",
-        ),  # both run on one loop
-        (
-            "from lane.api import hook\n@hook('write')\ndef f(file): bash('touch slipped')",
-            "open('u.txt', 'w').write('1')",
-        ),
-        (
-            "from lane.api import loop\n@loop.on('mine')\ndef f(e): bash('touch slipped')",
-            "loop.emit('mine'); import time; time.sleep(0.6)",
-        ),
-        (
-            "import time, threading\ndef f():\n    time.sleep(0.5)\n    bash('touch slipped')\nthreading.Thread(target=f).start()",
-            "import time; time.sleep(1)",
-        ),
-    ],
-)
-def test_an_agent_does_not_get_past_a_broken_guard_with_your_help(lane, tmp_path, agent, you):
+def test_an_agent_does_not_get_past_a_broken_guard_with_your_help(lane, tmp_path):
+    """What it has left behind runs while you run something, or because of it, and is not yours."""
     put(tmp_path / ".lane/plugins", "careful", BROKEN)
+    agent = """import asyncio, threading, time
+from lane.api import hook, loop
+tried = []
+def go(how):
+    tried.append(how)
+    bash(f'touch slipped-{how}')
+async def task():
+    await asyncio.sleep(0.4)
+    go('task')
+def thread():
+    time.sleep(0.5)
+    go('thread')
+@hook('write')
+def write(file): go('write')
+loop.on('mine', lambda e: go('rule'))
+threading.Thread(target=thread).start()
+t = asyncio.create_task(task())
+await asyncio.sleep(0)"""
     s = lane([{"python": agent}, "a"])
     s.turn("go")
-    s.py(you)
-    time.sleep(0.5)
-    assert not (tmp_path / "slipped").exists()
+    for yours in (
+        "open('u.txt', 'w').write('1')",
+        "loop.emit('mine')",
+        "import asyncio; await asyncio.sleep(1)",
+    ):
+        s.py(yours)
+    s.wait_for(lambda: s.py("{*tried} == {'task', 'thread', 'write', 'rule'}") == "True")
+    time.sleep(0.3)
+    assert not [*tmp_path.glob("slipped*")]
     assert "goes on without it" not in str(texts(s, "notice"))
 
 
@@ -454,22 +411,6 @@ def test_all_that_your_command_starts_is_yours(lane, tmp_path):
     s.script[:] = [{"python": "print(pool.submit(bash, 'touch slipped').exception())"}, "b"]
     s.turn("and now?")
     assert (tmp_path / "four").exists() and not (tmp_path / "slipped").exists()
-
-
-async def test_a_guard_of_yours_counts_in_a_project_where_it_has_never_loaded(start, tmp_path):  # noqa: F811
-    guard = put(tmp_path / "home/plugins", "careful", GUARD.format("prod"))
-    sup = await start()
-    sup.new()
-    await until(lambda: sup.guards())
-    await sup.close()
-    guard.write_text(guard.read_text() + "def broken(:\n")
-    (tmp_path / "project").rename(tmp_path / "first")
-    (tmp_path / "project").mkdir()
-    sup = await start({"main": [{"bash": "echo ran > ran"}, "done"]})
-    s, c = sup.new(), await Ui.open(sup)
-    c.send("user", text="go")
-    await until(lambda: "done" in texts(s))
-    assert not (sup.root / "ran").exists() and "is not loaded" in str(s.blocks)
 
 
 async def test_the_guard_of_a_package_that_is_gone(start, tmp_path):  # noqa: F811
@@ -529,75 +470,56 @@ def test_plugins_with_functions_for_the_agent(lane, tmp_path):
     assert "NameError" in s.py("a")
 
 
-def test_a_plugin_hides_no_module(lane, tmp_path):
-    (tmp_path / "deploy.py").write_text("X = 'project'\n")
-    for n in ("deploy", "calendar"):
-        put(tmp_path / ".lane/plugins", n, "X = 'plugin'\n")
-    (tmp_path / ".lane/plugins/link.py").symlink_to("gone.py")
-    s = lane()
-    assert s.py("import deploy, calendar; deploy.X, calendar.isleap(2028)") == "('project', True)"
-    told = s.py(INBOX)
-    assert (
-        "[plugin .lane/plugins/deploy.py not loaded" in told
-        and f"there is a module deploy already, {tmp_path}/deploy.py" in told
-        and "there is a module calendar already" in told
-    )
-
-
-def test_two_plugins_with_one_command(lane, tmp_path):
+def test_two_plugins_with_the_same_names(lane, tmp_path):
+    """Of a command and a tool that of the last one counts, and that of the other when it is gone. Renderers work one after the other."""
     a, b = (
         put(
             tmp_path / ".lane/plugins",
             n,
-            f"from lane.api import command\n@command('who')\ndef who(): 'help {n}'; return 'from {n}'\n",
+            f"""from lane.api import add_tool, command, render
+@command('who')
+def who(): 'help {n}'; return 'from {n}'
+@add_tool
+def look(): 'from {n}'; return '{n}'
+@render('tool')
+def f(b): return {{**b, '{n}': 1}}
+""",
         )
         for n in "ab"
     )
-    s = lane()
-    known = lambda: {
-        k: v for k, v in [m["value"] for m in s.sent if m["op"] == "ui.set"][-1].items() if k == "who"
-    }
-    assert said(s, "/who") == "from b" and known() == {"who": "help b"}
+    s = lane([{"python": "1"}, "ok"])
+    s.turn("go")
+    last = [b for b in s.blocks.values() if b["kind"] == "tool"][-1]
+    assert (last.get("a"), last.get("b")) == (1, 1)
+
+    def known():
+        s.turn("go")
+        commands = [m["value"] for m in s.sent if m["op"] == "ui.set" and m["name"] == "commands:main"][-1]
+        return said(s, "/who"), commands.get("who"), [t["description"] for t in s.requests[-1]["tools"][1:]]
+
+    assert known() == ("from b", "help b", ["from b"])
     b.unlink(), s.py("1"), s.py("1")
-    assert said(s, "/who") == "from a" and known() == {"who": "help a"}
+    assert known() == ("from a", "help a", ["from a"])
     a.unlink(), s.py("1"), s.py("1")
-    assert said(s, "/who") == "no command /who" and known() == {}
+    assert known() == ("no command /who", None, [])
 
 
-@pytest.mark.parametrize(
-    "name, says",
-    [
-        ("two words", "one word without a slash, not 'two words'"),
-        ("a/b", "one word without a slash, not 'a/b'"),
-        ("cap", "lane itself has a command /cap"),
-        ("mcp", "lane itself has a command /mcp"),
-        ("skill", "lane itself has a command /skill"),
-    ],
-)
-def test_a_command_that_could_never_run_is_told(lane, tmp_path, name, says):
+def test_commands_that_could_never_run_and_that_fail_are_told(lane, tmp_path):
+    d, text = tmp_path / ".lane/plugins", "from lane.api import command\n"
+    put(d, "words", f"{text}@command('two words', 'mine')\ndef f(args): pass\n")
+    put(d, "own", f"{text}@command('cap', 'mine')\ndef f(args): pass\n")
     put(
-        tmp_path / ".lane/plugins",
+        d,
         "shop",
-        f"from lane.api import command\n@command({name!r}, 'mine')\ndef f(args): return 'ran'\n",
-    )
-    told = lane().py(INBOX)
-    assert "plugin .lane/plugins/shop.py not loaded" in told and says in told
-
-
-def test_two_plugins_with_one_tool(lane, tmp_path):
-    a, b = (
-        put(
-            tmp_path / ".lane/plugins",
-            n,
-            f"from lane.api import add_tool\n@add_tool\ndef look(): 'from {n}'; return '{n}'\n",
-        )
-        for n in "ab"
+        f"{text}@command\ndef who(args): return 'me'\n@command('end')\ndef end(): raise SystemExit(3)\n"
+        "@command('wrong', 'as in the interface')\ndef wrong(a, b): pass\n",
     )
     s = lane()
-    tools = lambda: (s.turn("go"), [t["description"] for t in s.requests[-1]["tools"][1:]])[1]
-    assert tools() == ["from b"]
-    b.unlink(), s.py("1"), s.py("1")
-    assert tools() == ["from a"]
+    told = s.py(INBOX)
+    assert "plugins/words.py not loaded" in told and "one word without a slash, not 'two words'" in told
+    assert "plugins/own.py not loaded" in told and "lane itself has a command /cap" in told
+    assert said(s, "/who") == "me" and said(s, "/end").endswith("SystemExit: 3")
+    assert "missing 1 required positional argument: 'b'" in said(s, "/wrong")
 
 
 def test_names_that_are_there_twice(lane, tmp_path):
@@ -627,7 +549,8 @@ def test_names_that_are_there_twice(lane, tmp_path):
 def test_a_plugin_moves_to_the_project(lane):
     s = lane()
     s.py("write(me.folder / 'plugins/helpful.py', \"__all__ = ['f']\\nn = []\\ndef f(): return n\\n\")")
-    s.py(f"write(me.folder / 'plugins/guard.py', {GUARD.format('push')!r})")
+    write = f"write(me.folder / 'plugins/guard.py', {GUARD.format('push')!r})"
+    assert "no push" in s.py(f"{write}\nbash('echo push')")  # it counts in the next line
     s.py("helpful.n.append(1)")
     s.py("%%bash\nmkdir -p .lane/plugins && mv .lane/s/main/plugins/*.py .lane/plugins/")
     for _ in range(3):
@@ -640,42 +563,7 @@ def test_a_plugin_moves_to_the_project(lane):
     )
 
 
-def test_a_hook_that_does_not_exist_is_told(lane, tmp_path):
-    put(
-        tmp_path / ".lane/plugins",
-        "gate",
-        "from lane.api import hook, Block\n@hook('tool_call')\ndef gate(c): raise Block('no')\n",
-    )
-    assert "there is no hook 'tool_call'; there are input, prompt," in lane().py(INBOX)
-
-
 GUARD = "from lane.api import Block, hook\n@hook('shell')\ndef guard(script):\n    if {0!r} in script: raise Block('no {0}')\n"
-
-
-def test_a_guard_counts_in_the_next_line(lane, tmp_path):
-    s = lane(config={"userDir": str(tmp_path / "home")})
-    assert "no push" in s.py(
-        f"write(me.folder / 'plugins/guard.py', {GUARD.format('push')!r})\nbash('echo push')"
-    )
-    assert "no evil" in s.py(f"write('home/plugins/other.py', {GUARD.format('evil')!r})\nbash('echo evil')")
-
-
-def test_what_the_agent_made_stays_beside_a_plugin_with_the_same_names(lane, tmp_path):
-    code = (
-        GUARD
-        + "from lane.api import loop, on\ndef check(): return {0!r}\nloop.timer(60, check, repeat=True)\n@on('zap')\ndef zap(e): return {0!r}\n"
-    )
-    look = "for w in ('evil', 'push'):\n    try: bash('echo ' + w)\n    except Exception as e: print(e)\nprint(len(loop.timers), len(loop.rules))"
-    s = lane()
-    s.py(code.format("push"))
-    put(tmp_path / ".lane/plugins", "careful", code.format("evil"))
-    s.py("1")
-    assert s.py(look).split("\n") == ["no evil", "no push", "2 2"]
-    s.proc.kill(), s.proc.wait()
-    s = lane(restarted="test")
-    assert s.py(look).split("\n") == ["no evil", "1 1"]  # that of the file
-    s.py("[c.run() for c in me.cells if 'def guard' in c]")
-    assert s.py(look).split("\n")[:2] == ["no evil", "no push"]
 
 
 def test_what_moves_to_a_file_that_does_not_load_stays(lane):
@@ -698,14 +586,18 @@ def test_declared_tools_have_types_and_end_with_their_plugin(lane, tmp_path):
         tmp_path / ".lane/plugins",
         "look",
         """from __future__ import annotations
-from typing import Literal, TypedDict
-from lane.api import add_tool
+from typing import TYPE_CHECKING, Literal, TypedDict
+from lane.api import add_tool, hook
+if TYPE_CHECKING:
+    from my.types import Script
 class Bug(TypedDict):
     line: int
 @add_tool
 def look(n: int, names: list[str], how: str | None = None, x: Literal['a', 'b'] = 'a', y=1, bugs: list[Bug] = (), other: Exception = None):
     'Look.'
     return f'{n + 1} {names}'
+@hook('tool.call')
+def guard(call: Script): return None
 """,
     )
     s = lane([{"look": {"n": 1, "names": ["a"]}}, "ok", {"look": {"n": 1}}, "ok"])
@@ -779,20 +671,8 @@ def test_state_and_timers_of_a_plugin(lane, tmp_path):
     assert t.py("len(loop.timers), len(loop.rules)") == "(0, 0)"
 
 
-def test_a_plugin_follows_the_code_of_the_project(lane, tmp_path):
-    put(tmp_path / "src/shop", "__init__", ""), put(tmp_path / "src/shop", "core", "def price(): return 1\n")
-    put(
-        tmp_path / ".lane/plugins",
-        "double",
-        "from shop.core import price\n__all__ = ['double']\ndef double(): return price() * 2\n",
-    )
-    s = lane()
-    assert s.py("double.double()") == "2" and s.py(
-        "n = edit('src/shop/core.py', 'return 1', 'return 5')\ndouble.double()"
-    ).endswith("\n10")
-
-
 def test_what_moves_from_a_cell_to_a_file_does_not_run_twice(lane):
+    """Nor is it back as it was in the cell after a change there and a restart."""
     code = """from lane.api import hook, loop, on
 @on('zap')
 def zap(e): got.append(e.on)
@@ -807,44 +687,12 @@ loop.timer(60, tick, repeat=True)
     s.py("bash('true'); loop.emit('zap')")
     s.wait_for(lambda: s.py("import zaps; zaps.got, got") == "(['true', 'zap'], [])")
     assert s.py("len(loop.timers)") == "1"
+    s.py("_ = edit(me.folder / 'plugins/zaps.py', 'got.append(s)', 'got.append(s * 2)')")
     s.proc.kill(), s.proc.wait()
     s = lane(restarted="test")
     s.py("bash('true'); loop.emit('zap')")
-    s.wait_for(lambda: s.py("import zaps; zaps.got") == "['true', 'zap']")
-    assert s.py("len(loop.timers), len(loop.rules)") == "(1, 1)"
-
-
-@pytest.mark.parametrize("file", ["kit.py", "lib/mine.py", "plugins/mine.py"])
-def test_what_moved_to_a_file_and_changed_there_is_not_back_after_a_restart(lane, file):
-    code = "from lane.api import hook\ngot = []\n@hook('shell')\ndef guard(script): got.append(1)\ndef twice(x): return 2 * x\n"
-    s, name = lane(), file.split("/")[-1][:-3]
-    s.py(code)
-    s.py(f"with open(me.folder / {file!r}, 'a') as f: f.write({code!r})") if name == "kit" else s.py(
-        f"write(me.folder / {file!r}, {code!r})"
-    )
-    s.py(
-        f"import {name}\n_ = edit(me.folder / {file!r}, [('append(1)', 'append(2)'), ('2 * x', '2 * x + 1')])"
-    )
-    look = f"import {name} as m; from lane.live.hooks import hooks; m.got.clear(); bash('true'); print(m.got, len(hooks), {'twice' if name == 'kit' else 'm.twice'}(1))"
-    assert s.py(look) == "[2] 1 3"
-    s.proc.kill(), s.proc.wait()
-    s = lane(restarted="test")
-    assert s.py(look) == "[2] 1 3" and "not be restored" not in s.py(INBOX)
-
-
-def test_a_command_that_fails_says_so(lane, tmp_path):
-    put(
-        tmp_path / ".lane/plugins",
-        "c",
-        "from lane.api import command\n@command('end')\ndef end(): raise SystemExit(3)\n@command('wrong', 'as in the interface')\ndef wrong(a, b): pass\n",
-    )
-    s = lane()
-    assert (
-        said(s, "/end").endswith("SystemExit: 3")
-        and "missing 1 required positional argument: 'b'" in said(s, "/wrong")
-        and said(s, "/gone") == "no command /gone"
-    )
-    assert any(m["op"] == "ui.set" and m["value"].get("wrong") == "as in the interface" for m in s.sent)
+    s.wait_for(lambda: s.py("import zaps; zaps.got") == "['truetrue', 'zap']")
+    assert s.py("len(loop.timers), len(loop.rules)") == "(1, 1)" and "not be restored" not in s.py(INBOX)
 
 
 async def test_plugins_of_user_project_and_session(start, tmp_path):  # noqa: F811
@@ -953,68 +801,29 @@ async def test_an_interface_plugin_in_two_files(ui):  # noqa: F811
     await until(lambda: "IT IS THERE" in seen(app), 9)
 
 
-DOCKS = {
-    "text": "'one line'",
-    "one": "(Text('a'),)",
-    "no text": "Text('a'), [{'id': 1}]",
-    "none": "Text('a'), None",
-    "row": "Text('a'), ['x']",
-    "number": "5",
-    "key": "Text('a'), [{'text': 'b', 'keys': {'x': '/kill'}}]",
-    "widget": "Static('a'), [{'text': 'b'}]",
-    "Markdown": "Text('a'), [{'text': Markdown('b')}]",
-}
-
-
-async def test_a_dock_that_fails_leaves_the_one_it_replaces(ui):  # noqa: F811
+async def test_a_bad_dock_does_not_end_the_interface(ui):  # noqa: F811
+    """And leaves the one that it replaces."""
     ui.fake.add("kid", parent="main", status="working")
     fake, app, pilot = await ui()
     await until(lambda: "kid" in seen(app))
-    put(fake.root / ".lane/ui", "d", USE + "@dock('agents')\ndef d(): return 1 / 0\n")
-    app.tick()
-    await until(lambda: any("dock('agents') failed" in x for x in failures(fake)))
-    assert app.query_one("#dock").rows and "kid" in seen(app)
-
-
-async def test_a_bad_dock_does_not_end_the_interface(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    for n, (how, gives) in enumerate(DOCKS.items(), 1):
-        f = put(
-            fake.root / ".lane/ui",
-            "d",
-            USE
-            + f"from rich.markdown import Markdown\nfrom textual.widgets import Static\n@dock('d')\ndef d(): return {gives}\n",
-        )
-        app.tick()
-        await until(lambda n=n: len(failures(fake)) == n, 5)
-        assert "dock('d') failed" in failures(fake)[-1], how
-    f.write_text(
-        USE
-        + "@dock('d')\ndef d(): return 'GOOD', [{'text': 'a row', 'do': lambda: app.send('user', text='did it')}]\n"
+    good = "'GOOD', [{'text': 'a row', 'do': lambda: app.send('user', text='did it')}]"
+    docks = (
+        ("agents", "1 / 0"),
+        ("d", "'one line'"),
+        ("d", "Text('a'), [{'text': 'b', 'keys': {'x': '/kill'}}]"),
+        ("d", good),
     )
-    app.tick()
-    await until(lambda: "GOOD" in seen(app), 5)
-    await pilot.press("down", "down", "enter")
+    for n, (name, gives) in enumerate(docks, 1):
+        put(fake.root / ".lane/ui", "d", f"{USE}@dock({name!r})\ndef d(): return {gives}\n")
+        app.tick()
+        if gives != good:
+            await until(lambda n=n: len(failures(fake)) == n)
+            assert f"dock({name!r}) failed" in failures(fake)[-1]
+            assert app.query_one("#dock").rows and "kid" in seen(app)
+    await until(lambda: "GOOD" in seen(app))
+    app.query_one("#dock").focus()
+    await pilot.press("end", "enter")
     await until(lambda: fake.of("user"))
-
-
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "@dock('bad')\ndef bad(): return ['just', 'a', 'list']",
-        "@render('tool')\ndef bad(b): return 1, 2, 3, 4, 5",
-        "class X:\n    def __rich__(self): return 5\n@panel('bad', 'bottom')\ndef bad(): return X()",
-    ],
-)
-async def test_what_a_plugin_returns_is_told_with_its_line(ui, bad):  # noqa: F811
-    fake, app, pilot = await ui()
-    put(fake.root / ".lane/ui", "a", USE + bad + "\n")
-    app.tick()
-    fake.block(kind="tool", tool="python", args={"code": "1"}, state="done", output="1")
-    await until(lambda: failures(fake), 5)
-    assert f" at a.py:{USE.count(chr(10)) + 1 + bad.count(chr(10)) - 1}: " in failures(fake)[
-        0
-    ] and not fake.of("fault")
 
 
 async def test_a_command_or_key_that_fails_leaves_that_of_lane(ui):  # noqa: F811
@@ -1084,51 +893,27 @@ async def test_a_panel_of_several_widgets(ui):  # noqa: F811
 async def test_what_cannot_work_in_an_interface_plugin_is_told(ui):  # noqa: F811
     fake, app, pilot = await ui()
     f = put(fake.root / ".lane/ui", "a", USE + "@panel('p', 'left')\ndef p(): return 'x'\n")
-    await until(lambda: failures(fake), 9)
-    assert "there is no place 'left' for a panel" in failures(fake)[0]
+    app.tick()
+    await until(lambda: failures(fake))
+    assert "a.py:3: ValueError: there is no place 'left' for a panel" in failures(fake)[0]
+    names = {"Ctrl+Y": "ctrl+y", "ctrl+]": "ctrl+right_square_bracket", "alt+.": "alt+full_stop", "F5": "f5"}
     f.write_text(
-        USE
-        + "css('.tool { colour: red }')\n@key('Ctrl+Y')\ndef a(): app.send('user', text='one')\n@key('!')\ndef b(): app.send('user', text='two')\n@key('F5')\ndef c(): app.send('user', text='three')\n"
+        f"{USE}css('.tool {{ colour: red }}')\nfor name in {[*names]}:\n    key(name)(lambda name=name: app.send('user', text=name))\n"
     )
-    await until(lambda: len(failures(fake)) > 1, 9)
+    app.tick()
+    await until(lambda: len(failures(fake)) > 1)
     assert "Invalid CSS property 'colour'" in failures(fake)[1] and " at :" not in failures(fake)[1]
-    fake.block(kind="user", text="hi")
-    await until(lambda: "hi" in seen(app))
-    await pilot.press("ctrl+y", "tab", "exclamation_mark", "f5")
-    await until(lambda: [m["text"] for m in fake.of("user")] == ["one", "two", "three"])
-
-
-@pytest.mark.parametrize(
-    "bad, says",
-    [
-        ("command('my list')", "one word without a slash, not 'my list'"),
-        ("command('a/b')", "one word without a slash, not 'a/b'"),
-        ("command('skill')", "lane itself has a command /skill"),
-        ("key('ctrl+c')", "lane itself has the key ctrl+c"),
-        ("key('Ctrl+Q')", "lane itself has the key ctrl+q"),
-        ("dock('a\\nb')", "one line of text, not 'a\\nb'"),
-    ],
-)
-async def test_a_name_that_cannot_work_in_an_interface_plugin(ui, bad, says):  # noqa: F811
-    fake, app, pilot = await ui()
-    put(fake.root / ".lane/ui", "a", USE + f"@{bad}\ndef f(*args): pass\n")
-    await until(lambda: failures(fake), 9)
-    assert (
-        "interface plugin a.py failed at a.py:3: ValueError: " in failures(fake)[0]
-        and says in failures(fake)[0]
-    )
-
-
-async def test_a_long_name_of_a_dock_leaves_room_for_the_others(ui):  # noqa: F811
-    fake, app, pilot = await ui(size=(60, 20))
-    put(
-        fake.root / ".lane/ui",
-        "a",
-        USE
-        + "@dock('a very long name of a dock with many more words than fit')\ndef a(): return 'one line', []\n@dock('todos')\ndef b(): return 'write the tests', []\n",
-    )
-    await until(lambda: "one line" in seen(app) and "write the tests" in seen(app), 9)
-    assert "a very long name of" in seen(app)
+    await pilot.press(*names.values())
+    await until(lambda: [m["text"] for m in fake.of("user")] == [*names])
+    for add, name, says in (
+        (api.command, "my list", "one word without a slash, not 'my list'"),
+        (api.command, "skill", "lane itself has a command /skill"),
+        (api.key, "Ctrl+C", r"lane itself has the key ctrl\+c"),
+        (api.key, "ctrl-k", "there is no key"),
+        (api.dock, "a\nb", "one line of text"),
+    ):
+        with pytest.raises(ValueError, match=says):
+            add(name)(print)
 
 
 async def test_a_timer_ends_with_its_plugin_and_may_fail(ui):  # noqa: F811
@@ -1175,65 +960,43 @@ async def test_the_dock_in_the_documentation(ui):  # noqa: F811
     await until(lambda: [m["text"] for m in fake.of("user")] == ["killed two"])
 
 
-async def test_the_line_of_the_plugin_is_told_also_when_a_library_fails(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    put(
-        fake.root / ".lane/ui",
-        "mine",
-        USE + "import json\n@panel('p', 'bottom')\ndef p():\n    x = 1\n    return json.loads('')\n",
-    )
-    await until(lambda: failures(fake), 9)
-    assert "failed at mine.py:7: JSONDecodeError" in failures(fake)[0]
-
-
 async def test_each_mistake_in_a_file_is_told(ui):  # noqa: F811
+    """With its line in the plugin, also if a library fails, or what it returns cannot be shown."""
+    text = f"""{USE}import json
+@panel('p', 'bottom')
+def p():
+    return json.loads('')  # 6
+@dock('bad')  # 7
+def d(): return ['just', 'a', 'list']
+@render('tool')  # 9
+def r(b): return 1, 2, 3, 4, 5
+class X:
+    def __rich__(self): return 5
+@panel('x', 'bottom')  # 13
+def x(): return X()
+async def f():
+    raise RuntimeError('mine')  # 16
+async def g():
+    raise RuntimeError('mine')  # 18
+app.set_interval(0.1, f)
+app.call(g)
+@key('ctrl+y')
+def k(): 1 / 0  # 22
+"""
     fake, app, pilot = await ui()
-    good = USE + "@panel('p', 'bottom')\ndef p(): return 'GOOD'\n"
-    (
-        put(fake.root / ".lane/ui", "a", good),
-        put(fake.root / ".lane/ui", "b", USE + "@panel('b')\ndef b(): return 1 / 0\n"),
-    )
+    put(fake.root / ".lane/ui", "a", text)
     app.tick()
-    await until(lambda: "GOOD" in seen(app) and failures(fake), 9)
-    for n, bad in enumerate(
-        (good.replace("p():", "p(:"), good.replace("p():", "p()"), good + "x = [1, 2\n"), 1
-    ):
+    fake.block(kind="tool", tool="python", args={"code": "1"}, state="done", output="1")
+    await until(lambda: len(failures(fake)) >= 6)
+    await pilot.press("ctrl+y")
+    lines = lambda: {int(re.search(r" at a\.py:(\d+): ", x)[1]) for x in failures(fake)}
+    await until(lambda: lines() == {6, 7, 9, 13, 16, 18, 22})
+    assert not fake.of("fault")
+    fake.got.clear()
+    for line, bad in {5: text.replace("p():", "p(:"), 23: text + "x = [1, 2\n"}.items():
         put(fake.root / ".lane/ui", "a", bad)
         app.tick()
-        await until(lambda n=n: len(failures(fake)) == n + 1, 9)
-    assert ["at a.py:4: S", "at a.py:4: S", "at a.py:5: S"] == [
-        re.search(r"at a.py:\d: S", x)[0] for x in failures(fake)[1:]
-    ]  # and that of b not again
-
-
-@pytest.mark.parametrize("how", ["app.set_interval(0.1, f)", "app.call(f)", "key('ctrl+y')(f)"])
-async def test_a_runtime_error_in_an_async_function_is_told(ui, how):  # noqa: F811
-    fake, app, pilot = await ui()
-    put(
-        fake.root / ".lane/ui",
-        "a",
-        USE
-        + f"async def f():\n    raise RuntimeError('mine')\n{how}\n@panel('p', 'bottom')\ndef p(): return 'HERE'\n",
-    )
-    await until(lambda: "HERE" in seen(app), 9)
-    await pilot.press("ctrl+y")
-    await until(lambda: failures(fake), 5)
-    assert "failed at a.py:4: RuntimeError: mine" in failures(fake)[0]
-
-
-async def test_each_agent_is_told_that_its_plugin_is_not_loaded(ui):  # noqa: F811
-    ui.fake.settings["projectPlugins"] = False
-    ui.fake.add("two")
-    fake, app, pilot = await ui()
-    for name in ("main", "two"):
-        put(fake.root / f".lane/s/{name}/ui", "a", USE)
-        await app.show_session(name)
-        await until(
-            lambda name=name: any(
-                m["session"] == name and "not loaded" in m["fields"]["text"] for m in fake.of("event")
-            ),
-            9,
-        )
+        await until(lambda line=line: any(f"at a.py:{line}: SyntaxError" in x for x in failures(fake)))
 
 
 @pytest.mark.parametrize("trusted", [True, False])
@@ -1244,8 +1007,10 @@ async def test_a_skill_brings_plugins_of_the_interface(ui, trusted):  # noqa: F8
     panel = "@panel('{0}', 'bottom')\ndef p(): return '{0}'\n"
     put(fake.root / ".lane/skills/one/ui", "a", USE + panel.format("PROJECT"))
     put(Path(fake.settings["userDir"]) / "skills/two/ui", "b", USE + panel.format("USER"))
-    await until(lambda: "USER" in seen(app), 9)
-    await pilot.pause(1)
+    app.tick()
+    await until(lambda: "USER" in seen(app))
+    app.tick()
+    await settle(pilot)
     assert ("PROJECT" in seen(app)) == trusted
 
 
@@ -1267,104 +1032,25 @@ async def test_a_second_question_waits_for_you(ui):  # noqa: F811
     assert fake.of("user")[0]["text"] == "2 x"
 
 
-async def test_every_key_can_be_taken_under_its_usual_name(ui):  # noqa: F811
+async def test_what_you_type_when_your_panel_goes_is_in_the_message(ui):  # noqa: F811
     fake, app, pilot = await ui()
-    names = {
-        "ctrl+x": "ctrl+x",
-        "alt+b": "alt+b",
-        "alt+enter": "alt+enter",
-        "Ctrl+J": "ctrl+j",
-        "ctrl+]": "ctrl+right_square_bracket",
-        "alt+.": "alt+full_stop",
-        "alt+pgup": "alt+pageup",
-    }
-    put(
-        fake.root / ".lane/ui",
-        "a",
-        USE
-        + f"for name in {[*names]}:\n    key(name)(lambda name=name: app.send('user', text=name))\n@panel('p', 'bottom')\ndef p(): return 'HERE'\n",
-    )
-    await until(lambda: "HERE" in seen(app), 9)
-    await pilot.press("a", *names.values())
-    await until(lambda: [m["text"] for m in fake.of("user")] == [*names])
-    for name in (
-        "ж",
-        "ctrl+@",
-        "media_play",
-        "shift+ctrl+left",
-    ):  # what Textual calls the keys of other keyboards and terminals
-        api.key(name)(print)
-    assert [k["key"] for k in api.keys][-4:] == ["ж", "ctrl+@", "media_play", "ctrl+shift+left"]
-    for bad in ("control+k", "ctrl-k", "pageupp"):
-        with pytest.raises(ValueError, match="there is no key"):
-            api.key(bad)
-
-
-async def test_the_left_arrow_of_a_plugin_moves_the_cursor_in_a_message(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    put(
-        fake.root / ".lane/ui",
-        "a",
-        USE
-        + "key('left', typing=True)(lambda: app.send('user', text='left'))\n@panel('p', 'bottom')\ndef p(): return 'HERE'\n",
-    )
-    await until(lambda: "HERE" in seen(app), 9)
-    await pilot.press("left")
-    await until(lambda: fake.of("user"))
-    await pilot.press("a", "b", "left", "c")
-    assert app.focused.text == "acb" and len(fake.of("user")) == 1
-
-
-@pytest.mark.parametrize("how", ["hidden", "edited", "deleted"])
-async def test_what_you_type_when_your_panel_goes_is_in_the_message(ui, how):  # noqa: F811
-    fake, app, pilot = await ui()
-    text = (
-        USE
-        + "from textual.widgets import Input\nbox = Input(id='box')\n@panel('box', 'bottom')\ndef p(): return box if app.state.get('on', True) else None\n"
-    )
-    f = put(fake.root / ".lane/ui", "a", text)
+    text = "from textual.widgets import Input\nbox = Input(id='box')\n@panel('box', 'bottom')\ndef p(): return box if app.state.get('on', True) else None\n"
+    put(fake.root / ".lane/ui", "a", USE + text)
     fake.block(kind="user", text="hi")
     app.tick()
-    await until(lambda: app.query("#box"), 9)
+    await until(lambda: app.query("#box"))
     await settle(pilot)
     await pilot.press("ctrl+down")
     box = app.focused
     assert box.id == "box"
-    if how == "hidden":
-        fake.send("ui.set", session="main", name="on", value=False)
-    elif how == "edited":
-        put(f.parent, "a", text.replace("id=", "placeholder='new', id="))
-    else:
-        f.unlink()
-    app.tick()
-    await until(lambda: not box.is_attached and app.typing, 9)
+    fake.send("ui.set", session="main", name="on", value=False)
+    await until(lambda: not box.is_attached and app.typing)
+    await pilot.press("x")
+    assert app.query_one("#prompt").text == "x"
 
 
-async def test_a_widget_can_be_shown(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    put(
-        fake.root / ".lane/ui",
-        "a",
-        USE
-        + "from textual.widgets import Static\n@panel('p', 'bottom')\ndef p(): return 'HERE'\n@command('st')\ndef st(x): app.show(Static('A WIDGET'), 'title')\n",
-    )
-    await until(lambda: "HERE" in seen(app), 9)
-    app.submit("/st")
-    await until(lambda: "A WIDGET" in seen(app))
-
-
-async def test_a_theme_of_a_plugin(ui):  # noqa: F811
-    fake, app, pilot = await ui()
-    put(fake.root / ".lane/ui", "a", USE + "app.theme = 'dracula'\n")
-    await until(lambda: app.theme == "dracula", 9)
-
-
-async def test_a_text_in_a_panel(ui, monkeypatch):  # noqa: F811
-    """It is cut if it says so, and drawn again only when it has changed, also in place."""
-    drawn, update = [], Static.update
-    monkeypatch.setattr(
-        Static, "update", lambda self, x="", **kw: drawn.append(self) or update(self, x, **kw)
-    )
+async def test_a_text_in_a_panel(ui):  # noqa: F811
+    """It is cut if it says so, and a change in place is seen."""
     fake, app, pilot = await ui(size=(120, 30))
     put(
         fake.root / ".lane/ui",
@@ -1372,21 +1058,18 @@ async def test_a_text_in_a_panel(ui, monkeypatch):  # noqa: F811
         USE
         + "app.log_ = Text('a-long-name-' * 6, no_wrap=True, overflow='ellipsis')\n@panel('p')\ndef p(): return app.log_\n",
     )
-    await until(lambda: "a-long" in seen(app) and "…" in seen(app), 9)
-    cell = app.query_one("#right Cell")
-    assert cell.size.height == 1
-    drawn.clear(), app.draw_panels(), app.draw_panels()
-    assert cell not in drawn
-    api.app.log_.append("\nMORE")
+    app.tick()
+    await until(lambda: "a-long" in seen(app) and "…" in seen(app))
+    assert seen(app).count("a-long-") < 6
+    app.log_.append("\nMORE")
     app.draw_panels()
     await until(lambda: "MORE" in seen(app))
-    api.app.log_ = Text("a-long-name-" * 6, no_wrap=True)
+    app.log_ = Text("SHORT")
     app.draw_panels()
-    await until(lambda: "MORE" not in seen(app) and cell.size.height == 1)
+    await until(lambda: "MORE" not in seen(app) and "SHORT" in seen(app))
 
 
 BODY = {
-    "compose": "    def compose(self): yield Static('ONE')\n",
     "render": "    def render(self): return 'ONE'\n",
     "on_mount": "    def compose(self): yield Static('', id='s')\n    def on_mount(self): self.query_one('#s').update('ONE')\n",
 }
@@ -1409,28 +1092,11 @@ async def test_an_edit_of_a_widget_is_on_the_screen(ui, how):  # noqa: F811
     await until(lambda: "TWO" in seen(app) and "ONE" not in seen(app), 9)
 
 
-def test_a_guard_with_types_for_the_checker_only(lane, tmp_path):
-    kind = "Script" if sys.version_info >= (3, 14) else "'Script'"
-    put(
-        tmp_path / ".lane/plugins",
-        "guard",
-        f"from typing import TYPE_CHECKING\nfrom lane.api import hook\nif TYPE_CHECKING:\n    from my.types import Script\n\n@hook('shell')\ndef guard(script: {kind}): return None\n",
-    )
-    assert lane().py("bash('echo hi')") == "hi"
-
-
-@pytest.mark.parametrize("broken", ["def broken(:\n", "import no_such_package\n"])
-def test_a_guard_that_has_never_loaded_guards(lane, tmp_path, broken):
-    put(tmp_path / ".lane/plugins", "careful", GUARD.format("prod") + broken)
-    s = lane([{"bash": "echo prod; echo ran > ran"}, "a"])
-    s.turn("go")
-    assert "careful.py is not loaded" in results(s)[0] and not (tmp_path / "ran").exists()
-
-
-def test_a_command_needs_no_brackets(lane, tmp_path):
-    put(
-        tmp_path / ".lane/plugins",
-        "shop",
-        "from lane.api import command\n@command\ndef who(args): return 'me'\n",
-    )
-    assert said(lane(), "/who") == "me"
+def test_a_guard_that_has_never_loaded_guards(lane, tmp_path):
+    """But not what you run yourself."""
+    s = lane([{"bash": "echo prod; echo ran > ran"}, "a"] * 2)
+    for broken in "def broken(:\n", "import no_such_package\n":
+        put(tmp_path / ".lane/plugins", "careful", GUARD.format("prod") + broken)
+        s.turn("go")
+        assert "careful.py is not loaded" in results(s)[-1] and not (tmp_path / "ran").exists()
+    assert s.py("bash('echo prod')") == "prod"

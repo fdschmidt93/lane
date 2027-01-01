@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from rich.cells import cell_len
@@ -28,6 +28,9 @@ DOTS = ((0x01, 0x02, 0x04, 0x40), (0x08, 0x10, 0x20, 0x80))  # [column][row] in 
 def frames(b: BlockInfo) -> list[dict[str, Any]] | None:
     """What a chart draws as text: for each pair of axes its lines, as draw() takes them. None: it has others than lines and points."""
     o, out = b["option"], {}
+    below: dict[
+        tuple[Any, ...], float
+    ] = {}  # (stack and its axes, x, is it negative?): how high it is so far
     for i, s in enumerate(o["series"]):
         if s["type"] not in ("line", "scatter"):
             return None
@@ -44,13 +47,23 @@ def frames(b: BlockInfo) -> list[dict[str, Any]] | None:
                 "ends": named and [named[0], named[-1]],
                 "more": 0,
                 "later": b.get("later"),
+                "bands": [],
             },
         )
+        points = [p for p in charts.pairs(s) if type(p[0]) in (int, float)]
+        if stack := s.get("stack"):
+            at = lambda x, y: (stack, s.get("xAxisIndex", 0), s.get("yAxisIndex", 0), x, y < 0)
+            points = [(x, below.setdefault(at(x, y), 0) + y) for x, y in points]
+            below |= {at(x, y): y for x, y in points}
+        if (s.get("lineStyle") or {}).get("opacity") == 0:  # the edge of a band
+            if (s.get("areaStyle") or {"opacity": 0}).get("opacity") != 0:
+                f["bands"].append(str(s.get("name") or f"series {i}"))
+            continue
         if len(f["lines"]) < charts.LINES:
             f["lines"].append(
                 {
                     "name": str(s.get("name") or f"series {i}"),
-                    "points": [p for p in charts.pairs(s) if type(p[0]) in (int, float)],
+                    "points": points,
                     **({"dots": True} if s["type"] == "scatter" else {}),
                     **(
                         {"dashed": True}
@@ -79,7 +92,7 @@ def frames(b: BlockInfo) -> list[dict[str, Any]] | None:
 class Curves:
     """For Rich: one below the other, as wide as there is room. room: the lines they may take, and whether they take them all."""
 
-    def __init__(self, *frames: dict[str, Any], room: tuple[int | None, bool] = (None, False)) -> None:
+    def __init__(self, *frames: Mapping[str, Any], room: tuple[int | None, bool] = (None, False)) -> None:
         self.frames, self.room = frames, room
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> Iterator[Text]:
@@ -116,6 +129,7 @@ def legend(b: dict[str, Any], width: int) -> Text:
         else []
     )
     rest += [f"{b['off']} points at 0 or below are not on it"] if b.get("off") else []
+    rest += [f"without the bands {safe(', '.join(b['bands']))}"] if b.get("bands") else []
     rest += [f"no column so far: {safe(', '.join(b['later']))}"] if b.get("later") else []
     out, room = Text(no_wrap=True), 0
     for label, colour in [*names, *((cut(x, width), "dim") for x in rest)]:
@@ -127,7 +141,7 @@ def legend(b: dict[str, Any], width: int) -> Text:
     return out
 
 
-def draw(b: dict[str, Any], width: int, room: int | None = None, full: bool = False) -> Text:
+def draw(b: Mapping[str, Any], width: int, room: int | None = None, full: bool = False) -> Text:
     """A picture of b["lines"] as Text: names with their last values, the curves with the axis at the left, and the ends of x."""
     logs = b.get("log") or (False, False)
     on = lambda p: all(v > 0 for v, log in zip(p, logs, strict=True) if log)

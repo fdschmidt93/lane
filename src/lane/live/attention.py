@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import itertools
+import json
 import sys
 import threading
 import time
@@ -27,6 +28,7 @@ lock = threading.RLock()
 cv = threading.Condition(lock)
 held: list[Event] = []  # ends of jobs whose cell may be about to wait for them, see _early()
 _ids = itertools.count(1)
+LONG = 2000  # characters of a report or of an output; the rest is where the text says
 
 
 def put(
@@ -355,19 +357,36 @@ def _ended(job: Job) -> str:
         else f"ended with {job.how}"
     )
     texts = [
-        turn.view(job.fresh(), job, 2000).rstrip("\n"),
-        turn.view(job.shown, None, 2000) if job.shown else "",
+        turn.view(job.fresh(), job, LONG).rstrip("\n"),
+        turn.view(job.shown, None, LONG) if job.shown else "",
     ]
     return "\n".join([f"[{job.kind} {job.name} {how}]", *(x for x in texts if x.strip())])
 
 
 def _report(e: Event | dict[str, Any]) -> str:
-    """The report of an agent. Those of a team arrive together, so they share the room."""
-    report, a = (e.get("report") or "").strip(), agents.agents.mine(e["agent"])
-    most = 100_000 // sum(x.turn == a.turn for x in agents.agents) if a else 100_000
-    if len(report) <= most:
-        return report
-    return f"{report[:most]}\n… {len(report) - most} more characters in me.agents[{e['agent']!r}].report"
+    """The report of an agent. Of a long one the beginning and the end, or what a value for returns= consists of: half of that is of no use."""
+    from .turn import view
+
+    report, a, where = (
+        (e.get("report") or "").strip(),
+        agents.agents.mine(e["agent"]),
+        f"me.agents[{e['agent']!r}].report",
+    )
+    if len(report) > LONG and e.get("status", "done") == "done" and a and a._value is not None:
+        return f"[{consists(json.loads(a._value))}: {where}]"
+    return view(report, None, LONG, f"; all of it: {where}")
+
+
+def consists(x: object) -> str:
+    """What a value from JSON is made of, in a few words."""
+    if isinstance(x, list):
+        keys = list(dict.fromkeys(k for y in x if isinstance(y, dict) for k in y))
+        return f"{len(x)} {'rows with ' + ', '.join(keys) if 0 < len(keys) <= 20 else 'values'}"
+    if isinstance(x, dict) and len(x) > 20:
+        return f"{len(x)} entries"
+    if isinstance(x, dict):
+        return "; ".join(f"{k}: {consists(v)}" for k, v in x.items())
+    return repr(x) if len(repr(x)) <= 80 else f"{len(str(x))} characters"
 
 
 def _early(e: Event) -> bool:
@@ -414,7 +433,8 @@ def _deliver(e: Event) -> BaseException | None:
         text = "\n".join(f"{k}: {v}" for k, v in e.items())
     if todo:
         about = job or a or (None if e["on"] == "message" else e["on"])
-        put(text, wake=todo == "wake", about=about, team=team, id=e._id)
+        # what ended while lane was gone is read with the next message, as all that came then
+        put(text, wake=todo == "wake" and not (job and job.away or e._calm), about=about, team=team, id=e._id)
         if a and a.running:  # you gave it new work before this came
             earlier(a)
     elif e._id and not (a and a.quiet):  # else whoever waits for it says so, see Job.finish()

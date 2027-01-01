@@ -248,7 +248,15 @@ const fit = o => {
         const called = l.formatter;
         l.formatter = name => called[name] || name;
     }
-    for (const t of [o.tooltip].flat()) if (t && !t.formatter) t.valueFormatter ||= v => [v].flat().map(x => typeof x === "number" ? echarts.format.addCommas(Math.abs(x) < 1e4 ? Number(x.toPrecision(6)) : Number(x.toFixed(2))) : x ?? "-").join(", ");
+    const number = x => typeof x === "number" ? echarts.format.addCommas(Math.abs(x) < 1e4 ? Number(x.toPrecision(6)) : Number(x.toFixed(2))) : x ?? "-";
+    for (const t of [o.tooltip].flat()) if (t && !t.formatter) {
+        t.valueFormatter ||= v => [v].flat().map(number).join(", ");
+        for (const s of [o.series].flat()) if (s.type === "heatmap") s.tooltip = {formatter: p => {  // ECharts itself tells x and the value
+            const [x, y, value] = ["x", "y", "value"].map((of, i) => p.value[((p.encode || {})[of] || [i])[0]]);
+            const at = (axes, i, v) => { const a = [axes].flat()[i || 0] || {}, name = (a.data || [])[v] ?? v; return `${a.name || ""} ${name.value ?? name}`.trim(); };
+            return `${p.marker}${echarts.format.encodeHTML(`${at(o.xAxis, s.xAxisIndex, x)}, ${at(o.yAxis, s.yAxisIndex, y)}`)}&emsp;<b>${number(value)}</b>`;
+        }, ...s.tooltip};
+    }
     const all = lane.pixels[0] / devicePixelRatio;
     for (const t of [o.title].flat()) if (t && t.text) {  // none reaches into the next one
         const room = all * (parseFloat(((o.grid || [])[t.gridIndex] || {}).width) || 100) / 100 - 14;
@@ -331,7 +339,12 @@ myChart.on("updateAxisPointer", e => { const a = (e.axesInfo || [])[0]; if (a) l
 myChart.on("datazoom", () => { ticks(); point(); tell(); });
 myChart.on("legendselectchanged", tell);
 myChart.on("rendered", complete);
-addEventListener("resize", () => mark(0));
+addEventListener("resize", () => {  // where the mouse is now is not known until it moves
+    mark(0);
+    if (lane.mouse) lane.y = under();
+    lane.mouse = null;
+    for (const type of ["hideTip", "downplay"]) myChart.dispatchAction({type, seriesIndex: (myChart.getOption().series || []).map((_, i) => i)});
+});
 myChart.setOption = (o, ...more) => {
     if (!o || !o.lane) return lane.set(o, ...more);
     const {draw, chart, stands, n, pixels, zoom} = o.lane;

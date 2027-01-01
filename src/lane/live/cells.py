@@ -34,9 +34,15 @@ from .jobs import Code, _first, bash, place, unseen
 if TYPE_CHECKING:
     from IPython.core.interactiveshell import ExecutionResult, InteractiveShell
 
-_sink: contextvars.ContextVar[io.TextIOWrapper | None] = contextvars.ContextVar("lane_sink", default=None)
-_sinks: dict[int, io.TextIOWrapper] = {}  # thread id -> file
-_latest: list[io.TextIOWrapper] = []
+    class Sink(io.TextIOWrapper):
+        """The file of a cell or job, which knows it, see capture()."""
+
+        job: Code
+
+
+_sink: contextvars.ContextVar[Sink | None] = contextvars.ContextVar("lane_sink", default=None)
+_sinks: dict[int, Sink] = {}  # thread id -> file
+_latest: list[Sink] = []
 _ids = itertools.count(1)
 warnings.filterwarnings("ignore", "To exit: use")  # IPython's advice after sys.exit()
 
@@ -91,7 +97,7 @@ class Out(io.TextIOBase):
 OUT, ERR = Out("stdout"), Out("stderr")
 
 
-def sink() -> io.TextIOWrapper | None:
+def sink() -> Sink | None:
     """The file of the cell or function that runs in this thread or has started it, None if that has ended."""
     f = (
         _sinks.get(threading.get_ident())
@@ -105,7 +111,7 @@ def into(stream: str) -> list[Any] | None:
     """What takes the "stdout", "stderr" or "display" of the cell or function that this thread belongs to, the last one first; None outside of them.
     See Session.own_output()."""
     f = sink()
-    return f.job.into[stream] if f else None  # ty: ignore[missing-attribute]
+    return f.job.into[stream] if f else None
 
 
 def _before() -> Code | None:
@@ -157,9 +163,9 @@ def _file() -> io.TextIOWrapper:
     return sink() or _newest() or _stray()
 
 
-def _newest() -> io.TextIOWrapper | None:
+def _newest() -> Sink | None:
     files = _latest[::-1]
-    return next((f for f in files if f.job.kind == "cell"), files[0] if files else None)  # ty: ignore[missing-attribute]
+    return next((f for f in files if f.job.kind == "cell"), files[0] if files else None)
 
 
 def _stray() -> io.TextIOWrapper:
@@ -186,11 +192,11 @@ def capture(job: Code, fn: Callable[[], object]) -> None:
     me = threading.get_ident()
     turn.yours.set(job.theirs or False)
     try:
-        f = open(job.path, "a", encoding="utf-8", errors="replace")
+        f: Sink = open(job.path, "a", encoding="utf-8", errors="replace")  # ty: ignore[invalid-assignment]
     except OSError as e:  # too many open files, for example; who waits for the job must hear of it
         return job.finish(1, e)
     with f:
-        f.job = job  # ty: ignore[missing-attribute]
+        f.job = job
         job.into = {"stdout": [], "stderr": [], "display": []}
         _sinks[me] = f
         _sink.set(f)

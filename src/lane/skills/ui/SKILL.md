@@ -28,11 +28,15 @@ agents and jobs, `ui/agents.py`, for the history `ui/history.py`, in lane's fold
 # What there is
 
     from rich.text import Text
-    from lane.ui.api import render, panel, dock, key, command, css, on, app
+    from lane.ui.api import render, fence, panel, dock, key, command, css, on, app
 
     @render("tool", fold=True)              # a kind of block, "*" for all others
     def tool(b):                            # b is a dict: kind, args, state, output, md, …
-        return Text(b["args"].get("code", "")), Text(b.get("output", ""))   # (title, body), or only a body
+        return Text(b["args"].get("code") or b["args"].get("script", "")), Text(b.get("output", ""))   # (title, body), or only a body
+
+    @fence("dot")                           # a finished block of code in this language, in Markdown; "math": a formula that stands alone
+    def dot(code):                          # None: as code. app.draw_anew(code) asks again, such as when a picture is ready
+        return app.state.get(code)
 
     @panel("todo", "right")                 # right, top, bottom or status
     def todo():                             # None hides it

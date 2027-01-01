@@ -22,3 +22,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+src/lane/skills/visuals/ui/_set/ holds KaTeX 0.19.1 (https://katex.org) with its fonts and Mermaid 12.4.1 (https://mermaid.js.org), unchanged but for the compression. Both have
+the MIT License; their copyright notices are in LICENSE-katex and LICENSE-mermaid there.

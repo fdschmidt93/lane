@@ -7,6 +7,8 @@ import difflib
 import json
 import re
 import shlex
+import subprocess
+import sys
 import time
 from collections.abc import Coroutine, Iterator
 from typing import Any
@@ -25,7 +27,7 @@ from lane.ui.choices import short, span
 from lane.ui.code import Marked, Output, coloured, highlight, settled
 from lane.ui.curves import Curves, frames
 from lane.ui.images import Picture
-from lane.ui.lines import Growing, dim, marked, paragraphs
+from lane.ui.lines import Growing, dim, marked, paragraphs, unmarked
 from lane.ui.pane import Few
 
 THEME = "ansi_dark"
@@ -117,7 +119,11 @@ def user(b: BlockInfo) -> Text:
 def delayed(b: BlockInfo) -> str:
     """Why a reply does not come yet, and when it is asked for again."""
     left = (b.get("again") or 0) - time.time()
-    return b["note"] + (f" in {left:.0f} s" if left > 0.5 else "") if b.get("note") else ""
+    return note + (f" in {left:.0f} s" if left > 0.5 else "") if (note := b.get("note")) else ""
+
+
+def prose(b: BlockInfo, md: str = "") -> Marked:
+    return Marked(md or b["md"], plain=app.is_plain(b))
 
 
 @render("text")
@@ -128,9 +134,9 @@ def text(b: BlockInfo) -> Group | Text | tuple[None, None] | tuple[None, Group, 
             None if b.get("state") == "running" else parsed(b["md"])
         )  # the result of an agent that was to return data
         parts.append(
-            Growing(b["md"], paragraphs, marked)
+            Growing(b["md"], paragraphs, unmarked if app.is_plain(b) else marked)
             if b.get("state") == "running"
-            else Marked(b["md"] if value is None else f"```json\n{indented(bare(b['md']))}\n```")
+            else prose(b, "" if value is None else f"```json\n{indented(bare(b['md']))}\n```")
         )
     elif b.get("final") and not b.get("cut"):
         parts.append(Text("no answer", "dim"))
@@ -285,7 +291,7 @@ def tool(b: BlockInfo) -> tuple[Text, Padding | None, bool, Row | Group]:
 
 @render("say")
 def say(b: BlockInfo) -> Marked | tuple[Text, Marked]:
-    md = Marked(b.get("md", ""))
+    md = prose(b) if b.get("md") else Marked("")
     return (Text(b["title"], "bold"), md) if b.get("title") else md
 
 
@@ -391,14 +397,14 @@ def notice(b: BlockInfo) -> Text | tuple[Text, Marked, bool]:
     line = Text(
         "\n".join(filter(None, (b.get("text"), delayed(b)))), "red" if b.get("level") == "error" else "yellow"
     )
-    return (line, Marked(b["md"]), True) if b.get("md") else line
+    return (line, prose(b), True) if b.get("md") else line
 
 
 @render("*")
 def anything(b: BlockInfo) -> Marked | tuple[Text, Text]:
     """A kind nobody draws yet: its Markdown, else its fields."""
     if b.get("md"):
-        return Marked(b["md"])
+        return prose(b)
     return Text(b["kind"], "bold"), Text(
         json.dumps(
             {k: v for k, v in b.items() if k not in ("id", "kind", "time")}, indent=1, ensure_ascii=False
@@ -626,6 +632,12 @@ key(
     short=lambda: "everything" if app.all_folded else "answers",
 )(lambda: app.fold_all())
 key("z", "hide or show the steps of this turn")(lambda: app.fold_turn())
+key(
+    "s",
+    "the block without pictures: formulas and diagrams as they were written, charts in characters; again: with them",
+    short=lambda: ("pictures" if app.is_plain(app.here().data) else "text") if app.turns(app.here()) else "",
+)(lambda: app.turn_over(app.chosen()) if app.turns(app.chosen()) else None)
+key("S", "the same for everything, also in the pane")(lambda: app.turn_over())
 key("y", "copy the block", short="copy")(lambda: app.copy())
 key("Y", "copy the picture", short=lambda: "picture" if app.picture_of(app.here()) else "")(
     lambda: app.copy_picture(app.picture_of(app.chosen()))
@@ -723,7 +735,7 @@ async def model(args: str, to: str | None = None) -> None:
 
 def level_rows(to: str | None = None) -> list[tuple[str, str]]:
     """[(level, label)] of what the model of an agent, or of the one on screen, offers, and what a change costs."""
-    s = app.sessions.get(to or app.current) or {}
+    s: SessionInfo = app.sessions.get(to or app.current) or {}
     fit = s.get("levels") or ()
     return [
         (
@@ -941,6 +953,16 @@ def show(args: str) -> None:
         args = word[0] if len(word := shlex.split(args)) == 1 else args  # in quotes, as @ writes it
     app.pane.again(args)
     app.send("show", path=args)
+
+
+@command("tour", "the interface, explained in a made-up project; then you are back here")
+def tour(args: str) -> None:
+    app.alive(b"p\n")  # we are silent meanwhile
+    try:
+        with app.elsewhere():
+            subprocess.run([sys.executable, "-P", "-m", "lane.cli", "tour"], check=False)
+    finally:
+        app.alive()
 
 
 @command("detach", "leave; everything here goes on, and `lane` returns to it")
