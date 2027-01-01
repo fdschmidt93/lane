@@ -344,6 +344,17 @@ def checker(returns: object) -> tuple[dict[str, Any], Callable[[str], Any]]:
 UNFIT = "Your answer does not fit the schema: {}\nSend the corrected JSON and nothing else."
 
 
+def last_that_fits(check: Callable[[str], Any], answers: Sequence[str], whole: str | None = None) -> Any:
+    """The value in several answers: all of them can be one, else the last that fits counts. Raises what is wrong with the last one."""
+    wrong: list[ValueError] = []
+    for text in ("\n\n".join(answers) if whole is None else whole, *reversed(answers or [""])):
+        try:
+            return check(text)
+        except ValueError as e:
+            wrong.append(e)
+    raise wrong[1]
+
+
 def wanted(schema: dict[str, Any]) -> str:
     """What a task ends with when its answer must fit."""
     return f"\n\nYour last message must be nothing but JSON that fits this JSON schema:\n{json.dumps(schema, ensure_ascii=False)}"
@@ -710,13 +721,7 @@ class AsyncAgent:
 
     def _value(self, check: Callable[[str], Any]) -> Any:
         """The value in what it has answered; after several answers it can be all of them or one, and then the last that fits counts."""
-        wrong: list[ValueError] = []
-        for text in (self._reply(), *reversed(self.answers)):
-            try:
-                return check(text)
-            except ValueError as e:
-                wrong.append(e)
-        raise wrong[1]  # what is wrong with the last one
+        return last_that_fits(check, self.answers, self._reply())
 
     async def _turn(self, text: str, end: float | None, limit: float | None) -> AsyncGenerator[str]:
         """Send a message and give the text that comes until the agent has nothing more to do."""

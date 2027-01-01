@@ -248,6 +248,9 @@ class Session:
         self.was: list[str] = []  # names it had since it was opened
         self.status = "waiting"
         self.report: str | None = None
+        self.answers: list[
+            str
+        ] = []  # since it got its work, as it may answer again when a job of its own ends
         self.python = ""
         # since it was opened, and before that
         self.usage, self.earlier = (
@@ -2430,6 +2433,8 @@ class Supervisor:
             return self._fill()
         if report is not None:
             s.report = report
+            if status == "idle" and not s.failed and report.strip():
+                s.answers.append(report)
         if status == "working":
             self._again(s)
             s.done_at, s.stopped = None, False
@@ -2446,12 +2451,11 @@ class Supervisor:
     def _finished(self, s: Session, status: str | None = None, known: bool = False) -> None:
         # what you ask it yourself needs no form
         if status is None and s.conf.get("returns") is not None and not s.by_user:
-            from lane.embed import UNFIT, checker
+            from lane.embed import UNFIT, checker, last_that_fits
 
             try:
-                s.report = s.data = json.dumps(
-                    checker(s.conf["returns"])[1](s.report or ""), ensure_ascii=False
-                )
+                value = last_that_fits(checker(s.conf["returns"])[1], s.answers)
+                s.report = s.data = json.dumps(value, ensure_ascii=False)
                 s.unfit = 0
             except ValueError as e:
                 s.unfit += 1
@@ -2459,6 +2463,9 @@ class Supervisor:
                     self._send_message(s, UNFIT.format(e), "lane")
                     return
                 status, s.report, s.unfit = "failed", f"its answer does not fit: {e}\n\n{s.report}", 0
+        elif status is None and s.answers:
+            s.report = "\n\n".join(s.answers)
+        s.answers = []
         s.status = s.reported = status or "done"
         s.done_at = time.monotonic()
         s.clock()

@@ -292,8 +292,8 @@ async def test_when_an_agent_reports_and_what(start, tmp_path):  # noqa: F811
     ui.send("user", text="go")
     await until_(lambda: "heard" in texts(s))
     assert sorted(re.split(r"\n(?=\[agent)", seen[0])) == [
-        "[agent checked done]\nrepaired",
-        "[agent later done]\nit is through",
+        "[agent checked done]\ninterim\n\nrepaired",
+        "[agent later done]\nI look later\n\nit is through",
         "[agent quiet done, without an answer]",
     ]
 

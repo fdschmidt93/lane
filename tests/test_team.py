@@ -195,6 +195,36 @@ async def test_a_crash_of_the_parent_loses_no_report(start):  # noqa: F811
 # -- wait() and tell() ---------------------------------------------------------------------------------------------------
 
 
+async def test_what_it_says_when_its_job_ends_replaces_no_report(start):  # noqa: F811
+    """It had answered while a job of its own still ran, and its parent got only "the job has finished"."""
+    job = {
+        "python": "import pathlib, time\ndef slow():\n    while not pathlib.Path('go').exists(): time.sleep(0.02)\nj = bg(slow, name='find')"
+    }
+    sup, s, ui = await begin(
+        start,
+        {
+            "main": [
+                {"python": "a, b = agent('t', name='a'), agent('t', name='b', returns=list[int])"},
+                "started",
+                "heard",
+            ],
+            "a": [job, "the whole report", "the job has finished", "what came later"],
+            "b": [job, "[1, 2]", "the job has finished"],
+        },
+    )
+    a, b = sup.sessions.get, lambda: sup.sessions["b"]
+    await until(
+        lambda: "started" in texts(s) and "the whole report" in texts(a("a")) and "[1, 2]" in texts(b())
+    )
+    await until(lambda: all(a(n).status == "idle" for n in "ab"))
+    said = await cell(ui, s, "try: a.wait(0.3)\nexcept TimeoutError as e: r = str(e)\nr")
+    assert "answered" in said and "find" in said  # why there is no report yet
+    (sup.root / "go").write_text("")
+    await until(lambda: all(a(n).status == "done" for n in "ab"))
+    assert a("a").report == "the whole report\n\nthe job has finished" and json.loads(b().data) == [1, 2]
+    assert await cell(ui, s, "a.tell('more'); a.wait(9)") == "'what came later'"  # a report of its own
+
+
 async def test_tell_to_one_that_has_finished(start):  # noqa: F811
     """It was still "done" for a moment after tell(), so agents asked again, waited or looked into lane's code."""
     sup, s, ui = await begin(start, {"kid": [lambda b: news(b)[-7:], "one", "two", never]}, text=None)

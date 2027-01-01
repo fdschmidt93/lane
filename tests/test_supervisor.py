@@ -398,7 +398,7 @@ async def test_what_you_hold_back_waits_for_you(start):
 
 
 async def test_a_lead_hears_that_its_last_agent_was_stopped(start):
-    """What it said while it waited is not its report."""
+    """What it said while it waited stands before its report."""
     sup = await start(
         {
             "main": [{"python": "agent('t', name='lead', agents=[agent('t', name='w')])"}, "started", "read"],
@@ -416,8 +416,7 @@ async def test_a_lead_hears_that_its_last_agent_was_stopped(start):
         30,
     )
     await ui.ask("agent.stop", session="w")
-    await until(lambda: "w was stopped" in said(sup, "main"), 30)
-    assert "I wait" not in said(sup, "main")
+    await until(lambda: "I wait for w\\n\\nw was stopped" in said(sup, "main"), 30)
 
 
 async def test_copies_that_work_for_another_agent(start):
