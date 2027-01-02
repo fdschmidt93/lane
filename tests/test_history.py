@@ -586,25 +586,21 @@ async def test_damaged_logs(start):  # noqa: F811
 
 
 async def test_what_the_agent_had_read_in_the_part_that_is_cut(start):  # noqa: F811
-    log, begin = [], {"python": "a = agent('look', name='kid')\nj = bg(bash, 'sleep 0.2', name='train')"}
+    ends = "until [ -e both ]; do sleep 0.05; done"
+    log, begin = [], {"python": f"a = agent('look', name='kid')\nj = bg(bash, {ends!r}, name='train')"}
     sup = await start(
         {
-            "main": [begin, "I wait for both", "one is through", "both are through", *[sent(log)] * 3],
-            "kid": ["THE REPORT"],
+            # it is told of both at once, or of one after the other
+            "main": [begin, "I wait for both", *[sent(log)] * 4],
+            "kid": [{"bash": ends}, "THE REPORT"],
         }
     )
     s, ui = sup.new(), await Ui.open(sup)
     ui.send("user", session="main", text="go")
-    await until(
-        lambda: (
-            "both are through" in texts(s)
-            and s.status == "idle"
-            or "one is through" in texts(s)
-            and not s.jobs
-            and s.status == "idle"
-            and not s.waiting_for
-        )
-    )
+    await until(lambda: "I wait for both" in texts(s))
+    (sup.root / "both").touch()
+    await until(lambda: sup.sessions["kid"].reported and not s.jobs)
+    await until(lambda: s.status == "idle" and not s.waiting_for and not s.pending)
     for text in "and?", "and now?":  # the second time only the line of the first one can say it
         await ui.ask("back", session="main", block=block(s, "I wait for both"))
         ui.send("user", session="main", text=text)
