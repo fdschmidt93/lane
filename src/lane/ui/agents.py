@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-import itertools
 import json
 import os
 import re
@@ -30,6 +29,7 @@ from lane.ui.defaults import (
     MARKS,
     QUIET,
     count,
+    cut_off,
     delayed,
     first,
     headline,
@@ -109,7 +109,7 @@ def choices(a: Request | None) -> list[tuple[str, str]]:
 
 
 def kind(s: SessionInfo) -> str:
-    """What matters about an agent: asks, failed, paused, working, idle, waiting, done or stopped."""
+    """What matters about an agent: asks, failed, paused, cut off, working, idle, waiting, done or stopped."""
     if asks(s):
         return "asks"
     if s["status"] == "background" and still(s):
@@ -167,13 +167,6 @@ def doing(s: SessionInfo) -> Text:
     return Text().append(f"› {plain(unread, 40)}  " if unread else "", "cyan").append_text(does(s))
 
 
-def cut_off(s: SessionInfo) -> bool:
-    """Did it end before it had finished, and not because you have stopped it?"""
-    blocks = reversed(app.blocks.get(s["name"], {}).values())
-    last = itertools.takewhile(lambda b: b["kind"] == "notice", blocks)  # what came after all work
-    return any(b.get("cut") and b["text"] != "stopped" for b in last)
-
-
 def used_at(s: SessionInfo) -> float:
     """When something was said or done in it last."""
     its = app.blocks.get(s["name"], {}).values()
@@ -184,7 +177,7 @@ def does(s: SessionInfo) -> Text:
     what, status = asks(s), s["status"]
     if what:
         return Text(plain(what["question"]), "yellow")
-    if asleep(s):
+    if asleep(s) or not s.get("parent") and status == "idle" and cut_off(s):
         ago, state = used_at(s), Text("cut off", "yellow") if cut_off(s) else Text("asleep", "dim")
         return state.append(f" · {span(time.time() - ago)}" * bool(ago), "dim")
     if s.get("cut"):
@@ -363,7 +356,8 @@ def summary(team: Sequence[SessionInfo]) -> tuple[Text, Text, str]:
     sign, colour = next(STANDS[k] for k in STANDS if counts[k])
     text = Text(", ").join(
         Text(
-            f"{counts[k]} {'ask' if k == 'asks' else k}", colour if k in ("asks", "failed", "paused") else ""
+            f"{counts[k]} {'ask' if k == 'asks' else k}",
+            colour if k in ("asks", "failed", "paused", "cut off") else "",
         )
         for k, (_, colour) in STANDS.items()
         if counts[k]
@@ -471,10 +465,7 @@ def closed(rows: Rows, room: int) -> Text:
     teams = [t for t in teams if t[0]["parent"] not in inside]  # those below others are counted with them
     for s, depth in rows:
         k = kind(s)
-        if k == "failed" and not fresh(s):
-            k = "seen"
-        elif s.get("cut") and not fresh(s):
-            k = "cut"
+        k = f"seen {k}" if k in ("failed", "cut off") and not fresh(s) else k
         k = (
             "background" if k == "working" and s["status"] == "background" else k
         )  # it waits, and has that sign
@@ -484,7 +475,7 @@ def closed(rows: Rows, room: int) -> Text:
         k: [
             s["name"]
             for s in sorted(v, key=lambda s: -(s.get("done_at") or 0))
-            if k in ("asks", "failed", "paused") or s["name"] not in inside
+            if k in ("asks", "failed", "paused", "cut off") or s["name"] not in inside
         ]
         for k, v in kinds.items()
     }
@@ -514,7 +505,8 @@ def closed(rows: Rows, room: int) -> Text:
             parts.append(group("?", "yellow", who[1:], True))
     parts += [
         group(sign, colour, names[k], bright)
-        for k, sign, colour, bright in (("failed", "✗", "red", True), ("paused", "‖", "magenta", False))
+        for k, bright in (("failed", True), ("paused", False), ("cut off", False))
+        for sign, colour in [STANDS[k]]
         if names.get(k)
     ]
     needs = len(parts)
@@ -554,7 +546,12 @@ def closed(rows: Rows, room: int) -> Text:
     if not (teams or names.get("working") or names.get("background") or names.get("waiting")) and (
         rest := [
             f"{len(kinds[k])} {what}"
-            for k, what in (("seen", "failed"), ("cut", "cut off"), ("stopped", "stopped"), ("done", "done"))
+            for k, what in (
+                ("seen failed", "failed"),
+                ("seen cut off", "cut off"),
+                ("stopped", "stopped"),
+                ("done", "done"),
+            )
             if k in kinds
         ]
     ):
@@ -764,9 +761,7 @@ def started(rows: Rows) -> dict[str, list[SessionInfo]]:
 def needs(s: SessionInfo) -> str | None:
     """What it needs of you: that you answer, look at its failure, or let it go on. None if nothing."""
     k = kind(s)
-    return (
-        k if k in ("asks", "paused") and not s.get("cut") or k in ("failed", "paused") and fresh(s) else None
-    )
+    return k if k in ("asks", "paused") or k in ("failed", "cut off") and fresh(s) else None
 
 
 def shows(s: SessionInfo) -> bool:
@@ -1497,9 +1492,11 @@ def more(names: Sequence[str]) -> list[str]:
     return [s["name"] for s in below(*names) if goes_on(s) and s["name"] not in names]
 
 
-def once_more(what: str, names: Sequence[str], line: str) -> None:
+def once_more(what: str, names: Sequence[str], line: str, jobs: Sequence[str] = ()) -> None:
     """Say what a second press is for. A command that you typed stands in the box again; what you type now replaces it."""
-    text = f"{'enter' if line else 'delete'} again {what}: {', '.join(names[:5])}{f' and {len(names) - 5} more' * (len(names) > 5)}"
+    some = lambda x: f": {', '.join(x[:5])}{f' and {len(x) - 5} more' * (len(x) > 5)}" if x else ""
+    ends = f"; this ends {len(jobs)} job{'s' * (len(jobs) > 1)}{some(jobs)}" if jobs else ""
+    text = f"{'enter' if line else 'delete'} again {what}{some(names)}{ends}"
     if all(n.message != text for n in app._notifications):  # a key that is held down says it once
         app.notify(text, timeout=app.again.SECONDS)
     if line:
@@ -1511,29 +1508,30 @@ async def sure(names: Sequence[str], asked: str, line: str = "") -> bool:
     """Whether to end these and all below them. One press ends one agent; if more is lost with it, it says so, and a second one for
     what was `asked` does it."""
     gone = [*names, *more(names)]
-    jobs = [*map(first, (await app.ask("beside", names=gone))["jobs"])]
+    try:
+        jobs = (await app.ask("beside", names=gone))["jobs"]
+    except RuntimeError:  # an older lane, which this window has joined
+        jobs = [j["name"] for n in gone for j in app.sessions[n].get("jobs") or []]
+    known = {j["name"]: called(j).plain for n in gone for j in app.sessions[n].get("jobs") or []}
+    jobs = [first(known.get(j, j), 48) for j in jobs]
     top = client.origin(names[0], app.sessions)
     few = len(gone) < 2 or {*gone} <= {*re.findall(r"[\w-]+", line)}  # you have typed each of them
     if few and not jobs or await app.again.pressed(("end", app.origin(), asked)):
         return True
-    if len(gone) < 2:
-        once_more(f"to end {names[0]} and its job{'s' * (len(jobs) > 1)}", jobs, line)
-        return False
-    if (n := len({client.origin(x, app.sessions) for x in names})) > 1:
-        what = [f"{n} conversations", *([f"{len(jobs)} job{'s' * (len(jobs) > 1)}"] if jobs else [])]
-        once_more(f"to end {' and '.join(what)}", gone, line)
-        return False
+    agents = any(app.sessions[x].get("parent") for x in names)
     every = {s["name"] for s in below(top) if goes_on(s)}
-    whose = (
-        f"{top} and all its {len(every)} agents".replace(" 1 agents", " agent")
-        if top in gone
-        else f"all {len(gone)} agents of {top}"
-    )
-    once_more(
-        f"to {'close' if line.startswith('/close') else 'stop'} {whose if every <= {*gone} else f'{len(gone)} agents'}",
-        gone,
-        line,
-    )
+    if len(gone) < 2:
+        whom = names[0]
+    elif (n := len({client.origin(x, app.sessions) for x in names})) > 1:
+        whom = f"{len(gone)} agents" if agents else f"{n} conversations"
+    elif not every <= {*gone}:
+        whom = f"{len(gone)} agents"
+    elif top in gone:
+        whom = f"{top} and all its {len(every)} agents".replace(" 1 agents", " agent")
+    else:
+        whom = f"all {len(gone)} agents of {top}"
+    how = "close" if line.startswith("/close") else "stop"
+    once_more(f"to {how} {whom}", [n for n in gone if n not in whom.split()], line, jobs)
     return False
 
 

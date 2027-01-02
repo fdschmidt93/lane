@@ -37,6 +37,7 @@ STANDS = {
     "asks": ("?", "yellow"),
     "failed": ("✗", "red"),
     "paused": ("‖", "magenta"),
+    "cut off": ("‖", "yellow"),
     "working": ("◌", "yellow"),
     "background": ("○", "cyan"),
     "idle": ("○", "cyan"),
@@ -49,8 +50,8 @@ STANDS = {
 
 
 def stands(s: SessionInfo) -> str:
-    """One of these. An agent that only the end of lane has cut off goes on with a message, as a paused one."""
-    return "paused" if s.get("cut") else s["status"]
+    """One of these. An agent that only the end of lane has cut off has not failed: it goes on with a message, as a paused one."""
+    return "cut off" if s.get("cut") else s["status"]
 
 
 def fresh(s: SessionInfo) -> bool:

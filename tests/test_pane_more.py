@@ -294,6 +294,7 @@ async def test_one_that_is_taken_away_while_you_are_in_it_stays(ui):  # noqa: F8
     ui.fake.root.joinpath(".lane/ui/f.py").write_text(
         "from lane.ui.api import app, panel\n@panel('gpus')\ndef gpus(): return app.state.get('gpus')\n"
     )
+    ui.fake.add("kid", parent="main")
     fake, app, pilot = await ui(size=(100, 30))
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     await into(app, pilot, "p1")
@@ -302,8 +303,14 @@ async def test_one_that_is_taken_away_while_you_are_in_it_stays(ui):  # noqa: F8
     await until(lambda: "gone" in str(app.pane.large.head.content))
     await pilot.press(*"ain", "enter")
     assert app.pane.large.table.query_ == "train" and not fake.of("user")
-    await pilot.press("escape", "escape")
-    await until(lambda: not app.pane.tiles and app.typing)
+    app.run_command("/show jobs")  # the one that is gone is no answer
+    await until(lambda: fake.of("show"))
+    fake.block(kind="", state="gone", id="p1", pane="jobs")
+    await until(lambda: any("jobs" in n.message for n in app._notifications))
+    await app.show_session("kid")
+    await app.show_session("main")  # nor does it wait for you
+    await until(lambda: not app.pane.tiles and not app.pane.large)
+    app.type()
     fake.send("ui.set", session="main", name="gpus", value="81 %")
     await into(app, pilot, "panel-gpus")
     fake.send("ui.set", session="main", name="gpus", value=None)

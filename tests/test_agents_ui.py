@@ -612,7 +612,7 @@ async def test_who_ends_with_it_is_said_first(ui):  # noqa: F811
     await until(lambda: stopped() == ["lead", "other"])  # which end what is below them
     app.query_one(Prompt).text = "/close main"
     await pilot.press("enter")
-    await until(lambda: "enter again to close main and all its 3 agents: main, lead, other, a" in told(app))
+    await until(lambda: "enter again to close main and all its 3 agents: lead, other, a" in told(app))
     assert not fake.of("end")
 
 

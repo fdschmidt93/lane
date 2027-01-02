@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import itertools
 import json
 import re
 import shlex
@@ -511,6 +512,13 @@ def quiet(name: str) -> str:
     return f"quiet {span(silent)}" if silent > QUIET else ""
 
 
+def cut_off(s: SessionInfo) -> bool:
+    """Did it end before it had finished, and not because you have stopped it?"""
+    blocks = reversed(app.blocks.get(s["name"], {}).values())
+    last = itertools.takewhile(lambda b: b["kind"] == "notice", blocks)  # what came after all work
+    return any(b.get("cut") and b["text"] != "stopped" for b in last)
+
+
 @panel("status", "status")
 def status() -> Text:
     s = app.session
@@ -520,14 +528,10 @@ def status() -> Text:
     works, began, what = (
         s["status"] == "working",
         s["since"],
-        waits(s)
-        if s["status"] == "background"
-        else "asleep"
-        if asleep(s)
-        else "cut off"
-        if s.get("cut")
-        else s["status"],
+        waits(s) if s["status"] == "background" else "asleep" if asleep(s) else stands(s),
     )
+    if cut := bool(s.get("cut")) or s["status"] == "idle" and cut_off(s):
+        what = "cut off"
     if not works and (b := at_work()):
         works, began, what = True, b.get("time"), "working"
     since = f" {time.time() - began:.0f}s" if works and began else ""
@@ -536,7 +540,7 @@ def status() -> Text:
     else:
         out.append(
             f"{STANDS['working' if works else stands(s)][0]} {s['name']} {what}{since}",
-            "yellow" if works else "red" if "error" in s else "yellow" if s.get("cut") else "green",
+            "yellow" if works else "red" if "error" in s else "yellow" if cut else "green",
         )
         if works and (silent := quiet(s["name"])):
             out.append(f"  {silent}", "yellow")

@@ -400,7 +400,7 @@ class Session:
             "was": self.was,
             "tags": self.conf.get("tags") or [],
             "report": (self.report or "")[:300],
-            "cut": self.status == "failed" and self.report == CUT_OFF,
+            "cut": (cut := self.status == "failed" and self.report == CUT_OFF),
             "began": self.began,
             "done_at": self.ended,
             "seen": self.seen,
@@ -408,10 +408,8 @@ class Session:
             "variables": self.running and self.variables,
             **(
                 {"error": self.report or self.failed or "", "trouble": self.trouble}
-                if self.status == "failed"
-                and self.report != CUT_OFF
-                or self.failed
-                and self.status in ("idle", "starting")
+                if not cut
+                and (self.status == "failed" or self.failed and self.status in ("idle", "starting"))
                 else {}
             ),
         }
@@ -798,7 +796,9 @@ class Supervisor:
                 if x.closing == "asleep" and self.sessions.get(x.name) is x:
                     self._rest(x, x in held, by_user)
                     # what you have run by hand since then; for a message it has woken already
-                    if x.once or any(p.op in ("bash", "python") and p.id not in before for p in x.pending):
+                    if any(op != "event" for op, _ in x.once) or any(
+                        p.op in ("bash", "python") and p.id not in before for p in x.pending
+                    ):
                         self._wake(x)
 
     @contextlib.contextmanager
@@ -2123,8 +2123,8 @@ class Supervisor:
         return out
 
     def beside(self, s: Session) -> list[str]:
-        """What would end with its process though no turn runs: its jobs and timers, and what its commands have left. In a turn they may still be at work, which counts as that."""
-        names = [*(j["name"] for j in s.jobs), *["a timer"] * s.timers]
+        """What would end with its process though no turn runs: its jobs, and what its commands have left. In a turn they may still be at work, which counts as that."""
+        names = [j["name"] for j in s.jobs]
         left = {} if s.busy else {rec["pid"]: rec for _, rec in self._commands_of(s)}
         return [*names, *(_script(rec) for rec in left.values() if rec["name"] not in names)]
 

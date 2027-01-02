@@ -6,6 +6,7 @@ import time
 
 from conftest import listed
 from test_agents_ui import SPAWN, Run, dock, say, screen, told
+from test_review_ui import seen
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 from textual.events import Key
 
@@ -62,6 +63,8 @@ async def test_delete_goes_one_step_further_each_time(start):  # noqa: F811
         await until(lambda: app.current == "side")
         await say(app, pilot, "go")
         await until(lambda: {"review", "db"} <= {*sup.sessions} and sup.sessions["db"].status == "working")
+        app.send("python", session="side", text="bg(bash, 'sleep 62')")
+        await until(lambda: app.sessions["side"]["jobs"])
         await say(app, pilot, "/agents")
         does = lambda: next(
             (
@@ -78,7 +81,7 @@ async def test_delete_goes_one_step_further_each_time(start):  # noqa: F811
                 break
             await pilot.press("down")
         await pilot.press("delete")
-        await until(lambda: any("delete again" in x for x in told(app)))
+        await until(lambda: any("its 2 agents" in x and "sleep 62" in x for x in told(app)))
         await pilot.pause(0.15)  # else the key is held down
         await pilot.press("delete")
         await until(lambda: not any(sup.sessions[n].running for n in ("side", "review", "db")), 15)
@@ -257,7 +260,7 @@ async def test_what_would_be_lost_is_said_before(start):  # noqa: F811
         await until(lambda: not sup.sessions["calc"].running)
         assert not any("again" in x for x in told(app))
         await say(app, pilot, "/stop train")
-        await until(lambda: any("again to end train and its job" in x for x in told(app)))
+        await until(lambda: any("again to stop train" in x and "sleep 60" in x for x in told(app)))
         assert sup.sessions["train"].running
         await until(lambda: time.monotonic() - app.again.when > app.again.HELD)  # else it is a key held down
         await pilot.press("enter")
@@ -265,7 +268,7 @@ async def test_what_would_be_lost_is_said_before(start):  # noqa: F811
         await until(lambda: sup.beside(sup.sessions["left"]) and app.sessions["look"]["timers"])
         for name, what in (("left", "nohup sleep 61"), ("look", "a timer")):
             await say(app, pilot, f"/close {name}")
-            await until(lambda w=what: any("its job" in x and w in x for x in told(app)))
+            await until(lambda w=what: any("ends 1 job" in x and w in x for x in told(app)))
             assert name in sup.sessions and sup.sessions[name].running
         before = len(told(app))
         await say(app, pilot, "/close train")
@@ -573,20 +576,72 @@ async def test_one_without_a_word_leaves_no_folder(start):  # noqa: F811
 
 async def test_an_agent_that_the_end_of_lane_cut_off_has_not_failed(start):  # noqa: F811
     """It stands there as one that goes on with a message, and @all reaches it."""
-    script = {"main": [SPAWN, "both at work"] + ["ok"] * 9, "review": [LOOP], "db": [LOOP]}
+    script = {"main": [SPAWN, LOOP], "review": [LOOP], "db": [LOOP]}
     sup = await start(script)
     sup.new()
     ui = await Ui.open(sup)
     ui.send("user", session="main", text="go")
-    await until(lambda: all(n in sup.sessions and sup.sessions[n].busy for n in ("review", "db")))
+    ran = lambda n: any(b.get("tool") == "bash" for b in sup.sessions[n].blocks.values())
+    await until(lambda: {*script} <= {*sup.sessions} and all(map(ran, script)))
     await sup.close()
     sup = await start({n: ["I go on"] * 9 for n in script})
     sup.reopen()
     async with Run(sup) as (app, pilot):
-        await until(lambda: {"review", "db"} <= {*app.sessions})
+        await until(lambda: {"review", "db"} <= {*app.sessions} and "main cut off" in seen(app))
         await say(app, pilot, "/agents")
         await until(lambda: "cut off" in dock(app))
         assert "failed" not in dock(app) and "✗" not in dock(app)
         await pilot.press("escape")
         await say(app, pilot, "@all go on")
         await until(lambda: all("go on" in texts(sup.sessions[n], "user") for n in ("review", "db")))
+
+
+async def test_a_plugin_that_fails_wakes_nobody(start):  # noqa: F811
+    """What the interface tells a conversation that sleeps waits for its next message."""
+    sup = await start({n: ["ok"] * 5 for n in ("main", "two")})
+    ui = await Ui.open(sup, kind="ui", window="z")
+    for n in ("main", "two"):
+        sup.new(n)
+        await talk(ui, sup, n, "go")
+    await sup.close()
+    sup = await start({n: ["ok"] * 5 for n in ("main", "two")})
+    sup.reopen()
+    (a, b), last = [await Ui.open(sup, kind="ui", window=w) for w in "ab"], sup.on_screen()
+    other = sup.sessions["main" if last == "two" else "two"]
+    b.send("shows", session=last)
+    a.send("shows", session=other.name)
+    a.send("event", session=other.name, event="ui.error", fields={"text": "broken", "about": "x"})
+    await until(lambda: other.once)
+    await a.ask("leave")
+    assert not other.running and not other.alive
+
+
+async def test_quit_after_a_window_was_lost(start):  # noqa: F811
+    """What was asleep then is the one's who writes to it."""
+    sup = await start({"main": ["ok"] * 5, "two": ["ok", LOOP]})
+    a = await Ui.open(sup, kind="ui", window="a")
+    for n in ("main", "two"):
+        sup.new(n)
+        a.send("shows", session=n)
+        await talk(a, sup, n, "go")
+    await a.ask("agent.stop", session="two")
+    a.send("shows", session="main")
+    await until(lambda: sup.seen == "main")
+    a.w.close()
+    await until(lambda: not sup.clients)
+    b = await Ui.open(sup, kind="ui", window="b")
+    b.send("shows", session="main")
+    b.send("user", session="two", text="work")
+    await until(lambda: sup.sessions["two"].status == "working")
+    assert not (await b.ask("leave")).get("stays")
+    await until(lambda: not sup.sessions["two"].running, 15)
+
+
+async def test_a_timer_is_counted_once(start):  # noqa: F811
+    sup = await start({"main": [{"python": "loop.timer(60, print)"}, "ok"]})
+    main, ui = sup.new(), await Ui.open(sup, kind="ui", window="a")
+    ui.send("shows", session="main")
+    await talk(ui, sup, "main", "go")
+    await until(lambda: main.timers)
+    would = await ui.ask("leave", dry=True)
+    assert would["agents"] + would["jobs"] == 1

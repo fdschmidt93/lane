@@ -128,6 +128,8 @@ class Client:
             s.editor = False
             if s.closing != "asleep":
                 s.windows = {self.id}
+            else:
+                s.windows = set()  # nor that of a window that was lost
         self.send(
             "state",
             root=str(sup.root),
@@ -388,9 +390,9 @@ class Client:
         return ended
 
     def do_beside(self, m: Request) -> dict[str, list[str]]:
-        """What ends with these agents, as their processes do."""
+        """What ends with these agents, as their processes do: jobs and timers."""
         its = [s for n in m["names"] if (s := self.sup.sessions.get(n))]
-        return {"jobs": [x for s in its for x in self.sup.beside(s)]}
+        return {"jobs": [x for s in its for x in [*self.sup.beside(s), *["a timer"] * s.timers]]}
 
     async def do_bring(self, m: Request) -> dict[str, str]:
         """List one again that was closed."""

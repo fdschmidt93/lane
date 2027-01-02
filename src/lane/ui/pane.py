@@ -719,7 +719,7 @@ class Pane:
                 t.set_class(agent != name, "away")
         app.base.set_class(bool(self.large), "large")
         if (a := self.asked) and a.agent == name:
-            if t := next((t for t in self.tiles.values() if t.b.get("pane") == a.name), None):
+            if t := next((t for t in self.tiles.values() if t.b.get("pane") == a.name and not t.gone), None):
                 app.call_after_refresh(self.come, a, t)
 
     def lay(self, tiles: dict[str, Tile], now: Mapping[str, BlockInfo]) -> None:
@@ -845,6 +845,8 @@ class Pane:
         self.forget()
         if t := self.large:
             self.release(t)
+            if t.gone:
+                t.remove_class("large")
         for t in self.panels.values():
             t.remove_class("large")
 
