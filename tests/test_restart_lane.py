@@ -104,3 +104,16 @@ async def test_what_another_version_left_does_not_keep_lane_from_starting(start)
         ui.send("user", session="main", text="go on")
         await until(lambda sup=sup: "still here" in texts(sup.sessions["main"]))
         await sup.close()
+
+
+def test_conversations_of_a_newer_lane(model, tmp_path):
+    """An older lane would take away what it does not know, so it does not start there and says what to do."""
+    root = tmp_path / "project"
+    model.script["main"] = ["started"]
+    t = Term(["go"], root, os.environ)
+    t.until("started"), t.type("\x03\x03"), t.end()
+    kept = folder_of(root, "main").parent / "conversations.json"
+    kept.write_text(newer := json.dumps({**json.loads(kept.read_text()), "format": 99}))
+    t = Term([], root, os.environ)
+    t.until("lane: lane does not start: a newer lane has written"), t.end()
+    assert kept.read_text() == newer and not cli.running()

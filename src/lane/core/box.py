@@ -88,20 +88,21 @@ def worktree(sup: Supervisor, s: Session) -> bool:
     return any((p / ".git").is_file() for p in (s.root, *s.root.parents) if not within(sup.base(s), p))
 
 
-def worktree_of(root: Path) -> Path | None:
-    """The main folder of a git worktree. Its own .git has to say so, too: all that is here could have come with an archive."""
+def _noted(root: Path) -> Path | None:
+    """What git has noted of a worktree, if that leads back to it: not if the project was moved or copied, or if it came with an archive."""
     try:
         with open_own(root / ".git", "r") as f:
             there = Path(root, f.read(4096).removeprefix("gitdir:").strip()).resolve()
         with open_own(there / "gitdir", "r") as f:
-            back = Path(there, f.read(4096).strip())
-        return (
-            there.parents[2]
-            if there.parent.parts[-2:] == (".git", "worktrees") and back.samefile(root / ".git")
-            else None
-        )
-    except (OSError, ValueError, IndexError):
+            return there if Path(there, f.read(4096).strip()).samefile(root / ".git") else None
+    except (OSError, ValueError):
         return None
+
+
+def worktree_of(root: Path) -> Path | None:
+    """The main folder of a git worktree."""
+    there = _noted(root)
+    return there.parents[2] if there and there.parent.parts[-2:] == (".git", "worktrees") else None
 
 
 def same_project(root: Path, base: Path) -> tuple[Path, Path] | None:
@@ -149,6 +150,10 @@ def gone(folder: Path, home: Path) -> str | None:
                 f"the worktree {tree} is gone. What was committed there is on its branch: "
                 f"`git worktree prune; git worktree add {tree} lane/{tree.name}` in {home.parent} brings that back"
             )
+        if home.parent.is_dir() and not _noted(
+            tree
+        ):  # a commit in it would go to the project that this was copied from
+            return f"the project was moved or copied, and the worktree {tree} does not belong to it yet: `git worktree repair {tree}` in {home.parent} changes that"
     return None if folder.is_dir() else f"the folder {folder} is not there (any more)"
 
 

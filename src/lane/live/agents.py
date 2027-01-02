@@ -490,6 +490,9 @@ def _git(at: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def _worktree(at: Path, name: str) -> Path:
     """A new folder in .lane/trees with a branch of the same name. What an earlier agent of this name did stays."""
     trees, base = state.home / "trees", f"{state.id}-{name}"
+    trees.mkdir(exist_ok=True)
+    with contextlib.suppress(FileExistsError), open(trees / ".gitignore", "x") as f:
+        f.write("*\n")
     tree, n = base, 2
     while (trees / tree).exists() or not _git(
         at, "show-ref", "-q", "--verify", f"refs/heads/lane/{tree}"
@@ -522,7 +525,7 @@ def _inherit(full: Agent | bool | None) -> dict[str, str]:
         said = [m for m in past.read(state.dir / "messages.jsonl") if "role" in m or "reset" in m]
         now = turn.closed(turn.messages, "[while this ran, the copy was made]")
         turn.save(snap / "messages.jsonl", [*said, {"reset": now}])
-        for name in ("cells.jsonl", "known.jsonl", "cwd", "env.sh", "env.json"):
+        for name in ("cells.jsonl", "known.jsonl", "shell.json"):
             if (state.dir / name).exists():
                 shutil.copy(state.dir / name, snap)
         if source := getattr(cells.owner(), "source", None):  # the cell that runs now

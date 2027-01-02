@@ -741,6 +741,11 @@ def sessions(root: Path, own: bool = False) -> list[str]:
                 f.write(_mark(s))
             # at once, as another window may ask foreign() now; if it is a link, what it leads to stays as it is
             os.replace(new, s / ".mark")
+        # each hides itself, so git neither shows nor takes what is in it, whatever becomes of the files beside. After the mark, as an empty folder is yours
+        for d in (s, s.parent / "trees"):
+            if d.is_dir():
+                with contextlib.suppress(OSError), open_own(d / ".gitignore", "x") as f:
+                    f.write("*\n")
     finally:
         os.close(lock)
     return notes

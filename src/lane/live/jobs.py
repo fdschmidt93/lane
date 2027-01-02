@@ -37,16 +37,16 @@ if TYPE_CHECKING:
     from .agents import Agent
     from .turn import Yours
 
-# The state is saved when the script has run, and on `exit` by the trap, which the script may replace by its own.
-# It is whole if the last `echo` could be written: `declare` does not say that the disk is full.
+# Its folder and environment are saved when the script has run, and on `exit` by the trap, which the script may replace by its own.
 # The RETURN trap runs when the script (or one in it) has ended without `exit`: it notes the codes of the last pipeline.
-PRELUDE = """__env=$1; __cwd=$2; __code=$3; __script=$4; __vars=$5; __keep=$6; shift 6
-[ -r "$__env" ] && { __here=$PWD; . "$__env"; PWD=$__here; }
+PRELUDE = """__left=$1; __code=$2; __script=$3; __vars=$4; shift 4
 __saved=
 __save() {
   __c=$?; set +xa; [ -z "$__saved" ] || return "$__c"; __saved=1
-  if [ -n "$__keep" ]; then
-    (umask 077; unset __c __pipe LANE_JOB; pwd >"$__cwd.$$" && declare -px >"$__env.$$.new" && echo >>"$__env.$$.new") && command -p mv -f "$__env.$$.new" "$__env.$$"
+  if [ -n "$__left" ]; then
+    (umask 077; unset __c __pipe; set +eu -o pipefail; { pwd && printf '\\0' && compgen -e | while IFS= read -r __k; do
+      [ -z "${!__k+x}" ] || printf '%s=%s\\0' "$__k" "${!__k}" || exit
+    done; } >"$__left.new") && command -p mv -f "$__left.new" "$__left"
   fi
   echo "$__c" "$@" >"$__code"
 }
@@ -57,8 +57,8 @@ __pipe=; trap '{ __pipe=("${PIPESTATUS[@]}"); } 2>/dev/null' RETURN
 { __save "${__pipe[@]}"; } 2>/dev/null
 exit $__c
 """
-# bash refuses to set these, or does it itself; the last one marks our processes
-SPECIAL = {"BASHOPTS", "SHELLOPTS", "EUID", "PPID", "UID", "PWD", "LANE_JOB"}
+# bash sets these itself; the last one marks our processes
+SPECIAL = {"_", "SHLVL", "PWD", "LANE_JOB"}
 # exit 1 of these is an answer
 ANSWERS = {"grep", "egrep", "fgrep", "rg", "test", "[", "[[", "diff", "cmp", "pgrep", "git"}
 
@@ -615,11 +615,12 @@ class Shell(Job):
         )
         self.outfile, self.errfile = d / f"b{n}.out" if split and backgrounded else path, d / f"b{n}.err"
         self.codefile = d / f"b{n}.code"
-        self.shell_env, self.shell_cwd = state.dir / "env.sh", state.dir / "cwd"
-        self.shell_base = state.dir / "env.json"
-        self.last = self._last()
+        self.before = self._kept()
+        self.last: dict[str, Any] = {}
+        with contextlib.suppress(ValueError):
+            self.last = json.loads(self.before)
         self.folder, at = self._start() if keep else (state.path(cwd or ""), None)
-        self.env = {
+        self.given = {  # by Python
             **os.environ,
             **_venv(),
             "PWD": str(at),
@@ -630,7 +631,11 @@ class Shell(Job):
             "GIT_TERMINAL_PROMPT": "0",
             "LANE_JOB": str(state.dir),
         }
-        self.before = self._kept()
+        self.env = {**self.given}
+        for k, (was, now) in self.last.get("env", {}).items():
+            if self.env.get(k) == was:  # else Python has changed it since
+                self.env.pop(k, None)
+                self.env |= {} if now is None else {k: now}
         super().__init__(name or f"b{n}", path, backgrounded)  # from here on it is in `jobs`
         # of the user: if this process ends, it goes on as theirs in the next one, see Session.by_hand()
         if shown := getattr(turn.hand, "block", None):
@@ -638,15 +643,15 @@ class Shell(Job):
         stdin, held = None, []
         try:
             source = _source(d / f"b{n}.sh", script if script.endswith("\n") else script + "\n", held)
-            env, changes = self._since_last()
             # shell variables, not exported ones: big values are fine and children do not see them
             varsfile = d / f"b{n}.vars"
             given = _source(
                 varsfile,
-                "\n".join([*changes, *(f"{k}={shlex.quote(v)}" for k, v in vars.items())]) + "\n",
+                "".join(f"{k}={shlex.quote(v)}\n" for k, v in vars.items()),
                 held,
             )
-            files = [self.shell_env, self.shell_cwd if keep else "", self.codefile, source, given]
+            self.left = d / f"b{n}.left"
+            files = [self.left if keep else "", self.codefile, source, given]
             stdin, feed = _stdin(input, d)
             with (
                 open(self.outfile, "wb") as out,
@@ -662,14 +667,13 @@ class Shell(Job):
                         PRELUDE,
                         "bash",
                         *map(str, files),
-                        "1" if keep else "",
                         *map(str, args),
                     ],
                     stdin=stdin or subprocess.PIPE,
                     stdout=out,
                     stderr=err if split else subprocess.STDOUT,
                     start_new_session=True,
-                    env={**env, "PWD": str(self.folder)},
+                    env={**self.env, "PWD": str(self.folder)},
                     pass_fds=held,
                 )
                 self.pid = self.proc.pid
@@ -735,23 +739,16 @@ class Shell(Job):
             self.cause = cause
             self.stop(quiet=False)
 
-    def _last(self) -> dict[str, str] | None:
-        """The variables and the folder ("PWD") that Python had when the last %%bash cell ended, or None."""
-        with contextlib.suppress(OSError, ValueError):
-            return json.loads(self.shell_base.read_text()) if self.shell_env.exists() else None
-
     def _start(self) -> tuple[Path, str]:
         """(where a %%bash cell starts, where Python is). As with variables, what Python has changed since the last cell counts, else what that left."""
-        was = (self.last or {}).get("PWD")
+        was = self.last.get("python")
         try:
             at = str(state.here())
         except FileNotFoundError:
             if not was:
                 raise
             at = was
-        if at == was and self.shell_cwd.exists():
-            return Path(os.fsdecode(self.shell_cwd.read_bytes()).removesuffix("\n")), at
-        return state.here(), at
+        return Path(self.last["bash"] if at == was and self.last["bash"] else state.here()), at
 
     def _popen(self, command: list[str], **options: Any) -> subprocess.Popen[bytes]:
         """Start it in its folder, or not at all if that is gone: `rm -rf *` was meant for that one."""
@@ -762,32 +759,20 @@ class Shell(Job):
             if self.folder.is_dir():
                 raise
             if self.keep:
-                self.shell_cwd.unlink(missing_ok=True)
+                self._keep(None, self.last["env"])
             raise FileNotFoundError(
                 f"the folder {self.folder} is gone. Nothing was run; the next one starts in {state.here()}"
                 if self.keep
                 else f"there is no folder {self.folder}"
             ) from None
 
-    def _since_last(self) -> tuple[dict[str, str], list[str]]:
-        """(environment to start with, lines that set what Python changed). Bash's own saved state supplies the rest,
-        so that a variable which the last script changed or unset does not come back."""
-        last = self.last
-        if last is None:
-            return self.env, []
-        plain = {k for k in {*self.env, *last} if re.fullmatch(r"[A-Za-z_]\w*", k, re.A) and k not in SPECIAL}
-        lines = [
-            f"export {k}={shlex.quote(v)}" for k, v in self.env.items() if k in plain and last.get(k) != v
-        ]
-        lines += [f"unset -v {k}" for k in last if k in plain and k not in self.env]
-        return {k: v for k, v in self.env.items() if k not in plain}, lines
+    def _kept(self) -> bytes:
+        """What %%bash cells hand on: {"python": its folder, "bash": that of bash, "env": {name: [in Python, in bash]} where they differ}."""
+        return (state.dir / "shell.json").read_bytes() if (state.dir / "shell.json").exists() else b""
 
-    def _kept(self) -> list[bytes]:
-        """Folder and variables that %%bash cells hand on."""
-        return [
-            f.read_bytes() if f.exists() else first
-            for f, first in ((self.shell_cwd, os.fsencode(f"{state.root}\n")), (self.shell_env, b""))
-        ]
+    def _keep(self, folder: str | None, env: dict[str, list[str | None]]) -> None:
+        its = {"python": self.env["PWD"], "bash": folder, "env": env}
+        state.store(state.dir / "shell.json", json.dumps(its).encode(), 0o600)
 
     def _over(self) -> bool:
         return self.proc.poll() is not None
@@ -841,26 +826,20 @@ class Shell(Job):
         if self.outfile != self.path:
             self._merge()
         code = self.proc.wait()
-        folder, env = self._kept()
-        new = {f: f"{f}.{self.pid}" for f in (self.shell_cwd, self.shell_env, self.shell_base)}
         # else another command has changed them meanwhile, or it was killed
-        if (
-            self.keep
-            and folder == self.before[0]
-            and self.before[1] in (b"", env)
-            and os.path.exists(new[self.shell_cwd])
-        ):
-            try:  # all three or none
-                os.stat(new[self.shell_env])
-                with open(
-                    os.open(new[self.shell_base], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w"
-                ) as f:
-                    json.dump(self.env, f)
-                for f in new:
-                    os.replace(new[f], f)
+        if self.left.exists() and self._kept() in (b"", self.before):
+            folder, *rows = os.fsdecode(self.left.read_bytes()).split("\0")
+            now, was = dict(x.split("=", 1) for x in rows if x), self.given
+            try:
+                self._keep(
+                    folder.removesuffix("\n"),
+                    {k: [was.get(k), now.get(k)] for k in {*was, *now} - SPECIAL if was.get(k) != now.get(k)},
+                )
             except OSError:
                 self.forgot = True
-        for f in (*new.values(), f"{new[self.shell_env]}.new"):
+        elif os.path.exists(f"{self.left}.new"):  # there was no room for it
+            self.forgot = True
+        for f in (self.left, f"{self.left}.new"):
             with contextlib.suppress(OSError):
                 os.unlink(f)
         self._ended(code if code >= 0 else 128 - code)

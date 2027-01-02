@@ -9,6 +9,8 @@ from conftest import linux, pythons
 from test_review_supervisor import cell, texts
 from test_supervisor import Ui, start, until  # noqa: F401
 
+from lane.core import config
+
 
 @pytest.fixture
 def s(lane):
@@ -205,3 +207,39 @@ def test_a_file_is_whole_after_a_full_disk(s, tmp_path):
     assert "OSError" in s.py(FULL.format(1000, "show('a.png')"))
     s.py("show('a.png')")
     assert [f.read_bytes() == data for f in (s.dir / "images").iterdir()] == [True]
+
+
+async def test_the_agents_of_a_copied_project_work_in_the_copy(start, tmp_path):  # noqa: F811
+    """Also one with a worktree of its own, once git knows of the copy: until then a commit there would go to the original."""
+    spawn = "a = agent('go', name='kid'); b = agent('go', name='tree', worktree=True)"
+    sup = await start({"main": [{"python": spawn}, "ok"], "kid": ["ok"], "tree": ["ok"]})
+
+    def git(script, at):
+        return subprocess.run(script, shell=True, cwd=at, check=True, capture_output=True, text=True).stdout
+
+    git(
+        "git init -q . && echo one > a.txt && git add a.txt && git -c user.name=a -c user.email=a@b commit -q -m x",
+        sup.root,
+    )
+    s, ui = sup.new(), await Ui.open(sup)
+    await talk(ui, s, "go")
+    await until(lambda: all("ok" in texts(sup.sessions[n]) for n in ("kid", "tree")))
+    assert not git("git status --short", sup.root)  # git sees none of it
+    git("echo new > b.txt; git stash -u -q; git clean -fdq; git add -A", sup.root)
+    assert not git("git diff --cached --name-only", sup.root) and (s.dir / "messages.jsonl").exists()
+    await sup.close()
+    git(f"cp -a . {tmp_path}/copy", sup.root)
+    config.sessions(tmp_path / "copy", own=True)
+    here = {"python": "open('here', 'w').close()"}
+    sup = await start({"kid": [here, "done"], "tree": [here, "done"]}, at=tmp_path / "copy")
+    sup.reopen()
+    ui = await Ui.open(sup)
+    ui.send("user", session="kid", text="work"), ui.send("user", session="tree", text="work")
+    await until(lambda: "done" in texts(sup.sessions["kid"]))
+    tree = sup.sessions["tree"]
+    await until(lambda: any("git worktree repair" in x for x in texts(tree, "notice")))
+    git(f"git worktree repair {tree.root}", sup.root)
+    ui.send("user", session="tree", text="work")
+    await until(lambda: "done" in texts(tree))
+    made = sorted(str(f.relative_to(tmp_path)) for f in tmp_path.rglob("here"))
+    assert made == ["copy/.lane/trees/main-tree/here", "copy/here"]

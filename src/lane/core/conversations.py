@@ -18,6 +18,11 @@ from typing import Any, TypedDict
 from .box import open_own
 
 FILE = "conversations.json"
+FORMAT = 1  # of all that is in .lane/s. Who changes it writes a script that ports what is there
+
+
+class NewerError(RuntimeError):
+    """A later lane has written these conversations. This one would take away what it does not know."""
 
 
 class Conversation(TypedDict):
@@ -137,6 +142,10 @@ class Conversations:
                 raise
         if not isinstance(kept, dict):
             kept, self.damaged = {}, True
+        if isinstance(n := kept.get("format"), int) and n > FORMAT:
+            raise NewerError(
+                f"a newer lane has written the conversations in {self.there} (format {n}, this one knows {FORMAT}). Nothing was changed. `uv tool upgrade lane` updates it"
+            )
         known = kept.get("conversations")
         known = known if isinstance(known, dict) else {}
         out: dict[Folder, Conversation] = {}
@@ -167,7 +176,7 @@ class Conversations:
     def _write(self, all_: dict[Folder, Conversation], last: Folder | None) -> None:
         """A line for each, so that it can be read and searched. What was there stays until all of the new one is on disk."""
         rows = ",\n".join(f"  {json.dumps(f)}: {json.dumps(c, ensure_ascii=False)}" for f, c in all_.items())
-        text = f'{{"last": {json.dumps(last)}, "conversations": {{\n{rows}\n}}}}\n'
+        text = f'{{"format": {FORMAT}, "last": {json.dumps(last)}, "conversations": {{\n{rows}\n}}}}\n'
         new = self.there / f"{FILE}.new"
         with open_own(new, "w", Path(os.path.realpath(self.there))) as f:
             f.write(text)

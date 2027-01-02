@@ -103,7 +103,7 @@ async def start(tmp_path, monkeypatch):
 
     monkeypatch.setattr(sv.Supervisor, "_save", saved)
 
-    async def go(scripts=None, **settings):
+    async def go(scripts=None, at=root, **settings):
         scripts = scripts or {}
 
         async def model(s, body, emit):
@@ -118,7 +118,7 @@ async def start(tmp_path, monkeypatch):
             return reply(step)
 
         given = {"python": [sys.executable], **settings}
-        sup = sv.Supervisor(root, given, ask_model=model, socket=tmp_path / f"{len(made)}.sock")
+        sup = sv.Supervisor(at, given, ask_model=model, socket=tmp_path / f"{len(made)}.sock")
         await sup.start()
         made.append(sup)
         return sup

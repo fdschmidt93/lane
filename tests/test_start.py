@@ -232,7 +232,8 @@ async def test_tab_goes_round(ui):  # noqa: F811
     y = app.log_view.scroll_y
     await pilot.press("escape")
     await settle(pilot)
-    assert app.typing and app.log_view.scroll_y == y and "ctrl+end latest" in seen(app)
+    await until(lambda: "ctrl+end latest" in seen(app))
+    assert app.typing and app.log_view.scroll_y == y
     await pilot.press("tab")
     assert app.here() is app.widget(app.top()[0]) and app.here().data["id"] != "b29"
     await pilot.press("escape", "x")

@@ -777,7 +777,7 @@ class Session:
                     }
                 )
                 s.send("message", message=turn.messages[-1])
-                for f in ("cells.jsonl", "known.jsonl", "cwd", "env.sh", "env.json"):
+                for f in ("cells.jsonl", "known.jsonl", "shell.json"):
                     if (src / f).exists():
                         shutil.copy(src / f, s.dir)  # for its own forks, and when it is restarted
         if fork and not works and not self.conf.get("aside"):
