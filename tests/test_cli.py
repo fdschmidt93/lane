@@ -570,7 +570,7 @@ def test_every_lane_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
     t = Term(["-r"], root, os.environ)
     t.until("esc close")
     assert asyncio.run(cli.sandbox_of(cli.find(root))) == "on"
-    t.type("\x1b"), t.until("asleep"), t.type("\x03\x03"), t.end()
+    t.type("\x1b"), t.until("ctrl+l model"), t.type("\x03\x03"), t.end()
     assert not cli.find(root) and cli.config.sandbox(root) == "on"
 
 

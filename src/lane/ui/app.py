@@ -1016,6 +1016,11 @@ class Log(VerticalScroll):
         self.watch_virtual_size()
         self.app.call_after_refresh(self.app.pane.share)
 
+    def anchor(self, anchor: bool = True) -> None:
+        """Textual finds the end with the next layout, and what has come while you read may have had its own already."""
+        super().anchor(anchor)
+        self.refresh(layout=True)
+
     def _check_anchor(self) -> None:
         if not self.app.below:  # else this is only the end of what is loaded
             super()._check_anchor()

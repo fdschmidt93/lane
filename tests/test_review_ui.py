@@ -19,6 +19,7 @@ from test_supervisor import until
 from textual._context import active_app
 from textual.events import Key, MouseScrollDown, MouseScrollUp
 from textual.keys import _character_to_key
+from textual.widgets import Static
 from textual.widgets._toast import ToastRack
 
 from lane.ui import api
@@ -1491,6 +1492,21 @@ async def test_a_reply_without_an_answer(ui):
     fake.block(kind="text", state="done", reasoning="Now I write it.", final=True)
     await until(lambda: seen(app).count("thought: Now") == 2 and "no answer" in seen(app))
     assert seen(app).count("no answer") == 1
+
+
+async def test_what_comes_while_you_stand_in_a_short_conversation_is_seen(ui):
+    """It is laid out before the view holds on to its end again."""
+    fake, app, pilot = await ui()
+    fake.block(kind="tool", tool="bash", args={"script": "ls"}, state="done", output="a")
+    await until(lambda: app.items())
+    await settle(pilot)
+    view = app.log_view
+    view.release_anchor()
+    app.rest = time.monotonic() + 9  # flush() waits
+    await view.query(Turn).last().mount(Static("one\ntwo\nthree"))
+    await settle(pilot)
+    app.rest = 0
+    await until(lambda: "three" in seen(app), 2)
 
 
 async def test_many_keys_at_once_are_no_silence(ui):
