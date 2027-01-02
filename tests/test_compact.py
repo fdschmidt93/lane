@@ -293,8 +293,8 @@ me.copy_of("attention"); bg(bash, 'sleep 30', name='ticker'); None""")
     for made in (
         "check(path, strict=False)  # Does it hold?",
         "got0: list[int] (1)",
-        "on job.exit: told",
-        "hook answer: plain",
+        "rule told (on job.exit)",
+        "hook plain (on answer)",
         ".lane/s/main/live/attention.py",
         "running now: ticker (job)",
     ):

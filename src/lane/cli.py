@@ -193,9 +193,9 @@ async def serve(root: Path, opts: dict[str, Any]) -> dict[str, Any] | None:
             if time.time() - alone > ALONE:
                 await sup.close()
         # the same process goes on, so its entry stays: whoever waits for it sees that it is there
-        return {"given": sup.given, "resume": True, "socket": str(sup.socket)} if sup.again else None
+        return {"given": sup.given, "resume": True, "socket": str(sup.socket)} if sup.starts_again else None
     finally:
-        if not sup.again:
+        if not sup.starts_again:
             with contextlib.suppress(OSError):
                 entry.unlink()
 

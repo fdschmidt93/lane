@@ -623,7 +623,7 @@ class Supervisor:
         # while several open or end: whether the list has changed, see _as_one()
         self.moving: list[bool] = []
         self.socket = Path(socket) if socket else run / f"{os.getpid()}-{self.run_id}.sock"
-        self.again = False  # whether lane starts again when this is over
+        self.starts_again = False  # whether lane starts again when this is over
         self.taken: dict[str, Handed] = {}  # {folder: what the lane before this one has handed over}
 
     # -- life ------------------------------------------------------------------------------------------
@@ -791,7 +791,7 @@ class Supervisor:
             s.handed = self._hand_over(s) if not ((top := self.top(s)).host or top.editor) else None
         its = {s.dir.name: s.handed for s in self.sessions.values() if s.handed}
         self._replace(self.home / "s" / HANDED, json.dumps({"spent": self.spent, "sessions": its}).encode())
-        self.again = True
+        self.starts_again = True
         await self.close()
 
     def _hand_over(self, s: Session) -> Handed:
@@ -835,7 +835,7 @@ class Supervisor:
         return self._close()
 
     async def _close(self) -> None:
-        self.tell_clients("ending", again=self.again)
+        self.tell_clients("ending", again=self.starts_again)
         for a in list(self.asks.values()):
             if not a["session"] and not a["answer"].done():  # of an MCP server; those of agents end with them
                 a["answer"].set_result(None)
