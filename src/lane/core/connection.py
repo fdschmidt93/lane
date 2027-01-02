@@ -387,6 +387,11 @@ class Client:
             ended["new"] = new.name
         return ended
 
+    def do_beside(self, m: Request) -> dict[str, list[str]]:
+        """What ends with these agents, as their processes do."""
+        its = [s for n in m["names"] if (s := self.sup.sessions.get(n))]
+        return {"jobs": [x for s in its for x in self.sup.beside(s)]}
+
     async def do_bring(self, m: Request) -> dict[str, str]:
         """List one again that was closed."""
         if (s := self.sup._session(m["name"])) and s.over and s.closing != "asleep":

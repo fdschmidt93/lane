@@ -18,7 +18,7 @@ from rich.padding import Padding
 from rich.syntax import Syntax
 from rich.text import Text
 
-from lane.client import STANDS, asleep
+from lane.client import STANDS, asleep, stands
 from lane.core.config import LEVELS, SETTINGS
 from lane.core.wire import BlockInfo, SessionInfo
 from lane.live import charts
@@ -520,7 +520,13 @@ def status() -> Text:
     works, began, what = (
         s["status"] == "working",
         s["since"],
-        waits(s) if s["status"] == "background" else "asleep" if asleep(s) else s["status"],
+        waits(s)
+        if s["status"] == "background"
+        else "asleep"
+        if asleep(s)
+        else "cut off"
+        if s.get("cut")
+        else s["status"],
     )
     if not works and (b := at_work()):
         works, began, what = True, b.get("time"), "working"
@@ -529,8 +535,8 @@ def status() -> Text:
         out.append(f"? {s['name']} asks you", "yellow")
     else:
         out.append(
-            f"{STANDS['working' if works else s['status']][0]} {s['name']} {what}{since}",
-            "yellow" if works else "red" if "error" in s else "green",
+            f"{STANDS['working' if works else stands(s)][0]} {s['name']} {what}{since}",
+            "yellow" if works else "red" if "error" in s else "yellow" if s.get("cut") else "green",
         )
         if works and (silent := quiet(s["name"])):
             out.append(f"  {silent}", "yellow")

@@ -1,6 +1,6 @@
 # Tables, charts and the pane
 
-What you or an agent show with a name is kept in the pane, and follows its file. The line `pane` below the message box lists it, in colour and first what you have not seen yet.
+What you or an agent show with a name is kept in the pane, and follows its file. The line `pane` below the message box lists it, in colour what you have not seen yet.
 `↓` and `Enter` open it in the place of the conversation, and you can write meanwhile. What an agent shows without a name stands in the conversation.
 
 | You write | |

@@ -48,6 +48,11 @@ STANDS = {
 }
 
 
+def stands(s: SessionInfo) -> str:
+    """One of these. An agent that only the end of lane has cut off goes on with a message, as a paused one."""
+    return "paused" if s.get("cut") else s["status"]
+
+
 def fresh(s: SessionInfo) -> bool:
     """Has it ended, and you have not seen it yet?"""
     return (s.get("done_at") or 0) > s.get("seen", 0)

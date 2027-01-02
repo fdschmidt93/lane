@@ -19,7 +19,7 @@ from rich.padding import Padding
 from rich.text import Text
 
 from lane import client
-from lane.client import STANDS, asleep, fresh, numbered
+from lane.client import STANDS, asleep, fresh, numbered, stands
 from lane.core.wire import BlockInfo, Request, SessionInfo
 from lane.ui.api import app, command, dock, key, link, on, panel, render
 from lane.ui.app import LEVELS
@@ -114,7 +114,7 @@ def kind(s: SessionInfo) -> str:
         return "asks"
     if s["status"] == "background" and still(s):
         return "idle"
-    return "working" if s["status"] in ("starting", "frozen", "background") else s["status"]
+    return "working" if s["status"] in ("starting", "frozen", "background") else stands(s)
 
 
 def took(s: SessionInfo) -> str:
@@ -140,7 +140,7 @@ def level(s: SessionInfo) -> tuple[str | None, str]:
 
 def mark(s: SessionInfo) -> Text:
     """The shape says how an agent is, the colour how much it thinks, unless it needs you."""
-    sign, colour = STANDS["asks" if asks(s) else s["status"]]
+    sign, colour = STANDS["asks" if asks(s) else stands(s)]
     return Text(
         f"{sign} ", "bold yellow" if sign == "?" else colour if colour == "red" else level(s)[1] or colour
     )
@@ -187,6 +187,8 @@ def does(s: SessionInfo) -> Text:
     if asleep(s):
         ago, state = used_at(s), Text("cut off", "yellow") if cut_off(s) else Text("asleep", "dim")
         return state.append(f" · {span(time.time() - ago)}" * bool(ago), "dim")
+    if s.get("cut"):
+        return Text("cut off", "yellow").append("; write to it to go on", "dim")
     if status == "failed":
         return Text(plain(s.get("report")) or "failed", "red")
     if status in ("done", "stopped"):
@@ -295,7 +297,7 @@ def details(s: SessionInfo, mates: Iterable[SessionInfo] = ()) -> list[Text]:
     """Three lines about the selected agent."""
     asked, failed, blocks = (
         asks(s),
-        s["status"] == "failed" or "error" in s,
+        stands(s) == "failed" or "error" in s,
         app.blocks.get(s["name"], {}).values(),
     )
     calls = sum(b["kind"] == "tool" for b in blocks)
@@ -469,7 +471,10 @@ def closed(rows: Rows, room: int) -> Text:
     teams = [t for t in teams if t[0]["parent"] not in inside]  # those below others are counted with them
     for s, depth in rows:
         k = kind(s)
-        k = "seen" if k == "failed" and not fresh(s) else k
+        if k == "failed" and not fresh(s):
+            k = "seen"
+        elif s.get("cut") and not fresh(s):
+            k = "cut"
         k = (
             "background" if k == "working" and s["status"] == "background" else k
         )  # it waits, and has that sign
@@ -549,7 +554,7 @@ def closed(rows: Rows, room: int) -> Text:
     if not (teams or names.get("working") or names.get("background") or names.get("waiting")) and (
         rest := [
             f"{len(kinds[k])} {what}"
-            for k, what in (("seen", "failed"), ("stopped", "stopped"), ("done", "done"))
+            for k, what in (("seen", "failed"), ("cut", "cut off"), ("stopped", "stopped"), ("done", "done"))
             if k in kinds
         ]
     ):
@@ -623,18 +628,15 @@ def row(
     keys["@"] = "write", lambda: mention(s["name"])
     if app.said(s["name"]):
         keys["ctrl+x"] = "copy answer", lambda: app.copy_answer(s["name"])
-    if busy(s) or at_work:
+    if busy(s) or at_work or not s.get("parent") and s.get("alive"):
         keys["delete"] = (
-            "stop" + (f" with its {at_work} agent{'s' * (at_work > 1)}" if at_work else ""),
-            lambda: end([s["name"]], s["name"]),
-        )
-    elif not s.get("parent") and s.get("alive"):
-        keys["delete"] = (
-            "stop" + ", its variables go" * s.get("variables", False),
+            "stop"
+            + (f" with its {at_work} agent{'s' * (at_work > 1)}" if at_work else "")
+            + ", its variables go" * (not s.get("parent") and s.get("variables", False)),
             lambda: end([s["name"]], s["name"]),
         )
     else:
-        keys["delete"] = "close", lambda: shut(s["name"])
+        keys["delete"] = "close", lambda: shut_sure([s["name"]])
     return {
         "id": s["name"],
         "text": text,
@@ -762,7 +764,9 @@ def started(rows: Rows) -> dict[str, list[SessionInfo]]:
 def needs(s: SessionInfo) -> str | None:
     """What it needs of you: that you answer, look at its failure, or let it go on. None if nothing."""
     k = kind(s)
-    return k if k in ("asks", "paused") or k == "failed" and fresh(s) else None
+    return (
+        k if k in ("asks", "paused") and not s.get("cut") or k in ("failed", "paused") and fresh(s) else None
+    )
 
 
 def shows(s: SessionInfo) -> bool:
@@ -1427,7 +1431,11 @@ async def close(args: str) -> None:
     names = [x.lstrip("@") for x in args.replace(",", " ").split()] or [app.current]
     if unknown := [n for n in names if n not in app.sessions]:
         raise RuntimeError(f"no agent {unknown[0]}; there are {', '.join(app.known())}")
-    if await sure(names, " ".join(names), f"/close {args}".strip()):
+    await shut_sure(names, f"/close {args}".strip())
+
+
+async def shut_sure(names: Sequence[str], line: str = "") -> None:
+    if await sure(names, " ".join(names), line):
         await shut(*names)
 
 
@@ -1503,7 +1511,7 @@ async def sure(names: Sequence[str], asked: str, line: str = "") -> bool:
     """Whether to end these and all below them. One press ends one agent; if more is lost with it, it says so, and a second one for
     what was `asked` does it."""
     gone = [*names, *more(names)]
-    jobs = [first(j["name"]) for n in gone for j in app.sessions[n].get("jobs") or []]
+    jobs = [*map(first, (await app.ask("beside", names=gone))["jobs"])]
     top = client.origin(names[0], app.sessions)
     few = len(gone) < 2 or {*gone} <= {*re.findall(r"[\w-]+", line)}  # you have typed each of them
     if few and not jobs or await app.again.pressed(("end", app.origin(), asked)):

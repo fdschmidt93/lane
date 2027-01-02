@@ -231,11 +231,16 @@ async def test_agents_that_have_started_each_other(start):  # noqa: F811
 
 async def test_what_would_be_lost_is_said_before(start):  # noqa: F811
     """Variables at the key, which needs one press; a job asks for a second one. Once it sleeps nothing can be lost."""
-    sup = await start({n: ["ok"] * 3 for n in ("main", "calc", "train")})
+    sup = await start({n: ["ok"] * 3 for n in ("main", "calc", "train", "left", "look")})
     sup.new()
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "hello")
-        for name, code in (("calc", "x = 6 * 7"), ("train", "bg(bash, 'sleep 60')")):
+        for name, code in (
+            ("calc", "x = 6 * 7"),
+            ("train", "bg(bash, 'sleep 60')"),
+            ("left", "bash('nohup sleep 61 >/dev/null 2>&1 &')"),
+            ("look", "loop.timer(60, print)"),
+        ):
             await say(app, pilot, f"/new {name}")
             await until(lambda n=name: app.current == n and app.session and app.session["status"] == "idle")
             await say(app, pilot, "hello")
@@ -257,6 +262,11 @@ async def test_what_would_be_lost_is_said_before(start):  # noqa: F811
         await until(lambda: time.monotonic() - app.again.when > app.again.HELD)  # else it is a key held down
         await pilot.press("enter")
         await until(lambda: not sup.sessions["train"].running)
+        await until(lambda: sup.beside(sup.sessions["left"]) and app.sessions["look"]["timers"])
+        for name, what in (("left", "nohup sleep 61"), ("look", "a timer")):
+            await say(app, pilot, f"/close {name}")
+            await until(lambda w=what: any("its job" in x and w in x for x in told(app)))
+            assert name in sup.sessions and sup.sessions[name].running
         before = len(told(app))
         await say(app, pilot, "/close train")
         await until(lambda: "train" not in sup.sessions)
@@ -559,3 +569,24 @@ async def test_one_without_a_word_leaves_no_folder(start):  # noqa: F811
     await until(lambda: s.status == "idle" and s.begun)
     await sup.close()
     assert not s.dir.exists()
+
+
+async def test_an_agent_that_the_end_of_lane_cut_off_has_not_failed(start):  # noqa: F811
+    """It stands there as one that goes on with a message, and @all reaches it."""
+    script = {"main": [SPAWN, "both at work"] + ["ok"] * 9, "review": [LOOP], "db": [LOOP]}
+    sup = await start(script)
+    sup.new()
+    ui = await Ui.open(sup)
+    ui.send("user", session="main", text="go")
+    await until(lambda: all(n in sup.sessions and sup.sessions[n].busy for n in ("review", "db")))
+    await sup.close()
+    sup = await start({n: ["I go on"] * 9 for n in script})
+    sup.reopen()
+    async with Run(sup) as (app, pilot):
+        await until(lambda: {"review", "db"} <= {*app.sessions})
+        await say(app, pilot, "/agents")
+        await until(lambda: "cut off" in dock(app))
+        assert "failed" not in dock(app) and "✗" not in dock(app)
+        await pilot.press("escape")
+        await say(app, pilot, "@all go on")
+        await until(lambda: all("go on" in texts(sup.sessions[n], "user") for n in ("review", "db")))

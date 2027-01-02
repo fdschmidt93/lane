@@ -79,6 +79,7 @@ class Fake:
             "was": [],
             "tags": [],
             "report": "",
+            "cut": False,
             "began": None,
             "folder": name,
             "done_at": None,
@@ -113,7 +114,9 @@ class Fake:
                 self.sessions[m["session"]]["seen"] = m["done_at"]
                 self.send("session", session=self.sessions[m["session"]])
             elif m.get("rid"):
-                self.send("answer", rid=m["rid"], **self.answers.get(m["op"], {}))
+                its = [j["name"] for n in m.get("names") or () for j in self.sessions[n]["jobs"]]
+                known = {"beside": {"jobs": its}, **self.answers}
+                self.send("answer", rid=m["rid"], **known.get(m["op"], {}))
                 if m["op"] == "leave" and not m.get("dry"):
                     break
         w.close()
@@ -1964,8 +1967,8 @@ async def test_data_in_one_line_does_not_fill_the_conversation(ui):
     fake, app, pilot = await ui()
     fake.block(kind="diff", path="a.json", diff="@@ -0,0 +1 @@\n+" + "[1, 2], " * 5000)
     fake.block(kind="user", text="after")
-    await until(lambda: "after" in seen(app))
-    assert "more characters" in seen(app) and app.log_view.max_scroll_y < 40
+    await until(lambda: "after" in seen(app) and "more characters" in seen(app))
+    assert app.log_view.max_scroll_y < 40
 
 
 async def test_keys_ahead_of_a_dialog_are_for_the_dialog(ui):

@@ -48,6 +48,7 @@ class SessionInfo(TypedDict, total=False):
     was: list[str]
     tags: list[str]
     report: str
+    cut: bool  # it failed only because lane ended: a message goes on with it
     data: str | None  # only with `agents`, where the report is whole
     began: float | None
     done_at: float | None

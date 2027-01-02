@@ -400,6 +400,7 @@ class Session:
             "was": self.was,
             "tags": self.conf.get("tags") or [],
             "report": (self.report or "")[:300],
+            "cut": self.status == "failed" and self.report == CUT_OFF,
             "began": self.began,
             "done_at": self.ended,
             "seen": self.seen,
@@ -407,7 +408,10 @@ class Session:
             "variables": self.running and self.variables,
             **(
                 {"error": self.report or self.failed or "", "trouble": self.trouble}
-                if self.status == "failed" or self.failed and self.status in ("idle", "starting")
+                if self.status == "failed"
+                and self.report != CUT_OFF
+                or self.failed
+                and self.status in ("idle", "starting")
                 else {}
             ),
         }
@@ -2119,8 +2123,8 @@ class Supervisor:
         return out
 
     def beside(self, s: Session) -> list[str]:
-        """What would end with its process though no turn runs: its jobs, and what its commands have left. In a turn they may still be at work, which counts as that."""
-        names = [j["name"] for j in s.jobs]
+        """What would end with its process though no turn runs: its jobs and timers, and what its commands have left. In a turn they may still be at work, which counts as that."""
+        names = [*(j["name"] for j in s.jobs), *["a timer"] * s.timers]
         left = {} if s.busy else {rec["pid"]: rec for _, rec in self._commands_of(s)}
         return [*names, *(_script(rec) for rec in left.values() if rec["name"] not in names)]
 

@@ -1640,6 +1640,8 @@ async def test_the_list_beside_a_pane_in_a_low_window(ui, tmp_path):  # noqa: F8
         await pilot.resize_terminal(*size)
         await until(lambda size=size: app.size == size and "line 49" in seen(app))
         await pilot.press("down")
+        await until(lambda: app.query_one(Dock).at == ("pane", "n1"))  # where you are
+        await pilot.press("home")
         for row in app.query_one(Dock).rows:
             part, its = row["id"]
             name = "log" if part == "pane" else its.split("#")[-1] if isinstance(its, str) else its[1]

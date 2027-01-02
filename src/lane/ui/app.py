@@ -834,6 +834,9 @@ class Prompt(TextArea):
             self.holding = False
         if await self.app.late(self, event):
             return
+        if event.key in ("backspace", "delete") and self.app.again.elsewhere(self):
+            event.prevent_default(), event.stop()
+            return
         self.app.alive()  # thousands of keys that wait leave no time for tick()
         self.keys = self.keys[1], event.key
         if event.key in ("enter", "tab"):
@@ -1734,6 +1737,8 @@ class LaneApp(ground.Grounded):
                 and (a.agent, a.name) == (session, b["pane"])
             ):
                 self.pane.asked = None
+                if self.pane.large:  # the conversation, which says it, is covered
+                    self.notify(f"there is no file or panel {a.name}", severity="error", markup=False)
             if new and b.get("state") != "gone":
                 self.pane.shown(b["id"])
             return
@@ -3588,6 +3593,11 @@ class LaneApp(ground.Grounded):
         """Something for you: if the terminal is not in front, the desktop says so."""
         if not self.app_focus:
             desktop.send(f"{title} · {self.root.name}", text, urgent, self.to_terminal)
+
+    def action_open_pane(self, id: str) -> None:
+        """A click on its name."""
+        if t := self.pane.tiles.get(id):
+            self.pane.open_tile(t)
 
     def action_command(self, line: str) -> None:
         """What a link() runs."""

@@ -6,7 +6,7 @@ import asyncio
 import time
 
 from test_pane import JOBS, into, table
-from test_review_ui import seen, settle, ui, until  # noqa: F401
+from test_review_ui import burst, seen, settle, ui, until  # noqa: F401
 from test_supervisor import Ui, start  # noqa: F401
 from test_ui import Run, say
 from textual import events
@@ -276,11 +276,9 @@ async def test_backspace_closes_a_table_that_you_do_not_search(ui):  # noqa: F81
     await until(lambda: "p1" in app.pane.tiles)
     await settle(pilot)
     text = next(part[1] for part in app.query_one("#dock").parts if "jobs" in str(part[1]))
-    app.run_command(
-        next(s.style.meta["@click"] for s in text.spans if getattr(s.style, "meta", None))[
-            len("app.command('") : -2
-        ]
-    )
+    click = next(s.style.meta["@click"] for s in text.spans if getattr(s.style, "meta", None))
+    await app.run_action(click)
+    assert not fake.of("show")  # which is for a file
     await until(lambda: app.pane.large)
     for key in ("a", "backspace", "backspace", "backspace"):
         await pilot.press(key)
@@ -288,3 +286,58 @@ async def test_backspace_closes_a_table_that_you_do_not_search(ui):  # noqa: F81
     app.again.last = None  # a while later
     await pilot.press("backspace")
     await until(lambda: not app.pane.large)
+
+
+async def test_one_that_is_taken_away_while_you_are_in_it_stays(ui):  # noqa: F811
+    """What you type is no message then. It goes when you leave it, and a plugin that fails for a moment changes nothing."""
+    ui.fake.root.joinpath(".lane/ui").mkdir(exist_ok=True)
+    ui.fake.root.joinpath(".lane/ui/f.py").write_text(
+        "from lane.ui.api import app, panel\n@panel('gpus')\ndef gpus(): return app.state.get('gpus')\n"
+    )
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(**table(JOBS, id="p1", pane="jobs"))
+    await into(app, pilot, "p1")
+    await pilot.press(*"tr")
+    fake.block(kind="", state="gone", id="p1", pane="jobs")
+    await until(lambda: "gone" in str(app.pane.large.head.content))
+    await pilot.press(*"ain", "enter")
+    assert app.pane.large.table.query_ == "train" and not fake.of("user")
+    await pilot.press("escape", "escape")
+    await until(lambda: not app.pane.tiles and app.typing)
+    fake.send("ui.set", session="main", name="gpus", value="81 %")
+    await into(app, pilot, "panel-gpus")
+    fake.send("ui.set", session="main", name="gpus", value=None)
+    await until(lambda: "gone" in str(app.pane.large.head.content))
+    fake.send("ui.set", session="main", name="gpus", value="82 %")
+    await until(lambda: "gone" not in str(app.pane.large.head.content) and "82 %" in seen(app))
+
+
+async def test_a_key_that_closes_one_does_nothing_in_the_message(ui):  # noqa: F811
+    """While you still hold it down."""
+    fake, app, pilot = await ui(size=(100, 30))
+    fake.block(kind="say", md="text", id="p1", pane="note")
+    await until(lambda: "p1" in app.pane.tiles)
+    app.query_one("#prompt").text = "a draft"
+    await into(app, pilot, "p1")
+    burst(app, *["backspace"] * 8)
+    await settle(pilot)
+    assert not app.pane.large and app.written == "a draft"
+    app.query_one("#prompt").move_cursor((0, 7))
+    app.again.last = None  # a while later
+    burst(app, *["backspace"] * 2)
+    await until(lambda: app.written == "a dra")
+
+
+async def test_what_was_shown_under_the_name_of_a_file(start):  # noqa: F811
+    """/show opens it again, and does not take the file that is not there in its place."""
+    sup = await start({"main": [{"python": "show([{'lr': 1}], 'best.csv')"}, "ok"]})
+    s = sup.new()
+    async with Run(sup) as (app, pilot):
+        await say(app, pilot, "go")
+        await until(lambda: s.status == "idle" and app.pane.listed, 15)
+        app.run_command("/show best.csv")
+        await until(lambda: app.pane.large)
+        await settle(pilot, 1)
+        assert app.pane.large.table.rows == [[1]]
+        app.run_command("/show nothing-here")
+        await until(lambda: any("nothing-here" in n.message for n in app._notifications), 9)

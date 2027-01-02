@@ -874,6 +874,8 @@ async def test_tiles_come_go_and_change_their_kind(ui):  # noqa: F811
     await until(lambda: "4 rows" in seen(app))
     for id in ("p1", "p2"):
         fake.block(kind="", id=id, pane="x", state="gone")
+    await until(lambda: [*app.pane.tiles] == ["p1"])  # the open one, until you leave it
+    await pilot.press("escape")
     await until(lambda: not app.pane.tiles and app.typing)
     assert not app.query_one("#pane").display and not app.told
 

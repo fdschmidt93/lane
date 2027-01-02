@@ -30,12 +30,21 @@ class Again:
         self.when = 0.0
         self.last: Key | None = None
         self.held = self.soon = False  # the same key came just before
+        self.where: object = None  # what had the keys when this one was pressed first
+        self.times = 0  # how often it has come since, each time soon after the last
 
-    def key(self, event: Key) -> None:
+    def key(self, event: Key, where: object) -> None:
         """Every key that is pressed, and each time that one repeats itself while it is held down."""
         last, self.last = self.last, event
         since = event.time - last.time if last is not None and last.key == event.key else 9
         self.held, self.soon = since < self.HELD, since < 1
+        self.times = self.times + 1 if self.soon else 0
+        if not self.soon:
+            self.where = where
+
+    def elsewhere(self, here: object) -> bool:
+        """Is this a key that is still held down since it did something in another place, as it closed a panel? It means nothing here."""
+        return self.where is not here and (self.held or self.times == 1)
 
     def __call__(self, what: object) -> bool:
         """Is this the second time?"""
