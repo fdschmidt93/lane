@@ -383,9 +383,7 @@ class Session:
             if past.name_in(turn.messages) not in (s.id, None):
                 text += f"\n{past.NAMED.format(new=s.id)}"
             # it may be at rest and wait for one of them
-            self.of_itself(
-                text, wake=self.conf.get("wake", False) or self.conf.get("timers", 0) > len(s.loop.timers)
-            )
+            self.of_itself(text, wake=self.conf.get("wake", False))
         yours = {b["job"]: b for b in self.conf.get("yours") or ()}
         for j in jobs.adopt({k: b["id"] for k, b in yours.items()}, self.conf.get("lost") or ()):
             if j.block:
@@ -440,6 +438,8 @@ class Session:
                     self.state.parent = m["name"]
                 elif op == "left":  # an agent of this one has another parent now
                     agents.left(m["name"])
+                elif op == "followed":  # names of events that other agents want to hear of this one
+                    self.state.followed = m["events"]
                 elif op == "renamed":
                     agents.renamed(m["old"], m["new"])
                 elif op == "news":  # what the process before this one had not read
@@ -457,7 +457,9 @@ class Session:
                         )
                     )
                 elif op == "event":
-                    if m["event"] == "ui.error":
+                    if m.get("of"):  # of another agent, see Agent.on()
+                        pass
+                    elif m["event"] == "ui.error":
                         attention.put(
                             f"[{m['fields'].get('text')}]",
                             wake=turn.engine["busy"],
@@ -471,7 +473,7 @@ class Session:
                         r["on"] == "ui.look" for r in s.loop.rules
                     ):  # the user has typed /look
                         api.hold(f"[What the user sees:]\n{m['fields']['text']}")
-                    self.given.append(s.loop.emit(m["event"], **(m.get("fields") or {})))
+                    self.given.append(s.loop.emit(m["event"], _of=m.get("of"), **(m.get("fields") or {})))
                 elif op == "command":
                     turn.engine["halted"] = False  # it may start a turn, or something that will
                     self.apart(self.command, m, counts=m)
@@ -538,7 +540,7 @@ class Session:
 
     def picture(self) -> dict[str, Any]:
         """How things stand here. `heard`: the last request that nothing here has still to begin with, so what it came to shows in the rest."""
-        from lane.live import attention, turn
+        from lane.live import attention, me, turn
 
         api = self.api
         loop = self.state.loop
@@ -556,7 +558,7 @@ class Session:
             **self.beside(),
             "quiet": any(j.quiet for j in api.jobs.running()),
             "timers": len(loop.timers),
-            "rules": len(loop.rules),
+            "made": me.set_up(),
         }
 
     def failed(self, op: str, e: BaseException) -> None:

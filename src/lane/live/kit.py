@@ -96,13 +96,14 @@ Attributes of each Agent:
     .messages: list[dict]  # its conversation; .history also has what was compacted away
     .cells: list[str]  # the code of its earlier cells; each has .run()
     .model: str; .thinking: str  # yours can be set
-    .status: str  # "waiting", "starting", "working", "paused", "done" (also all of its agents, jobs and timers), "failed", "stopped", "idle" (of the user, with nothing to do)
+    .status: str  # "waiting", "starting", "working", "paused", "done" (also all of its agents, jobs and timers), "failed", "stopped", "frozen", "idle" (of the user, with nothing to do)
     .report: object  # its last message, or the value for `returns`
     .parent: Agent | None  # who gets its report; can be set for agents below you
     .wait(timeout: float | None = None) -> object  # until it is done; its report
     .tell(text: str) -> None  # steer it, give it more to do, also if it is done or failed, or answer it
     .ask(text: str) -> Job  # .wait() gives the answer; without that it comes as a message, and until then you are not done
     .stop() -> None  # an agent below you, with all agents below it
+    .on(event: str, do: Callable[[Event], object], **fields: object)  # as loop.on(), for what happens in it; it gets no message
 
 Examples:
     for a in lead.agents: a.parent = me  # these go on and report to you, and only the lead is stopped

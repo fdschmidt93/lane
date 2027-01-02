@@ -1263,6 +1263,8 @@ class LaneApp(ground.Grounded):
         ] = []  # the MCP servers that wait for a sign-in: {"name", "provider"}
         self.start, self.stop = 0, 0  # which blocks are loaded
         self.updated = False  # lane's files are others by now than those that run
+        # while lane starts again: how long the file was by then in which it says what it dies of
+        self.anew: int | None = None
         self.stale, self.rest = False, 0  # whether panels have changed; until when nothing is drawn
         # blocks you folded or opened, by id, and turns by Turn.key
         self.folds: dict[str | tuple[str, str], bool] = {}
@@ -1449,15 +1451,30 @@ class LaneApp(ground.Grounded):
                     self.fail("interface", e)
             if self.quitting:
                 break
-            await asyncio.sleep(0.2)
-            try:  # it hangs up on a client that did not read for long, such as one behind an editor
-                self.client = await Client.open(self.socket, "ui", answers=True, window=self.window)
-            except OSError:
+            if not await self.connect():
                 break
             for op, fields in self.unsent:
                 self.client.send(op, **fields)
             self.unsent = []
+            if self.anew is not None:  # its interface may be another one, too
+                return self.reload()
         self.ended()
+
+    async def connect(self) -> bool:
+        """Connect again: lane hangs up on a client that did not read for long, such as one behind an editor. When it starts again, wait as long as its
+        process is there."""
+        here = lambda: any(d["socket"] == str(self.socket) for d in client.running())
+        while True:
+            await asyncio.sleep(0.2)
+            with contextlib.suppress(OSError):
+                self.client = await Client.open(self.socket, "ui", answers=True, window=self.window)
+                return True
+            if self.anew is None or not await asyncio.to_thread(here):
+                return False
+
+    @property
+    def died_of(self) -> Path:
+        return self.home / "s" / "supervisor.err"
 
     def ended(self) -> None:
         if self.quitting and not self.client.ending:
@@ -1490,6 +1507,9 @@ class LaneApp(ground.Grounded):
             + " unexpectedly" * (not ended)
             + f", with {self.ended_with}" * bool(self.ended_with)
         )
+        if self.anew is not None:
+            said = self.died_of.read_bytes()[self.anew :].decode(errors="replace").strip()
+            what = f"lane did not start again: {safe(said.rpartition(chr(10))[2])}"
         if mine or not ended:  # it may have gone before this window knew of any
             what += f"; `lane` goes on with its {its}"
         under = self.lanes and not self.quitting  # not what you have asked for yourself
@@ -1583,6 +1603,9 @@ class LaneApp(ground.Grounded):
             self.stale = True
         elif op == "settings":
             self.take_settings(m["settings"])
+        elif op == "ending" and m.get("again"):
+            self.anew = self.died_of.stat().st_size if self.died_of.exists() else 0
+            self.notify("lane starts again …", timeout=30)
         elif op == "updated":
             self.updated = self.stale = True
         elif op == "gone":

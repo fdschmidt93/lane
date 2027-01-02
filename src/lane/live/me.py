@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import time
 import types
 from collections.abc import Callable
 from pathlib import Path
@@ -86,6 +87,9 @@ class Me(Agent):
     def ask(self, text: str) -> NoReturn:
         raise RuntimeError("this is you: you cannot ask yourself")
 
+    def on(self, event: str, do: object, **fields: object) -> NoReturn:
+        raise RuntimeError("this is you: loop.on(event, do) has your own events")
+
     def tell(self, text: str) -> NoReturn:
         raise RuntimeError(
             "this is you: wake(text) sends yourself a message, me.parent.tell(text) your parent"
@@ -145,6 +149,19 @@ def at_work() -> list[str]:
     ]
 
 
+def set_up() -> dict[str, list[str]]:
+    """What your cells have set up, and no file, so that it ends with this process: what `waits`, timers and rules, and `hooks`. The newest 40 of each."""
+    here = lambda things: [x for x in list(things) if x["src"][0] in (None, "__main__") and not x.get("off")]
+    when = lambda t: (
+        f"every {t['every']:g} s" if t["every"] else time.strftime("at %H:%M:%S", time.localtime(t["at"]))
+    )
+    timers = [f"timer {name_of(t['do'])} ({when(t)})" for t in here(state.loop.timers) if not t.get("fired")]
+    of = lambda r: f" of {r['whose']}" if r.get("whose") else ""
+    rules = [f"rule {name_of(r['do'])} (on {r['on']}{of(r)})" for r in here(state.loop.rules)]
+    guards = [f"hook {name_of(h['do'])} (on {h['on']})" for h in here(hooks.hooks)]
+    return {"waits": timers[-40:] + rules[-40:], "hooks": guards[-40:]}
+
+
 def made() -> list[str]:
     """What you have made yourself besides libraries, which are in the system prompt: the newest 40 of each kind."""
     mine = [
@@ -153,11 +170,7 @@ def made() -> list[str]:
         if k[:1] != "_" and k not in state.given and not isinstance(v, types.ModuleType)
     ]
     code = {k: v for k, v in mine if isinstance(v, (type, types.FunctionType)) and v.__module__ == "__main__"}
-    here = lambda things: [x for x in list(things) if x["src"][0] in (None, "__main__") and not x.get("off")]
-    beside = [f"on {r['on']}: {name_of(r['do'])}" for r in here(state.loop.rules)] + [
-        f"timer: {name_of(t['do'])}" for t in here(state.loop.timers)
-    ]
-    beside += [f"hook {h['on']}: {name_of(h['do'])}" for h in here(hooks.hooks)]
+    beside = [x for its in set_up().values() for x in its]
     files = [state.rel(p) for d in ("live", "plugins", "ui") for p in sorted((state.dir / d).glob("*.py"))]
     values = [f"{k}: {_kind(v)}" for k, v in mine if k not in code and not _imported(v)]
     return [

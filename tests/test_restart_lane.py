@@ -1,0 +1,85 @@
+"""/restart lane: all of lane starts again with the files that are there now, and what runs in it goes on."""
+
+import json
+import os
+import re
+import time
+
+import pytest
+from conftest import folder_of
+from test_cli import Term, cli
+from test_mother import alive
+
+from lane.core import past
+
+SET_UP = """x = 41
+def look(): pass
+def check(e): pass
+loop.timer(600, look, repeat=True)
+from lane.api import hook
+hook("shell", lambda script: None)
+bg(bash, 'sleep 50', name='train')
+agent('dig', name='kid').on('turn.end', check)
+(me.folder / 'plugins').mkdir(exist_ok=True)
+write(me.folder / 'plugins/its.py', "from lane.api import loop\\nloop.timer(900, lambda: None, repeat=True)")"""
+WAIT = {"python": "import time; time.sleep(60)", "wait": 60}
+
+
+def shell(root, agent):
+    """The processes of its shell jobs."""
+    return [json.loads(x)["pid"] for x in (folder_of(root, agent) / "jobs.jsonl").read_text().splitlines()]
+
+
+def test_what_runs_goes_on(model, tmp_path):
+    root = tmp_path / "project"
+    model.script |= {
+        "main": [
+            {"python": SET_UP},
+            "started",
+            *["I see"] * 5,
+        ],
+        "kid": [WAIT, "kid has found it"],
+    }
+    t = Term(["go"], root, os.environ)
+    t.until("started")
+    u = Term([], root, os.environ)
+    u.until("started")
+    (pid,), before = shell(root, "main"), cli.running()
+    t.type("half a mess"), t.type("\x15/restart lane\r"), t.until("look (every 600 s)")
+    t.type("\r"), t.until("kid has found it")
+    u.until("kid has found it")
+    now = cli.running()
+    (told,) = {
+        re.search(r"\[ended with the old one: (.*?)\]", s)[1]
+        for s in map(json.dumps, model.requests)
+        if past.LOST in s
+    }  # and nothing of its plugin, which is there again
+    assert told == "timer look (every 600 s), rule check (on turn.end of kid), hook <lambda> (on shell)"
+    assert alive(pid) and [d["socket"] for d in now] == [d["socket"] for d in before]
+    t.type(">me.jobs['train'].status, 'x' in globals()\r"), t.until("('running', False)")
+    t.type("\x03\x03"), t.end()
+    u.type(">1000 + 1\r"), u.until("1001")  # lane is still there for the other window
+    u.type("\x03\x03"), u.end()
+    time.sleep(0.5)
+    assert not alive(pid) and not cli.running()
+
+
+@pytest.mark.faults("does not start again")
+def test_a_new_version_that_does_not_start_ends_nothing(model, tmp_path):
+    root = tmp_path / "project"
+    model.script["main"] = ["started", "still here"]
+    t = Term(["go"], root, os.environ)
+    t.until("started"), t.type(">x = 41\r"), t.until("x = 41")
+    settings = tmp_path / "home/settings.json"
+    settings.write_text(
+        json.dumps(json.loads(settings.read_text()) | {"spendingCap": "5"})
+    )  # it refuses that
+    (
+        t.type("/restart lane\r"),
+        t.until("Restart lane?"),
+        t.type("\r"),
+        t.until("as it was"),
+        t.until("spendingCap"),
+    )
+    t.type(">x + 1\r"), t.until("42")
+    t.type("\x03\x03"), t.end()

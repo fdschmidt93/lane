@@ -47,10 +47,25 @@ causes = [agent("Why does test_reload fail only on CI?", returns=Cause) for _ in
 | `returns=list[dict]` | its result is data of this type |
 | `worktree=True` | it works on a git branch of its own; `a.diff()` shows what it changed |
 | `a.tell(…)`, `a.ask(…)` | write to it; ask it something. A finished one works again |
+| `a.on("turn.end", f)` | run `f` here when that happens there |
 | `a.parent = b`, `a.stop()` | it reports to another one; it ends, with all below it |
 
 There is no limit on how many work, or how deep the tree is, unless you set `maxAgents`. `/skill delegate` has the recipes for hard tasks: agents build, others check, and only what
 stands comes back.
+
+## Keep an eye on another agent
+
+One conversation can follow another without disturbing it. In the one that watches:
+
+```python
+main = me.agents["main"]
+main.on("turn.end", lambda e: wake(e.report), status="failed")
+main.on("compact.done", lambda e: wake(f"{e.of} was compacted: {e.before} → {e.after} tokens"))
+```
+
+The functions run in the agent that wrote them, so `wake()` wakes that one. `main` gets no message and has no turn for it. Besides [the events of lane](extending.md)
+it can send its own: what it does with `emit("epoch", n=3, loss=0.2)`, `main.on("epoch", f)` hears. In a file in `plugins/` they are back after a restart. A process that
+hangs or has ended sends nothing; `main.status` says so.
 
 ## Write to several
 

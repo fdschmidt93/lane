@@ -34,6 +34,7 @@ config: dict[str, Any] = {}
 ended: list[dict[str, Any]] = []
 # {hook: why nothing passes it}, as a plugin that guards there cannot be loaded, see Session.guarded()
 broken: dict[str, str] = {}
+followed: list[str] = []  # names of events that other agents want to hear of this one, see Agent.on()
 plugins: dict[str, ModuleType] = {}  # plugin modules with something for the agent (__all__)
 parent: str | None = None  # the agent that has started this one
 python_source: str = ""  # what chose the Python of this session

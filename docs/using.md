@@ -13,12 +13,13 @@
 | `lane -r` | chooses one from the history |
 | `lane tour`, or `/tour` | explains the interface in a made-up project, which is deleted afterwards |
 | `lane ls`, `lane stop` | what runs here; end all of it |
-| `uv tool upgrade lane` | a newer lane |
+| `uv tool upgrade lane` | a newer lane. One that runs goes on as it was until `/restart lane` |
 
 | To leave | What happens |
 |---|---|
 | `/quit`, or `Ctrl+C` or `Ctrl+D` twice | ends what runs in the conversations of this window, except in those that another window has open. They stay listed and sleep until you write in them; `lane` opens them again, with the one that was on the screen. See [Agents](agents.md) for going from one to another and closing them |
 | `/detach`, a closed terminal, a lost connection | everything goes on; `lane` returns to it |
+| `/restart lane` | after an update: asks first, then starts all of lane again in its place. Conversations, agents at work, shell jobs and windows go on; variables, timers and functions in the background end. If the new lane does not start, nothing has ended |
 
 What you have written and not sent is printed in the terminal when you leave.
 

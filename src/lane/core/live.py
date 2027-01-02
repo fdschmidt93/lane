@@ -727,7 +727,7 @@ class Live:
         if was and text == self.tried[name] and (stamp == was or name not in self.errors):  # only touched
             self.stamps[name] = stamp
             return False
-        if name.startswith("lane.") and version.replaced():
+        if os.path.realpath(path).startswith(LANE + os.sep) and version.replaced():
             return False  # lane was updated: the new modules may need the new fixed part, too
         if not stamp[0] and self.move(name, None):  # one.py is one/__init__.py now
             stamp = self._stamp(self.units[name].path)

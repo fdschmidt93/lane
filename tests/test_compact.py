@@ -1,8 +1,10 @@
 """Shortening with a status that the agent writes itself, and me.history, which keeps all."""
 
+import itertools
 import re
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from conftest import reply
@@ -210,6 +212,55 @@ def test_what_you_remember_is_yours_to_change(lane, tmp_path):
     s.py("compact.compact()")  # without asking for a status: what is put in stays all the same
     digest = s.messages[1]["content"]
     assert digest.count("PLAN.md") == 1 and digest.endswith("PLAN.md: step 2") and valid(s.messages)
+    assert (
+        "the time before; what is above goes on from there:]\nGoal: port it.\n" in digest
+    )  # what it has noted, too
+
+
+def test_a_hook_cannot_make_it_longer(lane):
+    """Only what has room is put in, and the line says that something is missing."""
+    s = talk(lane, ["Goal: port it."])
+    s.py(
+        "from lane.api import hook\n@hook('compact.notes')\ndef plan(text): return text + '\\n' + 'plan ' * 10**6"
+    )
+    s.py(
+        "from lane.api import loop\ndone = []\nloop.on('compact.done', lambda e: done.append((e.before, e.after))); None"
+    )
+    b = command(s)
+    assert "what a hook added was cut" in b["text"]
+    window = int(s.py("compact.window()"))
+    assert (
+        s.messages[1]["content"].count("plan ") * 5 <= window and "Goal: port it." in s.messages[1]["content"]
+    )
+    s.wait_for(lambda: s.py("len(done)") == "1")
+    before, after = re.search(r"([\d,]+) → ([\d,]+) tokens", b["text"]).groups()
+    assert s.py("done[0]") == f"({before.replace(',', '')}, {after.replace(',', '')})"
+
+
+def test_a_plan_that_stays_in_front(lane, tmp_path):
+    """examples/plugins/plan.py, within one long turn: it is asked once, shortens by itself and goes on. Then lane shortens, and there is no file."""
+    text = (Path(__file__).parent.parent / "examples/plugins/plan.py").read_text()
+    work = [{"python": f"print('ab ' * 3000); {i}"} for i in range(5)]
+    do = {
+        "python": "write('PLAN.md', 'NEXT: step 7'); from lane.api import compact; print(compact.compact())"
+    }
+    steps, asked = itertools.chain([*work[:4], do, *work[4:], "all done"], itertools.repeat("ok")), []
+
+    def model(body):
+        asked.append("Bring PLAN.md up to date" in str(body["messages"][-1]["content"]))
+        return next(steps)
+
+    s = lane([model] * 20, config={"limits": {"context": 60_000}, "compaction": {"keepRecentTokens": 300}})
+    (s.dir / "plugins").mkdir(exist_ok=True)
+    (s.dir / "plugins/plan.py").write_text(text.replace("850_000", "6000"))
+    s.turn("go")
+    rest(s)
+    assert last(s)["report"] == "all done" and asked.count(True) == 1 and valid(s.messages)
+    assert s.messages[1]["content"].endswith("begin something new:]\nNEXT: step 7")
+    (tmp_path / "PLAN.md").unlink()
+    s.turn("more")
+    command(s)
+    assert "The plan is not there" in s.messages[1]["content"]
 
 
 def test_what_you_have_made_is_named_so_that_you_use_it_again(lane, tmp_path):

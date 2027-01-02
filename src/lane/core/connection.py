@@ -217,6 +217,13 @@ class Client:
     def do_restart(self, m: Request) -> None:
         self.sup.restart(self.session(m))
 
+    async def do_restart_all(self, m: Request) -> dict[str, Any]:
+        """All of lane starts again. dry: only say what would end with that."""
+        ends = self.sup.ends_with()
+        if not m.get("dry"):
+            await self.sup.restart_all()
+        return ends
+
     def do_python(self, m: Request, op: str = "python") -> None:
         self.sup.reach(
             self.session(m),

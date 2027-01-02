@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import inspect
 import itertools
 import json
@@ -400,8 +401,19 @@ def _early(e: Event) -> bool:
     )
 
 
+def _plain(v: object) -> object:
+    """As another process can have it."""
+    try:
+        return json.loads(json.dumps(v, default=str, skipkeys=True))
+    except (ValueError, RecursionError):
+        return str(v)
+
+
 def after(e: Event) -> None:
     """Runs after all handlers were given an event."""
+    if any(fnmatch.fnmatchcase(e["on"], x) for x in state.followed):
+        fields = {k: _plain(v) for k, v in e.items() if k not in ("id", "on", "at")}
+        state.send("event", event=e["on"], fields=fields)
     failed: BaseException | None = None
     with lock:  # so that drop() of something you look at just now comes before or after all of this
         events, held[:] = [*held, e], []

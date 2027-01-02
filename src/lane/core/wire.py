@@ -15,6 +15,19 @@ T = TypeVar("T")
 ModelInfo = dict[str, Any]  # an entry of the registry: {"provider", "id", ...}
 
 
+class Handed(TypedDict):
+    """How an agent stands when lane starts again, for the lane that takes it over: Supervisor.restart_all()."""
+
+    old: float  # dollars, before the first of these lanes was started
+    status: str
+    goes_on: bool  # else it sleeps, as after any start
+    busy: bool
+    stopped: str | bool
+    halt: bool
+    made: dict[str, list[str]]  # see Session.made
+    jobs: list[dict[str, Any]]
+
+
 class SessionInfo(TypedDict, total=False):
     """An agent as the supervisor describes it to the interfaces: Session.public()."""
 
@@ -73,6 +86,7 @@ class ChatMessage(TypedDict, total=False):
     role: str
     content: str
     images: list[Any]  # paths; for a provider {"mime", "data"}, see Supervisor._with_pictures()
+    noted: str  # of a digest: the notes in it, as the model wrote them
     thinking: str | None  # of a message of the user: the level from here on
     said: bool | str  # whether it is of the user, or which part of it
     blocks: list[str]  # what the user sees of it

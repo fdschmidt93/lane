@@ -276,7 +276,7 @@ def on(
     """Run code when something happens: @on("job.exit", job="tests") def f(e): ...
 
     Wildcards work: on("job.*"). e is a dict; e.code == e["code"]. f has a thread of its own, on which it runs once at a time.
-    Events: user, message, job.exit, agent.done, turn.start, turn.end, tool.done, ui.*, and your own.
+    Events: user, message, job.exit, agent.done, turn.start, turn.end, tool.done, compact.done, ui.*, and your own.
     """
 
     def register(fn: Callable[..., Any]) -> Callable[..., Any]:

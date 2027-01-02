@@ -46,6 +46,9 @@ class Event(dict):
     _job: Any = None  # the job that ended; a new one may have its name by now
     _id: str | None = None  # of what lane keeps until the agent has read of this
     _calm = False  # the user has stopped the turn in which it came: it is read with the next
+    _of: str | None = (
+        None  # the folder of the agent in which it happened, if that is another one, see Agent.on()
+    )
 
     def __getattr__(self, k: str) -> Any:
         if k == "job" and self._job is not None:
@@ -335,7 +338,7 @@ class Loop:
         .retry()  # runs again what failed
         .rules, .timers, .pending, .failed, .log: list  # can be changed: loop.timers.drop(lambda t: t["do"] is look)
 
-    Events: job.exit agent.done user message tool.done turn.start turn.end, "*" for all; .log has their fields
+    Events: job.exit agent.done user message tool.done turn.start turn.end compact.done, "*" for all; .log has their fields
 
     Examples:
         loop.on("turn.end", lambda e: bash("ruff check --fix src"))
@@ -377,13 +380,19 @@ class Loop:
 
     # -- events ------------------------------------------------------------------------------------
     def emit(
-        self, _event: str, _rule: Entry | None = None, _job: Any = None, _id: str | None = None, **kw: Any
+        self,
+        _event: str,
+        _rule: Entry | None = None,
+        _job: Any = None,
+        _id: str | None = None,
+        _of: str | None = None,
+        **kw: Any,
     ) -> Event:
         """Put an event on the loop; handlers registered with on(...) get it."""
         e, by = Event(id=next(self.ids), on=_event, at=time.time(), **kw), getattr(self.local, "rule", None)
         # a handler for "*" does not hear of its own events either; one for "step" that emits "step" means it
         e._rule, e._job = _rule or (by if by and by.get("on") != _event else None), _job
-        e._id = _id
+        e._id, e._of = _id, _of
         e._rules = self.rules.now() if self.live.change else None
         with self.lock:
             self.pending.append(e)
@@ -395,6 +404,7 @@ class Loop:
         pattern: str,
         do: Callable[..., object],
         where: Callable[..., object] | None = None,
+        _of: str | None = None,
         **match: object,
     ) -> Entry:
         """Register `do` for events whose name matches `pattern` (wildcards allowed) and whose fields are those in `match`."""
@@ -407,7 +417,8 @@ class Loop:
             do=do,
             where=where,
             match=match,
-            key=((pattern, match), identity(do)),
+            key=((pattern, match, _of), identity(do)),
+            of=_of,
             off=False,
             hits=0,
             table=self.rules,
@@ -493,6 +504,7 @@ class Loop:
                 if (
                     not rule.get("off")
                     and rule is not event._rule
+                    and rule.get("of") == event._of
                     and fnmatch.fnmatchcase(event["on"], rule["on"])
                     and self._fits(rule, event)
                 ):
@@ -502,7 +514,8 @@ class Loop:
                 self.report(f"event loop: {type(e).__name__}: {e}, with the rule {_short(rule)}")
         self.last["do"] = self.after
         try:
-            self._call(self.last, event)
+            if event._of is None:  # what happens in another agent is only for who asked for it
+                self._call(self.last, event)
         finally:
             event._given = True
 
@@ -613,7 +626,7 @@ class Loop:
             else "policy(e) or describe(e) of attention.py"
         )
         # an agent at rest would wait for ever for what a handler was to tell it; but a failure at its own steps must not cause new ones
-        own = kind.startswith(("turn.", "tool.", "ui.")) or kind == "user"
+        own = (kind.startswith(("turn.", "tool.", "ui.")) or kind == "user") and not rule.get("of")
         self.report(f"{what} failed: {why}. {then}", wake=not own)
 
     def _watch(self) -> None:

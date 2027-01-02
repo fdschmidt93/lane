@@ -598,8 +598,9 @@ def anew(why: str) -> str:
         n for source in definitions(path, every=True) if isinstance(n := ast.parse(source).body[0], kinds)
     ]
     some = next((n.name for n in reversed(made) if not isinstance(n, ast.Assign)), "load")
+    again = "Your plugins are loaded again. " * any((state.dir / "plugins").glob("*.py"))
     rows = [
-        f"[your Python process is a new one ({why}). Nothing above has been run in it: no variables, imports, functions, hooks, timers or rules are there. Files are as they are now.",
+        f"[your Python process is a new one: {why}. Nothing above has been run in it: variables, imports, functions, and the hooks, timers and rules of your cells are gone. {again}Files are as they are now.",
         "Make again what you need, and only that. Read results from files where you can, rather than compute them twice.",
     ]
     if past(path):

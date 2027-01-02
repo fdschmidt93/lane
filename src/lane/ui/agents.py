@@ -1583,9 +1583,25 @@ async def stop(args: str) -> None:
 
 @command(
     "restart",
-    "a new interpreter; conversation and jobs stay: /restart [names | #tag | all]",
-    words=others,
+    "a new interpreter; conversation and jobs stay: /restart [names | #tag | all], or all of lane: /restart lane",
+    words=lambda before: others(before) | ({} if before else {"lane": "lane itself, after an update"}),
 )
 async def restart(args: str) -> None:
+    if args.strip() == "lane":
+        return await restart_lane()
     for n in who(args):
         app.send("restart", session=n)
+
+
+async def restart_lane() -> None:
+    """Asks first, as it ends what is only in memory."""
+    r = await app.ask("restart_all", dry=True)
+    its = Counter([*r["jobs"], *r["made"], *r["programs"]])  # of many agents
+    ends = ["variables", *(f"{n} × {x}" if n > 1 else x for x, n in its.items())]
+    if await app.pick(
+        f"Restart lane? Conversations, agents and shell jobs go on.\nThis ends: {', '.join(ends)}.",
+        [(True, "restart"), (False, "no")],
+        search=False,
+    ):
+        app.notify("trying whether lane starts …", timeout=30)
+        await app.ask("restart_all")

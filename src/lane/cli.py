@@ -95,6 +95,12 @@ def visible(path: Path) -> str:
     return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in str(path))
 
 
+def serving(root: Path, opts: dict[str, Any]) -> list[str]:
+    """The command of the background process."""
+    # -P: a json.py in the project must not get in here, where the keys are
+    return [sys.executable, "-P", "-m", "lane.cli", "_serve", str(root), json.dumps(opts)]
+
+
 def start(root: Path, given: Mapping[str, str | float], resume: bool = True, late: float = 0) -> str:
     """Start the background process and return its socket once it listens. resume: go on with the last conversation, or begin one; else they are only listed."""
     notes, began = config.sessions(root), time.monotonic()
@@ -104,16 +110,7 @@ def start(root: Path, given: Mapping[str, str | float], resume: bool = True, lat
     ) as err:  # what the one before it died of stays
         old = err.tell()
         subprocess.Popen(
-            # -P: a json.py in the project must not get in here, where the keys are
-            [
-                sys.executable,
-                "-P",
-                "-m",
-                "lane.cli",
-                "_serve",
-                str(root),
-                json.dumps({"given": given, "resume": resume, "fd": w, "notes": notes}),
-            ],
+            serving(root, {"given": given, "resume": resume, "fd": w, "notes": notes}),
             pass_fds=[w],
             stdin=subprocess.DEVNULL,
             stdout=err,
@@ -142,12 +139,13 @@ def start(root: Path, given: Mapping[str, str | float], resume: bool = True, lat
 ALONE = 600  # seconds after which a lane ends that nobody has open and that has no conversation
 
 
-async def serve(root: Path, opts: dict[str, Any]) -> None:
+async def serve(root: Path, opts: dict[str, Any]) -> dict[str, Any] | None:
+    """Until it ends. Returns the options of the one that takes its place, if lane starts again."""
     from lane.core.supervisor import Supervisor
 
     if kind := config.sandbox(root):  # that of the last time
         opts["given"] = {"sandbox": kind, **opts["given"]}
-    sup = await Supervisor(root, opts["given"]).start()
+    sup = await Supervisor(root, opts["given"], socket=opts.get("socket")).start()
     if "sandbox" in opts["given"]:  # also if nothing is done in this lane
         config.sandbox(root, sup.asked_for())
     sup.notes += opts.get("notes") or []
@@ -174,8 +172,9 @@ async def serve(root: Path, opts: dict[str, Any]) -> None:
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, lambda: loop.create_task(sup.close()))
-    os.write(opts["fd"], f"{sup.socket}\n".encode())
-    os.close(opts["fd"])
+    if "fd" in opts:  # who has started it waits for that
+        os.write(opts["fd"], f"{sup.socket}\n".encode())
+        os.close(opts["fd"])
     alone = time.time()
     try:
         while not sup.over.is_set():
@@ -193,9 +192,12 @@ async def serve(root: Path, opts: dict[str, Any]) -> None:
             alone = time.time() if used else alone
             if time.time() - alone > ALONE:
                 await sup.close()
+        # the same process goes on, so its entry stays: whoever waits for it sees that it is there
+        return {"given": sup.given, "resume": True, "socket": str(sup.socket)} if sup.again else None
     finally:
-        with contextlib.suppress(OSError):
-            entry.unlink()
+        if not sup.again:
+            with contextlib.suppress(OSError):
+                entry.unlink()
 
 
 class Signs:
@@ -262,8 +264,14 @@ class Signs:
         }
 
 
-def interface(socket: str, plain: bool = False, choose: str | None = None, lanes: int | None = None) -> int:
-    """Run the interface in its own process. If it hangs or fails, start it again without the plugin that did it,
+def interface(
+    socket: str,
+    held: sockets.socket | None,
+    plain: bool = False,
+    choose: str | None = None,
+    lanes: int | None = None,
+) -> int:
+    """Run the interface in its own process. held: see hold(). If it hangs or fails, start it again without the plugin that did it,
     or without all plugins if nobody knows which one it was."""
     tty = termios.tcgetattr(0)
     signal.signal(
@@ -353,6 +361,10 @@ def interface(socket: str, plain: bool = False, choose: str | None = None, lanes
                 )
             return 130 if ui.returncode == -signal.SIGINT else ui.returncode
         again, plain = failed or asked, asked or failed and bool(signs.plugins) and not fault["file"]
+        if (
+            held and select.select([held], [], [], 0)[0]
+        ):  # lane has started again, and does not know this window
+            held = hold(socket)
 
 
 # -- lane run -----------------------------------------------------------------------------------------------------
@@ -840,7 +852,13 @@ As a message: lane -- {first} …""",
 def main(argv: list[str] | None = None) -> int | None:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_serve"]:
-        return asyncio.run(serve(Path(argv[1]), json.loads(argv[2])))
+        if opts := asyncio.run(serve(root := Path(argv[1]), json.loads(argv[2]))):
+            os.execv(sys.executable, serving(root, opts))
+        return None
+    if argv[:1] == ["_try"]:
+        from lane.core.supervisor import trial
+
+        return asyncio.run(trial(json.loads(argv[1])))
     for name in ("stdout", "stderr"):
         if getattr(sys, name) is None:  # closed by the shell (>&-)
             setattr(sys, name, open(os.devnull, "w"))
@@ -1047,19 +1065,19 @@ def command(a: argparse.Namespace, what: str | None, words: list[str]) -> int | 
     with ahead():
         for _ in range(3):
             socket = socket or start(root, given, not a.choose and (a.resume or not words))
-            if held := hold(socket):  # noqa: F841 - as long as we are here
+            if held := hold(socket):
                 break
             socket = None  # it was just ending
         else:
             fail("lane is just ending here; start it again")
         if a.choose:
-            return interface(socket, a.plain, choose=" ".join(words), lanes=a.lanes and os.getppid())
+            return interface(socket, held, a.plain, choose=" ".join(words), lanes=a.lanes and os.getppid())
         try:
             if words or chosen:
                 asyncio.run(first(socket, " ".join(words), a.resume, chosen))
         except (RuntimeError, StopAsyncIteration) as e:  # it is just ending
             fail(str(e) or "lane has just ended here; start it again")
-        return interface(socket, a.plain, lanes=a.lanes and os.getppid())
+        return interface(socket, held, a.plain, lanes=a.lanes and os.getppid())
 
 
 def say(text: str) -> None:

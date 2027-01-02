@@ -764,7 +764,10 @@ def turn() -> None:
         if back := state.live.take_back(e):
             attention.wake(back)
     engine["ended"] = state.loop.emit(
-        "turn.end", report=f"failed: {report}" if status == "failed" else report, stopped=stopped
+        "turn.end",
+        report=f"failed: {report}" if status == "failed" else report,
+        stopped=stopped,
+        status=status,
     )
     end = time.monotonic() + 0.3
     # most handlers are quick; what takes longer shows with the next ping
