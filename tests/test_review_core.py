@@ -296,6 +296,16 @@ def test_shell_state_with_own_traps_and_a_vanished_folder(lane, tmp_path):
     )
 
 
+def test_variables_of_any_kind_reach_the_next_script(lane):
+    """Whatever the script has set for itself, and however it ends."""
+    s = lane()
+    s.run(
+        "bash",
+        "export LINES_='a\n b=c ' EMPTY= UMLAUT=für IFS=:; declare -x NEVER_SET; set -euf; PATH=/nowhere; exit 3",
+    )
+    assert s.run("bash", 'printf "<%s>" "$LINES_" "${EMPTY-unset}" "$UMLAUT"') == "<a\n b=c ><><für>"
+
+
 def test_what_is_in_your_environment_is_not_written_down(lane, tmp_path, monkeypatch):
     """Keys and tokens are there. Of it all only what a script has changed is kept, for the next one and for who goes on."""
     monkeypatch.setenv("SOME_TOKEN", "hunter2")

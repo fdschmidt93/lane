@@ -44,7 +44,9 @@ __saved=
 __save() {
   __c=$?; set +xa; [ -z "$__saved" ] || return "$__c"; __saved=1
   if [ -n "$__left" ]; then
-    (umask 077; unset __c __pipe; { pwd; printf '\\0'; command -p env -0; } >"$__left.new") && command -p mv -f "$__left.new" "$__left"
+    (umask 077; unset __c __pipe; set +eu -o pipefail; { pwd && printf '\\0' && compgen -e | while IFS= read -r __k; do
+      [ -z "${!__k+x}" ] || printf '%s=%s\\0' "$__k" "${!__k}" || exit
+    done; } >"$__left.new") && command -p mv -f "$__left.new" "$__left"
   fi
   echo "$__c" "$@" >"$__code"
 }
@@ -835,6 +837,8 @@ class Shell(Job):
                 )
             except OSError:
                 self.forgot = True
+        elif os.path.exists(f"{self.left}.new"):  # there was no room for it
+            self.forgot = True
         for f in (self.left, f"{self.left}.new"):
             with contextlib.suppress(OSError):
                 os.unlink(f)

@@ -634,7 +634,11 @@ class Supervisor:
         # not more: programs that agents run get it, too
         resource.setrlimit(resource.RLIMIT_NOFILE, (max(now, min(65536, most)), most))
         self.notes += config.sessions(self.root)
-        self.talks.all()  # says so if a newer lane has written them, before anything here does
+        with (
+            contextlib.suppress(OSError),
+            self.talks.change(),
+        ):  # says so if a newer lane has written them; else its format stands there from now on
+            pass
         if self.boxed == "closed":
             for name in box.OWN:
                 (self.home / name).mkdir(exist_ok=True)
