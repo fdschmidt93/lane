@@ -255,7 +255,7 @@ class Block(Page, can_focus=True):
         if full(line) or y and not full(super().render_line(0)):
             return line
         style = self.visual_style.rich_style + Style(dim=True)
-        return Strip([*line.adjust_cell_length(left), Segment(began, style)])
+        return Strip([*line.adjust_cell_length(left, self.visual_style.rich_style), Segment(began, style)])
 
     def draw(self) -> None:
         self.timed()

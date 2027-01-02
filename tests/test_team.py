@@ -607,7 +607,12 @@ async def test_a_lead_that_you_stop(start):  # noqa: F811
     assert of("lead").report.startswith("stopped by the user with its 2 agents"), of("lead").report
     ui.send("user", session="lead", text="go on")
     await until(lambda: "ok" in texts(of("lead")))
-    said = "(it was stopped)", "[agent a done]\\nfirst", "[agent a done]\\nsecond", "[agent held stopped]"
+    said = (
+        "new one: it was stopped.",
+        "[agent a done]\\nfirst",
+        "[agent a done]\\nsecond",
+        "[agent held stopped]",
+    )
     assert [log(of("lead")).count(x) for x in said] == [1] * 4
 
 

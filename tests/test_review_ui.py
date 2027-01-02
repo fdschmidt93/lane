@@ -25,7 +25,7 @@ from textual.widgets._toast import ToastRack
 
 from lane.ui import api
 from lane.ui import app as app_
-from lane.ui.app import LaneApp, Prompt, Turn
+from lane.ui.app import Block, LaneApp, Prompt, Turn
 from lane.ui.choices import Choices
 from lane.ui.dialogs import Pick
 
@@ -1882,6 +1882,8 @@ async def test_when_each_turn_began(ui, monkeypatch):
     times = [b[len(a) :].strip() for a, b in zip(off, rows(), strict=True) if a != b]
     assert times == ["2026-01-15 13:00", "2026-07-01 23:59", "00:00", "12:05", "12:06", "12:08"]
     assert all(b.startswith(a) for a, b in zip(off, rows(), strict=True))  # nothing has moved
+    for b in app.query(Block):  # one colour behind the whole line, also between a text and its time
+        assert not b.began or len({x.style and x.style.bgcolor for x in b.render_line(0)}) == 1
     app.take_settings({**app.settings, "timestamps": "Asia/Tokyo"})
     await until(lambda: any("today" in x and "2026-07-02 07:00" in x for x in rows()))  # it is the 3rd there
     await shown("Europe/Berlin")
