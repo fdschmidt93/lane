@@ -466,7 +466,8 @@ class Session:
     @property
     def calls_for(self) -> bool:
         """Is there something for which it needs a process now? What only waits for its next turn is none."""
-        return bool(self.once or any(p.op != "news" or p.kw["wake"] for p in self.pending))
+        waits = lambda p: p.kw.get("by_user") if p.op == "agent" else p.op == "news" and not p.kw["wake"]
+        return bool(self.once or not all(map(waits, self.pending)))
 
     @property
     def waiting_for(self) -> int:

@@ -1183,6 +1183,7 @@ class LaneApp(ground.Grounded):
         self.window = window or f"window-{uuid.uuid4()}"
         self.quitting = False
         self.stays: Sequence[str] = ()  # the conversations that go on although this was the last window
+        self.ended_with = ""  # what has ended as you quit, such as "2 agents and 1 job"
         self.dirty: dict[str, BlockInfo] = {}
         self.plain: dict[str, bool] = {}  # {id of a block: see is_plain()}, where it is not as all others
         self.all_plain = False
@@ -1396,15 +1397,13 @@ class LaneApp(ground.Grounded):
 
     def ended(self) -> None:
         if self.quitting and not self.client.ending:
-            return self.leave(
-                *(
-                    [
-                        f"{' and '.join(self.stays)} {'goes' if len(self.stays) == 1 else 'go'} on here; `lane` returns to it, `lane stop` ends it"
-                    ]
-                    if self.stays
-                    else []
+            said = [f"{self.ended_with} ended"] if self.ended_with else []
+            if self.stays:
+                goes = "goes" if len(self.stays) == 1 else "go"
+                said.append(
+                    f"{' and '.join(self.stays)} {goes} on here; `lane` returns to it, `lane stop` ends it"
                 )
-            )
+            return self.leave(*said)
         self.save_unsent()
         text = "\n".join(
             [
@@ -1422,7 +1421,11 @@ class LaneApp(ground.Grounded):
         ended = bool(self.client and self.client.ending)
         mine = sum(not s.get("parent") and bool(self.blocks.get(n)) for n, s in self.sessions.items())
         its = f"{mine} conversations" if mine > 1 else "conversation" if mine else "conversations"
-        what = "lane has ended" + " unexpectedly" * (not ended)
+        what = (
+            "lane has ended"
+            + " unexpectedly" * (not ended)
+            + f", with {self.ended_with}" * bool(self.ended_with)
+        )
         if mine or not ended:  # it may have gone before this window knew of any
             what += f"; `lane` goes on with its {its}"
         under = self.lanes and not self.quitting  # not what you have asked for yourself
@@ -3118,11 +3121,16 @@ class LaneApp(ground.Grounded):
         self.quitting = True
         self.notify("ending what is open here …", timeout=30)
         try:
-            self.stays = (await self.client.ask("leave")).get(
-                "stays"
-            ) or ()  # then lane hangs up, see ended()
+            r = await self.client.ask("leave")  # then lane hangs up, see ended()
+            self.stays, self.ended_with = r.get("stays") or (), self.what_ends(r)
         except RuntimeError:  # it has ended by now, or is an older lane
             self.send("quit")
+
+    @staticmethod
+    def what_ends(r: dict[str, Any]) -> str:
+        """What ends with this window, as lane has counted it: "2 agents and 1 job"."""
+        its = (("agent", r.get("agents")), ("job", r.get("jobs")))
+        return " and ".join(f"{n} {x}{'s' * (n != 1)}" for x, n in its if n)
 
     async def before_quitting(self, key: str) -> None:
         """A second press quits; the first says what that ends."""
@@ -3136,9 +3144,7 @@ class LaneApp(ground.Grounded):
                 if r.get("stays")
                 else ""
             )
-            runs = " and ".join(
-                f"{n} {x}{'s' * (n != 1)}" for x, n in (("agent", r["agents"]), ("job", r["jobs"])) if n
-            )
+            runs = self.what_ends(r)
             if not r["here"]:
                 what = f"close this window{f' and end {runs}' * bool(runs)}; this conversation stays open in another one{stays}"
             elif runs or stays:

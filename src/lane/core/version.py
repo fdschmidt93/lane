@@ -10,8 +10,18 @@ from pathlib import Path
 LANE = Path(__file__).resolve().parent.parent
 
 
+def number() -> str:
+    """Like 0.2.0, for those that lane talks to."""
+    from importlib import metadata
+
+    try:
+        return metadata.version("lane")
+    except metadata.PackageNotFoundError:
+        return "0"
+
+
 def version() -> str:
-    """Like 0.1.0 (ec43bc3), with the commit where it is known."""
+    """Like 0.2.0 (ec43bc3), with the commit where it is known."""
     from importlib import metadata
 
     number, commit = "from its source", ""

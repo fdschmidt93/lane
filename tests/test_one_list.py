@@ -645,3 +645,27 @@ async def test_a_timer_is_counted_once(start):  # noqa: F811
     await until(lambda: main.timers)
     would = await ui.ask("leave", dry=True)
     assert would["agents"] + would["jobs"] == 1
+
+
+async def test_quit_says_what_it_has_ended(start):  # noqa: F811
+    """And nothing of that if nothing was at work."""
+    sup, said = await start({"main": [SPAWN, "both at work"], "review": [LOOP], "db": [LOOP]}), []
+    sup.new()
+    async with Run(sup) as (app, pilot):
+        app.exit = lambda *a, **kw: said.append(kw["message"])
+        await say(app, pilot, "go")
+        await until(lambda: all(n in sup.sessions and sup.sessions[n].busy for n in ("review", "db")))
+        await until(lambda: "both at work" in screen(app))
+        app.send("python", session="main", text="bg(bash, 'sleep 63')")
+        await until(lambda: app.sessions["main"]["jobs"])
+        await say(app, pilot, "/quit")
+        await until(lambda: said)
+    sup = await start({})
+    sup.reopen()
+    async with Run(sup) as (app, pilot):
+        app.exit = lambda *a, **kw: said.append(kw["message"])
+        await until(lambda: "both at work" in screen(app))
+        await say(app, pilot, "/quit")
+        await until(lambda: len(said) == 2)
+    assert "2 agents and 1 job" in said[0] and "its conversation" in said[0]
+    assert "with" not in said[1].split(";")[0] and "its conversation" in said[1]

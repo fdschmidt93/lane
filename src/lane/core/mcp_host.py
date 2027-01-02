@@ -67,6 +67,7 @@ from lane.providers.registry import resolve
 from . import config, mcp_config
 from .config import PASSWORD, SECRET
 from .mcp_config import STATELESS, Server, caller
+from .version import number
 
 if TYPE_CHECKING:
     import builtins
@@ -570,7 +571,7 @@ class Connection:
             cache=None,
             validate_tool_results=False,
             message_handler=self.heard,
-            client_info=types.Implementation(name="lane", version="0.1.0"),
+            client_info=types.Implementation(name="lane", version=number()),
             list_roots_callback=roots,  # ty: ignore[invalid-argument-type]
             logging_callback=self.wrote,
             log_level="info",

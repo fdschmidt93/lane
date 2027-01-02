@@ -595,7 +595,7 @@ class Client:
 
     async def do_leave(self, m: Request) -> dict[str, Any]:
         """The user quits this window or editor. What no other one has open ends, and lane if nothing is left. What was left running, by /detach or as its
-        window was lost, goes on, which the answer says: `stays`. dry: only say what would happen."""
+        window was lost, goes on, which the answer says: `stays`, and how many `agents` at work and `jobs` end. dry: only say what would happen."""
         sup, there, last = self.sup, self.others(), self.window and not self.others(terminals=True)
         # who has just come and has not said yet what it shows gets the one that was on the screen last
         new = self.others(terminals=True) - {w for s in sup.sessions.values() for w in s.windows}
@@ -610,14 +610,15 @@ class Client:
                 for x in sup.family(s)
             )
         ]
+        all, seen = [x for s in its for x in sup.family(s)], sup.sessions.get(self.shows)
+        says = {
+            "here": not seen or sup.top(seen) in its,
+            "agents": sum(map(sup.at_it, all)),
+            "jobs": sum(len(sup.beside(x)) for x in all),
+            "stays": stays,
+        }
         if m.get("dry"):
-            all, seen = [x for s in its for x in sup.family(s)], sup.sessions.get(self.shows)
-            return {
-                "here": not seen or sup.top(seen) in its,
-                "agents": sum(map(sup.at_it, all)),
-                "jobs": sum(len(sup.beside(x)) for x in all),
-                "stays": stays,
-            }
+            return says
         sup.holders = {c for c in sup.holders if c.id != self.id}
         for s in self.open():
             s.windows.discard(self.id)
@@ -629,7 +630,7 @@ class Client:
             and len(its) == sum(not s.parent for s in sup.sessions.values())
         ):
             sup.spawn_task(sup.close())
-            return {"lane": True}
+            return {**says, "lane": True}
         sup.clients.discard(self)  # it need not hear how they go
         rest = [s for s in its if not sup._counts(s)]  # nobody has done anything in them
         await asyncio.gather(
@@ -639,4 +640,4 @@ class Client:
         awake = any(s.closing != "asleep" for s in sup.sessions.values())
         if not awake and not sup.anybody():  # another one has left meanwhile
             sup.spawn_task(sup.close())
-        return {"stays": stays}
+        return says

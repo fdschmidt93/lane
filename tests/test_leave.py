@@ -60,6 +60,7 @@ async def test_a_window_beside_another_one_ends_only_its_own(start):  # noqa: F8
         await until(lambda: left)
         await until(lambda: other.closing == "asleep" and not other.running)
         assert s.status == "working" and not sup.over.is_set()
+        assert "1 agent ended" in left[0]["message"]
         assert not sup.sessions["other"].running  # it sleeps, and is still listed
         assert "go" in texts(sup.sessions["other"], "user")
 
