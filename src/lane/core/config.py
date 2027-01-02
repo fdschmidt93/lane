@@ -14,9 +14,12 @@ import secrets
 import shlex
 from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .box import open_own, worktree_of
+
+if TYPE_CHECKING:
+    from zoneinfo import ZoneInfo
 
 LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 RESTART, NEW, LANE = "after /restart", "in new conversations", "when lane starts again"
@@ -52,11 +55,18 @@ def plain(text: str) -> str:
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
 
 
+def zone(name: bool | str | None) -> ZoneInfo | None:
+    """The time zone of this name, or None, that of the computer, if it is no name. Raises what zoneinfo does if there is no such zone here."""
+    from zoneinfo import ZoneInfo  # few need it
+
+    return ZoneInfo(name) if isinstance(name, str) else None
+
+
 class Setting(NamedTuple):
     """One setting. This is the only place that says what it is: the screen /settings, the checks and docs/settings.md come from it."""
 
     key: str  # in settings.json; "retry.enabled" is "enabled" in "retry"
-    kind: str  # yes/no, number, seconds, dollars, text, list, command, choice, model, or an object that only the file can have
+    kind: str  # yes/no, number, seconds, dollars, text, list, command, choice, model, zone, or an object that only the file can have
     default: Any
     name: str  # on the screen; "" if it is only in the file
     help: str
@@ -77,6 +87,7 @@ class Setting(NamedTuple):
             "list": 'a list of texts, ["…"]',
             "command": 'a text or a list of texts, ["…"]',
             "object": "an object, {…}",
+            "zone": 'true, false or a time zone that this computer knows, such as "Europe/Berlin"',
             "choice": " or ".join(f'"{x}"' for x in self.choices),
         }.get(self.kind, "a text")
 
@@ -89,6 +100,11 @@ class Setting(NamedTuple):
                 and not isinstance(v, bool)
                 and v >= self.least
             )
+        if self.kind == "zone":
+            with contextlib.suppress(LookupError, ValueError, OSError):  # OSError: "Europe" is a folder
+                zone(v)
+                return isinstance(v, (bool, str))
+            return False
         if self.kind == "list" or self.kind == "command" and isinstance(v, list):
             return isinstance(v, list) and all(isinstance(x, str) for x in v)
         return isinstance(v, {"yes/no": bool, "object": dict}.get(self.kind, str)) and (
@@ -115,21 +131,17 @@ class Setting(NamedTuple):
         """The value as a person reads it."""
         if v is None or v in ("", []):
             return self.empty
-        if self.kind in ("yes/no", "seconds", "dollars"):
-            return (
-                ("yes" if v else "no")
-                if self.kind == "yes/no"
-                else f"{v:g} s"
-                if self.kind == "seconds"
-                else f"${v:.2f}"
-                if round(v, 2) == v
-                else f"${v:g}"
-            )
+        if isinstance(v, bool):
+            return "yes" if v else "no"
+        if self.kind in ("seconds", "dollars"):
+            return f"{v:g} s" if self.kind == "seconds" else f"${v:.2f}" if round(v, 2) == v else f"${v:g}"
         return self.safe(v)
 
     def read(self, text: str) -> float | list[str] | str | None:
         """The value that a person has typed; nothing: None, so that the default counts; no such value: False, which does not fit."""
         text = text.strip()
+        if self.kind == "zone" and text in ("yes", "no"):
+            return text == "yes"
         try:
             if self.kind in ("number", "seconds", "dollars") and text:
                 n = float(text.strip("$s "))
@@ -334,6 +346,13 @@ GROUPS = {
             False,
             "Hide the thinking",
             "Unless you open it with ctrl+t; else each thought is one line.",
+        ),
+        Setting(
+            "timestamps",
+            "zone",
+            False,
+            "Time of each turn",
+            "When the turn began, at the right of your message or of what woke the agent. `true` takes the time zone of the computer on which lane runs.",
         ),
         Setting(
             "copyOnSelect",

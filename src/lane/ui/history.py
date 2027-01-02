@@ -141,10 +141,11 @@ class History(Search):
         }
     )
 
-    def __init__(self, query: str = "", everywhere: bool = False) -> None:
+    def __init__(self, query: str = "", everywhere: bool = False, going: bool = False) -> None:
         super().__init__()
         self.words, self.everywhere, self.list = query, False, Found(self.one, id="rows")
-        self.choosing = everywhere  # a conversation, as with lane -r, not a message to take
+        # Enter goes there: you look for a place, or as with lane -r for a conversation, not for a message to take
+        self.choosing = everywhere or going
         self.left: dict[bool, tuple[str, str] | None] = {}  # everywhere → at: what was chosen there
         self.titles: dict[
             tuple[str, str], str
@@ -413,7 +414,9 @@ class History(Search):
 
     def preview(self, at: list[int] | tuple[str, str] | None, query: str) -> None:
         """The chosen message, from the first match on."""
-        if (at, query) != (self.at, self.words) or not self.query("#preview"):  # you went on meanwhile
+        if (at, query) != (self.at, self.words) or not self.query(
+            "#said"
+        ):  # you went on meanwhile, or closed it
             return
         r, view, words = self.row, self.query_one("#preview"), query.lower().split()
         if not r:
@@ -470,8 +473,9 @@ def history() -> None:
     "history", "search what was said: take it into your message, go there, fork from there or go back to it"
 )
 def open_(args: str) -> None:
-    """/history --all: at once in all conversations, as with lane -r."""
-    everywhere = args.partition(" ")[0] == "--all"
+    """/history --all: at once in all conversations, as with lane -r. /history --go: Enter goes there, as with `/` in the conversation."""
+    how, _, rest = args.partition(" ")
+    everywhere, going = how == "--all", how == "--go"
 
     def then(did: tuple[str, Row, list[str]] | None) -> None:
         if did:
@@ -480,7 +484,7 @@ def open_(args: str) -> None:
             app.run_command("/new")
 
     if not isinstance(app.screen, ModalScreen):
-        app.push_screen(History(args.removeprefix("--all").strip() if everywhere else args, everywhere), then)
+        app.push_screen(History(rest.strip() if everywhere or going else args, everywhere, going), then)
 
 
 async def wait_for(hint: str, op: str, **fields: str | None) -> dict[str, Any]:

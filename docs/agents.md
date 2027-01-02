@@ -9,10 +9,12 @@ The line below the message box says which agents need you, have news or work. `�
 |---|---|---|
 | `Enter` | opens it; `←` in its empty message box comes back | opens its output in the place of the conversation; `Esc` comes back |
 | `@` | writes to it | |
-| `Delete` | stops it, then closes it | stops it |
+| `Delete` | stops it, then closes it | stops it, then closes it |
+| `y`, `q` | copies its last answer; quotes it in your message | copies its output; quotes the end of it |
 | a digit | answers its question | |
 | `Tab` | goes to the next one that needs you | |
 | `Shift+↑` `Shift+↓` | from group to group: agents, jobs, the pane | |
+| `/` | searches all three, also by task and in what shares one line; `Esc` shows all again | |
 
 `Delete` goes one step further each time. An agent that works is stopped, with those below it; a conversation of yours then sleeps: its process ends, and a message goes on with it. The next `Delete` closes it: it is in the list no more, and the history (`Ctrl+R`, `Tab`) opens it again. Its Python variables go with the process, which the key says before. Conversations that sleep share one line, `○ 3 asleep`, and `Enter` shows them. If a press would end a job or more than one agent, it says which, and a second one within 3 seconds does it.
 

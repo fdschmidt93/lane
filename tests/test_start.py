@@ -269,11 +269,25 @@ async def test_copying_what_you_are_in(ui, tmp_path):  # noqa: F811
     )
     ui.fake.add("kid", [{"kind": "text", "md": "OF THE KID", "state": "done"}], parent="main")
     fake, app, pilot = await ui()
+    fake.block(id="p1", kind="table", columns=["a", "b"], rows=[[1, 2], [3, 4]], total=2, pane="results")
+    await until(lambda: "p1" in app.pane.tiles)
     for keys, text in (
         (["tab", "up"], "FIRST"),
         (["escape", "down"], "LAST"),
         (["down"], "OF THE KID"),
         (["down"], "step 1\nstep 2"),
+        (["down"], "a,b\n1,2\n3,4"),
+        (["enter"], "a,b\n1,2\n3,4"),
     ):
-        await pilot.press(*keys, "ctrl+x")
+        app._clipboard = ""
+        await pilot.press(*keys, "y")
         await until(lambda text=text: app.clipboard.strip() == text)
+    box = app.query_one("#prompt")
+    for keys, text in (
+        (["down", "q"], "> results\n> a,b\n> 3,4"),  # the row you have chosen
+        (["escape", "down", "q"], "> LAST"),
+        (["down", "down", "down", "q"], f"> job train, {out}\n> step 1\n> step 2"),
+    ):
+        await pilot.press(*keys)
+        await until(lambda text=text: app.typing and box.text.strip() == text)
+        box.text = ""

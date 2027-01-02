@@ -12,6 +12,7 @@ import json
 import re
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -165,7 +166,10 @@ def damaged(t: Mapping[str, Any]) -> str:
     """What is said of a table or chart if it does not show all of its data as it is now, else ""."""
     n = t.get("damaged")
     lines = f"without {n} damaged line{'s' * (n > 1)}" if n else ""
-    return "; ".join(filter(None, [lines, t.get("without"), t.get("asof") and f"data of {t['asof']}"]))
+    asof = t.get("asof")
+    if isinstance(asof, float):  # else the interface has made words of it, in the zone of the user
+        asof = time.strftime("%H:%M", time.localtime(asof))
+    return "; ".join(filter(None, [lines, t.get("without"), asof and f"data of {asof}"]))
 
 
 @dataclasses.dataclass

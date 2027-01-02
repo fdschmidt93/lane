@@ -240,6 +240,9 @@ class Client:
     def do_unshow(self, m: Request) -> None:
         self.sup.look_away(self, m.get("id") or f"{self.session(m).ids}-pane-{m['name']}")
 
+    def do_job_close(self, m: Request) -> None:
+        self.sup.close_job(self.session(m), m["name"])
+
     def do_stand(self, m: Request) -> None:
         self.sup.keep_stand(self.session(m), m["id"], m["stand"])
 

@@ -7,10 +7,11 @@ import csv
 import io
 import itertools
 import json
+import math
 import os
 import re
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -29,7 +30,7 @@ from lane.core.box import open_own
 from ..core.wire import BlockInfo
 from ..live.tables import damaged
 from . import api
-from .choices import Choices, cut, letter
+from .choices import Choices, Finding, cut
 from .code import GRID, grid
 from .find import Texts, marks
 from .lines import Lines as Drawn
@@ -96,6 +97,12 @@ def fitting(wide: Sequence[int], room: int, gap: int = GAP) -> int:
     return max(1, n)
 
 
+def as_csv(rows: Iterable[Sequence[object]]) -> str:
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerows(rows)
+    return out.getvalue()
+
+
 class Few:
     """A table in the conversation, for Rich: its first rows, the columns there is room for, and how many more there are."""
 
@@ -133,7 +140,7 @@ def prepared(rows: object, columns: Sequence[str]) -> Loaded:
 
 
 class Rows(Choices):
-    """The rows of a table; the first line is its head. Letters narrow it, shift+↑ and shift+↓ sort by the chosen column."""
+    """The rows of a table; the first line is its head. `find` narrows it, shift+↑ and shift+↓ sort by the chosen column."""
 
     if TYPE_CHECKING:
         app: LaneApp
@@ -141,10 +148,11 @@ class Rows(Choices):
 
     head = 1
 
-    def __init__(self, b: BlockInfo) -> None:
+    def __init__(self, b: BlockInfo, find: Finding) -> None:
         super().__init__(self.line)
         kept, names = b.get("stand") or {}, [words(c) for c in b["columns"]]
-        self.query_, self.column, self.first = kept.get("search", ""), 0, 0  # first: the first column you see
+        self.find, self.column, self.first = find, 0, 0  # first: the first column you see
+        find.words = kept.get("search", "")
         self.by: tuple[int, bool] | None = None
         if (by := kept.get("sort")) and by[0] in names:
             self.by = self.column, _ = names.index(by[0]), by[1]
@@ -175,7 +183,7 @@ class Rows(Choices):
 
     def pick(self, stay: int | None = None) -> None:
         """The rows that fit, in the order you have asked for. stay: the number of the row that stays the chosen one."""
-        some, q = range(len(self.all)), self.query_.lower().split()
+        some, q = range(len(self.all)), self.find.words.lower().split()
         if q:
             some = self.texts.having(q)
         if self.by:
@@ -240,7 +248,7 @@ class Rows(Choices):
     def line(self, row: Sequence[object], chosen: bool, width: int) -> Text:
         out, q = (
             Text(no_wrap=True, style="reverse" if chosen and self.parent.has_focus else ""),
-            self.query_.lower().split(),
+            self.find.words.lower().split(),
         )
         for i, w in self.seen():
             cell = Text(fit(words(row[i])[:500], w, self.numeric[i]))
@@ -265,11 +273,6 @@ class Rows(Choices):
         self.move(0)
         self.parent.name_it()
 
-    def search(self, text: str) -> None:
-        self.query_ = text
-        self.pick()
-        self.keep()
-
     def sort(self, i: int, down: bool) -> None:
         self.column, self.by = i, (i, down)
         self.pick()
@@ -277,7 +280,7 @@ class Rows(Choices):
 
     def keep(self) -> None:
         sort = [self.columns[self.by[0]], self.by[1]] if self.by else None
-        self.app.pane.keep(self.parent.b, {"search": self.query_, "sort": sort})
+        self.app.pane.keep(self.parent.b, {"search": self.find.words, "sort": sort})
 
 
 class Scrolled(VerticalScroll, can_focus=False):
@@ -329,6 +332,7 @@ class Tile(Vertical, can_focus=True):
     over = ""  # why it does not change any more
     gone = False  # whoever showed it has taken it away while it was open: it stays until you leave it
     more = Text()  # what the title says besides the name
+    stood: float | None = None  # where you were in a text before you searched in it
 
     def __init__(self, app: LaneApp, b: BlockInfo) -> None:
         super().__init__(classes="tile")
@@ -336,6 +340,7 @@ class Tile(Vertical, can_focus=True):
         self.head, self.shut = Static(markup=False), Shut(" × ")
         self.body: Rows | Scrolled = None  # ty: ignore[invalid-assignment]
         self.b: BlockInfo = {}
+        self.find = Finding()
         self.inside = Page(markup=False)
         self.record = Static(markup=False)
         self.full = VerticalScroll(can_focus=False, classes="record")
@@ -374,7 +379,7 @@ class Tile(Vertical, can_focus=True):
         self.b = b
         if b["kind"] == "table":
             if not self.body:
-                self.body = Rows(b)  # the first rows at once
+                self.body = Rows(b, self.find)  # the first rows at once
             elif not b.get("all"):
                 self.body.fill(b)
             if b.get("all"):
@@ -402,7 +407,13 @@ class Tile(Vertical, can_focus=True):
             self.live, self.body = inner, self.body or Scrolled()
             return
         now = (
-            self.app_.text_of(self.b) if isinstance(inner, Widget) else inner if inner is not None else title
+            self.found()
+            if self.find.words and self.finds
+            else self.app_.text_of(self.b)
+            if isinstance(inner, Widget)
+            else inner
+            if inner is not None
+            else title
         )
         self.inside.update(now if self.plot else Drawn(self.app_, [*flat(now)], lambda x: x, {}))
         self.body = self.body or Scrolled()
@@ -472,20 +483,61 @@ class Tile(Vertical, can_focus=True):
     def table(self) -> Rows | None:
         return self.body if isinstance(self.body, Rows) else None
 
+    @property
+    def finds(self) -> bool:
+        """Can you search in it? What draws itself has keys of its own."""
+        return bool(self.table) or not (self.live or self.plot)
+
+    def found(self) -> Text:
+        """The lines of a text that have the words you search for."""
+        q, lines = self.find.words.lower().split(), self.text().splitlines()
+        hits = [Text(lines[i]) for i in Texts(lines).having(q)]
+        for x in hits:
+            for a, b in marks(x.plain, q):
+                x.stylize("bold yellow", a, b)
+        self.lines = len(hits), len(lines)
+        return Text("\n").join(hits)
+
+    def search(self) -> None:
+        """What you search for has changed."""
+        if t := self.table:
+            t.pick()
+            t.keep()
+            return
+        if self.stood is None:
+            self.stood = self.body.scroll_y if self.back or not self.b.get("end") else math.inf
+        self.held = False
+        self.draw()
+        if not self.find.words:
+            y, self.stood = self.stood, None
+            if y < math.inf:
+                self.app.call_after_refresh(lambda: self.body.scroll_to(y=y, animate=False))
+
     def hints(self) -> list[tuple[str, str]]:
         """What keys do here, for the line above the message box."""
+        if self.find.typing:
+            return [("enter", "done"), ("esc", self.out()[0])]
         if getattr(self.live, "typed", False):
             return [*self.live.hints(), ("esc", self.out()[0])]
-        search = [("type", "search"), ("←→", "column"), ("shift+↑↓", "sort")] if self.table else []
+        search = [("/", "search")] * self.finds
+        search += [("←→", "column"), ("shift+↑↓", "sort")] if self.table else []
         search += self.live.hints() if hasattr(self.live, "hints") else []
         to = "answer" if self.app.question(self.app.current) else "write"
-        return [*search, ("ctrl+x", "copy"), ("delete", "close"), ("tab", to), ("esc", self.out()[0])]
+        quote = "quote the row" if self.table else "quote"
+        return [
+            *search,
+            ("y", "copy"),
+            ("q", quote),
+            ("delete", "close"),
+            ("tab", to),
+            ("esc", self.out()[0]),
+        ]
 
     def out(self) -> tuple[str, Callable[[], object]]:
         """(what the next Escape does, the function that does it)"""
-        t, pane = self.table, self.app.pane
-        if t and t.query_:
-            return "all rows", lambda: t.search("")
+        pane = self.app.pane
+        if self.find.shown:
+            return "all rows" if self.table else "all of it", lambda: None  # Finding does it
         return "back", lambda: pane.close(self) if self.b["id"] in pane.opened else pane.put_away()
 
     def ended(self) -> str:
@@ -511,7 +563,7 @@ class Tile(Vertical, can_focus=True):
             more.append(f"  {self.b['trouble']}", "not bold red")
         elif self.over:
             more.append(f"  {self.over}", "not bold dim")
-        if lost := damaged(self.b):
+        if lost := damaged({**self.b, "asof": self.app_.clock(self.b.get("asof"))}):
             more.append(f"  {lost}", "not bold dim")
         if t:
             some = f"{len(t.rows):,} of {t.total:,}" if len(t.rows) != t.total else f"{t.total:,}"
@@ -519,10 +571,17 @@ class Tile(Vertical, can_focus=True):
                 f"  {some} row{'s' * (t.total != 1)}{', the others are lost' if self.lost else ''}",
                 "not bold dim",
             )
-            if t.query_:
-                more.append(f"  {t.query_}▏", "not bold yellow")
         elif self.b.get("last"):
             more.append(f"  the last {self.b['last']} lines", "not bold dim")
+        if self.find.words and not t:
+            more.append(
+                f"  {self.lines[0]:,} of them"
+                if self.b.get("last")
+                else "  {:,} of {:,} lines".format(*self.lines),
+                "not bold dim",
+            )
+        if self.find.shown:
+            more.append(f"  {self.find.shown}", "not bold yellow")
         if self.held:
             more.append("  new lines below", "not bold dim")
         if self.size and name == self.b.get("follows"):
@@ -537,7 +596,7 @@ class Tile(Vertical, can_focus=True):
                 grid.add_row(Text(c, "dim"), Text("" if x is None else str(x)))
             self.record.update(grid)
             if self.row != (
-                row := (t.at, t.by, t.query_)
+                row := (t.at, t.by, self.find.words)
             ):  # you went to another one; what is in it may change while you read
                 self.row = row
                 self.full.scroll_home(animate=False)
@@ -583,15 +642,18 @@ class Tile(Vertical, can_focus=True):
             event.stop(), event.prevent_default()
             return
         moves = {"up": -1, "down": 1, "home": -(10**9), "end": 10**9}
-        if k in ("tab", "shift+tab"):
+        before, typed = self.find.words, self.find.typing
+        if self.finds and self.find.press(event, self.app.again, not self.table or bool(self.table.rows)):
+            if self.find.words != before:
+                self.search()
+        elif typed and k == "enter":
+            pass
+        elif k in ("tab", "shift+tab"):
             pane.step(1 if k == "tab" else -1)
-        # which is called delete on a Mac; the last of several that empty the search does not close it
-        elif k == "delete" or k == "backspace" and not (t and (t.query_ or self.app.again.soon)):
+        elif k in ("delete", "backspace"):  # which is called delete on a Mac
             pane.close(self)
         elif k == "escape":
             self.out()[1]()
-        elif k == "ctrl+x":
-            self.copy()
         elif k in ("pageup", "pagedown"):
             self.page(1 if k == "pagedown" else -1)
         elif k in moves:
@@ -601,19 +663,15 @@ class Tile(Vertical, can_focus=True):
                 self.body.scroll_relative(y=max(-(10**6), min(moves[k], 10**6)), animate=False)
         elif k == "Y" and not t:
             self.app.call(self.app.copy_picture, self.app.picture_of(self))
-        elif k in ("y", "q") and not t:
-            self.copy() if k == "y" else self.app.cite(self.app.words_of(self, quote=True))
+        elif k in ("y", "q"):
+            self.copy() if k == "y" else self.quote()
         elif t and k in ("left", "right"):
             t.column = (t.column + (1 if k == "right" else -1)) % len(t.columns)
             t.refresh()
         elif t and k in ("shift+up", "shift+down"):
             t.sort(t.column, k == "shift+down")
-        elif k == "question_mark" and not (t and t.query_):  # as in an empty message
+        elif k == "question_mark":
             self.app.press(k)
-        elif t and k == "backspace":
-            t.search(t.query_[:-1])
-        elif t and letter(event):
-            t.search(t.query_ + event.character)  # ty: ignore[unsupported-operator]
         else:
             return
         event.stop(), event.prevent_default()
@@ -622,26 +680,38 @@ class Tile(Vertical, can_focus=True):
 
     def copy(self) -> None:
         if text := self.text():
-            self.app.copy_to_clipboard(text, "copied")
+            self.app_.copy_to_clipboard(text, "copied")
         else:
-            self.app.notify("there is no text in it")
+            self.app_.notify("there is no text in it")
+
+    def quote(self) -> None:
+        """Into your message: of a table its head and the row you have chosen, else what you copy."""
+        t = self.table
+        if t:
+            text = f"{self.b.get('pane') or self.b.get('title') or 'table'}\n{as_csv([t.columns, *t.rows[t.at : t.at + 1]])}"
+        else:
+            text = self.app_.words_of(self, quote=True) or self.text()
+        if text.strip():
+            self.app_.cite(text)
+        else:
+            self.app_.notify("there is no text in it")
 
     def text(self) -> str:
         """What you copy: the rows you see as CSV, or the text."""
         if not self.table:
             if self.live:
-                text = self.app.words_of(self)
+                text = self.app_.words_of(self)
             elif "panel" in self.b:
                 x: Any = self.b["panel"]
-                text = x.plain if isinstance(x, Text) else "".join(s.text for s in self.app.console.render(x))
+                text = (
+                    x.plain if isinstance(x, Text) else "".join(s.text for s in self.app_.console.render(x))
+                )
 
             else:
-                text = self.app.text_of(self.inside.data)  # ty: ignore[invalid-argument-type]
+                text = self.app_.text_of(self.inside.data)  # ty: ignore[invalid-argument-type]
             m = re.fullmatch(r"(`{3,})\n(.*)\n\1", text, re.DOTALL)  # a log or an output as a whole
             return m[2] if m and m[1] not in m[2] else text
-        out = io.StringIO()
-        csv.writer(out, lineterminator="\n").writerows([self.table.columns, *self.table.rows])
-        return out.getvalue()
+        return as_csv([self.table.columns, *self.table.rows])
 
 
 class Asked(NamedTuple):
@@ -938,7 +1008,11 @@ class Pane:
                 "do": lambda t=t: self.open_tile(t),
                 "stay": True,
                 "first": t is self.large,
-                "keys": {"delete": ("close", lambda t=t: self.close(t))},
+                "keys": {
+                    "y": ("copy", t.copy),
+                    "q": ("quote", t.quote),
+                    "delete": ("close", lambda t=t: self.close(t)),
+                },
             }
             for t in tiles
         ]

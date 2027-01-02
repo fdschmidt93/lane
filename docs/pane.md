@@ -24,14 +24,14 @@ What you or an agent show with a name is kept in the pane, and follows its file.
 | `↓`, then `Enter` | opens what you choose in the line `pane`. `Shift+↓` jumps there past agents and jobs. `Ctrl+↓` opens what was shown last |
 | `Esc` | brings the conversation back, and so does a message that you send. `● new answer` below says that the agent has finished behind it |
 | `Tab` | from what is open to the message box, and back if that is empty |
+| `/` | searches: only the rows or lines that have what you type stay, in a log as in a table. `Esc` shows all again |
+| `y`, `q` | copies all you see, a table as CSV; quotes it in your message, of a table the row you have chosen. Both work in the list, too |
 | `Delete` or backspace, there or in the list, `/close` or the `×` | closes it until it is shown again |
 
 | In a table | |
 |---|---|
-| letters | search |
 | `←` `→` | choose a column; `Shift+↑` `Shift+↓` sort by it |
 | `↑` `↓` | choose a row, which stands below in full |
-| `Ctrl+X` | copies what you see as CSV |
 
 | In a chart | |
 |---|---|

@@ -8,6 +8,8 @@ import os
 import random
 import subprocess
 import sys
+import zoneinfo
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,6 +22,7 @@ from textual.events import MouseScrollDown, MouseScrollUp
 from lane.core import box, config
 from lane.core import supervisor as sv
 from lane.providers import Registry
+from lane.ui.settings import zone_rows
 
 ROOT = Path(__file__).parent.parent
 FILE = """// mine
@@ -124,6 +127,26 @@ def test_a_wrong_value_is_told_and_not_used(home, tmp_path):
     config.trust(tmp_path / "project")
     s, notes = config.load(tmp_path / "project")
     assert s["sandbox"] == "closed" and s["contextFiles"] is True and len(notes) == 2
+
+
+def test_a_time_zone_that_this_computer_does_not_know(home, tmp_path, monkeypatch):
+    def told(value):
+        home.write_text(json.dumps({"timestamps": value}))
+        s, notes = config.load(tmp_path)
+        assert s["timestamps"] == (False if notes else value)
+        return "".join(notes)
+
+    assert not any(map(told, (True, False, "Europe/Berlin", "UTC")))
+    for wrong in "Europe/Nowhere", "Europe", "", "../x", "/etc/passwd", "a\0b", 1, None, ["UTC"]:
+        assert "timestamps must be true, false or a time zone that this computer knows" in told(wrong)
+    monkeypatch.setitem(sys.modules, "tzdata", None)
+    zoneinfo.reset_tzpath([])  # a small container has none of them
+    zoneinfo.ZoneInfo.clear_cache()
+    try:
+        assert "this computer knows" in told("Europe/Berlin") and not told(True)
+        assert [value for value, _ in zone_rows()] == ["no", "yes"]
+    finally:
+        zoneinfo.reset_tzpath()
 
 
 def test_a_name_that_stands_twice_is_told(home, tmp_path):
@@ -309,6 +332,29 @@ async def test_the_screen(start, home):  # noqa: F811
         assert app.screen.query_one("#words").value == "cap"  # as before
         await pilot.press("escape")
         await until(lambda: app.typing and len(app.screen_stack) == 1)
+
+
+async def test_the_time_zone_is_chosen_from_those_there_are(start, home):  # noqa: F811
+    """What you have said before gets its time at once, and the model hears nothing of it."""
+    sup = await start({"main": ["hello", "again"]})
+    s = sup.new()
+    async with Run(sup) as (app, pilot):
+        await say(app, pilot, "good morning")
+        await until(lambda: "hello" in seen(app) and s.status == "idle")
+        before, began = s.context, next(b["time"] for b in s.blocks.values() if b["kind"] == "user")
+        app.run_command("/settings")
+        await choose(app, "time of each turn", "Time of each turn")
+        assert " no" in line(app, "Time of each turn")
+        await pilot.press("enter")
+        await until(lambda: "yes, in the time zone of this computer" in seen(app))
+        await typed(app, pilot, *"berlin")
+        await until(lambda: "▌Europe/Berlin" in seen(app))
+        await pilot.press("enter")
+        await until(lambda: "Europe/Berlin" in line(app, "Time of each turn") and "enter change" in seen(app))
+        assert config.read_json(home) == {"timestamps": "Europe/Berlin"} and s.context == before
+        await pilot.press("escape")
+        at = datetime.fromtimestamp(began, zoneinfo.ZoneInfo("Europe/Berlin"))
+        await until(lambda: line(app, "good morning").rstrip(" ▁▂▃▄▅▆▇█").endswith(f"{at:%H:%M}"))
 
 
 async def test_the_screen_for_a_project(start, home, tmp_path):  # noqa: F811

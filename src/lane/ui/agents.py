@@ -21,7 +21,7 @@ from lane import client
 from lane.client import STANDS, asleep, fresh, numbered, stands
 from lane.core.wire import BlockInfo, Request, SessionInfo
 from lane.ui.api import app, command, dock, key, link, on, panel, render
-from lane.ui.app import LEVELS
+from lane.ui.app import ESCAPE, LEVELS
 from lane.ui.choices import span
 from lane.ui.code import Marked, coloured, highlight, settled
 from lane.ui.defaults import (
@@ -624,7 +624,8 @@ def row(
         )
     keys["@"] = "write", lambda: mention(s["name"])
     if app.said(s["name"]):
-        keys["ctrl+x"] = "copy answer", lambda: app.copy_answer(s["name"])
+        keys["y"] = "copy answer", lambda: app.copy_answer(s["name"])
+        keys["q"] = "quote", lambda: app.cite(app.said(s["name"]))
     if busy(s) or at_work or not s.get("parent") and s.get("alive"):
         keys["delete"] = (
             "stop"
@@ -637,6 +638,7 @@ def row(
     return {
         "id": s["name"],
         "text": text,
+        "words": " ".join([s["name"], *(f"#{t}" for t in s.get("tags") or []), whole(s)]),
         "do": f"/agents {s['name']}",
         "keys": keys,
         "here": here,
@@ -896,6 +898,8 @@ def agents_line() -> tuple[Text | None, list[dict[str, Any]], str] | None:
         rows = [(s, d) for s, d in rows if s["name"] in asked]
         least = min((d for _, d in rows), default=0)
         shown = [(None, s, min(d - least, 6)) for s, d in rows]
+    elif box.find.words:  # also those that stand in one line with others
+        shown = [(None, s, 0) for s, _ in rows]
     else:
         shown = lines(rows, box)
     mates = {s["name"]: t for k, t in teams.items() for s in t}
@@ -936,7 +940,7 @@ def agents_line() -> tuple[Text | None, list[dict[str, Any]], str] | None:
 @dock("jobs")
 def jobs_line() -> tuple[Text, list[dict[str, Any]]] | None:
     """What runs in the background of the agent on screen and of those below it, with the last that each has printed. What has ended stays
-    until the agent on screen gets its next message; what ends in the others is their business. An open list has those of its agents."""
+    until you close it or the agent on screen gets its next message; what ends in the others is their business. An open list has those of its agents."""
     asked = chosen(app.base.query_one("#dock"))
     s: SessionInfo = app.session or {}
     jobs = [(s, j) for j in sorted(s.get("jobs", []) + s.get("ended", []), key=lambda j: j["since"])] + [
@@ -989,22 +993,24 @@ def jobs_line() -> tuple[Text, list[dict[str, Any]]] | None:
                 "stay": True,
                 "do": lambda s=s, j=j: beside(s, j),
                 "more": lambda j=j, last=last: details_of(j, last),
-                "keys": {"ctrl+x": ("copy", lambda j=j: copy_output(j))}
-                | (
-                    {}
+                "keys": {
+                    "y": ("copy", lambda j=j: copy_output(j)),
+                    "q": ("quote", lambda j=j: quote_output(j)),
+                    "delete": (
+                        "close",
+                        lambda s=s, j=j: app.ask("job.close", session=s["name"], name=j["name"]),
+                    )
                     if j.get("ended")
-                    else {
-                        "delete": (
-                            "stop",
-                            lambda s=s, j=j: app.send(
-                                "python",
-                                session=s["name"],
-                                text=f"me.jobs[{j['name']!r}].stop(quiet=False)",
-                                quiet=True,
-                            ),
-                        )
-                    }
-                ),
+                    else (
+                        "stop",
+                        lambda s=s, j=j: app.send(
+                            "python",
+                            session=s["name"],
+                            text=f"me.jobs[{j['name']!r}].stop(quiet=False)",
+                            quiet=True,
+                        ),
+                    ),
+                },
             }
         )
     room = app.base.query_one("#dock").room
@@ -1069,6 +1075,13 @@ def copy_output(j: dict[str, Any]) -> None:
         )
     with open(j["path"], errors="replace") as f:
         app.copy_to_clipboard(settled(f.read()), "copied")
+
+
+def quote_output(j: dict[str, Any]) -> None:
+    """Which one it is, and the end of its output: the agent can read the rest."""
+    how = f", {j['how'] or 'done'}" if j.get("ended") else ""
+    lines = [ESCAPE.sub("", x) for x in printed(j)]
+    app.cite("\n".join([f"job {first(j['name'])}{how}, {j['path']}", *lines]))
 
 
 @dock("pane")

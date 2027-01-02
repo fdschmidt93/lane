@@ -247,6 +247,9 @@ class Session:
         self.seen = 0  # the user has seen on a screen how it stood then
         self.jobs: list[dict[str, Any]] = []
         self.jobs_ended: list[dict[str, Any]] = []  # since its last message
+        self.jobs_closed: set[tuple[str, float]] = (
+            set()
+        )  # of these, (name, since) of those that the user has closed
         self.timers = 0
         self.wakes = 0  # how much will still wake it
         self.waking = False  # something does so now
@@ -2432,9 +2435,18 @@ class Supervisor:
     def _picture(self, s: Session, m: Request) -> bool:
         """What its process says of itself. Returns whether that is news."""
         old, s.waking = (s.jobs, s.jobs_ended, s.timers, s.wakes, s.heard), m["waking"]
-        new = m["jobs"], m["ended"], m["timers"], m["waiting"], m["heard"]
+        its = {(j["name"], j["since"]): j for j in m["ended"]}
+        s.jobs_closed &= {*its}
+        ended = [j for k, j in its.items() if k not in s.jobs_closed]
+        new = m["jobs"], ended, m["timers"], m["waiting"], m["heard"]
         s.jobs, s.jobs_ended, s.timers, s.wakes, s.heard = new
         return old != new
+
+    def close_job(self, s: Session, name: str) -> None:
+        """The user no longer wants to see it in the list. What the agent hears of its end stays as it is."""
+        s.jobs_closed |= {(j["name"], j["since"]) for j in s.jobs_ended if j["name"] == name}
+        s.jobs_ended = [j for j in s.jobs_ended if j["name"] != name]
+        self.changed(s)
 
     def on_status(self, s: Session, m: Request) -> None:
         self._picture(s, m)

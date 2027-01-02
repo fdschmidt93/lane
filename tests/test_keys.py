@@ -65,7 +65,7 @@ async def test_leaving_clearing_copying_and_words(start):  # noqa: F811
         await until(lambda: "the answer" in screen(app) and app.session["status"] == "idle")
         await pilot.press("ctrl+x")
         assert not app.clipboard  # in the message box it only cuts
-        await pilot.press("tab", "ctrl+x", "escape")
+        await pilot.press("tab", "y", "escape")
         assert app.clipboard == "the **answer**"
         box.text = "two words"
         box.move_cursor(box.document.end)

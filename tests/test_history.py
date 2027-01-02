@@ -768,6 +768,16 @@ async def test_the_screen(start):  # noqa: F811
 
         await pilot.press("ctrl+r", "ctrl+up", "ctrl+g")  # goes there
         await until(lambda: app.here() and app.here().data.get("text") == "two pears")
+        await pilot.press("slash")
+        shown = app.screen
+        await shown.query_one("#said").remove()  # as while it closes
+        shown.preview(shown.at, shown.words)
+        await pilot.press("escape")
+        await pilot.press(*"/plums", "enter")  # you are in the conversation, and so this goes there, too
+        await until(lambda: app.here() and app.here().data.get("md") == "re: three plums")
+        await pilot.press(*"/two pears", "up", "enter")
+        await until(lambda: app.here() and app.here().data.get("text") == "two pears")
+        assert app.query_one(Prompt).text == "a draft"
         await pilot.press("ctrl+r")
         assert chosen(app) == "one apple"  # the one before it
         await pilot.press("escape", "ctrl+r", *"aple")

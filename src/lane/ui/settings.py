@@ -1,6 +1,8 @@
 """The screen /settings, and the list it is made of, which other screens can use. A plugin like defaults.py."""
 
+import asyncio
 import textwrap
+import zoneinfo
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -293,6 +295,7 @@ BOX = {
     "↓": "the later one, and below the last line the list of agents and jobs",
     "ctrl+y": "bring back what ctrl+u, ctrl+w or ctrl+k deleted",
     "ctrl+c": "copy what is selected, or clear the message; if it is empty, twice to quit",
+    "ctrl+x": "cut what is selected",
     "ctrl+d": "twice to quit, if the message is empty",
 }
 PANEL = {
@@ -300,20 +303,23 @@ PANEL = {
     "shift+↑↓": "from group to group",
     "enter": "go to the agent; show what the job prints; open what is in the pane",
     "@": "write to it",
-    "delete": "stop it; once it is stopped, close it; backspace, too",
-    "ctrl+x": "copy the last answer, or the output of the job",
+    "delete": "stop it; once it is stopped, or if there is nothing to stop, close it; backspace, too",
+    "y": "copy the last answer, the output of the job, or what is in the pane",
+    "q": "quote it in your message: the last answer, the end of the output, the panel",
+    "/": "search in the list, also in what stands folded in one line; esc shows all again",
     "tab": "the next one that needs you",
     "1 2 3": "answer its question",
 }
 PANE = {
     "↑↓": "scroll, or choose a row",
-    "letters": "search in a table",
+    "/": "search: only the rows or lines with what you type stay; esc shows all again",
     "←→": "choose a column",
     "shift+↑↓": "sort the table by the column",
-    "ctrl+x": "copy it",
+    "y": "copy it",
+    "q": "quote it in your message, of a table the row you have chosen",
     "tab": "write a message, and back",
     "esc": "back to the conversation",
-    "delete": "close it; backspace, too, but in a table that searches",
+    "delete": "close it; backspace, too",
 }
 PAST = {
     "ctrl+r": "the message before; or type to search",
@@ -413,6 +419,12 @@ class Help(Rows):
 @command("help", "keys and commands")
 def help_(args: str) -> None:
     app.push_screen(Help())
+
+
+def zone_rows() -> list[tuple[str, str]]:
+    """What the setting for the times can be, as [(value, label)]."""
+    zones = sorted(zoneinfo.available_timezones())
+    return [("no", "no"), ("yes", "yes, in the time zone of this computer"), *zip(zones, zones, strict=True)]
 
 
 # -- /settings -------------------------------------------------------------------------------------------------
@@ -525,11 +537,16 @@ class Settings(Rows):
             raise RuntimeError(f"{s.key} can only be set for you; tab goes there")
         if s.kind == "yes/no":
             await self.save(s.key, not now)
-        elif s.kind == "model":
+        elif s.kind in ("model", "zone"):
             self.choose(
-                [], do := lambda value: self.save(s.key, value), at=row["value"]
+                [], do := lambda value: self.save(s.key, s.read(value)), at=row["value"]
             )  # open at once: what you type while the list comes is for it
-            options = [{"id": value, "name": label} for value, label in await model_rows()]
+            options = [
+                {"id": value, "name": label}
+                for value, label in await (
+                    model_rows() if s.kind == "model" else asyncio.to_thread(zone_rows)
+                )
+            ]
             if self.do is do:
                 self.options = options
                 self.draw()
