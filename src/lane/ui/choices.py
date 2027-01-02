@@ -168,6 +168,42 @@ CONTROL = {
 }
 
 
+class Finding:
+    """What `/` begins where letters are keys: you type words, and only what has them stays. Every other key does what it always does and ends
+    the typing; `Esc` shows all again."""
+
+    def __init__(self, words: str = "") -> None:
+        self.words, self.typing = words, False
+        self.emptied = False  # the last key was the backspace that has ended it
+
+    def press(self, event: Key, again: Again, some: bool = True) -> bool:
+        """Whether this key was for it. some: has anything what you search for? Else Enter has nothing to go to."""
+        if event.key == "backspace" and (self.typing or self.emptied and again.soon):
+            if self.words:
+                self.words = self.words[:-1]
+            elif not again.soon:  # else it may still be held down, and would go on to close something
+                self.typing, self.emptied = False, True
+            return True
+        self.emptied = False
+        if self.typing and letter(event):
+            self.words += event.character or ""
+        elif not self.typing and event.character == "/":
+            self.words, self.typing = "", True
+        elif self.typing and event.key == "enter" and not some:
+            pass
+        elif event.key == "escape" and (self.typing or self.words):
+            self.words, self.typing = "", False
+        else:
+            self.typing = False
+            return False
+        return True
+
+    @property
+    def shown(self) -> str:
+        """How it stands in a title or in the line of keys; nothing if you do not search."""
+        return f"/{self.words}" + "▏" * self.typing if self.typing or self.words else ""
+
+
 def letter(event: events.Key) -> bool:
     """Whether a key is a character of a text, also one that you do not see, such as the one that joins emoji, or joins or parts letters in Persian."""
     return event.is_printable or len(event.character or "") == 1 and event.character >= "\xa0"  # ty: ignore[unsupported-operator]

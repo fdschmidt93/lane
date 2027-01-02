@@ -314,7 +314,7 @@ def _read_all() -> None:
             wait = max(1, 10 * (time.monotonic() - began))
             r["at"] = time.monotonic() + wait
             if pane and wait > SLOW:  # then the tile says how old its data is
-                fields["asof"] = time.strftime("%H:%M", time.localtime(max(ns for ns, _ in now) / 1e9))
+                fields["asof"] = max(ns for ns, _ in now) / 1e9  # ty: ignore[invalid-assignment]
             with _lock:  # by now something else may be shown there
                 # half a file is no reason to lose the table
                 if readers.get(id) is not r or half and r["last"]:

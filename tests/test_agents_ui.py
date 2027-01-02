@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
-from test_review_ui import Fake, burst, put, seen, settle, ui  # noqa: F401
+from test_review_ui import Fake, burst, framed, put, seen, settle, ui  # noqa: F401
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 from test_ui import Run, say, screen
 from textual.events import Key
@@ -121,7 +121,7 @@ async def test_click_into_an_agent_steer_it_and_go_back(start):  # noqa: F811
         await until(lambda: "the login is fine" in screen(app))
         assert "arrives with" not in screen(app)
         assert '"content": "look at sessions too"' in log(sup.sessions["review"])
-        await until(lambda: app.query_one(Dock).outer_size.height == 1)  # its border went, too
+        await until(lambda: app.query_one(Dock).outer_size.height == 1)  # it is closed
         assert app.typing
         await pilot.press("left")
         await until(lambda: app.current == "main")
@@ -280,8 +280,17 @@ async def test_jobs_open_and_stop(start):  # noqa: F811
         await select(app, pilot, ("main", "train"))
         await pilot.press("delete")
         await until(lambda: "■ train" in dock(app))
-        assert "delete" not in dock(app)
         await until(lambda: "job train  ended" in seen(app))
+        assert "delete close" in dock(app)
+        app.again.last = None  # a press of its own
+        await pilot.press("delete")
+        await until(lambda: "train" not in dock(app) and "tests" in dock(app))
+        assert app.query_one(Dock).at == ("jobs", ("main", "tests"))  # the next one is chosen
+        app.send("python", text="open('ran', 'w').close()", quiet=True)
+        await until(lambda: (sup.root / "ran").exists())
+        await until(lambda: sup.sessions["main"].status == "idle")
+        await settle(pilot, 5)
+        assert "train" not in dock(app)  # whatever its process says again
         app.pane.put_away()
         await say(app, pilot, "thanks")
         await until(lambda: dock(app) == "")
@@ -1647,12 +1656,13 @@ async def test_the_list_beside_a_pane_in_a_low_window(ui, tmp_path):  # noqa: F8
             name = "log" if part == "pane" else its.split("#")[-1] if isinstance(its, str) else its[1]
             await until(lambda name=name: re.search(rf"▌.*{name}", seen(app)))
             await settle(pilot, 1)
-            assert whole(app) and "esc back" in seen(app), name
+            assert whole(app) and framed(app) and "esc back" in seen(app), name
             if name == "agent3":
                 assert "Release 1.2 now?" in seen(app) and "1 yes   2 no   3 tomorrow" in seen(app)
             await pilot.press("down")
         await pilot.press("escape")
         await until(lambda: "line 49" in seen(app) and whole(app))  # the pane has its place again
+        assert framed(app)
 
 
 OPTIONS = [
@@ -1762,3 +1772,46 @@ async def test_a_low_window_keeps_what_you_can_do(ui):  # noqa: F811
         assert shown[-4] not in ("agents", "jobs", "pane"), shown
         await pilot.press("down")
         await settle(pilot)
+
+
+async def test_searching_in_the_list(ui):  # noqa: F811
+    """`/` begins it, in agents, jobs and the pane alike, also in what stands in one line with others. Then letters are keys again."""
+    for n in range(12):
+        ui.fake.add(f"old-{n}", parent="main", status="done", task=f"evaluate model {n}")
+        ui.fake.sessions[f"old-{n}"] |= {"done_at": 1.0, "seen": 2.0}
+    ui.fake.add(
+        "kid", [{"kind": "text", "md": "OF THE KID", "state": "done"}], parent="main", task="train it"
+    )
+    path = ui.fake.root / "out.txt"
+    path.write_text("loss 0.2\n")
+    job = {"name": "train", "title": "train.py", "kind": "bash", "since": time.time(), "path": str(path)}
+    ui.fake.sessions["main"]["jobs"] = [job]
+    fake, app, pilot = await ui((120, 40))
+    fake.block(id="p1", kind="table", columns=["a"], rows=[[1]], total=1, pane="training")
+    await until(lambda: "p1" in app.pane.tiles)
+    box = app.query_one(Dock)
+    rows = lambda: [r["id"][1] for r in box.rows]
+    await pilot.press("down")
+    await until(lambda: box.open and "12 finished" in dock(app))
+    before = rows()
+    await pilot.press(*"/train")
+    await until(lambda: rows() == ["kid", ("main", "train"), "p1"])
+    assert "/train▏ 3 found" in dock(app) and not app.query_one("#prompt").text
+    await pilot.press("down", "down", "y")
+    await until(lambda: app.clipboard.strip() == "a\n1")
+    assert "/train 3 found" in dock(app)
+    await pilot.press(*"/kid")  # another one
+    await until(lambda: rows() == ["kid"])
+    await pilot.press("escape")
+    await until(lambda: rows() == before)
+    assert box.open and box.at == ("agents", "kid")  # where you are
+    box.at, box.near = None, rows().index(("main", "train"))  # the row before the job has gone by itself
+    await pilot.press("shift+down")
+    assert box.at == ("jobs", ("main", "train"))
+    await pilot.press(*"/model 7")
+    await until(lambda: rows() == ["old-7"])
+    await pilot.press("x", "enter")  # nothing has this
+    assert box.open and rows() == [] and "0 found" in dock(app)
+    app.again.last = None
+    await pilot.press("backspace", "enter")
+    await until(lambda: app.current == "old-7" and app.typing and not box.find.words)

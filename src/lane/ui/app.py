@@ -22,8 +22,10 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from collections import Counter, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable, Iterator, Sequence
+from datetime import datetime
 from pathlib import Path
 from string import ascii_letters, digits
 from types import FrameType, SimpleNamespace
@@ -33,6 +35,7 @@ from rich.cells import cell_len, set_cell_size, split_graphemes
 from rich.console import Group
 from rich.protocol import is_renderable
 from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
 from rich.theme import Theme
 from textual._ansi_sequences import ANSI_SEQUENCES_KEYS
@@ -47,21 +50,23 @@ from textual.events import Key, Paste
 from textual.geometry import Offset
 from textual.screen import ModalScreen, Screen
 from textual.selection import SelectEnd, SelectStart
+from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static, TextArea
 from textual.worker import WorkerCancelled, WorkerFailed
 
 from lane import client
 from lane.client import Client, choice, numbered
-from lane.core import desktop, packages
+from lane.core import config, desktop, packages
 from lane.core.box import argv, open_own
 from lane.core.live import FAULTS, LANE
 from lane.core.wire import BlockInfo, Request, SessionInfo
 
 from . import api, ground, images
-from .choices import CONTROL, cut, keys_line, letter, safe, short
+from .choices import CONTROL, Finding, cut, keys_line, letter, safe, short
 from .code import fresh, settled, turns
 from .dialogs import Line, Pick
+from .find import Texts, marks
 from .lines import Growing, Lines, Page, Selecting, flat
 from .menu import Menu
 from .pane import Pane, Tile
@@ -114,6 +119,7 @@ SIGNS = {
     "escape": "esc",
     "shift+down": "shift+↑↓",
     "question_mark": "?",
+    "slash": "/",
 }  # how keys are written; one stands for both directions
 HERDR = (
     192 * 1024
@@ -230,8 +236,29 @@ class Block(Page, can_focus=True):
         # the parts that Lines has drawn: {(width, make, text): lines}
         self.done: dict[tuple[int, Callable, str], list[textual.strip.Strip]] = {}
         self.titled = False  # whether its first line stands for all of it
+        self.began = ""  # the time that it shows at the right
+
+    def timed(self) -> None:
+        """Show when the turn began, if this is what it began with and the user wants to see it."""
+        on = self.app.settings.get("timestamps") and self.data["kind"] in ("user", "event")
+        if self.began != (now := self.app.clock(self.data.get("time")) if on else ""):
+            self.began = now
+            self.refresh()
+
+    def render_line(self, y: int) -> Strip:
+        """With the time in the first line, or in the last if there is no room. It is no part of the text, so it is never copied."""
+        line, began = super().render_line(y), f"  {self.began} "
+        if not self.began or y not in (0, self.content_size.height - 1):
+            return line
+        left = self.content_size.width - len(began)
+        full = lambda x: cell_len(x.text.rstrip()) > left
+        if full(line) or y and not full(super().render_line(0)):
+            return line
+        style = self.visual_style.rich_style + Style(dim=True)
+        return Strip([*line.adjust_cell_length(left), Segment(began, style)])
 
     def draw(self) -> None:
+        self.timed()
         b, kind = self.data, "thinking" if self.data.get("reasoning") else self.data["kind"]
         title, body, fold, preview = self.app.look(b)
         starts = self.app.starts(kind, b, fold)
@@ -416,6 +443,7 @@ class Dock(Aside, can_focus=True):
         self.open, self.fresh = False, False
         self.view: dict[str, Any] = {}  # what plugins remember while it is open
         self.part_: str | None = None  # the part whose line you clicked
+        self.find = Finding()
         self.mine: tuple[str, object] | None = None  # the row whose key you have pressed, until that is done
 
     @property
@@ -452,9 +480,13 @@ class Dock(Aside, can_focus=True):
         return min(max(map(cell_len, names), default=0), self.app.size.width // 3)
 
     def fill(self, parts: list[Part]) -> None:
+        self.display = self.open or any(line is not None for _, line, *_ in parts)
+        if self.find.words:
+            parts = [
+                (name, line, hits, more) for name, line, rows, more in parts if (hits := self.hits(rows))
+            ]
         self.parts = parts
         self.rows = [r for _, _, rows, _ in self.parts for r in rows]
-        self.display = self.open or any(line is not None for _, line, *_ in parts)
         if (
             self.open and self.app.app_focus and not self.has_focus
         ):  # you went elsewhere while the terminal was in the background
@@ -479,13 +511,25 @@ class Dock(Aside, can_focus=True):
             and (rows := [r for r in self.rows if r["id"][0] == self.at[0]])
         ):  # you have made it go: to the next of its kind
             self.at = min(rows, key=lambda r: abs(self.rows.index(r) - self.near))["id"]
+        if self.find.words and not self.row and self.rows:
+            self.at = self.rows[0]["id"]
         if row := self.row:
             self.near = self.rows.index(row)
         else:  # it has gone by itself, and its neighbour is not what you meant
             self.at = None
-        if self.open and not self.rows:
+        if self.open and not self.rows and not self.find.words:
             self.app.type()
         self.draw()
+
+    def hits(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The rows that have all words you search for: what you see of them, and what a plugin says besides in `words`."""
+        q = self.find.words.lower().split()
+        texts = Texts(f"{r['text'].plain} {r.get('words', '')}" for r in rows)
+        out = [{**rows[i], "text": rows[i]["text"].copy()} for i in texts.having(q)]
+        for r in out:
+            for a, b in marks(r["text"].plain, q):
+                r["text"].stylize("bold yellow", a, b)
+        return out
 
     def draw(self) -> None:
         if not self.open:
@@ -524,8 +568,8 @@ class Dock(Aside, can_focus=True):
                     t.stylize("bold")
                 out.append((r["id"], t))
         room = max(
-            2, min(self.app.size.height // 2 - 1, self.app.lines_left() - 3)
-        )  # its keys, the line above it and one of the conversation stay, too
+            2, min(self.app.size.height // 2 - 1, self.app.lines_left() - 2)
+        )  # its keys and one of the conversation stay, too
         details = (
             min(3, max(0, room - 2)) if any(r.get("more") for r in self.rows) else 0
         )  # always as many, so that nothing jumps
@@ -547,11 +591,20 @@ class Dock(Aside, can_focus=True):
             if isinstance(x, Text):
                 x.no_wrap, x.overflow = True, "ellipsis"
         keys = {k: what for k, (what, _) in (row["keys"] if row else {}).items()}
+        if self.find.typing:  # letters are for the search
+            keys = {k: what for k, what in keys.items() if len(k) > 1}
         hint = [
             *([("delete", keys.pop("delete"))] if "delete" in keys else []),
             *keys.items(),
-            *([("↑↓", "choose")] if not row else [("enter", "open")] if row.get("do") else []),
-            ("esc", "back"),
+            *([("/", "search")] if not self.find.typing else []),
+            *(
+                [("↑↓", "choose")] * bool(self.rows)
+                if not row
+                else [("enter", "open")]
+                if row.get("do")
+                else []
+            ),
+            ("esc", "all" if self.find.shown else "back"),
         ]  # the first and the last two stay when there is little room
         if needs := Counter(r["needs"] for r in self.rows if r.get("needs") and r is not row):
             hint.insert(0, ("tab", "next: " + ", ".join(f"{n} {k}" for k, n in needs.items())))
@@ -559,6 +612,8 @@ class Dock(Aside, can_focus=True):
             hint.insert(-2, ("shift+↑↓", "next group"))
         if hidden:
             hint.insert(0, ("", f"{hidden} more"))
+        if self.find.shown:
+            hint.insert(0, (self.find.shown, f"{len(self.rows)} found" if self.find.words else "search"))
         self.lines = [at for at, _ in shown]
         self.update(Group(*(t for _, t in shown), fitted(hint, self.app.size.width - 2)))
 
@@ -573,8 +628,7 @@ class Dock(Aside, can_focus=True):
                 self.app.draw_panels()
 
     def shut(self) -> None:
-        self.open, self.at, self.view = False, None, {}
-        self.remove_class("open")
+        self.open, self.at, self.view, self.find = False, None, {}, Finding()
 
     def watch_has_focus(self, has: bool) -> None:  # ty: ignore[lost-keyword-for-regular-parameter]
         super().watch_has_focus(has)
@@ -585,7 +639,6 @@ class Dock(Aside, can_focus=True):
         if has:
             self.fresh = self.at is None
             self.open = True
-            self.add_class("open")
         else:
             self.shut()
         self.app.draw_panels()
@@ -623,12 +676,18 @@ class Dock(Aside, can_focus=True):
     def leap(self, step: int) -> None:
         """To the first row of the next part, or back to that of this one and then of the one before, as from message to message."""
         firsts = [n for n, r in enumerate(self.rows) if not n or r["id"][0] != self.rows[n - 1]["id"][0]]
+        here = self.near - (
+            step > 0 and self.at is None
+        )  # without a chosen row, what stands there now is the next one
         if step > 0:
-            to = next((n for n in firsts if n > self.near), None)
+            to = next((n for n in firsts if n > here), None)
         else:
-            to = next((n for n in reversed(firsts) if n < self.near), -1)
-        if to is not None:
-            self.move(to - self.near)
+            to = next((n for n in reversed(firsts) if n < here), -1)
+        if to == -1:
+            self.app.type()
+        elif to is not None:
+            self.at, self.near = self.rows[to]["id"], to
+            self.draw()
 
     async def on_key(self, event: Key) -> None:
         if await self.app.late(self, event):
@@ -637,7 +696,10 @@ class Dock(Aside, can_focus=True):
         keys = row.get("keys", {})
         if k == "backspace" and k not in keys:  # which is called delete on a Mac
             k = "delete"
-        if k in ("up", "down"):
+        before = self.find.words
+        if self.find.press(event, self.app.again, bool(self.rows)):
+            self.app.draw_panels() if self.find.words != before else self.draw()
+        elif k in ("up", "down"):
             self.move(-1 if k == "up" else 1)
         elif k in ("shift+up", "shift+down"):
             self.leap(-1 if k == "shift+up" else 1)
@@ -1100,7 +1162,6 @@ class LaneApp(ground.Grounded):
     #prompt { height: auto; max-height: 40vh; border: none; border-top: solid $surface-lighten-2; padding: 0 1; background: ansi_default; border-title-align: left; border-title-color: ansi_default; }
     #prompt .text-area--cursor, Input > .input--cursor { color: ansi_default; background: ansi_default; text-style: reverse; }  /* the terminal's colours, swapped */
     #dock { height: auto; padding: 0 1; display: none; }
-    #dock.open { border-top: solid $surface-lighten-2; }
     #status, #hint { height: auto; max-height: 4; padding: 0 1; }
     #hint { color: $text-muted; display: none; }
     #menu { overlay: screen; offset-y: -100%; width: 100%; height: auto; max-height: 11; display: none; padding: 0 1; background: ansi_default; border: none; border-top: solid $surface-lighten-2; border-title-color: $text-muted; }
@@ -1235,6 +1296,8 @@ class LaneApp(ground.Grounded):
         self.building = asyncio.Lock()  # one change of the list of blocks at a time
         self.awaited: set[asyncio.Future[None]] = set()  # see coming()
         self.started = False  # a worker that has not run yet, see arrived()
+        self.going: Widget | None = None  # where reveal() scrolls to
+        self.asked: weakref.WeakSet[Key] = weakref.WeakSet()  # the keys that a dialog was given, see on_key()
         # a key for the next model or level waits until the one before it has counted
         self.stepping = asyncio.Lock()
         self.picking: tuple[object, float | None] = (None, None)
@@ -1297,6 +1360,7 @@ class LaneApp(ground.Grounded):
                 box.holding or box.message_queue_size
             ):  # those before it still wait there; it must not get ahead
                 return box._forward_event(event)
+            self.asked.add(event)
         await super().on_event(event)
 
     def go_on(self, *_: object) -> None:
@@ -1640,10 +1704,27 @@ class LaneApp(ground.Grounded):
         ):
             self.hide_kind("thinking")
         old, self.settings = self.settings.get("theme"), new
+        self.retime()
         if (theme := new.get("theme")) in self.available_themes:
             self.theme = theme if theme != old else self.theme
         elif theme and theme != old:
             self.notify(f"settings.json: there is no theme {theme!r}; /theme shows all", severity="warning")
+
+    def clock(self, when: object) -> str:
+        """A time as the user wants to read it, with the day if it was not today; "" if it is none."""
+        with contextlib.suppress(TypeError, ValueError, OverflowError, OSError, LookupError):
+            zone = config.zone(self.settings.get("timestamps"))
+            at, now = (datetime.fromtimestamp(x, zone) for x in (when, time.time()))  # ty: ignore[invalid-argument-type]
+            return at.strftime("%H:%M" if at.date() == now.date() else "%Y-%m-%d %H:%M")
+        return ""
+
+    def retime(self) -> None:
+        """After a change of the setting, and at midnight, when the times get their day."""
+        for w in self.widgets():
+            w.timed()
+        for t in self.pane.tiles.values():
+            if t.b.get("asof"):
+                t.name_it()
 
     def writing(self) -> list[str]:
         """What you have written and not sent, to any agent; that to the one on screen is the last."""
@@ -1850,6 +1931,10 @@ class LaneApp(ground.Grounded):
     def sees(self, w: Block) -> bool:
         return -self.log_view.size.height < self.line(w) < w.region.height
 
+    def away(self, w: Block) -> bool:
+        """Have you scrolled away from it? Not if you are only just going there."""
+        return w is not self.going and not self.sees(w)
+
     def asked_above(self) -> None:
         """Keep the first line of your message at the top while you see only what came after it."""
         view, line = self.log_view, self.base.query_one(Asked)
@@ -1979,7 +2064,7 @@ class LaneApp(ground.Grounded):
             if w and w.display:
                 self.goto(w)
                 if top:
-                    w.scroll_visible(animate=False, top=True)
+                    self.reveal(w, top=True)
                 await self.drawing()
                 return w
 
@@ -2085,7 +2170,7 @@ class LaneApp(ground.Grounded):
             for w in self.widgets():
                 if w.data["id"] in dirty:
                     if w is at and w.region.bottom <= self.log_view.region.bottom:  # it may grow out of sight
-                        self.call_after_refresh(w.scroll_visible, animate=False)
+                        self.reveal(w)
                     if w.data["id"] in over:
                         w.folded = None
                     moved |= w.data["id"] != spot[0] and w.region.y < view.region.y  # above what you read
@@ -2152,11 +2237,6 @@ class LaneApp(ground.Grounded):
             if self.question(self.current)
             else LEVELS.get((self.session or {}).get("thinking"))
         )
-        if colour != getattr(
-            self, "_colour", 0
-        ):  # the line above the message shows how much the agent thinks, or that it asks you
-            self._colour = colour
-            self.base.query_one(Prompt).styles.border_top = ("solid", colour or "ansi_bright_black")
         box = self.base.query_one(Dock)
         docks = self.latest(api.docks, "dock", lambda d: box.part(d["name"], d["do"]))
         box.fill([x for _, x in docks if x])
@@ -2164,6 +2244,11 @@ class LaneApp(ground.Grounded):
             " and ".join(", ".join(name for name, _, rows, _ in box.parts if rows).rsplit(", ", 1)),
             self.base.query_one(Prompt),
         )
+        # the lines around the message show how much the agent thinks, or that it asks you
+        line = ("solid", colour or "ansi_bright_black")
+        prompt.styles.border_top = line
+        status = parts.get("status") and self.base.query_one("#status").display
+        prompt.styles.border_bottom = line if status or box.display else None
         self.show_keys()
         alone = (self.session or {}).get(
             "screens", 1
@@ -2389,6 +2474,7 @@ class LaneApp(ground.Grounded):
                 if b.get("note") and b.get("again")
             }
         )  # it counts down
+        self.retime()
         self.draw_panels()
 
     async def on_unmount(self) -> None:
@@ -2506,6 +2592,8 @@ class LaneApp(ground.Grounded):
         if isinstance(self.screen, ModalScreen):
             if event.key == "ctrl+z":  # as everywhere
                 self.press_z()
+            elif event not in self.asked:  # it was on its way here while the key before it opened the dialog
+                await self.late(self.base, event)
             return
         if self.focused is None or isinstance(self.focused, (Block, Dock)):
             done = self.press(event.key)
@@ -2534,7 +2622,10 @@ class LaneApp(ground.Grounded):
             return False
         event.stop(), event.prevent_default()
         if not await self._check_bindings(event.key, priority=True):  # those of a dialog
-            to._forward_event(Key(event.key, event.character))
+            key = Key(event.key, event.character)
+            if isinstance(self.screen, ModalScreen):
+                self.asked.add(key)
+            to._forward_event(key)
         return True
 
     @contextlib.contextmanager
@@ -2789,7 +2880,7 @@ class LaneApp(ground.Grounded):
     def chosen(self) -> Block | None:
         """The block a key is for: the one you are in. If you have scrolled away from it, you are now in the first one that you see."""
         at = self.here()
-        if at and not self.sees(at) and (w := self.widget(self.top()[0])):
+        if at and self.away(at) and (w := self.widget(self.top()[0])):
             self.base.set_focus(w, scroll_visible=False)
             return w
         return at
@@ -2809,7 +2900,19 @@ class LaneApp(ground.Grounded):
     def goto(self, w: Block) -> None:
         self.log_view.release_anchor()
         w.focus(scroll_visible=False)  # it would scroll once more, at some later time
-        w.scroll_visible(animate=False, top=w.size.height > self.log_view.size.height)
+        self.reveal(w, top=w.size.height > self.log_view.size.height)
+
+    def reveal(self, w: Widget, top: bool = False) -> None:
+        """Scroll there with the next picture. Where it is then counts, as what came above it may not have its place yet: Textual would take where it is now."""
+        self.going = w
+
+        def go() -> None:
+            if w.is_attached:
+                w.scroll_visible(animate=False, top=top, immediate=True)
+            if self.going is w:
+                self.going = None
+
+        self.call_after_refresh(go)
 
     async def go_message(self, step: int) -> None:
         """To the next message, yours or the last answer to it."""
@@ -2822,7 +2925,7 @@ class LaneApp(ground.Grounded):
         here = self.here()
         at, line = (
             (here.data["id"], 0)
-            if here and self.sees(here)
+            if here and not self.away(here)
             else self.top()
             if here or self.reading
             else (None, 0)
@@ -2903,11 +3006,7 @@ class LaneApp(ground.Grounded):
             w.draw()
             self.show_keys()
             self.call_after_refresh(
-                lambda: (
-                    self.goto(w)
-                    if w.size.height > self.log_view.size.height
-                    else w.scroll_visible(animate=False)
-                )
+                lambda: self.goto(w) if w.size.height > self.log_view.size.height else self.reveal(w)
             )
 
     def is_plain(self, b: BlockInfo) -> bool:
@@ -3181,7 +3280,10 @@ class LaneApp(ground.Grounded):
     @staticmethod
     def drawn_in(w: Widget | None) -> Any:
         """The widget that a plugin has put into a block or a tile, if it has something of its own to copy, quote or open."""
-        return next((x for x in w.query("*") if hasattr(x, "picture")), None) if w else None
+        its = (
+            [getattr(w, "live", None), *w.query("*")] if w else []
+        )  # a tile may not have been on the screen yet
+        return next((x for x in its if hasattr(x, "picture")), None)
 
     def words_of(self, w: Block | Tile, quote: bool = False) -> str:
         """What is copied or quoted of a block or a tile: what you see of it, if what draws it knows that."""
@@ -3501,7 +3603,7 @@ class LaneApp(ground.Grounded):
         def begin() -> None:
             if box.outer_size.height > self.log_view.size.height:  # read it from its beginning
                 self.log_view.release_anchor()
-                box.scroll_visible(animate=False, top=True)
+                self.reveal(box, top=True)
 
         self.call_after_refresh(begin)
 

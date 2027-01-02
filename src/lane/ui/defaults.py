@@ -576,12 +576,12 @@ def status() -> Text:
 @command("look", "send the agent on screen what you see, without the message box")
 def look(args: str) -> None:
     def send() -> None:
-        box = app.base.query_one("#prompt").region
+        box = app.base.query_one("#prompt").content_region
         rows = ["".join(s.text for s in x).rstrip() for x in app.screen._compositor.render_strips()]
         app.send(
             "event",
             event="ui.look",
-            fields={"text": "\n".join("" if box.y < y < box.bottom else x for y, x in enumerate(rows))},
+            fields={"text": "\n".join("" if box.y <= y < box.bottom else x for y, x in enumerate(rows))},
         )
 
     app.tick()  # what was saved just now is loaded
@@ -649,6 +649,9 @@ key(
     "hide all steps: only your messages and the last answer to each; again: everything",
     short=lambda: "everything" if app.all_folded else "answers",
 )(lambda: app.fold_all())
+key("slash", "search this conversation, and go there", short="search")(
+    lambda: app.run_command("/history --go")
+)
 key("z", "hide or show the steps of this turn")(lambda: app.fold_turn())
 key(
     "s",
@@ -691,10 +694,6 @@ key("shift+tab", "back to the place before: the message box, or what stands abov
 key("ctrl+l", "choose a model")(lambda: app.run_command("/model"))
 key("ctrl+p", "next model")(lambda: model_step(1))
 key("ctrl+g", "write the message in your editor")(lambda: app.edit_prompt())
-key(
-    "ctrl+x",
-    "copy what you are in: the block, the agent's last answer, the table; in the message box cut what is selected",
-)(lambda: app.copy())
 key("ctrl+z", "suspend lane; `fg` brings it back")(lambda: app.press_z())
 key(
     "ctrl+down",

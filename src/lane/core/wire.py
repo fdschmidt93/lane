@@ -158,7 +158,7 @@ class BlockInfo(TypedDict, total=False):
     last: int
     damaged: int
     without: str
-    asof: str
+    asof: float
 
 
 def without(m: ChatMessage, *fields: str) -> ChatMessage:

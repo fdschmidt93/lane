@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from datetime import datetime
 
 from test_pane import JOBS, into, table
 from test_review_ui import burst, seen, settle, ui, until  # noqa: F401
@@ -105,6 +106,17 @@ async def test_an_answer_behind_an_open_tile(ui):  # noqa: F811
     app.run_command("/close")
     await until(lambda: any("train" in n.message for n in app._notifications))
     assert not fake.of("end")  # it asks first, as now it is about the conversation
+
+
+async def test_the_data_of_a_slow_file_has_the_time_of_the_user(ui):  # noqa: F811
+    fake, app, pilot = await ui(size=(100, 30))
+    when = datetime.fromisoformat("2026-07-02T10:06+00:00").timestamp()
+    fake.block(**table(JOBS, id="p1", pane="jobs", asof=when))
+    await into(app, pilot, "p1")
+    await until(lambda: "data of 2026-07-02" in seen(app))
+    for zone, hour in ("Europe/Berlin", "12"), ("Asia/Tokyo", "19"):
+        app.take_settings({**app.settings, "timestamps": zone})
+        await until(lambda h=hour: f"data of 2026-07-02 {h}:06" in seen(app))
 
 
 async def test_what_is_new_stands_first(ui):  # noqa: F811
@@ -280,10 +292,13 @@ async def test_backspace_closes_a_table_that_you_do_not_search(ui):  # noqa: F81
     await app.run_action(click)
     assert not fake.of("show")  # which is for a file
     await until(lambda: app.pane.large)
-    for key in ("a", "backspace", "backspace", "backspace"):
+    for key in ("slash", "a", "backspace", "backspace", "backspace"):
         await pilot.press(key)
-    assert app.pane.large
+    assert app.pane.large and app.pane.large.find.typing
     app.again.last = None  # a while later
+    await pilot.press("backspace", "backspace")  # it ends the search, and no more than that
+    assert app.pane.large and not app.pane.large.find.typing
+    app.again.last = None
     await pilot.press("backspace")
     await until(lambda: not app.pane.large)
 
@@ -298,11 +313,11 @@ async def test_one_that_is_taken_away_while_you_are_in_it_stays(ui):  # noqa: F8
     fake, app, pilot = await ui(size=(100, 30))
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     await into(app, pilot, "p1")
-    await pilot.press(*"tr")
+    await pilot.press(*"/tr")
     fake.block(kind="", state="gone", id="p1", pane="jobs")
     await until(lambda: "gone" in str(app.pane.large.head.content))
     await pilot.press(*"ain", "enter")
-    assert app.pane.large.table.query_ == "train" and not fake.of("user")
+    assert app.pane.large.find.words == "train" and not fake.of("user")
     app.run_command("/show jobs")  # the one that is gone is no answer
     await until(lambda: fake.of("show"))
     fake.block(kind="", state="gone", id="p1", pane="jobs")

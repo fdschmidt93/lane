@@ -732,7 +732,7 @@ async def test_the_pane(ui):  # noqa: F811
     assert "the conversation" not in seen(app)
     await pilot.press("right", "shift+down")
     assert first(app) == ["train-2", "copy", "train", "eval"]  # as numbers, empty ones last
-    await pilot.press(*"train", "down")
+    await pilot.press(*"/train", "down")
     assert first(app) == ["train-2", "train"] and "2 of 4 rows" in seen(app)
     fake.block(**table([*JOBS, ["train-3", 50]], id="p1", pane="jobs"))
     await until(lambda: "3 of 5 rows" in seen(app))
@@ -750,7 +750,7 @@ async def test_the_pane(ui):  # noqa: F811
     )  # you still read the same one
     fake.block(**table([*JOBS, ["train-3", 50]], id="p1", pane="jobs"))
     await until(lambda: "3 of 5 rows" in seen(app))
-    await pilot.press("ctrl+x")
+    await pilot.press("y")
     assert app.clipboard == "job,n\ntrain-2,100\ntrain-3,50\ntrain,3\n"
     await pilot.press("escape", "escape")  # all rows; the conversation
     await settle(pilot)
@@ -901,7 +901,7 @@ async def test_a_table_is_sorted_and_searched_as_you_had_it(ui):  # noqa: F811
     fake, app, pilot = await ui(size=(130, 40))
     fake.block(**table(JOBS, id="p1", pane="jobs"))
     await into(app, pilot, "p1")
-    await pilot.press("right", "shift+down", *"train")
+    await pilot.press("right", "shift+down", *"/train")
     await until(lambda: (fake.of("stand") or [{"stand": {}}])[-1]["stand"].get("search") == "train")
     stand = fake.of("stand")[-1]["stand"]
     fake.block(**{**table([[0.5, *r] for r in JOBS], id="p1", pane="jobs"), "columns": ["acc", "job", "n"]})
@@ -1018,7 +1018,7 @@ async def test_all_rows_come_in_a_file(ui):  # noqa: F811
     fake.block(**b)
     await into(app, pilot, "p1")
     await until(lambda: "9,000 rows" in seen(app) and len(app.pane.tiles["p1"].table.all) == 9000)
-    await pilot.press(*"job 8999")
+    await pilot.press(*"/job 8999")
     await settle(pilot)
     assert first(app) == ["job 8999"]
     (d / "x.json").write_text(json.dumps(rows[::-1]))
@@ -1214,14 +1214,14 @@ async def test_the_window_gets_narrow_and_wide_again(ui):  # noqa: F811
     fake.block(**table(JOBS, id="p3", pane="jobs"))
     await into(app, pilot, "p3")
     tile = app.focused
-    for width, key in (90, "-"), (130, "2"):
+    for width, key in (90, "/-"), (130, "2"):
         await pilot.resize_terminal(width, 40)
         await until(lambda w=width: app.size.width == w and "train-2" in seen(app))
         await settle(pilot)
-        await pilot.press(key)
+        await pilot.press(*key)
         await until(lambda: "1 of 4 rows" in seen(app))
         assert app.focused is tile
-    assert tile.table.query_ == "-2"
+    assert tile.find.words == "-2"
 
 
 async def test_a_log_grows_while_you_read_it(ui):  # noqa: F811
@@ -1229,6 +1229,11 @@ async def test_a_log_grows_while_you_read_it(ui):  # noqa: F811
     fake.block(**growing(1000))
     await into(app, pilot, "p1")
     await until(lambda: "step 999" in seen(app))
+    await pilot.press(*"/99")
+    await until(lambda: "11 of them" in seen(app) and "step 899" in seen(app) and "step 998" in seen(app))
+    assert "step 898" not in seen(app)
+    await pilot.press("escape")
+    await until(lambda: "step 998" in seen(app) and "step 989" in seen(app) and "/99" not in seen(app))
     await pilot.press("home")
     await settle(pilot)
     fake.block(**growing(1001))
@@ -1238,13 +1243,13 @@ async def test_a_log_grows_while_you_read_it(ui):  # noqa: F811
     await until(lambda: "new lines below" in seen(app))
     await settle(pilot)
     assert "step 805" in seen(app) and "the last 200 lines" in seen(app)
-    await pilot.press("ctrl+x")
+    await pilot.press("y")
     assert app.clipboard.startswith("step 80") and app.clipboard.endswith("\nstep 999")  # what you read
     await pilot.press("end")
     await until(lambda: "step 1499" in seen(app) and "new lines below" not in seen(app))
     fake.block(**growing(1502))
     await until(lambda: "step 1501" in seen(app))
-    await pilot.press("ctrl+x")
+    await pilot.press("y")
     assert app.clipboard.startswith("step 1302\n") and app.clipboard.endswith("\nstep 1501")
     fake.sessions["main"]["alive"] = False
     fake.status("main", "idle")
@@ -1312,14 +1317,14 @@ async def test_you_find_the_pane_as_you_left_it(ui):  # noqa: F811
         fake.block(**table([*JOBS, [f"mine {i}", 7]], id=f"p{i}", pane=f"tile {i}"))
     await until(lambda: len(app.pane.tiles) == 4 and "kid" in app.sessions)
     await into(app, pilot, "p0")
-    await pilot.press("right", "shift+down", *"ain", "tab")
+    await pilot.press("right", "shift+down", *"/ain", "tab")
     app.run_command("/agents kid")
     await until(lambda: app.current == "kid" and "tile" not in seen(app))
     fake.block("kid", **table([["other", 1]], id="k1", pane="of kid"))
     await until(lambda: "of kid" in seen(app))
     fake.block(**table([*JOBS, ["main", 50]], id="p0", pane="tile 0"))
     await pilot.press("left")
-    await until(lambda: app.current == "main" and "3 of 5 rows  ain" in seen(app))
+    await until(lambda: app.current == "main" and "3 of 5 rows  /ain" in seen(app))
     await settle(pilot)
     assert app.typing and "the conversation" not in seen(app) and "of kid" not in seen(app)
     await pilot.press("ctrl+down")

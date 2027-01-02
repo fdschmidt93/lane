@@ -91,7 +91,7 @@ $$
 
 ## A table to sort and search
 
-`↓` and `Enter` open it, `←` `→` choose a column, `Shift+↓` sorts by it, and letters search. This works in every terminal.
+`↓` and `Enter` open it, `←` `→` choose a column, `Shift+↓` sorts by it, and `/` searches. This works in every terminal.
 
 ![A table of 27 results is sorted by nDCG and narrowed to one task](table.gif)
 

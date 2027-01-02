@@ -733,7 +733,7 @@ def table(take: Take) -> Iterator[Script | None]:
     take.press("ctrl+down", "Ctrl+↓  open what was shown last", 1)
     take.press("right right right", "→  choose a column", 1)
     take.press("shift+down", "Shift+↓  sort by it", 2)
-    take.type("fiqa", "type  to search")
+    take.type("/fiqa", "/  search")
     time.sleep(1)
 
 

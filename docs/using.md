@@ -71,7 +71,7 @@ opens it, `/close btw` closes it. It has what was said, not the variables.
 | `Enter` | opens a block |
 | `Z` | only the messages, the answers and what went wrong |
 | `y`, `q` | copies the block; quotes it in your message |
-| `Ctrl+X` | copies what you are in, also in a list or a table |
+| `/` | searches this conversation; `Enter` goes there |
 | `s`, `S` | this block, or everything, without pictures: formulas and diagrams as they were written, charts in characters |
 | `Ctrl+O`, `Ctrl+T` | opens the last call, then all, then none; the same for the thinking |
 | `Esc`, `Ctrl+End` | back to the message box, and you stay where you read; to the end |

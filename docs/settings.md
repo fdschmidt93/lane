@@ -59,6 +59,7 @@ This file is made from `src/lane/core/config.py` by `tools/make_settings.py`.
 |---|---|---|---|
 | `theme` | a text | `"terminal"` | The colours of the interface. `terminal` fits a dark and a light one. |
 | `hideThinkingBlock` | true or false | `false` | Unless you open it with ctrl+t; else each thought is one line. |
+| `timestamps` | true, false or a time zone that this computer knows, such as "Europe/Berlin" | `false` | When the turn began, at the right of your message or of what woke the agent. `true` takes the time zone of the computer on which lane runs. |
 | `copyOnSelect` | true or false | `true` | Text that you select with the mouse is in the clipboard at once. |
 | `externalEditor`\* | a text | $VISUAL, $EDITOR or vi | The command that ctrl+g and o start. |
 
