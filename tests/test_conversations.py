@@ -3,6 +3,7 @@
 import fcntl
 import json
 import multiprocessing
+import threading
 import time
 from pathlib import Path
 
@@ -115,3 +116,24 @@ def test_they_are_not_moved_away_from_a_lane_that_runs(
         assert not [*there.parent.glob("s.*")]
     config.sessions(tmp_path)
     assert [*there.parent.glob("s.*")]
+
+
+def test_a_folder_that_another_lane_makes_just_now_is_yours(tmp_path):
+    """Two windows that start at once: none of them asks whether you trust what the other one has begun."""
+    roots = [tmp_path / str(n) for n in range(300)]
+    for r in roots:
+        r.mkdir()
+
+    def begin():
+        for r in roots:
+            config.sessions(r)
+            (r / ".lane/s/2027-01-02-main").mkdir()
+
+    other = threading.Thread(target=begin)
+    other.start()
+    asked = []
+    for r in roots:
+        while not (r / ".lane/s/2027-01-02-main").exists():
+            asked.append(config.foreign(r))
+    other.join()
+    assert asked and not any(asked)

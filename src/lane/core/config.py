@@ -682,11 +682,15 @@ def foreign(root: Path) -> bool:
     s = Path(root) / ".lane" / "s"
     if s.is_symlink() or not s.exists():
         return s.is_symlink()
+    if not any(
+        s.iterdir()
+    ):  # asked first: the mark is what another lane, which starts just now, puts there first
+        return False
     try:
         with open_own(s / ".mark", "r") as f:  # a link or a pipe there could hold us for ever
             return f.read(99) not in (_mark(s), _old_mark(root))
     except OSError:
-        return any(s.iterdir())
+        return True
 
 
 def sessions(root: Path, own: bool = False) -> list[str]:
