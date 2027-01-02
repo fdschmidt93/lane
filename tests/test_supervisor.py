@@ -1347,8 +1347,12 @@ async def test_a_long_call_into_c_costs_no_variables(start, monkeypatch):
     seen = [m["session"]["status"] for m in ui.of("session")]
     assert "frozen" in seen and "working" in seen[seen.index("frozen") :]
     ui.send("user", text="again")
+    await ui.ask("new", name="other")
     await until(lambda: s.public()["status"] == "frozen", 20)
-    ui.send("stop")
+    ui.send("python", session="other", text="print('it is', me.agents['main'].status)")
+    other = sup.sessions["other"]
+    await until(lambda: "it is frozen" in str([b.get("output") for b in other.blocks.values()]), 10)
+    ui.send("stop", session="main")
     await until(lambda: len(s.starts) == 2 and s.alive and s.status in ("idle", "paused", "stopped"), 10)
     assert "never" not in texts(s)
 

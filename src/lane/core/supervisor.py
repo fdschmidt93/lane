@@ -10,6 +10,7 @@ import base64
 import contextlib
 import errno
 import fcntl
+import fnmatch
 import glob
 import hashlib
 import importlib
@@ -26,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import traceback
@@ -41,7 +43,7 @@ from .box import open_own
 from .connection import Client
 from .conversations import Conversations
 from .mother import Child, Mother
-from .wire import BlockInfo, LogRow, ModelInfo, Request, SessionInfo, valid
+from .wire import BlockInfo, Handed, LogRow, ModelInfo, Request, SessionInfo, valid
 
 if TYPE_CHECKING:
     import mcp_types
@@ -59,7 +61,10 @@ FROZEN = 30.0  # seconds without an answer after which an agent is shown as froz
 COUNTED = ("start", "user", "message", "agent", "news", "event", "command", "back", "stop")
 # tokens at most for a picture of 2000 × 2000 pixels, the largest that live/pictures.py makes: width × height / 750
 PICTURE = 5400
-ASKED = "/restart by the user"  # why a process is a new one
+HANDED = "handed.json"  # what one lane leaves for the next one, in .lane/s
+NOBODY = {"all": "all of them", "user": "you", "lane": "lane itself"}  # what no agent is called
+ASKED = "the user restarted it"  # why a process is a new one
+AGAIN = "the user restarted lane"
 ENDED = "it was ended before it had finished"
 CUT_OFF = f"{ENDED}; a message makes it go on"
 BEFORE = "the one before was ended"
@@ -251,6 +256,8 @@ class Session:
             set()
         )  # of these, (name, since) of those that the user has closed
         self.timers = 0
+        # what its cells have set up: {"waits": timers and rules, "hooks"}, in words
+        self.made: dict[str, list[str]] = {}
         self.wakes = 0  # how much will still wake it
         self.waking = False  # something does so now
         # the names of jobs that ended with a process of it; the agent has not read that yet
@@ -329,6 +336,12 @@ class Session:
         # what it was asked to do and has not done yet, see request()
         self.asked: dict[int, asyncio.Future] = {}
         self.cut: set[str] = set()  # blocks that are no longer in it
+        self.handed: Handed | None = (
+            None  # how it goes on when lane starts again, see Supervisor.restart_all()
+        )
+        self.follows: dict[
+            str, list[str]
+        ] = {}  # {folder of an agent: names of its events that this one hears}
 
     def last(self, usage: Mapping[str, Any]) -> None:
         """What its last request used."""
@@ -610,6 +623,8 @@ class Supervisor:
         # while several open or end: whether the list has changed, see _as_one()
         self.moving: list[bool] = []
         self.socket = Path(socket) if socket else run / f"{os.getpid()}-{self.run_id}.sock"
+        self.starts_again = False  # whether lane starts again when this is over
+        self.taken: dict[str, Handed] = {}  # {folder: what the lane before this one has handed over}
 
     # -- life ------------------------------------------------------------------------------------------
     async def start(self) -> Supervisor:
@@ -740,6 +755,76 @@ class Supervisor:
                 self.changed(s)
         self._fill()
 
+    def ends_with(self) -> dict[str, Any]:
+        """What a restart of all of lane ends, for the question whether you want it: `jobs`, timers, rules and hooks, and the conversations of `programs`."""
+        its = [s for s in self.sessions.values() if s.running]
+        return {
+            "jobs": [j["name"] for s in its for j in s.jobs if j["kind"] != "shell" or not self._stays(s)],
+            "made": [x for s in its for some in s.made.values() for x in some],
+            "programs": [s.name for s in its if not s.parent and not self._stays(s)],
+        }
+
+    def _stays(self, s: Session) -> bool:
+        """Do its shell jobs run on when lane starts again? Not in a sandbox, and not what ends with the connection of a program or an editor."""
+        return self.boxed != "closed" and not ((top := self.top(s)).host or top.editor)
+
+    async def restart_all(self) -> None:
+        """Start lane anew, with the files that are there now: first in an empty folder, and only if that works it ends here. Then each goes on with what it
+        did, and shell jobs run on."""
+        if self.private:
+            raise RuntimeError("this lane belongs to a program, which has to start it again")
+        cmd = self._python(self.root, self.base(s) if (s := self._latest()) else self.root)[0]
+        trial = await asyncio.create_subprocess_exec(
+            *(sys.executable, "-P", "-m", "lane.cli", "_try", json.dumps(cmd)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        said = (await trial.communicate())[1].decode(errors="replace").strip()
+        if trial.returncode:
+            self.log("lane does not start again", said)
+            last = said.rpartition("\n")[2] or f"it ended with code {trial.returncode}"
+            raise RuntimeError(f"lane does not start again, so all goes on as it was: {last}")
+        if not self.server.is_serving():
+            raise RuntimeError("lane is ending")
+        for s in self.sessions.values():
+            s.handed = self._hand_over(s) if not ((top := self.top(s)).host or top.editor) else None
+        its = {s.dir.name: s.handed for s in self.sessions.values() if s.handed}
+        self._replace(self.home / "s" / HANDED, json.dumps({"spent": self.spent, "sessions": its}).encode())
+        self.starts_again = True
+        await self.close()
+
+    def _hand_over(self, s: Session) -> Handed:
+        works = s.busy and not s.stopping
+        waits = s.jobs or s.timers or s.follows or s.waiting_for
+        return {
+            "old": s.old,
+            "status": s.status,
+            "goes_on": not s.closing
+            and (s.status == "waiting" or s.running and bool(works or waits or not s.parent)),
+            "busy": works,
+            "stopped": s.stopped,
+            "halt": s.halt,
+            "made": s.made,
+            "jobs": s.jobs,
+        }
+
+    def _take_over(self, s: Session, its: Handed) -> None:
+        """Go on with it as it was before lane started again."""
+        if lacks := Handed.__annotations__.keys() - its.keys():  # before anything changes here
+            raise ValueError(f"the lane before did not say: {', '.join(sorted(lacks))}")
+        s.old = its["old"]
+        if not its["goes_on"]:
+            return
+        s.closing, s.stopped, s.halt = None, its["stopped"], its["halt"]
+        if its["status"] == "waiting":  # for room, without a process
+            s.status = "waiting"
+            return self._fill()
+        s.jobs, s.made, s.busy, s.status = its["jobs"], its["made"], its["busy"], "starting"
+        old = self._ended_with(s)
+        self._anew(s, AGAIN)
+        self.launch(s, restarted=AGAIN, old=old)
+
     def close(self) -> Coroutine[Any, Any, bool | None]:
         """End every agent, job and server started here. From this call on nobody joins, see client.find() and do_hold()."""
         if not self.server.is_serving():  # somebody else has asked for it already
@@ -750,7 +835,7 @@ class Supervisor:
         return self._close()
 
     async def _close(self) -> None:
-        self.tell_clients("ending")
+        self.tell_clients("ending", again=self.starts_again)
         for a in list(self.asks.values()):
             if not a["session"] and not a["answer"].done():  # of an MCP server; those of agents end with them
                 a["answer"].set_result(None)
@@ -930,8 +1015,8 @@ class Supervisor:
         return its and its["name"]
 
     def _free(self, base: str, ever: bool = False) -> str:
-        """This name, or with a number if a listed conversation has it. ever: if any has had it. None is called "all", which means all of them, or "user"."""
-        has = {"all", "user", *map(str.lower, self.sessions)}
+        """This name, or with a number if a listed conversation has it. ever: if any has had it. None is called "all", which means all of them, "user" or "lane"."""
+        has = {*NOBODY, *map(str.lower, self.sessions)}
         for folder, c in self.talks.all().items():  # a folder means what is in it, so none is called like one
             has |= {folder.lower(), *([c["name"].lower()] if ever or c["listed"] else [])}
         return next(
@@ -1227,17 +1312,33 @@ class Supervisor:
         for s in self.sessions.values():
             if all_.get(s.dir.name, {}).get("listed"):  # an editor has opened it
                 s.editor = False
+        if handed := self._whole_of(self.home / "s" / HANDED):
+            self.spent, self.taken = self.spent + handed.get("spent", 0), handed.get("sessions", {})
         names = sorted(
             (f for f, c in all_.items() if c["listed"]), key=lambda f: (f == last, all_[f]["used"])
         )
         with self._as_one():
             for f in [f for f in names if not self._session(f)]:
                 try:
-                    self.new(f, resume=True, asked=wake and f == last, asleep=not (wake and f == last))
+                    wakes = wake and f == last and f not in self.taken
+                    self.new(f, resume=True, asked=wakes, asleep=not wakes)
                 except Exception as e:  # open in another program, or damaged: the others open all the same
                     self.notes.append(f"the conversation {all_[f]['name']} is not open again: {e}")
             if last and (s := self._session(last)):  # before this is written down again
                 self.seen = s.name
+            for f, its in self.taken.items():
+                if s := self._session(f):
+                    try:
+                        self._take_over(s, its)
+                    except (
+                        Exception
+                    ) as e:  # another version wrote it: lane starts all the same, and it sleeps
+                        self.notes.append(
+                            f"{s.name} does not go on with what it did: {type(e).__name__}: {e}"
+                        )
+        self.taken = {}
+        with contextlib.suppress(OSError):
+            (self.home / "s" / HANDED).unlink()
         if wake and not self._yours():
             self.new()
         return s.name if (s := self._latest()) else None
@@ -1275,10 +1376,8 @@ class Supervisor:
         new, old, top = box.plain(name), s.name, self.top(s)
         if new == "agent" != name.strip().lower():  # what is left of a text without a letter
             raise ValueError(f"{name!r} is no name: it takes letters, digits, - and _")
-        if new.lower() in ("all", "user"):
-            raise ValueError(
-                f"no agent can be called {new}: that means {'all of them' if new.lower() == 'all' else 'you'}"
-            )
+        if means := NOBODY.get(new.lower()):
+            raise ValueError(f"no agent can be called {new}: that means {means}")
         if new == old:
             raise ValueError(f"{old} has this name already")
         if top.host or top.editor or any(c.editor and c.id in top.windows for c in self.clients):
@@ -1572,6 +1671,8 @@ class Supervisor:
             a.reported = a.status
         elif a.stopped:  # it goes on where it was held, and reports then
             a.status = "paused"
+        elif old["folder"] in self.taken:
+            a.status = self.taken[old["folder"]]["status"]
         else:
             self._cut_off(a)
         self.changed(a)
@@ -1797,12 +1898,13 @@ class Supervisor:
             s.why = 'uv could not set up its Python, for which it needs the network the first time. /restart tries again; "Python of the agents" in /settings can name another one'
         self._killpg(proc)  # ty: ignore[invalid-argument-type]
         self._cancel(s)
+        self.on_follow(s, {"of": {}})  # its rules have ended with it
         self._no_answer(s, f"the process of {s.name} has ended before it was done")
         # a command that the user ran goes on
         self._break_off(
             s, [b for b in self._going(s) if s.closing or self.boxed == "closed" or not b.get("job")]
         )
-        if s.closing and s.busy:
+        if s.closing and s.busy and not s.handed:
             self.notice(s, "stopped" if s.closing == "stopped" or s.stopped else CUT_OFF, cut=True)
         if not s.closing:
             await self._ended(s, code, ready)
@@ -1930,19 +2032,7 @@ class Supervisor:
         """Its process ended, but not because the agent did. Start another one, unless that makes no sense."""
         why, s.why = s.why or f"it ended with code {code}{'' if ready or s.crash else self._whose()}", None
         asked = why == ASKED
-        gone = [j for j in s.jobs if j["kind"] != "shell"]  # they have ended with it
-        old = {
-            "timers": s.timers,
-            "wake": bool(gone),
-            "ended": [
-                *s.jobs_ended,
-                *({**j, "ended": time.time(), "how": "stopped with the old process"} for j in gone),
-            ][-20:],
-        }
-        s.lost = [*s.lost, *(j["name"] for j in gone)]
-        s.jobs = [j for j in s.jobs if j["kind"] == "shell"]
-        s.jobs_ended = old["ended"]
-        s.timers = 0
+        old = self._ended_with(s)
         # below 0 somebody has killed it
         if not ready and not asked and code >= 0 or sum(t > time.time() - 60 for t in s.starts) > 3:
             s.busy, tail = False, ""
@@ -1982,6 +2072,21 @@ class Supervisor:
         s.tries = s.tries + 1 if go_on else 0
         s.busy, s.stopping, s.status = go_on, False, "starting"
         await self._launch(s, restarted=why, old=old)
+
+    def _ended_with(self, s: Session) -> dict[str, Any]:
+        """What has ended with the old process of `s`, for the new one: what its cells had set up, and all jobs but those of the shell."""
+        gone = [j for j in s.jobs if j["kind"] != "shell" or self.boxed == "closed"]
+        how = {"ended": time.time(), "how": "stopped with the old process"}
+        waits = bool(gone or s.made.get("waits"))  # it may be at rest until one of them wakes it
+        self._lose(s, [j["name"] for j in gone])
+        s.jobs = [j for j in s.jobs if j not in gone]
+        s.jobs_ended = [*s.jobs_ended, *({**j, **how} for j in gone)][-20:]
+        return {"wake": waits, "ended": s.jobs_ended}
+
+    def _lose(self, s: Session, jobs: Iterable[str]) -> None:
+        """These jobs have ended with its process, and so has what its cells had set up: the user and the agent read that when it goes on."""
+        s.lost = [*dict.fromkeys([*s.lost, *jobs, *(x for its in s.made.values() for x in its)])]
+        s.made, s.timers = {}, 0
 
     def _going(self, s: Session) -> list[BlockInfo]:
         """The blocks that are not through, with what has come of them."""
@@ -2025,7 +2130,12 @@ class Supervisor:
         now = {
             "busy": s.busy,
             "blocks": self._going(s) if s.going else [],
-            "jobs": [*s.lost, *(j["name"] for j in s.jobs), *self._questions(s)],
+            "jobs": [
+                *s.lost,
+                *(j["name"] for j in s.jobs),
+                *(x for its in s.made.values() for x in its),
+                *self._questions(s),
+            ],
             "ended": s.jobs_ended,
             **({"sandbox": self.settings["sandbox"]} if self.boxed else {}),
         }
@@ -2078,6 +2188,7 @@ class Supervisor:
     def _catch_up(self, s: Session) -> None:
         """Tell a new process of an agent about its agents, and what came before it ran or was lost with the last one."""
         late = {p.kw["name"] for p in s.pending if p.op == "agent"}
+        self._tell_followed(s)
         mine = [c for c in self.sessions.values() if c.parent == s.name]
         for c in mine:  # first, as it counts its messages from here; a report may have the count of a lane before this one
             s.send("agent", known=True, **self._news(c))
@@ -2095,10 +2206,7 @@ class Supervisor:
         """(command that starts the session's Python, what that is, its environment, descriptor or None, folder with IPython or None)."""
         if self.boxed == "closed":
             return box.closed(self, s)
-        if self.given.get("trusted", True) and not config.refused(self.base(s)) or self.settings["python"]:
-            cmd, what = python_for(s.root, self.settings, self.base(s) if box.worktree(self, s) else None)
-        else:  # you were asked and said no: uv would read files of the project, and its Python can be any program
-            cmd, what = [sys.executable], box.NO_TRUST
+        cmd, what = self._python(s.root, self.base(s), box.worktree(self, s))
         secret = self.key_variables()
         env = {
             k: v
@@ -2109,6 +2217,13 @@ class Supervisor:
             env["PYTHONPATH"] = box.own_code(s.root, self.base(s))
             env["PATH"] = f"{home / '.venv/bin'}:{env.get('PATH', os.defpath)}"  # for its shell
         return [*(box.writable(self, s) if self.boxed else []), *cmd], what, env, None, None
+
+    def _python(self, root: Path, base: Path, tree: bool = False) -> tuple[list[str], str]:
+        """(command, description) of the Python for a session in `root`. base: its project, of which `root` may be a worktree."""
+        if self.given.get("trusted", True) and not config.refused(base) or self.settings["python"]:
+            return python_for(root, self.settings, base if tree else None)
+        # you were asked and said no: uv would read files of the project, and its Python can be any program
+        return [sys.executable], box.NO_TRUST
 
     def _commands_of(self, s: Session) -> list[tuple[int, dict[str, Any]]]:
         """[(process, shell command that it is of)] of what the session's commands have running, but not what was detached on purpose (setsid)."""
@@ -2182,7 +2297,7 @@ class Supervisor:
         self._cancel(s)
         if proc and proc.returncode is None:
             s.send("ping")  # which jobs end now?
-            if not s.send("exit"):
+            if s.handed or not s.send("exit"):  # which would end its shell jobs
                 self._killpg(proc)
             try:
                 await asyncio.wait_for(proc.wait(), 4)
@@ -2194,17 +2309,22 @@ class Supervisor:
             await asyncio.wait({launching}, timeout=5)
             if s.closing:
                 launching.cancel()  # it may still wait for its process, and a message starts another one
-        left = self._end_jobs(s)
+        left = [] if s.handed else self._end_jobs(s)
         # you may have written to one in the meantime
         await asyncio.gather(*(self.end(c, c.closing) for c in below if c.closing))
         for c in below:
             if why == "stopped" == c.closing and c.reported != "stopped":
                 self._stopped(c, f"stopped with {s.name}")
         if s.closing:
-            names = [j["name"] for j in s.jobs if j["name"] not in over]
-            s.lost += [*names, *(_script(x) for x in left if x["name"] not in names)]
-            s.busy, s.jobs, s.timers, s.wakes = False, [], 0, 0
-            self._break_off(s, self._going(s))  # it had no process when it was ended
+            names = [
+                j["name"]
+                for j in s.jobs
+                if j["name"] not in over and not (s.handed and j["kind"] == "shell" and self._stays(s))
+            ]
+            self._lose(s, [*names, *(_script(x) for x in left if x["name"] not in names)])
+            s.busy, s.jobs, s.wakes = False, [], 0
+            # it had no process when it was ended
+            self._break_off(s, [b for b in self._going(s) if not (s.handed and b.get("job"))])
             self._note_now(s)
             if s.at_work or s.status == "paused":
                 s.status = "stopped"
@@ -2292,7 +2412,7 @@ class Supervisor:
                     s.reported
                     and s.done_at
                     and now - s.done_at > self.settings["idleAgentSeconds"]
-                    and not (s.jobs or s.timers or s.calls_for or s.asked or s.name in parents)
+                    and not (s.jobs or s.timers or s.follows or s.calls_for or s.asked or s.name in parents)
                 ):
                     # what its commands have left would end with it, so it stays; look again when it has rested as long once more
                     s.done_at = now if self.beside(s) else None
@@ -2434,7 +2554,7 @@ class Supervisor:
 
     def _picture(self, s: Session, m: Request) -> bool:
         """What its process says of itself. Returns whether that is news."""
-        old, s.waking = (s.jobs, s.jobs_ended, s.timers, s.wakes, s.heard), m["waking"]
+        old, s.waking, s.made = (s.jobs, s.jobs_ended, s.timers, s.wakes, s.heard), m["waking"], m["made"]
         its = {(j["name"], j["since"]): j for j in m["ended"]}
         s.jobs_closed &= {*its}
         ended = [j for k, j in its.items() if k not in s.jobs_closed]
@@ -2787,6 +2907,24 @@ class Supervisor:
         # both at once: what the user ran, and what came of it
         self._arrived(s, [p.id for p in s.pending if p.ran == m["about"]])
         self._note_now(s)
+
+    def on_follow(self, s: Session, m: Request) -> None:
+        """It wants to hear of these events of others: {folder of an agent: names}."""
+        before, s.follows = s.follows, m["of"]
+        for x in self.known_to(s):
+            if before.get(x.dir.name) != s.follows.get(x.dir.name):
+                self._tell_followed(x)
+
+    def _tell_followed(self, x: Session) -> None:
+        names = {e for s in self.sessions.values() for e in s.follows.get(x.dir.name, ())}
+        x.send("followed", events=sorted(names))
+
+    def on_event(self, x: Session, m: Request) -> None:
+        """Something has happened in an agent that others follow."""
+        for s in self.sessions.values():
+            names = s.follows.get(x.dir.name, ())
+            if any(fnmatch.fnmatchcase(m["event"], e) for e in names) and x in self.known_to(s):
+                s.send("event", event=m["event"], of=x.dir.name, fields={**m["fields"], "of": x.name})
 
     def on_forget(self, s: Session, m: Request) -> None:
         """The agent has looked at these itself, or what the user ran is over or goes on in the background."""
@@ -4253,6 +4391,22 @@ class Supervisor:
             self.log(f"a program was cut off, whose message was too long: {e}")
         finally:
             c.close()
+
+
+async def trial(python: list[str]) -> None:
+    """Does this version of lane start, and a session of it with this Python? In an empty folder, before the lane that runs ends for it."""
+    with tempfile.TemporaryDirectory(prefix="lane-") as folder:
+        sup = await Supervisor(folder, {"python": python, "sandbox": "off"}, private=True).start()
+        try:
+            s = sup.new()
+            for _ in range(600):
+                if s.status not in ("waiting", "starting"):
+                    break
+                await asyncio.sleep(0.1)
+            if s.status != "idle":
+                raise RuntimeError(s.report or "a session has not started within a minute")
+        finally:
+            await sup.close()
 
 
 async def embedded() -> None:

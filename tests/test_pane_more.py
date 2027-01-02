@@ -185,7 +185,7 @@ async def test_the_output_of_a_job_in_several_windows(start):  # noqa: F811
     one, two = await Ui.open(sup), await Ui.open(sup)
     look = lambda c: c.send("show", session="main", path=s.jobs[0]["path"], name="job train", passing=True)
     look(one), look(two)
-    await until(lambda: shown() and len(sup.looking[f"{s.ids}-pane-job train"]) == 2)
+    await until(lambda: shown() and len(sup.looking.get(f"{s.ids}-pane-job train", ())) == 2)
     assert b()["passing"]
     one.send("unshow", session="main", id=f"{s.ids}-pane-job train")
     await until(lambda: len(sup.looking[f"{s.ids}-pane-job train"]) == 1)

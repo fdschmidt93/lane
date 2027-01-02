@@ -485,7 +485,7 @@ bg(bash, 'true', name='quick').wait()""")
     s.proc.kill(), s.proc.wait(), (tmp_path / "die").touch(), time.sleep(0.5)
     t = lane(["back"] * 5, tmp=tmp_path, restarted="test")
     told(t, "[shell build ended with exit 2]\nbuilt"), told(t, "]\nclean")
-    first = next(m["content"] for m in t.messages if "new one (test)" in m["content"])
+    first = next(m["content"] for m in t.messages if "new one: test" in m["content"])
     assert "me.jobs['long']. Its on_line watches are gone: 'epoch 9']" in first
     (tmp_path / "go").touch()
     told(t, "[shell long ended with exit 3]"), told(t, "[shell slow was stopped after 2s]", 8)
@@ -1036,6 +1036,6 @@ def test_a_cell_is_stopped_whose_pool_waits_for_a_worker_that_is_gone(lane):
 
 
 def test_a_process_that_replaces_another_wakes_if_timers_are_gone(lane):
-    s = lane(["set again"], restarted="it ended", timers=2)
-    told(s, "timers or rules are there")
+    s = lane(["set again"], restarted="it ended", wake=True, lost=["timer look (every 600 s)"])
+    told(s, "[ended with the old one: timer look (every 600 s)]")
     s.wait_for(lambda: s.messages[-1]["content"] == "set again")

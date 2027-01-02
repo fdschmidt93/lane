@@ -83,7 +83,11 @@ Such a repository has some of the folders `plugins/`, `ui/`, `providers/`, `skil
 
 When a conversation gets long, the agent notes down goal, decisions, open work and a map of the places that matter. That and a digest of what was said take the
 place of the old part; `me.history` keeps everything. If the notes fail, nothing is changed. Only a conversation that the model no longer takes is shortened
-without them, if the model you had before cannot write them either. The hooks `compact.ask` and `compact.notes` change what it asks itself and what is always put in.
+without them, if the model you had before cannot write them either. The hooks `compact.ask` and `compact.notes` change what it asks itself and what is always put in;
+`on("compact.done")` runs afterwards, with the tokens `before` and `after`.
+
+For work over days, [plan.py](../examples/plugins/plan.py) keeps a plan in front of the agent: at a size you choose it is asked to bring the file up to date and to
+shorten its conversation itself. The file, as it then is, stands at the beginning each time, whoever shortens.
 
 ## Your project's Python
 

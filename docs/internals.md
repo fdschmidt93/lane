@@ -95,6 +95,12 @@ that run, "ended": those that have ended since its last message, "sandbox": the 
 end where they were, half an answer also in the messages, a notice says that it was cut off, and another one which jobs have ended. The agent reads that, too.
 If the sandbox lets it do more than the last time, a notice says that.
 
+`handed.json` in `.lane/s` is there only while lane starts again (`/restart lane`, `Supervisor.restart_all()`): for each conversation how it stood (`Handed` in `core/wire.py`), and the
+dollars spent, so that the cap holds. First `lane _try` starts the files that are there now in an empty folder, with one session on the project's Python. Only then the
+processes end, but not the shell jobs, and the supervisor replaces itself (`exec`) with the same number, socket and options. Clients hear `ending` with `again`; a window waits as
+long as that process is there, and then loads its interface anew. If the new one dies, `handed.json` stays, and the next lane goes on from it. What a lane cannot read there, as another version
+wrote it, it says, and that conversation sleeps.
+
 `unread.json` in the same folder has all that is on its way to the agent, as the rows of `Session.pending` (`Sent` in `core/supervisor.py` says what is known of each): `{"op", "text", …}`, where `op` is `user`, `bash`, `python` or
 `command` from the user, `message` from another agent, `agent` for the report of one of its own, or `news` that its process or the supervisor has for it. What it runs for the user stays there until the agent can hear what came of it; `runs` is the block of that, or "": then nobody knows whether it ran, which both are told. What a `command` did only the user is told. The task of an agent that has not begun is
 in `agents.jsonl`. A message in `messages.jsonl` says with `read` what it brought, `{id: its block or null}`: that is not on its way any more, whatever `unread.json` says. When the conversation goes on, none of it starts a turn: the agent reads it with the next message. An older lane kept the news in `now.json` and the reports in `agents.jsonl`; both are still read.
@@ -366,6 +372,8 @@ Only `Enter` and `Tab` wait until the folder of the path you typed has been read
   One that had reported keeps its report while it only answers (`Session.aside`), and its parent hears nothing; as soon as something else wakes it, or one of its
   agents reports, what it says is a new report.
   A text that is both, to its parent, is read once.
+- `x.on(event, f)` is a rule of the one that calls it, marked with the folder of x (`Event._of`). The supervisor tells x which names others follow (`follow`, `followed`), and only
+  those come over (`event` with `of`). Your own rules, also for `"*"`, do not hear them, nor does `policy(e)`. Who follows somebody keeps its process.
 - The parent is the one that started it, until that gives it another: `x.parent = y`, or `agent(task, agents=[x])` for a new one, which starts at once and not when x is done.
   `_move()` does both: the old parent forgets the agent and what it has not read of it, the new one gets its report, also an earlier one, and works again if it was done.
 - `like` is the agent whose conversation, values, libraries and folder a new one begins with, for `fork=`; it may be any of the same conversation. If its process has ended, its folder is taken, without values.

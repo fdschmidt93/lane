@@ -569,7 +569,7 @@ def status() -> Text:
     if app.state.get("status"):
         out.append(f"  {app.state['status']}")
     if app.updated:
-        out.append("  lane was updated: /quit and start it again", "yellow")
+        out.append("  lane was updated: /restart lane", "yellow")
     return out
 
 

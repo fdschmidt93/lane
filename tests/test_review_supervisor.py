@@ -1013,7 +1013,9 @@ async def test_a_function_that_died_with_its_process_wakes_the_agent(start, monk
     since = {j["name"]: j["since"] for j in kid.jobs}
     await killed(kid)
     await until(lambda: "it was lost" in texts(kid))
-    assert "with the old one: train]" in log(kid) and "[agent kid done]" not in log(s)
+    assert "with the old one: train, timer <lambda> (every 500 s)]" in log(
+        kid
+    ) and "[agent kid done]" not in log(s)
     assert [(j["name"], j["since"]) for j in kid.jobs] == [("dev", since["dev"])] and not kid.timers
     sup.settings["python"] = [shutil.which("false")]
     kid.proc.kill()

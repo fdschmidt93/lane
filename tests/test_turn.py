@@ -151,7 +151,7 @@ def test_results_of_finished_calls_survive_a_crash_in_a_later_call(lane, tmp_pat
     t = lane(["on it"], tmp=tmp_path, restarted="it ended with code 3")
     t.turn("go on")
     sent = t.requests[0]["messages"]
-    assert valid(sent) and "a new one (it ended with code 3)" in sent[-1]["content"]
+    assert valid(sent) and "a new one: it ended with code 3." in sent[-1]["content"]
 
 
 def test_long_results_keep_their_beginning_and_end(lane):

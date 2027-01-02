@@ -358,3 +358,11 @@ def test_the_next_line_runs_what_was_saved(lane):
     out = s.py("n = Path('pkg/a.py').write_text('def f(:\\n')\nprint('on')")
     assert "on" in out and "not loaded" in out and s.py("f()") == "4"
     assert "cell:2 in <module>: 1/0" in s.py("a = len('x')\n1/0\n")
+
+
+def test_a_change_counts_also_after_lane_was_updated(lane):
+    """Only the new files of lane wait for its next start."""
+    s = lane([])
+    s.py("from lane.core import version\nversion.replaced = lambda: True")
+    s.py(CHANGE)
+    assert s.py(LOOK) == "('MARK', 1)"

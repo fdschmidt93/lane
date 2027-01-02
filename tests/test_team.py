@@ -607,7 +607,12 @@ async def test_a_lead_that_you_stop(start):  # noqa: F811
     assert of("lead").report.startswith("stopped by the user with its 2 agents"), of("lead").report
     ui.send("user", session="lead", text="go on")
     await until(lambda: "ok" in texts(of("lead")))
-    said = "(it was stopped)", "[agent a done]\\nfirst", "[agent a done]\\nsecond", "[agent held stopped]"
+    said = (
+        "new one: it was stopped.",
+        "[agent a done]\\nfirst",
+        "[agent a done]\\nsecond",
+        "[agent held stopped]",
+    )
     assert [log(of("lead")).count(x) for x in said] == [1] * 4
 
 
@@ -848,6 +853,55 @@ async def test_every_agent_finds_every_other(start):  # noqa: F811
     over.set()
     await until(lambda: a.status == "done" and s.rests)
     assert await cell(ui, a, "me.parent.status, me.parent.running") == "('idle', False)"
+
+
+async def test_one_hears_what_happens_in_another(start):  # noqa: F811
+    """It gets no message and no turn for that, and the one that watches wakes only if its function says so."""
+    big = {"python": "print('y ' * 9000)"}
+    sup, main, ui = await begin(
+        start, {"main": [big, "first", RuntimeError("no money"), *["more"] * 9]}, text=""
+    )
+    await ui.ask("new", name="watch")
+    watch = sup.sessions["watch"]
+    await until(lambda: main.status == "idle" == watch.status)
+    await cell(
+        ui,
+        watch,
+        "got, own, m = [], [], me.agents['main']\n"
+        "rule = m.on('*', lambda e: got.append((e.of, e.on, e.get('loss'))))\n"
+        "m.on('turn.end', lambda e: wake(f'IT HAS {e.report}'), status='failed')\n"
+        "loop.on('*', lambda e: own.append(e.get('of')))",
+    )
+    heard = lambda: cell(ui, watch, "got")
+    ui.send("user", session="main", text="go")
+    await until(lambda: "first" in texts(main) and main.status == "idle")
+    await cell(
+        ui, main, "from lane.api import emit\nemit('data/epoch', loss=0.3, at_=object(), path=me.folder)"
+    )
+    await cell(ui, main, "from lane.api import compact\ncompact.compact(keep=100)")
+    out = await heard()
+    assert all(f"('main', '{x}', " in out for x in ("turn.start", "tool.done", "turn.end", "compact.done"))
+    assert "('main', 'data/epoch', 0.3)" in out and not texts(watch)
+    assert await cell(ui, watch, "set(own) - {None}") == "set()"
+    assert "from watch" not in await cell(ui, main, "str(me.messages)")
+
+    ui.send("user", session="main", text="again")
+    await until(lambda: "IT HAS failed: " in str([b.get("text") for b in watch.blocks.values()]))
+    await until(lambda: texts(watch) and watch.status == "idle")
+
+    await ui.ask("name", session="main", name="port")  # another name, and a new process
+    sup.restart(main)
+    await until(lambda: len(main.starts) == 2 and main.status not in ("starting", "working"))
+    await cell(ui, watch, "got.clear()")
+    await cell(ui, main, "from lane.api import emit\nemit('data/epoch', loss=0.2)")
+    assert "('port', 'data/epoch', 0.2)" in await heard()
+
+    await cell(ui, watch, "rule.stop()\ngot.clear()")
+    await cell(ui, main, "emit('data/epoch', loss=0.1)")
+    assert await heard() == "[]" and watch.follows == {main.dir.name: ["turn.end"]}
+    sup.restart(watch)  # its rules are gone, and nobody sends anything for them
+    await until(lambda: len(watch.starts) == 2 and watch.status == "idle")
+    assert not watch.follows and await cell(ui, main, "from lane.live import state\nstate.followed") == "[]"
 
 
 def test_schemas_of_types(tmp_path, monkeypatch):

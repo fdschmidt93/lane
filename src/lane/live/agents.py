@@ -15,7 +15,7 @@ import time
 import types
 import typing
 import weakref
-from collections.abc import Generator, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -296,6 +296,16 @@ class Agent:
         job = Thread(answer, name=f"ask-{self.name}", backgrounded=True)
         return job
 
+    def on(self, event: str, do: Callable[..., object], **fields: Any) -> Entry:
+        """Run `do` in your process when something happens in this agent, as loop.on() does for your own events, also for those it makes with emit().
+        It gets no message. e.of is its name, and the values are as JSON has them. A process that hangs or has ended says nothing: see .status."""
+        rule = state.loop.on(event, do, _of=self.folder.name, **fields)
+        rule["whose"] = self.name
+        ends = rule["close"]
+        rule["close"] = lambda: (ends(), _follow())
+        _follow()
+        return rule
+
     def stop(self) -> None:
         """End an agent below you, and all agents below that one. To keep one of those, give it another parent before."""
         state.call("agent.stop", name=self.name)
@@ -318,6 +328,15 @@ class Agent:
 
     def __repr__(self) -> str:
         return lines([self])
+
+
+def _follow() -> None:
+    """Tell lane which events of others your rules are for: {folder: names}."""
+    its: dict[str, list[str]] = {}
+    for r in state.loop.rules.now():
+        if r.get("of"):
+            its.setdefault(r["of"], []).append(r["on"])
+    state.send("follow", of=its)
 
 
 # The index is a copy, so that the agent finds its own as it left it, and what git notes for this goes into a folder that is gone afterwards.
@@ -584,7 +603,7 @@ def _find(name: str) -> Agent:
 
 def plain(status: str, parent: str | None = "") -> str:
     """The status of an agent as kit.py lists them. One that waits for something of its own, or is about to report, has not finished."""
-    at_it = status in ("background", "frozen") or status == "idle" and parent is not None
+    at_it = status == "background" or status == "idle" and parent is not None
     return "working" if at_it else status
 
 

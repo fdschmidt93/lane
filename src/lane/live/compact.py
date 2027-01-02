@@ -38,7 +38,7 @@ minds: list[str] = []  # what the user wants you to mind in it
 def tokens(msgs: Iterable[ChatMessage]) -> int:
     """A rough count; good enough to decide when. In bytes, as other scripts take more tokens per character."""
     msgs = list(msgs)
-    sent = (without(m, "said") for m in msgs)
+    sent = (without(m, "said", "noted") for m in msgs)
     return (
         1500 * sum(len(m.get("images") or []) for m in msgs)
         + sum(len(json.dumps(m, ensure_ascii=False).encode(errors="replace")) for m in sent) // 4
@@ -174,14 +174,21 @@ def _compact(keep: int | None, about: str | None, shown: dict[str, str]) -> tupl
             if status.endswith(CUT_OFF)
             else ""
         )
-        if status := hooks.run("compact.notes", _cut(status, window())):
-            i = next(i for i, m in enumerate(new) if m["role"] == "user")
-            new[i] = {**new[i], "content": f"{_apart(new[i]['content'])[0]}\n{NOTED}\n{status}"}
+        i = next(i for i, m in enumerate(new) if m["role"] == "user")
+        noted = _cut(status, window())
+        if status := hooks.run("compact.notes", noted):
+            more += ", and what a hook added was cut" * (len(status) > window())
+            status = _cut(status, window())
+            # new notes take the place of the older ones; what only a hook adds stands beside them
+            head, older = _apart(new[i]["content"])
+            head = head if noted or not older else new[i]["content"]
+            new[i] = {**new[i], "content": f"{head}\n{NOTED}\n{status}", "noted": noted or older}
     with turn.changing:
         if same := turn.messages[: len(msgs)] == msgs:
             turn.reset([*new, *turn.messages[len(msgs) :]])
     if not same:
         return "not shortened: the conversation was replaced meanwhile", {}
+    state.loop.emit("compact.done", before=before, after=tokens(new))
     return f"conversation shortened: {before:,} → {tokens(new):,} tokens{more}", {
         "md": status,
         "context": used(),
@@ -405,6 +412,8 @@ def digest(old: list[ChatMessage]) -> str:
         text = (m.get("content") or "").strip()
         if m["role"] == "user" and text.startswith(START):  # an earlier digest: take over what it says
             text, status = _apart(text)
+            if "noted" in m:  # without what hooks had added
+                text, status = _apart(text)[0], m["noted"]
             text = text.partition(f"\n{MADE}\n")[0]
             rows += ROW.split(text.partition("]\n")[2])
             continue
