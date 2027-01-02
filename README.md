@@ -6,7 +6,7 @@
 
 <sub>All films here show lane itself with a made-up model that follows a script: they are to show how it is used, not how well a model does.</sub>
 
-> **Very experimental.** This is 0.1: it will change, and you will find faults. Agents run with your permissions unless you turn on the [sandbox](docs/safety.md).
+> **Very experimental.** This is 0.2: it will change, and you will find faults. Agents run with your permissions unless you turn on the [sandbox](docs/safety.md).
 > It is used on Linux; the Mac is less tested.
 
 An agent in lane has one tool: a cell in its own Python session. Files, the shell, other agents, timers and your screen are functions there. It can

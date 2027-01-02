@@ -9,12 +9,12 @@ The line below the message box says which agents need you, have news or work. `�
 |---|---|---|
 | `Enter` | opens it; `←` in its empty message box comes back | opens its output in the place of the conversation; `Esc` comes back |
 | `@` | writes to it | |
-| `Delete` | stops it | stops it |
+| `Delete` | stops it, then closes it | stops it |
 | a digit | answers its question | |
 | `Tab` | goes to the next one that needs you | |
 | `Shift+↑` `Shift+↓` | from group to group: agents, jobs, the pane | |
 
-One press ends one agent. If more would end, with `Delete`, `/stop` or `/close`, the first press says which, and a second one within 3 seconds does it.
+`Delete` goes one step further each time. An agent that works is stopped, with those below it; a conversation of yours then sleeps: its process ends, and a message goes on with it. The next `Delete` closes it: it is in the list no more, and the history (`Ctrl+R`, `Tab`) opens it again. Its Python variables go with the process, which the key says before. Conversations that sleep share one line, `○ 3 asleep`, and `Enter` shows them. If a press would end a job or more than one agent, it says which, and a second one within 3 seconds does it.
 
 ## What an agent can build with them
 
@@ -80,9 +80,9 @@ question goes with that; if it only asks in the background, `Esc` declines this 
 
 | | |
 |---|---|
-| `/new [name]` | another conversation of your own beside this one; `Ctrl+PgUp` and `Ctrl+PgDn` go from one to the next |
-| `/close` | ends it and its agents; the history opens it again |
-| `/name docs` | gives the agent on screen another name, `/name tests docs` another one. What you write to the old name still arrives, and its folder in `.lane/s` keeps its first name |
+| `/new [name]` | another conversation in this folder; `Ctrl+PgUp` and `Ctrl+PgDn` go from one to the next |
+| `/close [names]` | closes them and their agents, as `Delete` does in the end |
+| `/name docs` | gives the agent on screen another name, `/name tests docs` another one. What you write to the old name still arrives, and its folder in `.lane/s` stays what it is |
 | `/pause [name]` | holds it back altogether until you write to it; `Enter` once more also those below it |
 | `/stop`, `/restart`, `/agents [name]` | take names and tags, too. With `/pause` and `/restart`, `all` is also the agent you talk to |
 

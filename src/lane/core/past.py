@@ -21,26 +21,6 @@ UNREAD = (
 )
 
 
-def called(folder: Path) -> str:
-    """The name of the conversation in this folder: that of the folder, or if the user has given it another one, what is in the file beside it."""
-    with suppress(OSError, ValueError):
-        return folder.with_name(f"{folder.name}.name").read_text(encoding="utf-8")
-    return folder.name
-
-
-def folder(there: Path, name: str) -> Path:
-    """Where the conversation of this name is in `there`, the folder of all. It stays in the one in which it began. If there is none, where one would be made."""
-    d, n = there / name, 2
-    if d.is_dir() and called(d) == name:
-        return d
-    for f in there.glob("*.name"):
-        if f.with_suffix("").is_dir() and called(f.with_suffix("")) == name:
-            return f.with_suffix("")
-    while d.exists():  # that one has another name by now
-        d, n = there / f"{name}-{n}", n + 1
-    return d
-
-
 def rows(lines: Iterable[bytes | str]) -> Iterator[Any]:
     """The dicts of a file; damaged lines are skipped."""
     for line in lines:

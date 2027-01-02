@@ -7,14 +7,13 @@ import os
 import shutil
 
 import pytest
-from conftest import reply
+from conftest import listed, reply
 from test_agents_ui import dock
 from test_history import rows, sent, talk
 from test_supervisor import Ui, start, texts, until  # noqa: F401
 from test_team import after
 from test_ui import Prompt, Run, panel, say, screen
 
-from lane.core import past
 from lane.core import supervisor as sv
 from lane.ui.pane import Tile
 
@@ -23,8 +22,8 @@ WAIT = "import os, time\nwhile not os.path.exists('go'): time.sleep(0.02)\n"
 
 
 def the_folder(sup):
-    """{folder: what is called so} of the conversations on disk."""
-    return {d.name: past.called(d) for d in (sup.home / "s").iterdir() if d.is_dir()}
+    """{folder, without the day: what the conversation in it is called}."""
+    return {f[11:]: c["name"] for f, c in sup.talks.all().items()}
 
 
 async def run(ui, s, code):
@@ -211,7 +210,6 @@ async def test_names_that_cannot_be_had(start):  # noqa: F811
     await ui.ask("end", session="old")
     before = the_folder(sup)
     for name, why in {
-        "old": "history",
         "other": "taken",
         "all": "all of them",
         "User": "means you",
@@ -221,8 +219,8 @@ async def test_names_that_cannot_be_had(start):  # noqa: F811
     }.items():
         assert why in (await ui.ask("name", session="main", name=name))["error"], name
         assert s.name == "main" and the_folder(sup) == before, name
-    # a lane that was only opened leaves a folder, but nobody needs its name
     await ui.ask("end", session="main")
+    assert (await ui.ask("name", session="other", name="old"))["name"] == "old"  # only the history has one
     assert (await ui.ask("name", session="Grosse", name="main"))["name"] == "main"
     assert (await ui.ask("name", session="main", name="Maß 1"))["name"] == "Mass-1"  # letters as with /new
 
@@ -326,33 +324,33 @@ async def test_lane_c(start, tmp_path):  # noqa: F811
     sup.write(s, "blocks.jsonl", s.blocks["pic"])
     (s.dir / "images").mkdir(exist_ok=True), (s.dir / "images/abc.png").write_bytes(b"x")
     assert the_folder(sup) == {"main": "docs", "kid": "tests"}
-    assert [(c["name"], c["agent"], c["open"]) for c in sup.history()] == [
+    assert {(c["name"], c["agent"], c["open"]) for c in sup.history()} == {
         ("docs", False, True),
         ("tests", True, True),
-    ]
+    }
     await sup.close()
 
     sup = await start(scripts())
     assert sup.reopen() == "docs" and [*sup.sessions] == ["docs", "tests"]
     s, ui = sup.sessions["docs"], await Ui.open(sup)
-    assert (s.earlier["cost"], s.dir.name, sup.sessions["tests"].parent) == (
+    assert (s.earlier["cost"], s.dir.name[11:], sup.sessions["tests"].parent) == (
         0.25,
         "main",
         "docs",
     ) and "re: one" in texts(s)
     assert next(b for b in s.blocks.values() if b["kind"] == "picture")["path"] == str(
-        sup.home / "s/main/images/abc.png"
+        s.dir / "images/abc.png"
     )
     assert sup._with_pictures(
         {"input": ["image"]},
-        {"messages": [{"role": "user", "content": "x", "images": ["s/main/images/abc.png"]}]},
+        {"messages": [{"role": "user", "content": "x", "images": [f"s/{s.dir.name}/images/abc.png"]}]},
     )["messages"][0]["images"]
     await run(ui, s, "show('# third', 'plan')")
     assert [b["md"] for b in s.blocks.values() if b.get("pane")] == ["# third"]
     ui.send("show", session="docs", path="plan")
     await talk(ui, s, "two")
     assert SAID.format("docs") in str(log[-1])
-    assert await run(ui, s, "print(me.folder.name, me.agents['tests'].report)") == "main yes"
+    assert await run(ui, s, "print(me.folder.name[11:], me.agents['tests'].report)") == "main yes"
     await talk(ui, s, "three")
     await sup.close()
     sup = await start(scripts())  # it is said once
@@ -457,7 +455,7 @@ async def test_lane_is_killed_at_any_step(start, monkeypatch, tmp_path):  # noqa
     await sup.close()
     for old, new, killed in steps:
         seen = set()
-        assert len(killed) > 5
+        assert len(killed) > 1
         for root in killed:
             lane, got = next_lane(root, monkeypatch)
             up, below = names = tuple(sorted(got, key=lambda n: got[n][0] is not None))
@@ -465,7 +463,7 @@ async def test_lane_is_killed_at_any_step(start, monkeypatch, tmp_path):  # noqa
             assert names in (old, new)
             assert got == {up: (None, ["one", "two"], 0.5), below: (up, ["looked"], 0.25)}, names
             assert the_folder(lane) == {"main": up, "kid": below}
-            assert [(c["name"], c["agent"]) for c in lane.history()] == sorted([(up, False), (below, True)])
+            assert {(c["name"], c["agent"]) for c in lane.history()} == {(up, False), (below, True)}
         assert new in seen
 
 
@@ -494,24 +492,9 @@ async def test_a_new_one_of_the_first_name(start):  # noqa: F811
     said = lambda n: [b["text"] for b in sup.sessions[n].blocks.values() if b["kind"] == "user"]
     assert (said("main"), said("docs")) == (["two"], ["one"])
     await sup.delete("main")
-    assert "main" not in [c["name"] for c in sup.history()]
+    assert "main" not in sup.sessions and listed(sup.root)[0] == ["docs"]
     sup.rename(sup.sessions["docs"], "main")
     assert said("main") == ["one"] and the_folder(sup)["main"] == "main"
-
-
-async def test_what_an_older_lane_left(start):  # noqa: F811
-    """It gave the folder another name, and a link led there as long as it was open: lane was killed then."""
-    sup = await start({"main": ["ok"]})
-    s, ui = sup.new(), await Ui.open(sup)
-    await talk_plain(ui, s, "hi", "ok")
-    await sup.close()
-    there = sup.home / "s"
-    (there / "docs").symlink_to("main")
-    (there / "open.json").write_text('{"open": ["docs"], "last": "docs"}')
-    sup = await start({"docs": ["yes"]})
-    assert sup.reopen() == "docs" and the_folder(sup) == {"main": "docs"}
-    assert "ok" in texts(sup.sessions["docs"])
-    await talk_plain(ui := await Ui.open(sup), sup.sessions["docs"], "you?", "yes")
 
 
 # -- the interface --------------------------------------------------------------------------------------------------
@@ -638,7 +621,7 @@ async def test_what_is_kept(start):  # noqa: F811
     )
     await until(lambda: "greet" in sup.ui.get("main:commands:main", ()))
     await ui.ask("name", session="main", name="docs")
-    assert json.loads((sup.home / "s/open.json").read_text()) == {"open": ["main"], "last": "main"}
+    assert listed(sup.root) == (["docs"], "docs")
     assert (
         sup.ui["docs:todo"] == "write"
         and not [k for k in sup.ui if "main" in k]

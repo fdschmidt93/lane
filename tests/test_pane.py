@@ -874,6 +874,8 @@ async def test_tiles_come_go_and_change_their_kind(ui):  # noqa: F811
     await until(lambda: "4 rows" in seen(app))
     for id in ("p1", "p2"):
         fake.block(kind="", id=id, pane="x", state="gone")
+    await until(lambda: [*app.pane.tiles] == ["p1"])  # the open one, until you leave it
+    await pilot.press("escape")
     await until(lambda: not app.pane.tiles and app.typing)
     assert not app.query_one("#pane").display and not app.told
 
@@ -931,18 +933,20 @@ async def test_what_is_closed_stays_closed_until_something_is_new(start):  # noq
     sup.reach(s, "show", path=s.jobs[0]["path"], name="job")
     panes = lambda s: {b["pane"] for b in s.blocks.values() if "pane" in b and not b.get("closed")}
     await until(lambda: panes(s) == {"shut", "open", "job", "file"}, 15)
-    sup.close_pane(s, "main-pane-shut"), sup.close_pane(s, "main-pane-file")
-    sup.keep_stand(s, "main-pane-open", {"search": "x"})
+    sup.close_pane(s, f"{s.ids}-pane-shut"), sup.close_pane(s, f"{s.ids}-pane-file")
+    sup.keep_stand(s, f"{s.ids}-pane-open", {"search": "x"})
     (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 2}\n')
-    await until(lambda: s.blocks["main-pane-file"]["rows"] == [[1], [2]], 15)
+    await until(lambda: s.blocks[f"{s.ids}-pane-file"]["rows"] == [[1], [2]], 15)
     assert panes(s) == {"open", "job"}  # that its file grows is no reason to open it
     await sup.close()
     sup = await start({"main": more})
     s = sup.sessions[sup.reopen()]
     assert panes(s) == {"open"}
     sup.steer(s, "again")
-    await until(lambda: s.blocks["main-pane-open"]["rows"] == [[2]] and s.status == "idle", 15)
-    assert panes(s) == {"open"} and s.blocks["main-pane-open"]["stand"] == {"search": "x"}  # as you had it
+    await until(lambda: s.blocks[f"{s.ids}-pane-open"]["rows"] == [[2]] and s.status == "idle", 15)
+    assert panes(s) == {"open"} and s.blocks[f"{s.ids}-pane-open"]["stand"] == {
+        "search": "x"
+    }  # as you had it
     sup.steer(s, "and now")
     await until(lambda: panes(s) == {"open", "shut", "file"}, 15)  # the agent shows it
 
@@ -951,7 +955,8 @@ async def test_what_you_have_closed_follows_its_file_again(start):  # noqa: F811
     """With /show and its name, or that of its file: then it is the chart that it was."""
     show = "open('r.jsonl', 'w').write('{\"n\": 1}\\n')\nfor name in 'loss', 'r.jsonl': show('r.jsonl', name, y='n')"
     sup = await start({"main": [{"python": show}, "ok"]})
-    s, ids = sup.new(), ["main-pane-loss", "main-pane-r.jsonl"]
+    s = sup.new()
+    ids = [f"{s.ids}-pane-loss", f"{s.ids}-pane-r.jsonl"]
     sup.steer(s, "go")
     kinds = lambda s: [
         s.blocks.get(id, {}).get("kind") for id in ids if not s.blocks.get(id, {}).get("closed")
@@ -1177,7 +1182,7 @@ async def test_a_fork_and_the_next_lane_have_the_same_pane(start):  # noqa: F811
     last = lambda s, b: json.loads((s.dir / "tables" / b["all"]).read_text())[499]
     await until(lambda: s.status == "idle" and [*tiles(s)] == names and rows(s, "file") == [[1]], 15)
     a, _ = await sup.fork("main")
-    assert [*tiles(a)] == names and tiles(a)["p"]["id"] == "main-2-pane-p"
+    assert [*tiles(a)] == names and tiles(a)["p"]["id"] == f"{a.ids}-pane-p"
     [beside] = [b for b in a.blocks.values() if b["kind"] == "table" and "pane" not in b]
     assert (last(a, beside), last(a, tiles(a)["p"])) == ([499], [-499])
     (sup.root / "r.jsonl").write_text('{"n": 1}\n{"n": 2}\n')  # both go on following it
@@ -1429,18 +1434,18 @@ async def test_a_job_that_updates_a_tile_does_not_open_it_again(start):  # noqa:
             ]
         }
     )
-    s, now = sup.new(), lambda: s.blocks["main-pane-n"]
+    s, now = sup.new(), lambda: s.blocks[f"{s.ids}-pane-n"]
     for text in ("go", "another cell"):  # which changes nothing about it
         sup.steer(s, text)
         await until(
             lambda: (
-                "main-pane-n" in s.blocks
+                f"{s.ids}-pane-n" in s.blocks
                 and s.status == "idle"
                 and list(texts(s)).count("ok") == 1 + (text != "go")
             ),
             15,
         )
-        sup.close_pane(s, "main-pane-n")
+        sup.close_pane(s, f"{s.ids}-pane-n")
         was = now()["rows"][0][0]
         await until(lambda n=was: now()["rows"][0][0] > n + 5, 15)
         assert now()["closed"]

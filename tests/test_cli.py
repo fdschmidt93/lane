@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from conftest import folder_of, listed
 from rich.cells import cell_len
 
 from lane import cli
@@ -109,7 +110,7 @@ class Term:
 def kept(place, name, text):
     """Wait until the conversation `name` has this text in its folder."""
     end = time.time() + 20
-    while not any(text in f.read_text() for f in (place[0] / f".lane/s/{name}").glob("*.jsonl")):
+    while not any(text in f.read_text() for f in folder_of(place[0], name).glob("*.jsonl")):
         assert time.time() < end, f"no {text!r} in {name}"
         time.sleep(0.05)
 
@@ -200,13 +201,13 @@ def test_choose_a_conversation(place):
     t = Term(["-r"], *place)
     t.until("the second one")
     t.type("first\r")  # as fast as it goes
-    t.until("esc back")  # at the message that was found
+    t.until("main asleep")  # where the message was found
     assert lane(place, "@main", "and more").returncode == 0
     kept(place, "main", "and more")
     t.type("\x03\x03\x03")
     t.end()
     # the other one is still among those that `lane -c` opens
-    assert {*json.loads((place[0] / ".lane/s/open.json").read_text())["open"]} == {"main", "exp"}
+    assert {*listed(place[0])[0]} == {"main", "exp"}
 
 
 def test_run_without_a_model_says_what_to_do(place):
@@ -498,7 +499,7 @@ def test_two_runs_in_one_terminal(model, tmp_path):
 
 
 def test_a_run_while_another_lane_is_ending(model, run, tmp_path):
-    socket = cli.start(tmp_path / "project", {}, None)
+    socket = cli.start(tmp_path / "project", {}, False)
     model.script["main"] = [{"bash": "trap '' TERM INT HUP; touch begun; sleep 30", "wait": 60}]
 
     async def end():
@@ -515,13 +516,15 @@ def test_a_run_while_another_lane_is_ending(model, run, tmp_path):
     model.script["*"] = ["here"]
     r = run("x")
     assert (r.returncode, r.stdout) == (0, "here\n"), r
-    assert cli.start(tmp_path / "project", {}, None) != socket  # and a window waits until the old one is gone
+    assert (
+        cli.start(tmp_path / "project", {}, False) != socket
+    )  # and a window waits until the old one is gone
     lane((tmp_path / "project", os.environ), "stop")
 
 
 def test_run_beside_a_running_lane(model, run, tmp_path):
     """It is used, unless a sandbox was asked for; going on at once works too."""
-    socket = cli.start(tmp_path / "project", {}, None)
+    socket = cli.start(tmp_path / "project", {}, False)
     try:
         model.script["run"] = ["one", "two"]
         assert run("x").stdout == "one\n" and run("-c", "y").stdout == "two\n"
@@ -539,7 +542,7 @@ def test_run_beside_a_running_lane(model, run, tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("bwrap"), reason="no bwrap")
-def test_going_on_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
+def test_every_lane_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
     root = tmp_path / "project"
 
     async def one(given, resume, act=True):
@@ -556,26 +559,19 @@ def test_going_on_keeps_the_sandbox_that_was_asked_for(model, tmp_path):
         return kind
 
     for given, resume, act, kind in (
-        ({"sandbox": "on"}, None, False, "on"),  # also if nothing was done
-        ({}, None, False, "off"),  # this one changes nothing then
+        ({"sandbox": "on"}, False, False, "on"),  # also if nothing was done
+        ({}, False, False, "on"),  # as an editor starts it
         ({}, True, True, "on"),
         ({"sandbox": "off"}, True, True, "off"),
         ({}, True, True, "off"),
-        ({"sandbox": "on"}, None, True, "on"),
+        ({"sandbox": "on"}, False, True, "on"),
     ):
         assert asyncio.run(one(given, resume, act)) == kind, (given, resume, act)
     t = Term(["-r"], root, os.environ)
     t.until("esc close")
     assert asyncio.run(cli.sandbox_of(cli.find(root))) == "on"
-    t.type("\x1b"), t.until("idle"), t.type("\x03\x03"), t.end()
+    t.type("\x1b"), t.until("ctrl+l model"), t.type("\x03\x03"), t.end()
     assert not cli.find(root) and cli.config.sandbox(root) == "on"
-    socket = cli.start(root, {}, None)  # as an editor does
-    try:
-        t = Term(["-c"], root, os.environ)
-        t.until("does not have the sandbox `on`")
-        assert t.end() == 2 and cli.find(root) == socket
-    finally:
-        asyncio.run(cli.tell(socket, "quit"))
 
 
 def test_a_session_folder_that_an_agent_made_elsewhere_is_not_yours(tmp_path, monkeypatch):
@@ -588,7 +584,6 @@ def test_a_session_folder_that_an_agent_made_elsewhere_is_not_yours(tmp_path, mo
     config.sessions(tmp_path / "project")
     assert not config.foreign(tmp_path / "project")
     (sub / ".lane/s/.mark").write_text((tmp_path / "project/.lane/s/.mark").read_text())
-    (sub / ".lane/s/open.json").write_text('{"open": ["main"], "last": "main", "sandbox": "off"}')
     assert config.foreign(sub) and config.sandbox(sub) is None
     (tmp_path / "home/mark").write_text("one for all")  # of an older lane
     (sub / ".lane/s/.mark").write_text("one for all")
@@ -667,7 +662,7 @@ def test_a_model_for_a_lane_that_runs(model, tmp_path):
 
 def test_beside_the_lane_of_an_editor(model, tmp_path):
     """It has no agent `main` yet."""
-    cli.start(tmp_path / "project", {}, None)
+    cli.start(tmp_path / "project", {}, False)
     model.script["main"], model.script["main-2"] = ["the answer"], ["it is fixed"]
     t = Term([], tmp_path / "project", os.environ)
     t.until("main idle"), t.type("hello\r"), t.until("the answer"), t.type("/detach\r")
@@ -714,7 +709,7 @@ def test_what_you_type_while_the_interface_starts_again(model, tmp_path):
 
 
 def test_what_died_says_how_to_go_on(model, tmp_path):
-    for what, says in ("interface", "`lane` returns"), ("lane", "`lane -c` goes on"):
+    for what, says in ("interface", "`lane` returns"), ("lane", "`lane` goes on"):
         t = Term([], tmp_path / "project", os.environ)
         t.until("main idle"), t.type(">1000 + 1\r"), t.until("1001")
         ui = min(p for p in procs.of_session({t.pid: 0}) if p != t.pid)
@@ -738,6 +733,20 @@ def test_two_windows_at_once(model, tmp_path):
         ts[0].until("main idle"), ts[0].type(f"hello {wait}\r"), ts[0].until(f"re hello {wait}")
     ts[0].type("\x03\x03")
     assert ts[0].end() == 0 and not cli.running()
+
+
+@pytest.mark.parametrize("gap", [0, 0.05, 0.5])
+def test_two_windows_quit_together(model, tmp_path, gap):
+    """Both conversations are still listed, however close to each other they go."""
+    root = tmp_path / "project"
+    model.script |= {"main": ["first here"], "main-2": ["second here"]}
+    t = Term(["go"], root, os.environ)
+    t.until("first here")
+    u = Term(["something else"], root, os.environ)
+    u.until("second here")
+    t.type("\x03\x03"), time.sleep(gap), u.type("\x03\x03")
+    assert t.end() == u.end() == 0 and not cli.running()
+    assert {*listed(root)[0]} == {"main", "main-2"}
 
 
 def test_writing_to_one_that_runs(model, tmp_path):
@@ -778,7 +787,7 @@ def test_writing_to_one_that_runs(model, tmp_path):
     t.type("\x03\x03"), u.type("\x03\x03")
     assert t.end() == u.end() == 0 and not cli.running()
     (root / "notes.md").write_text("x")
-    model.script["main"] = ["I have read it"]
+    model.script["main-3"] = ["I have read it"]
     t = Term(["@notes.md", "what is in it?"], root, os.environ)  # a file, as in the message box
     t.until("I have read it"), t.type("\x03\x03"), t.end()
 
@@ -958,7 +967,7 @@ def serves(root: Path) -> tuple[subprocess.Popen, str]:
 from lane import cli
 real, cli.ALONE = asyncio.wait_for, 1
 asyncio.wait_for = lambda what, seconds: real(what, 0.3 if seconds == 5 else seconds)
-asyncio.run(cli.serve(pathlib.Path({str(root)!r}), {{'given': {{}}, 'resume': False, 'fd': {w}}}))"""
+asyncio.run(cli.serve(pathlib.Path({str(root)!r}), {{'given': {{}}, 'resume': True, 'fd': {w}}}))"""
     p = subprocess.Popen([sys.executable, "-P", "-c", run], cwd=root, pass_fds=[w])
     os.close(w)
     with os.fdopen(r) as f:

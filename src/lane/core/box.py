@@ -282,8 +282,8 @@ def lane_folder(sup: Supervisor, s: Session, closed: bool) -> list[str]:
         out += ["--ro-bind", str(p.dir), str(p.dir)]
         p = sup.sessions.get(p.parent)
     for k in ("source", "like"):  # what the user or an agent made it a copy of
-        if s.conf.get(k) in sup.sessions or k == "source" and s.conf.get(k):
-            out += ["--ro-bind", *[str(sup._at(s.conf[k]))] * 2]
+        if s.conf.get(k) and (its := sup._at(s.conf[k])).is_dir():
+            out += ["--ro-bind", str(its), str(its)]
     return out
 
 

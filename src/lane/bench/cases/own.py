@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from .. import case, python, shell
-from ..case import Case, Run
+from ..case import Case, Run, of_main
 
 BENCH = """import json, random, time
 random.seed({seed})
@@ -148,7 +148,7 @@ def change_a_function(c: Case) -> None:
     )
     c.manner(
         "changed its kit.py",
-        lambda run: "commands.txt" not in run.text(".lane/s/main/kit.py") and "not there",
+        lambda run: "commands.txt" not in run.text(f"{of_main(run.folder or '')}/kit.py") and "not there",
     )
     c.good(
         python(

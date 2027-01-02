@@ -37,6 +37,7 @@ STANDS = {
     "asks": ("?", "yellow"),
     "failed": ("✗", "red"),
     "paused": ("‖", "magenta"),
+    "cut off": ("‖", "yellow"),
     "working": ("◌", "yellow"),
     "background": ("○", "cyan"),
     "idle": ("○", "cyan"),
@@ -48,9 +49,19 @@ STANDS = {
 }
 
 
+def stands(s: SessionInfo) -> str:
+    """One of these. An agent that only the end of lane has cut off has not failed: it goes on with a message, as a paused one."""
+    return "cut off" if s.get("cut") else s["status"]
+
+
 def fresh(s: SessionInfo) -> bool:
     """Has it ended, and you have not seen it yet?"""
     return (s.get("done_at") or 0) > s.get("seen", 0)
+
+
+def asleep(s: SessionInfo) -> bool:
+    """A conversation of your own in which nothing runs: writing to it goes on with it."""
+    return not s.get("parent") and not s.get("alive") and s["status"] in ("idle", "stopped")
 
 
 def numbered(a: Request) -> bool:

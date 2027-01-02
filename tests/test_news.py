@@ -139,7 +139,7 @@ async def test_your_command_that_ends_with_lane(start):  # noqa: F811
     await until(lambda: len(tools(s)) == 2)
     sup, s, ui = await anew(sup, s, "quit")
     assert [(b["state"], b["output"]) for b in tools(s)] == [
-        ("failed", "[lane was ended before it had finished]")
+        ("failed", "[it was ended before it had finished]")
     ] * 2
     await talk(ui, s, "and?")
     assert log(s).count("before it had finished") == 2 and "[the user ran bash]\\nsleep 60" in log(s)

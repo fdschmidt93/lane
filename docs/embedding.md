@@ -63,7 +63,7 @@ replies = await asyncio.gather(*(
 
 Agents with the same `home` and the same settings share one lane and the memory of all that is loaded once: measured with 30 at once, 12 MiB each instead of
 75 MiB, and a fifth of the CPU time, compared with a `lane run` for each. Each still has a process, an interpreter, a conversation and a folder of its own, and knows nothing of the others; libraries, notes,
-skills and plugins are those in the `.lane` of its folder. All conversations are kept in `runs/.lane/s/NAME`; `Reply.session` is the name.
+skills and plugins are those in the `.lane` of its folder. All conversations are kept in `runs/.lane/s`; `Reply.session` is the name, and `conversations.json` there says which folder has it.
 Without `home` each folder has a lane of its own.
 
 - Folders with a `.venv` of their own need a Python of their own each, so these agents share less. `python="/path/to/.venv/bin/python"` gives

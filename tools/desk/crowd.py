@@ -105,6 +105,7 @@ class Crowd:
             "hit": None,
             "input": ["text"],
             "alive": True,
+            "variables": False,
             "ids": name,
             "was": [],
             "report": "",
@@ -164,6 +165,9 @@ class Crowd:
                     self.send("blocks", session="main", blocks=[])
                     self.send("session", session=self.sessions["main"])
                 self.send("answer", rid=m["rid"], agents=len(its) - 1, jobs=0, **new)
+            elif m["op"] == "beside":
+                its = [j["name"] for n in m["names"] if n in self.sessions for j in self.sessions[n]["jobs"]]
+                self.send("answer", rid=m["rid"], jobs=its)
             elif m["op"] == "unshow":
                 self.closed.add(m.get("id") or f"{m['session']}-pane-{m['name']}")
             elif m["op"] == "show" and m.get("passing"):  # the output of a job

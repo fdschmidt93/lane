@@ -27,8 +27,9 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Input, Static
 
 from lane import cli
-from lane.client import STANDS, Client, fresh, origin, run_dir, running
+from lane.client import STANDS, Client, asleep, fresh, origin, run_dir, running
 from lane.core import config, desktop, procs
+from lane.core.conversations import Conversation, Conversations
 from lane.core.wire import BlockInfo, Request, SessionInfo
 from lane.ui import ground
 from lane.ui.choices import HOME, Again, Choices, cut, keys_line, safe, short, span
@@ -151,10 +152,6 @@ class Lane:
                 async for m in c:
                     self.take(m)
                     changed()
-                    if (
-                        m["op"] == "gone" and not self.sessions
-                    ):  # its last window has gone, and only we keep it
-                        c.send("leave")
             finally:
                 await c.close()
 
@@ -247,6 +244,19 @@ class Lane:
 
 
 # -- the folders -----------------------------------------------------------------------------------------------
+def taken_out() -> dict[str, float]:
+    """{folder: when the user closed it here}"""
+    with contextlib.suppress(OSError, ValueError):
+        return config.read_json(config.user_dir() / "lanes.json").get("out", {})
+    return {}
+
+
+def take_out(root: str) -> None:
+    """Not list this folder until lane is used there again."""
+    now = {d: when for d, when in taken_out().items() if os.path.isdir(d)} | {root: time.time()}
+    config.rewrite(config.user_dir() / "lanes.json", lambda _: json.dumps({"out": now}, indent=2) + "\n")
+
+
 def trusted() -> list[str]:
     """The projects in which you have used lane and said that you trust them."""
     with contextlib.suppress(OSError, ValueError):  # what is wrong with the file, `lane` says
@@ -257,8 +267,14 @@ def trusted() -> list[str]:
 def last_use(root: str) -> float:
     """When lane has last noted something there."""
     with contextlib.suppress(OSError):
-        return os.stat(f"{root}/.lane/s/open.json").st_mtime
+        return os.stat(f"{root}/.lane/s/conversations.json").st_mtime
     return 0
+
+
+def chats(root: str) -> list[Conversation]:
+    """The conversations that `lane` there would list, the one used last first."""
+    its = Conversations(Path(root, ".lane/s")).all().values()
+    return sorted((c for c in its if c["listed"]), key=lambda c: -c["used"])
 
 
 def mounts() -> set[str]:
@@ -373,6 +389,7 @@ class Board(Search):
         self.drawn: tuple[list[tuple[str, tuple[str, str, str]]], float] | None = None
         self.known: dict[str, float] = {}  # {root: when you used lane there}
         self.git, self.other = Group(()), Group(())
+        self.chats: dict[str, list[Conversation]] = {}  # by root, of those in which no lane runs
         self.shown: Visit | None = None  # the visit in this terminal
         self.finding: threading.Thread | None = None  # the search for folders
         self.shell: Shell | None = None  # your shell
@@ -392,7 +409,7 @@ class Board(Search):
         keys = {
             "enter": "open",
             "!": "shell",
-            "delete": "stop",
+            "delete": "stop, then close",
             "←": "in lane: back",
             "ctrl+c": "close, all go on",
         }
@@ -400,8 +417,8 @@ class Board(Search):
 
     async def on_mount(self) -> None:
         self.loop = asyncio.get_running_loop()
-        self.look_for_folders()
         await self.look()
+        self.look_for_folders()  # after the lanes, so that the first of these is the chosen one
         self.set_interval(1, self.look)
         self.loop.add_signal_handler(signal.SIGTERM, self.over)
 
@@ -461,17 +478,20 @@ class Board(Search):
             self.finding.start()
 
     def folders(self) -> None:
-        known, git, other = {d: self.known.get(d, 0) for d in trusted()}, [], []
+        out = {d for d, when in taken_out().items() if last_use(d) <= when}
+        known, git = {d: self.known.get(d, 0) for d in trusted() if d not in out}, []
+        other = [d for d in out if os.path.isdir(d)]  # typing finds them
         tell = lambda: self.loop.call_soon_threadsafe(self.have, dict(known), Group(git), Group(other))
         with contextlib.suppress(RuntimeError):  # the window was closed meanwhile
             if not self.known:
                 tell()
             began, wait = time.monotonic(), 1
             for d, is_git, is_lane in walk(HOME):
-                if d not in known:
-                    known.update({d: self.known.get(d, 0)}) if is_lane else (git if is_git else other).append(
-                        d
-                    )
+                if d not in known and d not in out:
+                    if is_lane:
+                        known[d] = self.known.get(d, 0)
+                    else:
+                        (git if is_git else other).append(d)
                 if (took := time.monotonic() - began) > wait:  # a large home: what there is so far
                     tell()
                     wait *= 2
@@ -483,6 +503,7 @@ class Board(Search):
                 d: last_use(d) for d in known if os.path.isdir(d)
             }  # last, as one of them may be on a disk that is away
             known = dict(sorted(known.items(), key=lambda x: -x[1]))
+            self.chats = {d: chats(d) for d in known}
             tell()
 
     def have(self, known: dict[str, float], git: Group, other: Group) -> None:
@@ -496,11 +517,8 @@ class Board(Search):
         lanes = sorted(self.lanes, key=lambda x: (os.path.basename(x).lower(), x))
         groups = (
             Group(lanes),
-            *(
-                (Group(x for x in self.known if x not in self.lanes), self.git, self.other)
-                if self.words.strip()
-                else ()
-            ),
+            Group(x for x in self.known if x not in self.lanes),
+            *((self.git, self.other) if self.words.strip() else ()),
         )
         exact, near = zip(*(g.find(self.words.strip()) for g in groups), strict=True)
         self.show([*dict.fromkeys(x for some in (*exact, *near) for x in some)])
@@ -613,12 +631,21 @@ class Board(Search):
 
     # -- the end
     async def action_end_lane(self) -> None:
-        """A second press does what `lane stop` does there; the first says what runs. Within what is typed the key is for that."""
+        """A second press does what `lane stop` does there; the first says what runs. One of a folder in which none runs closes that folder.
+        Within what is typed the key is for that."""
         field = self.query_one(Input)
         if field.cursor_position < len(field.value):
             return field.action_delete_right()
         lane = self.lanes.get(root := self.list.row)
         if not lane:
+            if root in self.known:
+                await asyncio.to_thread(take_out, root)
+                del self.known[root]
+                self.find()
+                self.app.notify(
+                    f"{short(root)} is closed until you use lane there again; typing its path finds it",
+                    markup=False,
+                )
             return
         if not await self.app.again.pressed(root):
             return self.app.notify(
@@ -723,6 +750,12 @@ class Board(Search):
         """The preview: what a lane does, and the last lines of what was said there."""
         out, lane = Text(short(root) + "\n", "bold", end=""), self.lanes.get(root)
         if not lane:
+            for c in self.chats.get(root, ())[: max(1, height - 1)]:
+                about = f"{c['name']}  {' '.join(c['first'].split())}"
+                ago = f"  {span(time.time() - c['used'])}"
+                out.append("  ○ ", "dim").append(cut(about, max(1, width - 4 - len(ago)))).append(
+                    f"{ago}\n", "dim"
+                )
             return out
         sign, colour, what = lane.state()
         who = next(iter(lane.asks.values()), {}).get("session") if sign == "?" else None
@@ -749,7 +782,8 @@ class Board(Search):
         for how, name in each[:room]:
             sign, colour = STANDS[how]
             out.append(f"  {sign} ", colour).append(
-                f"{name} {'has finished' if how == 'done' else how}\n", "dim"
+                f"{name} {'has finished' if how == 'done' else 'asleep' if how == 'idle' and asleep(lane.sessions[name]) else how}\n",
+                "dim",
             )
         if len(each) > room:
             out.append(f"  and {len(each) - room} more\n", "dim")

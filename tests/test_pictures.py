@@ -210,7 +210,7 @@ def test_how_the_apis_get_pictures():
 
 async def test_only_pictures_in_the_folder_of_lane_are_sent(start, tmp_path):  # noqa: F811
     sup = await start({"main": ["ok"]})
-    folder = sup.home / "s/main/images"
+    folder = sup.new().dir / "images"
     folder.mkdir(parents=True)
     (folder / "a.png").write_bytes(b"data")
     (sup.root / "secret.png").write_bytes(b"secret")
@@ -218,15 +218,20 @@ async def test_only_pictures_in_the_folder_of_lane_are_sent(start, tmp_path):  #
     ask = lambda model, *paths: sup._with_pictures(
         model, {"messages": [{"role": "user", "content": "x", "images": [*paths]}]}
     )["messages"][0]
-    assert ask(MODEL, "s/main/images/a.png")["images"] == [{"mime": "image/png", "data": "ZGF0YQ=="}]
+    assert ask(MODEL, f"{folder.relative_to(sup.home)}/a.png")["images"] == [
+        {"mime": "image/png", "data": "ZGF0YQ=="}
+    ]
     for bad in (
         "../secret.png",
-        "s/main/images/link.png",
+        f"{folder.relative_to(sup.home)}/link.png",
         str(sup.root / "secret.png"),
-        "s/main/images/none.png",
+        f"{folder.relative_to(sup.home)}/none.png",
     ):
         assert ask(MODEL, bad) == {"role": "user", "content": f"x\n[the picture {bad} is gone]"}
-    assert ask({"input": ["text"]}, "s/main/images/a.png") == {"role": "user", "content": "x"}
+    assert ask({"input": ["text"]}, f"{folder.relative_to(sup.home)}/a.png") == {
+        "role": "user",
+        "content": "x",
+    }
 
 
 async def test_it_is_drawn_where_the_terminal_can(ui, tmp_path):  # noqa: F811

@@ -217,7 +217,7 @@ def beside(path: str, name: str | None = None) -> None:
     with suppress(OSError, ValueError, AttributeError):  # there is no tile of this name
         old = json.loads(p.read_text())
         value = _asked(old) if old.get("follows") == path else path  # the same chart of it
-    if path.startswith("gs://") or _file(path) or _expected(path) or _place(path):
+    if path.startswith("gs://") or _file(path) or _place(path) or _expected(path) and not p.exists():
         _printed[id] = YOU
         _show(value, name)
         _printed.pop(id, None)

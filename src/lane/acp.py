@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from lane.client import ENDED, source
 from lane.core import past
 from lane.core.config import LEVELS
+from lane.core.conversations import Conversations
 from lane.core.wire import BlockInfo, ModelInfo, Request, SessionInfo
 
 if TYPE_CHECKING:
@@ -128,6 +129,7 @@ class LaneAgent:
         self.inbox: asyncio.Queue[Request] = asyncio.Queue()
         self.tasks: set[asyncio.Task[None]] = set()
         self.sessions: dict[str, SessionInfo] = {}
+        self.talks = Conversations(self.root / ".lane/s")
         self.notes: list[
             str
         ] = []  # what lane says when one connects, such as what of the project is not used
@@ -316,7 +318,7 @@ class LaneAgent:
         """Open a conversation that there is. Returns its options."""
         self.check(cwd)
         await self.attach()
-        kept = past.folder(self.root / ".lane/s", session_id) / "messages.jsonl"
+        kept = self.talks.path(session_id) / "messages.jsonl"
         if session_id not in self.sessions and re.fullmatch(r"[\w-]+", session_id) and kept.exists():
             await self.request("new", name=session_id, resume=True, **self.chosen)
             self.begun.add(session_id)
@@ -338,9 +340,11 @@ class LaneAgent:
             *self.sessions,
             *sorted(
                 {
-                    p.parent.name
-                    for p in self.root.glob(".lane/s/chat-*-*/messages.jsonl")
-                    if "." not in p.parent.name
+                    c["name"]
+                    for f, c in self.talks.all().items()
+                    if c["name"].startswith("chat-")
+                    and not c["deleted"]
+                    and (self.talks.there / f / "messages.jsonl").exists()
                 }
                 - set(self.sessions),
                 reverse=True,
@@ -357,7 +361,7 @@ class LaneAgent:
     def kept(self, name: str) -> Iterator[BlockInfo]:
         """The blocks of a conversation on disk."""
         with contextlib.suppress(OSError):
-            yield from past.read(past.folder(self.root / ".lane/s", name) / "blocks.jsonl")
+            yield from past.read(self.talks.path(name) / "blocks.jsonl")
 
     def title(self, name: str) -> str:
         """The first thing that was said in a conversation."""
@@ -443,7 +447,7 @@ class LaneAgent:
         }
 
     async def at(self, name: str) -> Open:
-        """What the editor has open. If it has ended meanwhile, it goes on, as after `lane -c` in a terminal."""
+        """What the editor has open. If it has ended meanwhile, it goes on, as after `lane` in a terminal."""
         if name not in self.threads:
             raise problem(f"session {name!r} is not open; load it first")
         if name not in self.open:
@@ -507,7 +511,7 @@ class LaneAgent:
         except ValueError:
             raise problem("the picture is damaged: its data is not base64") from None
         f = (
-            past.folder(self.root / ".lane/s", name)
+            self.talks.path(name)
             / "images"
             / f"{hashlib.sha256(data).hexdigest()[:16]}.{PICTURES[b.mime_type]}"
         )

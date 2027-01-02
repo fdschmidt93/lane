@@ -358,7 +358,7 @@ class Grounded(App):
 
     async def on_event(self, event: Event) -> None:
         if isinstance(event, Key) and not event.is_forwarded:
-            self.again.key(event)
+            self.again.key(event, self.focused)
         await super().on_event(event)
 
     @property

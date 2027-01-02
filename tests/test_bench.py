@@ -764,6 +764,7 @@ def test_logs_of_lane_and_pi(tmp_path):
         },
         {"id": "m-2", "kind": "agent", "name": "bob", "task": "x", "time": 11},
     )
+    write("s/main/agents.jsonl", {"name": "bob", "task": "x"})
     write(
         "s/bob/messages.jsonl",
         {"role": "user", "content": "x", "said": False},

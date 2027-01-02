@@ -6,10 +6,10 @@
 
 | | |
 |---|---|
-| `lane` | in your project: a new conversation, or back to what runs there |
+| `lane` | in your project: its conversations as you left them, with the last one open |
 | `lane "fix the failing test"` | a new conversation with this message, also beside one that runs |
 | `lane @main "also the docs"` | writes to an agent that runs, without opening anything |
-| `lane -c` | goes on with the conversations that were open last, and says what was cut off |
+| `lane -c "task"` | gives it to the conversation that you used last |
 | `lane -r` | chooses one from the history |
 | `lane tour`, or `/tour` | explains the interface in a made-up project, which is deleted afterwards |
 | `lane ls`, `lane stop` | what runs here; end all of it |
@@ -17,13 +17,13 @@
 
 | To leave | What happens |
 |---|---|
-| `/quit`, or `Ctrl+C` or `Ctrl+D` twice | ends the conversations of this window with their agents and jobs, except those that another window has open |
+| `/quit`, or `Ctrl+C` or `Ctrl+D` twice | ends what runs in the conversations of this window, except in those that another window has open. They stay listed and sleep until you write in them; `lane` opens them again, with the one that was on the screen. See [Agents](agents.md) for going from one to another and closing them |
 | `/detach`, a closed terminal, a lost connection | everything goes on; `lane` returns to it |
 
 What you have written and not sent is printed in the terminal when you leave.
 
 A project has one lane, which each terminal in it joins. A project is a git repository, else the folder where lane was started, with all folders below it.
-Two windows can show the same agent: they share all but what you are typing, and `↑` takes back only what this window has sent.
+Two windows can show the same agent, or one a chart and the other the conversation: they share all but what you are typing, and `↑` takes back only what this window has sent.
 
 ## Write
 
@@ -40,7 +40,7 @@ Two windows can show the same agent: they share all but what you are typing, and
 | `Ctrl+B` | sends a running call to the background |
 | `Alt+T`, `Ctrl+P` | how much the model thinks; the next model |
 
-Messages that wait stand below the conversation. `/pause` holds all of it back until you write again. After the end of lane, `lane -c` still has your
+Messages that wait stand below the conversation. `/pause` holds all of it back until you write again. After the end of lane, `lane` still has your
 messages, but no command.
 
 | At the beginning | |
@@ -51,7 +51,7 @@ messages, but no command.
 | `@tests` | writes to another agent, see [Agents](agents.md) |
 
 `/btw question` asks something on the side: another agent, `btw`, knows this conversation and answers, while this one goes on with its work. `/agents btw`
-opens it, `/close btw` ends it. It has what was said, not the variables.
+opens it, `/close btw` closes it. It has what was said, not the variables.
 
 ### Files
 
@@ -94,7 +94,7 @@ Long conversations are compacted by themselves. `/compact` does it now, `/compac
 
 ## All projects in one window
 
-`lanes` lists the lanes that run on this computer, with what they do and who asks you something.
+`lanes` lists the lanes that run on this computer, with what they do and who asks you something, and below them the folders in which you have used `lane`, with their conversations.
 
 | Key | |
 |---|---|
@@ -102,7 +102,7 @@ Long conversations are compacted by themselves. `/compact` does it now, `/compac
 | `Enter` | opens `lane` there |
 | `←` | in the empty message box of a conversation: back to the list, and the lane goes on |
 | `!` | your own shell in the same window; `lane` opens where you go |
-| `Delete` twice | stops the chosen lane. The first says what runs there |
+| `Delete` twice | stops the chosen lane. The first says what runs there. Once more closes the folder, until you use `lane` there again |
 | `Ctrl+C` | closes the list; all lanes go on |
 
 ## Your terminal

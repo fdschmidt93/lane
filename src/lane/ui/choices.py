@@ -29,12 +29,22 @@ class Again:
         self.what: object = None
         self.when = 0.0
         self.last: Key | None = None
-        self.held = False
+        self.held = self.soon = False  # the same key came just before
+        self.where: object = None  # what had the keys when this one was pressed first
+        self.times = 0  # how often it has come since, each time soon after the last
 
-    def key(self, event: Key) -> None:
+    def key(self, event: Key, where: object) -> None:
         """Every key that is pressed, and each time that one repeats itself while it is held down."""
         last, self.last = self.last, event
-        self.held = last is not None and last.key == event.key and event.time - last.time < self.HELD
+        since = event.time - last.time if last is not None and last.key == event.key else 9
+        self.held, self.soon = since < self.HELD, since < 1
+        self.times = self.times + 1 if self.soon else 0
+        if not self.soon:
+            self.where = where
+
+    def elsewhere(self, here: object) -> bool:
+        """Is this a key that is still held down since it did something in another place, as it closed a panel? It means nothing here."""
+        return self.where is not here and (self.held or self.times == 1)
 
     def __call__(self, what: object) -> bool:
         """Is this the second time?"""
@@ -42,6 +52,14 @@ class Again:
         if second := before == what and self.when - when < self.SECONDS:
             self.what = None  # the next one is a first again
         return second
+
+    async def one(self) -> bool:
+        """Is this a press of its own? While a key is held down, it comes again after a while, and then faster than anybody presses it."""
+        if last := not self.held and self.last:
+            if not self.soon:
+                return True
+            await asyncio.sleep(self.HELD)
+        return bool(last) and (self.last is last or self.last.key != last.key)
 
     async def pressed(self, what: object) -> bool:
         """Is this the second press? A key that is held down is one: it comes again and again, the first time only after a while."""
@@ -162,7 +180,9 @@ def safe(text: object) -> str:
 
 def keys_line(keys: Iterable[tuple[str, str]], gap: int = 3, style: str = "dim") -> Text:
     """[(key, what it does)] in one line."""
-    return Text(" " * gap).join(Text.assemble((k, "bold"), " ", (str(what), style)) for k, what in keys)
+    return Text(" " * gap).join(
+        Text.assemble((f"{k} " if k else "", "bold"), (str(what), style)) for k, what in keys
+    )
 
 
 def cut(text: str, width: int, end: bool = False) -> str:

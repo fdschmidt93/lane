@@ -18,7 +18,7 @@ from rich.padding import Padding
 from rich.text import Text
 
 from lane import client
-from lane.client import STANDS, fresh, numbered
+from lane.client import STANDS, asleep, fresh, numbered, stands
 from lane.core.wire import BlockInfo, Request, SessionInfo
 from lane.ui.api import app, command, dock, key, link, on, panel, render
 from lane.ui.app import LEVELS
@@ -29,6 +29,7 @@ from lane.ui.defaults import (
     MARKS,
     QUIET,
     count,
+    cut_off,
     delayed,
     first,
     headline,
@@ -85,8 +86,13 @@ def under(rows: Rows) -> Counter[str | None]:
     """{agent: how many it started, and those started in turn, that have not ended}; rows as from tree()."""
     out: Counter[str | None] = Counter()
     for s, _ in reversed(rows):  # children come before their parents
-        out[s.get("parent")] += out[s["name"]] + (s["status"] not in ENDED)
+        out[s.get("parent")] += out[s["name"]] + goes_on(s)
     return out
+
+
+def goes_on(s: SessionInfo) -> bool:
+    """Has it not ended? One that was paused and whose process has ended with its conversation does nothing until somebody writes to it."""
+    return s["status"] not in ENDED and not (s["status"] == "paused" and s.get("alive") is False)
 
 
 def asks(s: SessionInfo) -> Request | None:
@@ -103,12 +109,12 @@ def choices(a: Request | None) -> list[tuple[str, str]]:
 
 
 def kind(s: SessionInfo) -> str:
-    """What matters about an agent: asks, failed, paused, working, idle, waiting, done or stopped."""
+    """What matters about an agent: asks, failed, paused, cut off, working, idle, waiting, done or stopped."""
     if asks(s):
         return "asks"
     if s["status"] == "background" and still(s):
         return "idle"
-    return "working" if s["status"] in ("starting", "frozen", "background") else s["status"]
+    return "working" if s["status"] in ("starting", "frozen", "background") else stands(s)
 
 
 def took(s: SessionInfo) -> str:
@@ -134,7 +140,7 @@ def level(s: SessionInfo) -> tuple[str | None, str]:
 
 def mark(s: SessionInfo) -> Text:
     """The shape says how an agent is, the colour how much it thinks, unless it needs you."""
-    sign, colour = STANDS["asks" if asks(s) else s["status"]]
+    sign, colour = STANDS["asks" if asks(s) else stands(s)]
     return Text(
         f"{sign} ", "bold yellow" if sign == "?" else colour if colour == "red" else level(s)[1] or colour
     )
@@ -161,10 +167,21 @@ def doing(s: SessionInfo) -> Text:
     return Text().append(f"› {plain(unread, 40)}  " if unread else "", "cyan").append_text(does(s))
 
 
+def used_at(s: SessionInfo) -> float:
+    """When something was said or done in it last."""
+    its = app.blocks.get(s["name"], {}).values()
+    return max((b.get("time") or 0 for b in its if b["kind"] != "notice"), default=0)
+
+
 def does(s: SessionInfo) -> Text:
     what, status = asks(s), s["status"]
     if what:
         return Text(plain(what["question"]), "yellow")
+    if asleep(s) or not s.get("parent") and status == "idle" and cut_off(s):
+        ago, state = used_at(s), Text("cut off", "yellow") if cut_off(s) else Text("asleep", "dim")
+        return state.append(f" · {span(time.time() - ago)}" * bool(ago), "dim")
+    if s.get("cut"):
+        return Text("cut off", "yellow").append("; write to it to go on", "dim")
     if status == "failed":
         return Text(plain(s.get("report")) or "failed", "red")
     if status in ("done", "stopped"):
@@ -273,7 +290,7 @@ def details(s: SessionInfo, mates: Iterable[SessionInfo] = ()) -> list[Text]:
     """Three lines about the selected agent."""
     asked, failed, blocks = (
         asks(s),
-        s["status"] == "failed" or "error" in s,
+        stands(s) == "failed" or "error" in s,
         app.blocks.get(s["name"], {}).values(),
     )
     calls = sum(b["kind"] == "tool" for b in blocks)
@@ -339,7 +356,8 @@ def summary(team: Sequence[SessionInfo]) -> tuple[Text, Text, str]:
     sign, colour = next(STANDS[k] for k in STANDS if counts[k])
     text = Text(", ").join(
         Text(
-            f"{counts[k]} {'ask' if k == 'asks' else k}", colour if k in ("asks", "failed", "paused") else ""
+            f"{counts[k]} {'ask' if k == 'asks' else k}",
+            colour if k in ("asks", "failed", "paused", "cut off") else "",
         )
         for k, (_, colour) in STANDS.items()
         if counts[k]
@@ -433,7 +451,8 @@ def yours(mine: list[SessionInfo], k: int, root: str) -> Text:
 def closed(rows: Rows, room: int) -> Text:
     """One line: your conversations if there are several, who needs you, who has something to tell, and who works. Those of other
     conversations are in it only when they need you."""
-    root, mine = app.origin(), own()
+    root, all_ = app.origin(), own()
+    mine = [s for s in all_ if s["name"] == root or not asleep(s)]
     kinds: dict[str, list[SessionInfo]] = {}
     family = {root, *(s["name"] for s in below(root))}
     teams = [
@@ -446,7 +465,7 @@ def closed(rows: Rows, room: int) -> Text:
     teams = [t for t in teams if t[0]["parent"] not in inside]  # those below others are counted with them
     for s, depth in rows:
         k = kind(s)
-        k = "seen" if k == "failed" and not fresh(s) else k
+        k = f"seen {k}" if k in ("failed", "cut off") and not fresh(s) else k
         k = (
             "background" if k == "working" and s["status"] == "background" else k
         )  # it waits, and has that sign
@@ -456,7 +475,7 @@ def closed(rows: Rows, room: int) -> Text:
         k: [
             s["name"]
             for s in sorted(v, key=lambda s: -(s.get("done_at") or 0))
-            if k in ("asks", "failed", "paused") or s["name"] not in inside
+            if k in ("asks", "failed", "paused", "cut off") or s["name"] not in inside
         ]
         for k, v in kinds.items()
     }
@@ -466,7 +485,9 @@ def closed(rows: Rows, room: int) -> Text:
     parts: list[list[Text]] = []  # each as [the whole, shorter, …]
     question: list[Text] | None = None
     if len(mine) > 1 or root != app.current or app.session is None:
-        parts.append([yours(mine, k, root) for k in range(len(mine), 0, -1)])
+        parts.append([yours(mine, k, root) for k in range(min(len(mine), max(1, room // 3)), 0, -1)])
+    if n := len(all_) - len(mine):
+        parts.append([link(Text(f"{n} asleep", "dim"), "/agents")])
     if who:
         one = link(Text(f"? {cut(who[0], 24)}", "yellow"), f"/agents {who[0]}")
         text = (
@@ -484,7 +505,8 @@ def closed(rows: Rows, room: int) -> Text:
             parts.append(group("?", "yellow", who[1:], True))
     parts += [
         group(sign, colour, names[k], bright)
-        for k, sign, colour, bright in (("failed", "✗", "red", True), ("paused", "‖", "magenta", False))
+        for k, bright in (("failed", True), ("paused", False), ("cut off", False))
+        for sign, colour in [STANDS[k]]
         if names.get(k)
     ]
     needs = len(parts)
@@ -524,7 +546,12 @@ def closed(rows: Rows, room: int) -> Text:
     if not (teams or names.get("working") or names.get("background") or names.get("waiting")) and (
         rest := [
             f"{len(kinds[k])} {what}"
-            for k, what in (("seen", "failed"), ("stopped", "stopped"), ("done", "done"))
+            for k, what in (
+                ("seen failed", "failed"),
+                ("seen cut off", "cut off"),
+                ("stopped", "stopped"),
+                ("done", "done"),
+            )
             if k in kinds
         ]
     ):
@@ -598,11 +625,15 @@ def row(
     keys["@"] = "write", lambda: mention(s["name"])
     if app.said(s["name"]):
         keys["ctrl+x"] = "copy answer", lambda: app.copy_answer(s["name"])
-    if s.get("parent") and (s["status"] not in ENDED or at_work):
+    if busy(s) or at_work or not s.get("parent") and s.get("alive"):
         keys["delete"] = (
-            "stop" + (f" with its {at_work} agent{'s' * (at_work > 1)}" if at_work else ""),
+            "stop"
+            + (f" with its {at_work} agent{'s' * (at_work > 1)}" if at_work else "")
+            + ", its variables go" * (not s.get("parent") and s.get("variables", False)),
             lambda: end([s["name"]], s["name"]),
         )
+    else:
+        keys["delete"] = "close", lambda: shut_sure([s["name"]])
     return {
         "id": s["name"],
         "text": text,
@@ -612,6 +643,11 @@ def row(
         "more": lambda: details(s, mates),
         "needs": needs(s),
     }
+
+
+def busy(s: SessionInfo) -> bool:
+    """Would something end if it was stopped?"""
+    return goes_on(s) and s["status"] != "idle" or bool(s.get("jobs"))
 
 
 def alike(team: Sequence[SessionInfo]) -> bool:
@@ -635,16 +671,18 @@ def head(
         .append_text(counts)
     )
     text = columns(text, wide, models, model(team[0]) if alike(team) else Text(), "", cost, lasted(team))
-    busy, more = (
-        [s["name"] for s in team if s["status"] not in ENDED or work[s["name"]]],
+    active, more = (
+        [s["name"] for s in team if busy(s) or work[s["name"]]],
         len(below(*(s["name"] for s in team))),
     )
     keys = {"@": ("write", lambda: write_to(tag, team))}
-    if busy:
+    if active:
         keys["delete"] = (
-            f"stop all {len(busy)}" if len(busy) > 1 else f"stop {busy[0]}",
-            lambda: end(busy, key),
+            f"stop all {len(active)}" if len(active) > 1 else f"stop {active[0]}",
+            lambda: end(active, key),
         )
+    else:
+        keys["delete"] = f"close all {len(team)}", lambda: shut_all([s["name"] for s in team])
     facts = (
         [f"{len(team)} agents" + (f" and {more} below them" if more else "")]
         + ([model(team[0]).plain] if alike(team) else [])
@@ -664,7 +702,7 @@ def head(
 
 
 def finished(key: str, those: Sequence[SessionInfo], depth: int) -> dict[str, Any]:
-    """The line of those that have finished and that you have seen."""
+    """The line of those that have finished and that you have seen, or of your conversations that sleep."""
 
     def turn() -> None:
         """Show them, or fold them again; closing the list folds them, too."""
@@ -672,6 +710,17 @@ def finished(key: str, those: Sequence[SessionInfo], depth: int) -> dict[str, An
         app.draw_panels()
 
     box = app.base.query_one("#dock")
+    if key == OVER:  # your own
+        bad = sum(map(cut_off, those))
+        return {
+            "id": f"team {key}",
+            "text": Text(f"○ {len(those)} asleep", "dim")
+            .append(f", {bad} cut off" * bool(bad), "yellow")
+            .append("  " + ", ".join(s["name"] for s in those), "dim"),
+            "do": turn,
+            "stay": True,
+            "keys": {"delete": (f"close all {len(those)}", lambda: shut_all([s["name"] for s in those]))},
+        }
     bad = sum(kind(s) == "failed" for s in those)
     names = dict.fromkeys(f"#{s['tags'][0]}" if s.get("tags") else s["name"] for s in those)
     return {
@@ -681,7 +730,7 @@ def finished(key: str, those: Sequence[SessionInfo], depth: int) -> dict[str, An
         ),
         "do": turn,
         "stay": True,
-        "keys": {},
+        "keys": {"delete": (f"close all {len(those)}", lambda: shut_all([s["name"] for s in those]))},
         "more": lambda: [Text("  " + ", ".join(names), "dim")],
     }
 
@@ -712,12 +761,12 @@ def started(rows: Rows) -> dict[str, list[SessionInfo]]:
 def needs(s: SessionInfo) -> str | None:
     """What it needs of you: that you answer, look at its failure, or let it go on. None if nothing."""
     k = kind(s)
-    return k if k in ("asks", "paused") or k == "failed" and fresh(s) else None
+    return k if k in ("asks", "paused") or k in ("failed", "cut off") and fresh(s) else None
 
 
 def shows(s: SessionInfo) -> bool:
     """Does it work or need you, so that it has a line also in a folded team?"""
-    return kind(s) in ("working", "idle") or bool(needs(s))
+    return kind(s) in ("working", "idle") and not asleep(s) or bool(needs(s))
 
 
 def large(team: Iterable[SessionInfo]) -> bool:
@@ -726,10 +775,14 @@ def large(team: Iterable[SessionInfo]) -> bool:
 
 def lines(rows: Rows, box: Dock) -> list[Line]:
     """What has a line: every agent without a team, every team, and of its members those that work or need you, or all if it is unfolded.
-    What has finished and you have seen, an agent or a whole team, with all below it, is in one line after the others of the same parent.
+    What has finished and you have seen, an agent or a whole team, with all below it, is in one line after the others of the same parent,
+    and so are those of your conversations that sleep, the one used last first.
     What has a line keeps it until the list closes, so nothing moves away while you look."""
     keep, stay, teams = box.view.setdefault("keep", set()), box.view.setdefault("stay", set()), started(rows)
-    keep |= {app.current, (box.at or [""])[-1]}
+    keep |= {app.current, *({(box.at or [""])[-1]} - box.view.get("under", set()))}
+    under_ = box.view["under"] = set[
+        str
+    ]()  # they have a line below that of their kind, and stay there when you go to them
     inside, up = set(), app.current
     while up in app.sessions:
         inside.add(up)
@@ -747,7 +800,7 @@ def lines(rows: Rows, box: Dock) -> list[Line]:
         children.setdefault(parent, []).insert(0, s)
         if name in keep or (needs(s) if name in quiet else shows(s)):
             keep |= {name, parent}
-        if name in keep or name in stay or kind(s) not in ENDED or fresh(s):
+        if name in keep or name in stay or kind(s) not in ENDED and not asleep(s) or fresh(s):
             stay |= {name, parent}
 
     def stays(s: SessionInfo) -> bool:
@@ -756,11 +809,18 @@ def lines(rows: Rows, box: Dock) -> list[Line]:
     def walk(parent: str | None, depth: int, all_: bool = False) -> Iterator[Line]:
         """What is below this one; all_: also what has finished has its own line."""
         those = children.get(parent, [])
-        over = [] if all_ or parent is None else [s for s in those if not stays(s)]
+        over = [] if all_ else [s for s in those if not stays(s)]
+        if parent is None:
+            over = sorted(over, key=used_at, reverse=True) if len(over) > 1 else []
         yield from each([s for s in those if s not in over], depth, all_)
         if over:
-            yield f"{parent}{OVER}", over + below(*(s["name"] for s in over)), min(depth, 6)
-            if parent in box.view.get("finished", ()):
+            yield (
+                f"{parent or ''}{OVER}",
+                over + (below(*(s["name"] for s in over)) if parent else []),
+                min(depth, 6),
+            )
+            if (parent or "") in box.view.get("finished", ()):
+                under_.update(s["name"] for s in [*over, *below(*(s["name"] for s in over))])
                 yield from each(over, depth + 1, True)
 
     def each(those: Iterable[SessionInfo], depth: int, all_: bool) -> Iterator[Line]:
@@ -1357,28 +1417,58 @@ def who(args: str, own: bool = True) -> list[str]:
 
 @command(
     "close",
-    "close what is open from the pane, else end one of your conversations and its agents: /close [name]; it stays in the history",
-    words=lambda _: {s["name"]: s["status"] for s in own()},
+    "close what is open from the pane, else the conversation or agents, with those below them: /close [names]; the history (ctrl+r, tab) has them",
+    words=others,
 )
 async def close(args: str) -> None:
     if not args and app.pane.large:  # what you see
         return app.pane.close(app.pane.large)
-    name, mine = args.lstrip("@") or app.current, [s["name"] for s in own()]
-    if name not in mine:
-        raise RuntimeError(
-            f"{name} is not a conversation of your own; there are {', '.join(mine)}. /stop ends subagents"
+    names = [x.lstrip("@") for x in args.replace(",", " ").split()] or [app.current]
+    if unknown := [n for n in names if n not in app.sessions]:
+        raise RuntimeError(f"no agent {unknown[0]}; there are {', '.join(app.known())}")
+    await shut_sure(names, f"/close {args}".strip())
+
+
+async def shut_sure(names: Sequence[str], line: str = "") -> None:
+    if await sure(names, " ".join(names), line):
+        await shut(*names)
+
+
+async def shut_all(names: Sequence[str]) -> None:
+    """Close several that have ended, or sleep, which a second press confirms."""
+    if await app.again.pressed(("close", *names)):
+        return await shut(*names)
+    once_more(f"to close all {len(names)}", names, "")
+
+
+async def shut(*names: str) -> None:
+    """Close agents, with those below them. What you look at goes on with the one above, or with another conversation."""
+    gone = {*names, *(s["name"] for s in below(*names))}
+    to = app.sessions.get(app.current, {}).get("parent")
+    while to in gone:
+        to = app.sessions[to].get("parent")
+    app.closing |= gone
+    top, kept = [n for n in names if not app.sessions[n].get("parent")], used_at(app.sessions[names[0]]) > 0
+    box = app.base.query_one("#dock")
+    if app.current in gone and (to := to or app.before(app.origin())):
+        await app.show_session(to, stay=box.has_focus)
+    under_ = {s["name"] for s in below(*names)}
+    try:
+        got = await asyncio.gather(
+            *(app.ask("end", session=n, another=True) for n in names if n not in under_)
         )
-    jobs = [first(j["name"]) for n in (name, *more([name])) for j in app.sessions[n].get("jobs") or []]
-    if not await sure([name], name, f"/close {args}".strip(), jobs):
-        return
-    if app.origin() == name and (to := app.before(name)):
-        await app.show_session(to)
-    r = await app.ask("end", session=name, others=True)  # a call that runs may take seconds to stop
+        if new := next((r["new"] for r in got if r.get("new")), None):
+            await app.show_session(new, stay=box.has_focus)
+    finally:
+        app.closing -= gone
     ended = " and ".join(
-        f"{n} {x}{'s' * (n != 1)}" for x, n in (("agent", r.get("agents")), ("job", r.get("jobs"))) if n
+        f"{n} {x}{'s' * (n != 1)}" for x in ("agent", "job") if (n := sum(r.get(f"{x}s", 0) for r in got))
     )
+    what = names[0] if len(names) == 1 else f"{len(names)} agents"
+    found = "; the history (ctrl+r, tab) has " if top else "; search the history (ctrl+r, tab) for "
     app.notify(
-        f"{name} is closed{f', and with it {ended} ended' if ended else ''}; the history (ctrl+r, tab) opens it again"
+        f"{what} {'is' if len(names) == 1 else 'are'} closed{f', and {ended} ended' if ended else ''}"
+        + (found + ("it" if len(names) == 1 else "them")) * kept
     )
 
 
@@ -1399,12 +1489,14 @@ async def name(args: str) -> None:
 
 def more(names: Sequence[str]) -> list[str]:
     """What has not finished below these."""
-    return [s["name"] for s in below(*names) if s["status"] not in ENDED and s["name"] not in names]
+    return [s["name"] for s in below(*names) if goes_on(s) and s["name"] not in names]
 
 
-def once_more(what: str, names: Sequence[str], line: str) -> None:
+def once_more(what: str, names: Sequence[str], line: str, jobs: Sequence[str] = ()) -> None:
     """Say what a second press is for. A command that you typed stands in the box again; what you type now replaces it."""
-    text = f"{'enter' if line else 'delete'} again {what}: {', '.join(names[:5])}{f' and {len(names) - 5} more' * (len(names) > 5)}"
+    some = lambda x: f": {', '.join(x[:5])}{f' and {len(x) - 5} more' * (len(x) > 5)}" if x else ""
+    ends = f"; this ends {len(jobs)} job{'s' * (len(jobs) > 1)}{some(jobs)}" if jobs else ""
+    text = f"{'enter' if line else 'delete'} again {what}{some(names)}{ends}"
     if all(n.message != text for n in app._notifications):  # a key that is held down says it once
         app.notify(text, timeout=app.again.SECONDS)
     if line:
@@ -1412,25 +1504,39 @@ def once_more(what: str, names: Sequence[str], line: str) -> None:
         app.base.query_one("#prompt").select_all()
 
 
-async def sure(names: Sequence[str], asked: str, line: str = "", jobs: Sequence[str] = ()) -> bool:
-    """Whether to end these and all below them. One press ends one agent; if it is about more, or about jobs, it says so, and a second one for
+async def sure(names: Sequence[str], asked: str, line: str = "") -> bool:
+    """Whether to end these and all below them. One press ends one agent; if more is lost with it, it says so, and a second one for
     what was `asked` does it."""
     gone = [*names, *more(names)]
+    try:
+        jobs = (await app.ask("beside", names=gone))["jobs"]
+    except RuntimeError:  # an older lane, which this window has joined
+        jobs = [j["name"] for n in gone for j in app.sessions[n].get("jobs") or []]
+    known = {j["name"]: called(j).plain for n in gone for j in app.sessions[n].get("jobs") or []}
+    jobs = [first(known.get(j, j), 48) for j in jobs]
     top = client.origin(names[0], app.sessions)
-    if len(gone) < 2 and not jobs or await app.again.pressed(("end", app.origin(), asked)):
+    few = len(gone) < 2 or {*gone} <= {*re.findall(r"[\w-]+", line)}  # you have typed each of them
+    if few and not jobs or await app.again.pressed(("end", app.origin(), asked)):
         return True
+    agents = any(app.sessions[x].get("parent") for x in names)
+    every = {s["name"] for s in below(top) if goes_on(s)}
     if len(gone) < 2:
-        once_more(f"to end {names[0]} and its job{'s' * (len(jobs) > 1)}", jobs, line)
-        return False
-    every = {s["name"] for s in below(top) if s["status"] not in ENDED}
-    whose = f"{top} and all its {len(every)} agents" if top in gone else f"all {len(gone)} agents of {top}"
-    once_more(f"to stop {whose if every <= {*gone} else f'{len(gone)} agents'}", gone, line)
+        whom = names[0]
+    elif (n := len({client.origin(x, app.sessions) for x in names})) > 1:
+        whom = f"{len(gone)} agents" if agents else f"{n} conversations"
+    elif not every <= {*gone}:
+        whom = f"{len(gone)} agents"
+    elif top in gone:
+        whom = f"{top} and all its {len(every)} agents".replace(" 1 agents", " agent")
+    else:
+        whom = f"all {len(gone)} agents of {top}"
+    how = "close" if line.startswith("/close") else "stop"
+    once_more(f"to {how} {whom}", [n for n in gone if n not in whom.split()], line, jobs)
     return False
 
 
 async def end(names: Sequence[str], asked: str, line: str = "") -> None:
-    yours = any(not app.sessions[n].get("parent") for n in names)  # which this does not end, and lane says so
-    if yours or await sure(names, asked, line):
+    if await sure(names, asked, line):
         under_ = {
             s["name"] for s in below(*names)
         }  # they end with these, so that no end is news for one that ends, too
@@ -1452,9 +1558,14 @@ async def pause(args: str) -> None:
         app.send("stop", session=n, hold=True)
 
 
-@command("stop", "end subagents and all that are below them: /stop [names | #tag | all]", words=others)
+@command(
+    "stop",
+    "end agents and all that are below them: /stop [names | #tag | all]; they stay listed",
+    words=others,
+)
 async def stop(args: str) -> None:
-    await end(who(args, own=False), args, f"/stop {args}".strip())
+    names = who(args, own=False)
+    await end(names, args, f"/stop {args}".strip())
 
 
 @command(

@@ -61,7 +61,7 @@ CARDS = [
     Card("The line below", "Which agent, what it does, its model, how much it thinks, how full its context is, and what it has cost.", "#status",
          {"`Alt+T`  think more or less": lambda: app.session["thinking"] != "high",
           "`/`  all commands": lambda: app.base.query_one(Prompt).text.startswith("/")}),
-    Card("Leaving", "`/quit` ends what you have open, and `lane -c` goes on with it. `/detach` leaves, and everything works on. `?` shows all keys.\n\n"
+    Card("Leaving", "`/quit` ends what runs, and `lane` goes on with your conversations. `/detach` leaves, and everything works on. `?` shows all keys.\n\n"
          "In your own project begin with `/login` and `/model`. `/skill guide` shows how to work with an agent there.", "#prompt"),
 ]  # fmt: skip
 

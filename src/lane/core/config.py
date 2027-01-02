@@ -682,11 +682,15 @@ def foreign(root: Path) -> bool:
     s = Path(root) / ".lane" / "s"
     if s.is_symlink() or not s.exists():
         return s.is_symlink()
+    if not any(
+        s.iterdir()
+    ):  # asked first: the mark is what another lane, which starts just now, puts there first
+        return False
     try:
         with open_own(s / ".mark", "r") as f:  # a link or a pipe there could hold us for ever
             return f.read(99) not in (_mark(s), _old_mark(root))
     except OSError:
-        return any(s.iterdir())
+        return True
 
 
 def sessions(root: Path, own: bool = False) -> list[str]:
@@ -697,6 +701,13 @@ def sessions(root: Path, own: bool = False) -> list[str]:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)  # several lanes may start here at once
         if (not own or s.is_symlink()) and foreign(root):
+            with contextlib.suppress(FileNotFoundError), open_own(s / ".lock", "r") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise RuntimeError(
+                        f"a lane of another user, or with another home, runs in {root}; end it there first"
+                    ) from None
             n = next(n for n in range(1, 10**6) if not os.path.lexists(f"{s}.{n}"))
             s.rename(f"{s}.{n}")
             notes.append(
@@ -717,7 +728,7 @@ def sessions(root: Path, own: bool = False) -> list[str]:
 
 
 def sandbox(root: Path, *kind: str | None) -> str | None:
-    """The sandbox that the command line of the last lane here had asked for, for `lane -c`; with a `kind`: from now on this one, None for none.
+    """The sandbox that a command line has asked for here last, which counts until another one does; with a `kind`: from now on this one, None for none.
     It is kept with your settings, where no agent in a sandbox can write."""
     f, me = user_dir() / "sandbox.json", str(Path(root).resolve())
     try:

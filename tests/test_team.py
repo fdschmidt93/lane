@@ -287,7 +287,7 @@ async def test_a_message_that_comes_as_the_agent_ends_gets_its_own_answer(start)
 async def test_names(start):  # noqa: F811
     """One that was there, also in an earlier run or in another conversation, or that means you, gets a number."""
     sup = await start({"user-2": ["one", "two"]})
-    old = sup.root / ".lane/s/kid"
+    old = sup.home / "s/2027-01-01-kid"
     old.mkdir(parents=True), (old / "messages.jsonl").write_text("{}\n")
     s, other, ui = sup.new(), sup.new("other"), await Ui.open(sup)
     out = await cell(
@@ -686,7 +686,7 @@ async def test_agents_and_their_reports_come_back(start):  # noqa: F811
     await until(lambda: "ok" in texts(s) and not s.pending)
     said = log(s).rpartition("started")[2]
     assert "variables" in said and "agent read" not in said and log(s).count("known") == 1
-    told = "early done]\\nfirst", "early done]\\nsecond", "late failed]\\nlane was ended"
+    told = "early done]\\nfirst", "early done]\\nsecond", "late failed]\\nit was ended"
     assert [said.count(f"[agent {x}") for x in told] == [1] * 3, said
     go = "[a.tell('go on') for a in me.agents.tagged('t')]; [me.agents[n].wait(9) for n in ('early', 'late')]"
     # late may read what the user wrote in a turn of its own

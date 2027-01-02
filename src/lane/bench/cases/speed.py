@@ -13,6 +13,8 @@ import sys
 import termios
 import time
 
+from lane.core.conversations import Conversations
+
 from .. import measure, shell
 from ..harness import Lane, Pi
 from ..report import lines
@@ -38,8 +40,9 @@ def start(h: Lane | Pi) -> dict[str, float]:
 @measure
 def long_conversation(h: Lane | Pi) -> dict[str, float]:
     """the same with a conversation of 300 questions that is continued"""
-    s = h.folder / "work/.lane/s/main"
-    s.mkdir(parents=True)
+    (there := h.folder / "work/.lane/s").mkdir(parents=True)
+    s = there / (its := Conversations(there)).make("main")
+    its.show(s.name)
     messages, blocks = [{"role": "system", "content": "x"}], []
     for i in range(300):
         question, answer = f"question {i}", f"answer {i} " + "word " * 200

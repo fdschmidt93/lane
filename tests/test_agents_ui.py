@@ -183,8 +183,6 @@ async def test_stop_for_good_tells_the_parent(start):  # noqa: F811
         assert "ok1" not in texts(main)  # you have stopped it, so that starts nothing
         await say(app, pilot, "go on without it")
         await until(lambda: "ok1" in texts(main) and "stopped by the user" in log(main))
-        await say(app, pilot, "/stop")
-        await until(lambda: any("/stop all ends its agents" in x for x in told(app)))
         await say(app, pilot, "/stop all")
         await until(lambda: app.sessions["db"]["status"] == "stopped" and app.sessions["main"]["rests"])
         assert "ok2" not in texts(main)
@@ -450,7 +448,7 @@ async def test_a_failure_says_why_and_stays_until_you_look(start):  # noqa: F811
         await until(lambda: "✗" not in dock(app))  # you have seen it
         await select(app, pilot, "team main ✓")
         await pilot.press("enter", "down")
-        await until(lambda: "▌  ✗ review" in dock(app))
+        await until(lambda: "▌    ✗ review" in dock(app))
         await pilot.press("@", *"go on", "enter")
         await until(lambda: app.sessions["review"]["status"] == "done" and "better now" in dock(app))
 
@@ -614,7 +612,7 @@ async def test_who_ends_with_it_is_said_first(ui):  # noqa: F811
     await until(lambda: stopped() == ["lead", "other"])  # which end what is below them
     app.query_one(Prompt).text = "/close main"
     await pilot.press("enter")
-    await until(lambda: "enter again to stop main and all its 3 agents: main, lead, other, a" in told(app))
+    await until(lambda: "enter again to close main and all its 3 agents: lead, other, a" in told(app))
     assert not fake.of("end")
 
 
@@ -1282,8 +1280,9 @@ async def test_a_question_that_may_be_from_several(ui, at_once):  # noqa: F811
     await until(lambda: "? kim" in dock(app) and "? max" in dock(app) and "(for max)" in dock(app))
     await pilot.press("delete")
     await until(lambda: len(app.asking) == 1 and "▌" in dock(app))
+    await until(lambda: time.monotonic() - app.again.last.time > app.again.HELD)  # else it is a key held down
     await pilot.press("delete")
-    await until(lambda: not app.asking)
+    await until(lambda: not app.asking and len(fake.of("answer")) == 3)
     assert [(m["id"], m["answer"]) for m in fake.of("answer")[1:]] == [("q", "decline"), ("p", "decline")]
 
 
@@ -1332,9 +1331,6 @@ async def test_several_conversations_of_your_own(start):  # noqa: F811
     async with Run(sup) as (app, pilot):
         await say(app, pilot, "fix the parser")
         await until(lambda: "the first" in screen(app))
-        await say(app, pilot, "/close")
-        told = lambda: " ".join(n.message for n in app._notifications)
-        await until(lambda: "your only conversation" in told())
         await say(app, pilot, "/new side")
         await until(lambda: app.current == "side" and "main  side" in dock(app))
         await say(app, pilot, "go")
@@ -1344,12 +1340,9 @@ async def test_several_conversations_of_your_own(start):  # noqa: F811
             "main",
             "side",
         ]  # yours first, then the agents
-        await say(app, pilot, "/close review")
-        await until(lambda: "not a conversation of your own" in told())
         await pilot.press("down")
         await until(lambda: "esc back" in dock(app) and "fix the parser" in dock(app))
         assert re.search(r"side +go +\S", dock(app))  # how it began, also while it has something else to say
-        assert "delete" not in dock(app)  # a conversation of your own ends only with /close
         pid = sup.sessions["review"].proc.pid
         await pilot.press("escape")
         await twice(app, pilot, "/close")
@@ -1384,12 +1377,10 @@ async def test_two_windows_close_two_conversations(start):  # noqa: F811
     other = await Ui.open(sup)
     async with Run(sup) as (app, pilot):
         await app.show_session("side")
-        ended = asyncio.create_task(other.ask("end", session="main", others=True))
+        ended = asyncio.create_task(other.ask("end", session="main", another=True))
         await say(app, pilot, "/close")
         await until(lambda: ended.done() and len(sup.sessions) == 1 and [*app.sessions] == [*sup.sessions])
-        assert "only conversation" in str(ended.result().get("error")) + "".join(
-            n.message for n in app._notifications
-        )
+        await until(lambda: app.current in app.sessions)  # an empty one has begun
 
 
 async def test_the_tag_is_the_team(ui):  # noqa: F811
@@ -1649,6 +1640,8 @@ async def test_the_list_beside_a_pane_in_a_low_window(ui, tmp_path):  # noqa: F8
         await pilot.resize_terminal(*size)
         await until(lambda size=size: app.size == size and "line 49" in seen(app))
         await pilot.press("down")
+        await until(lambda: app.query_one(Dock).at == ("pane", "n1"))  # where you are
+        await pilot.press("home")
         for row in app.query_one(Dock).rows:
             part, its = row["id"]
             name = "log" if part == "pane" else its.split("#")[-1] if isinstance(its, str) else its[1]
@@ -1749,3 +1742,23 @@ async def test_the_sum_does_not_fall_when_a_script_has_ended(ui):  # noqa: F811
     await until(lambda: "run" not in app.sessions)
     await settle(pilot, 1)
     assert "$1.25" in seen(app)
+
+
+async def test_a_low_window_keeps_what_you_can_do(ui):  # noqa: F811
+    """With more rows than fit, the last line you see is no title without a row, and the keys of the row stay."""
+    ui.fake.sessions["main"]["jobs"] = [job(f"b{n}", f"make {n}", "/none") for n in range(3)]
+    for n in range(6):
+        add(ui.fake, f"a{n}", "working")
+    fake, app, pilot = await ui(size=(80, 24))
+    rows = [["a", 1], ["b", 2]]
+    fake.block(id="p1", kind="table", columns=["x", "y"], rows=rows, total=2, md="| x | y |", pane="loss")
+    await until(lambda: app.pane.tiles)
+    await settle(pilot)
+    app.query_one("#dock").enter()
+    await settle(pilot)
+    for _ in range(10):
+        *shown, keys = [x.strip() for x in dock(app).splitlines()]
+        assert all(k in keys for k in ("delete", "enter", "esc")), keys
+        assert shown[-4] not in ("agents", "jobs", "pane"), shown
+        await pilot.press("down")
+        await settle(pilot)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import itertools
 import json
 import re
 import shlex
@@ -18,7 +19,7 @@ from rich.padding import Padding
 from rich.syntax import Syntax
 from rich.text import Text
 
-from lane.client import STANDS
+from lane.client import STANDS, asleep, stands
 from lane.core.config import LEVELS, SETTINGS
 from lane.core.wire import BlockInfo, SessionInfo
 from lane.live import charts
@@ -511,6 +512,13 @@ def quiet(name: str) -> str:
     return f"quiet {span(silent)}" if silent > QUIET else ""
 
 
+def cut_off(s: SessionInfo) -> bool:
+    """Did it end before it had finished, and not because you have stopped it?"""
+    blocks = reversed(app.blocks.get(s["name"], {}).values())
+    last = itertools.takewhile(lambda b: b["kind"] == "notice", blocks)  # what came after all work
+    return any(b.get("cut") and b["text"] != "stopped" for b in last)
+
+
 @panel("status", "status")
 def status() -> Text:
     s = app.session
@@ -520,8 +528,10 @@ def status() -> Text:
     works, began, what = (
         s["status"] == "working",
         s["since"],
-        waits(s) if s["status"] == "background" else s["status"],
+        waits(s) if s["status"] == "background" else "asleep" if asleep(s) else stands(s),
     )
+    if cut := bool(s.get("cut")) or s["status"] == "idle" and cut_off(s):
+        what = "cut off"
     if not works and (b := at_work()):
         works, began, what = True, b.get("time"), "working"
     since = f" {time.time() - began:.0f}s" if works and began else ""
@@ -529,8 +539,8 @@ def status() -> Text:
         out.append(f"? {s['name']} asks you", "yellow")
     else:
         out.append(
-            f"{STANDS['working' if works else s['status']][0]} {s['name']} {what}{since}",
-            "yellow" if works else "red" if "error" in s else "green",
+            f"{STANDS['working' if works else stands(s)][0]} {s['name']} {what}{since}",
+            "yellow" if works else "red" if "error" in s else "yellow" if cut else "green",
         )
         if works and (silent := quiet(s["name"])):
             out.append(f"  {silent}", "yellow")
@@ -867,7 +877,7 @@ async def cap(args: str) -> None:
     )
 
 
-@command("new", "another conversation of your own beside this one: /new [name]; /close ends one")
+@command("new", "another conversation in this folder: /new [name]")
 async def new(args: str) -> None:
     with app.coming():
         name = (await app.ask("new", name=args or "main"))["name"]
@@ -984,6 +994,6 @@ def detach(args: str) -> None:
     )  # `lanes` lists it
 
 
-@command("quit", "leave, and end what no other window has open; `lane -c` goes on with it")
+@command("quit", "leave, and end what runs here; the conversations stay listed, `lane` goes on with them")
 async def quit_(args: str) -> None:
     await app.quit()
