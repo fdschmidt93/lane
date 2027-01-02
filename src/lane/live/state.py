@@ -65,7 +65,7 @@ def make(folder: Path) -> Path:
     return folder
 
 
-def store(file: Path, data: bytes) -> None:
+def store(file: Path, data: bytes, mode: int = 0o666) -> None:
     """Beside the file first, then in its place, so that no half of it is ever there. A link stays a link."""
     standing(file)
     real = Path(os.path.realpath(file))
@@ -82,7 +82,8 @@ def store(file: Path, data: bytes) -> None:
             return _over(real, data)
     new = real.with_name(f".{real.name[:50]}.{os.getpid()}-{threading.get_ident()}")
     try:
-        new.write_bytes(data)
+        with open(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode), "wb") as f:
+            f.write(data)
         if exists:
             shutil.copystat(real, new)  # and what else the old one had, but not its time
             os.utime(new)

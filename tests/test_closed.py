@@ -423,7 +423,8 @@ async def test_links_that_a_project_brings_along(start, tmp_path):
     """A pull request can contain .lane/s/lane.log as a link to a file of the user."""
     folder, victim = tmp_path / "project/.lane/s", tmp_path / "victim"
     folder.mkdir(parents=True), victim.write_text("mine")
-    for name in ("lane.log", "../.gitignore"):
+    (folder.parent / "trees").mkdir()
+    for name in ("lane.log", "../trees/.gitignore"):
         (folder / name).symlink_to(victim if name[0] == "l" else tmp_path / "made")
     sup, s, run = await go(start, tmp_path)
     await run("import lane.live.state as state\nstate.send('crash', error='evil')")

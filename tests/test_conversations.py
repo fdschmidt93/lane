@@ -10,13 +10,24 @@ from pathlib import Path
 import pytest
 
 from lane.core import config
-from lane.core.conversations import FILE, Conversations
+from lane.core.conversations import FILE, FORMAT, Conversations, NewerError
 
 
 @pytest.fixture
 def its(tmp_path: Path) -> Conversations:
     (tmp_path / "s").mkdir()
     return Conversations(tmp_path / "s")
+
+
+def test_what_a_newer_lane_has_written_stays_as_it_is(its: Conversations) -> None:
+    folder, file = its.make("main"), its.there / FILE
+    kept = json.loads(file.read_text())
+    assert kept["format"] == FORMAT
+    file.write_text(newer := json.dumps({**kept, "format": FORMAT + 1, "more": "of it"}))
+    for does in (its.all, lambda: its.note(folder, listed=False), lambda: its.show(folder)):
+        with pytest.raises(NewerError, match="uv tool upgrade"):
+            does()
+    assert file.read_text() == newer
 
 
 def test_a_name_is_only_a_label(its: Conversations) -> None:

@@ -11,6 +11,8 @@ Agents run with your permissions.
 
 The sandbox needs Linux and `bwrap` (the package `bubblewrap`). Each `lane` here keeps what you chose; `--sandbox off` ends it.
 
+Conversations lie in `.lane/s`, with all that agents have read. Git leaves that out, but what packs or copies the whole folder takes it along.
+
 ## What a project brings
 
 lane asks before something runs that neither you nor your agent has asked for. The first time in a project it lists what that brings for lane and would run by

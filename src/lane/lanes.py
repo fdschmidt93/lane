@@ -29,7 +29,7 @@ from textual.widgets import Input, Static
 from lane import cli
 from lane.client import STANDS, Client, asleep, fresh, origin, run_dir, running
 from lane.core import config, desktop, procs
-from lane.core.conversations import Conversation, Conversations
+from lane.core.conversations import Conversation, Conversations, NewerError
 from lane.core.wire import BlockInfo, Request, SessionInfo
 from lane.ui import ground
 from lane.ui.choices import HOME, Again, Choices, cut, keys_line, safe, short, span
@@ -273,7 +273,10 @@ def last_use(root: str) -> float:
 
 def chats(root: str) -> list[Conversation]:
     """The conversations that `lane` there would list, the one used last first."""
-    its = Conversations(Path(root, ".lane/s")).all().values()
+    try:
+        its = Conversations(Path(root, ".lane/s")).all().values()
+    except NewerError:  # `lane` there says so
+        return []
     return sorted((c for c in its if c["listed"]), key=lambda c: -c["used"])
 
 

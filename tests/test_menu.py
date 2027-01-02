@@ -1,5 +1,6 @@
 """The list above the message box: commands after /, files after @, Tab for whatever fits."""
 
+import json
 import os
 import random
 import subprocess
@@ -461,8 +462,8 @@ async def test_a_completed_path_can_be_used_as_it_is(ui):  # noqa: F811
 
 async def test_paths_of_the_shell_begin_where_it_is(ui):  # noqa: F811
     fake, app, pilot = await ui()
-    make(fake.root, "docs/plan.md", ".lane/s/main/cwd")
-    (fake.root / ".lane/s/main/cwd").write_text(f"{fake.root}/docs\n")
+    make(fake.root, "docs/plan.md", ".lane/s/main/shell.json")
+    (fake.root / ".lane/s/main/shell.json").write_text(json.dumps({"bash": f"{fake.root}/docs"}))
     box = app.query_one(Prompt)
     for line, want in (("!cat @pla", "!cat plan.md "), ("cat @pla", "cat docs/plan.md ")):
         await types(app, pilot, line)

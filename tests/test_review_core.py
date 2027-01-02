@@ -294,7 +294,17 @@ def test_shell_state_with_own_traps_and_a_vanished_folder(lane, tmp_path):
     assert s.run("bash", "export PATH=/nowhere C=3") == "[ok, no output]" and "C=3" in s.run(
         "bash", "echo C=$C"
     )
-    assert os.stat(s.dir / "env.sh").st_mode & 0o077 == 0
+
+
+def test_what_is_in_your_environment_is_not_written_down(lane, tmp_path, monkeypatch):
+    """Keys and tokens are there. Of it all only what a script has changed is kept, for the next one and for who goes on."""
+    monkeypatch.setenv("SOME_TOKEN", "hunter2")
+    s = lane()
+    assert s.run("bash", "export A=1; echo $SOME_TOKEN") == "hunter2"
+    assert s.run("bash", "echo $A$SOME_TOKEN") == "1hunter2"
+    kept = [f for f in s.dir.iterdir() if f.is_file() and f.suffix != ".jsonl"] + [*s.dir.glob("out/*.vars")]
+    assert "shell.json" in [f.name for f in kept] and not any(b"hunter2" in f.read_bytes() for f in kept)
+    assert os.stat(s.dir / "shell.json").st_mode & 0o077 == 0
 
 
 def test_environment_changes_in_python_and_unset_in_bash_both_count(lane, tmp_path):

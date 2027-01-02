@@ -88,7 +88,14 @@ when the user goes back, with the ids of the blocks that are left.
 `{"of": ids, "usage": …}` in `blocks.jsonl` is a call that has no block, such as one that was tried again or asked for notes. That is all there
 is to resuming and forking from a message, also from before a shortening or in a part that was cut.
 The log of a copy begins with that of the original. What the agent reads names a file of its own
-as `me.folder / "…"`, and `jobs.jsonl` has paths from the folder, as a project can be moved.
+as `me.folder / "…"`, and `jobs.jsonl` has paths from the folder, as a project can be moved. The folder of an agent in `agents.jsonl` is relative to
+the project, too, unless it lies outside. A worktree belongs to a copy only after `git worktree repair`: until then lane does not start its agent.
+
+`format` in `conversations.json` is the number of all that is in `.lane/s` (`FORMAT` in `core/conversations.py`). A lane that finds a higher one than its
+own does not start there, as it would take away what it does not know. Who changes what is written raises it, with a script in `tools/` that ports what is there.
+
+`shell.json` is what one `%%bash` cell leaves for the next: the folder of Python and of bash, and `{name: [in Python, in bash]}` of the variables that differ.
+Nothing else of the environment is written down.
 
 `now.json` in the same folder has what these files do not have yet: `{"busy": does it work?, "blocks": those that are not through, "jobs": the names of those
 that run, "ended": those that have ended since its last message, "sandbox": the one it has, if any}`, of a reply that is streamed what has come of it, at most two seconds old. So nothing is missing if lane is killed: when the conversation goes on, such blocks
