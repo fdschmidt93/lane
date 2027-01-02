@@ -9,6 +9,7 @@ import pytest
 from conftest import folder_of
 from test_cli import Term, cli
 from test_mother import alive
+from test_supervisor import Ui, start, texts, until  # noqa: F401
 
 from lane.core import past
 
@@ -83,3 +84,23 @@ def test_a_new_version_that_does_not_start_ends_nothing(model, tmp_path):
     )
     t.type(">x + 1\r"), t.until("42")
     t.type("\x03\x03"), t.end()
+
+
+async def test_what_another_version_left_does_not_keep_lane_from_starting(start):  # noqa: F811
+    sup = await start({"main": ["started"]})
+    s, ui = sup.new(), await Ui.open(sup)
+    ui.send("user", text="go")
+    await until(lambda: "started" in texts(s))
+    left = {"spent": 0.5, "sessions": {s.dir.name: sup._hand_over(s)}}
+    await sup.close()
+    del left["sessions"][s.dir.name]["made"]
+    for what in left, {"other": 1}:
+        (s.dir.parent / "handed.json").write_text(json.dumps(what))
+        sup = await start({"main": ["still here"]})
+        sup.reopen()
+        assert any("made" in x for x in sup.notes) == (what is left)
+        assert not (s.dir.parent / "handed.json").exists()
+        ui = await Ui.open(sup)
+        ui.send("user", session="main", text="go on")
+        await until(lambda sup=sup: "still here" in texts(sup.sessions["main"]))
+        await sup.close()

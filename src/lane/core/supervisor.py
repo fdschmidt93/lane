@@ -811,6 +811,8 @@ class Supervisor:
 
     def _take_over(self, s: Session, its: Handed) -> None:
         """Go on with it as it was before lane started again."""
+        if lacks := Handed.__annotations__.keys() - its.keys():  # before anything changes here
+            raise ValueError(f"the lane before did not say: {', '.join(sorted(lacks))}")
         s.old = its["old"]
         if not its["goes_on"]:
             return
@@ -1311,7 +1313,7 @@ class Supervisor:
             if all_.get(s.dir.name, {}).get("listed"):  # an editor has opened it
                 s.editor = False
         if handed := self._whole_of(self.home / "s" / HANDED):
-            self.spent, self.taken = self.spent + handed["spent"], handed["sessions"]
+            self.spent, self.taken = self.spent + handed.get("spent", 0), handed.get("sessions", {})
         names = sorted(
             (f for f, c in all_.items() if c["listed"]), key=lambda f: (f == last, all_[f]["used"])
         )
@@ -1326,7 +1328,14 @@ class Supervisor:
                 self.seen = s.name
             for f, its in self.taken.items():
                 if s := self._session(f):
-                    self._take_over(s, its)
+                    try:
+                        self._take_over(s, its)
+                    except (
+                        Exception
+                    ) as e:  # another version wrote it: lane starts all the same, and it sleeps
+                        self.notes.append(
+                            f"{s.name} does not go on with what it did: {type(e).__name__}: {e}"
+                        )
         self.taken = {}
         with contextlib.suppress(OSError):
             (self.home / "s" / HANDED).unlink()
