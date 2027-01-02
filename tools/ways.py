@@ -757,12 +757,18 @@ def editor(w: Way) -> None:
     w.heard("first line and more")
 
 
+def into_neovim(w: Way) -> None:
+    """It asks the terminal whether that has a clipboard, and who uses it before the answer is told for good that there is none."""
+    w.key("ctrl+g")
+    w.see("~")
+    w.say(":lua vim.wait(3000, function() return (vim.g.termfeatures or {}).osc52 end)")
+
+
 def copying_in_the_editor(w: Way) -> None:
     """With "+yy in Neovim, as it is without settings."""
     w.outer.copy("before")
     w.type("Grüße aus Neovim")
-    w.key("ctrl+g")
-    w.see("~")
+    into_neovim(w)
     w.type('"+yy')
     w.in_clipboard("Grüße aus Neovim\n")
     w.say(":q!")
@@ -774,8 +780,7 @@ def pasting_in_the_editor(w: Way) -> None:
     """With "+p in Neovim, which has to ask the terminal for the clipboard."""
     w.outer.copy("from outside")
     w.type("here: ")
-    w.key("ctrl+g")
-    w.see("~")
+    into_neovim(w)
     w.type('"+p')
     w.see("from outside", 3)
     w.say(":q!")

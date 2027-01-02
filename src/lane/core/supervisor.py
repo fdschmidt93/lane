@@ -634,11 +634,7 @@ class Supervisor:
         # not more: programs that agents run get it, too
         resource.setrlimit(resource.RLIMIT_NOFILE, (max(now, min(65536, most)), most))
         self.notes += config.sessions(self.root)
-        with (
-            contextlib.suppress(OSError),
-            self.talks.change(),
-        ):  # says so if a newer lane has written them; else its format stands there from now on
-            pass
+        self.talks.all()  # says so if a newer lane has written them, before anything here does
         if self.boxed == "closed":
             for name in box.OWN:
                 (self.home / name).mkdir(exist_ok=True)
@@ -1312,6 +1308,8 @@ class Supervisor:
             self.notes.append(
                 "the list of your conversations is damaged: the history (ctrl+r, tab) has all of them, and the file is kept as .lane/s/conversations.json.damaged"
             )
+        with contextlib.suppress(OSError), self.talks.change():  # the format stands there from now on
+            pass
         for s in self.sessions.values():
             if all_.get(s.dir.name, {}).get("listed"):  # an editor has opened it
                 s.editor = False
