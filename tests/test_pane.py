@@ -428,6 +428,23 @@ def shown(s):
     return [b for b in s.blocks.values() if b["kind"] in ("table", "say", "file", "")]
 
 
+def test_two_windows_that_open_the_same_at_once(lane, tmp_path):
+    """It is still the user who looks at it, so the agent is not told, and lane does not take it for something that the agent shows."""
+    s = lane()
+    (tmp_path / "a.txt").write_text("started\n")
+    s.py("""from lane.live import display
+real, both = display._fetched, []
+def while_the_other_comes(value):
+    both.append(1)
+    if len(both) == 1: display.beside('a.txt', 'a')
+    return real(value)
+display._fetched = while_the_other_comes; display.beside('a.txt', 'a'); display._fetched = real""")
+    s.wait_for(lambda: any(b.get("pane") == "a" for b in s.blocks.values()))
+    assert not any("closed" in b for b in s.blocks.values() if b.get("pane") == "a")
+    s.py("1")
+    assert "shown to the user" not in str(s.messages)
+
+
 def test_show(lane, tmp_path):
     """The agent reads what you see: once for each cell, and of a long one the beginning."""
     s = lane()

@@ -140,7 +140,8 @@ def _files(value: Any) -> list[Path]:
     )
 
 
-def _show(value: Any, name: str | None) -> None:
+def _show(value: Any, name: str | None, you: bool = False) -> None:
+    """you: the user asks for it, so it is not for the agent."""
     from .cells import sink
 
     where = (
@@ -164,10 +165,10 @@ def _show(value: Any, name: str | None) -> None:
             return
     out, known, failed = sink(), _printed.get(where["id"]), False
     # what is updated in a loop or by a timer: once is enough
-    again = name is not None and known is not None and (not out or known in (out, YOU))
+    again = name is not None and (you or known is not None and (not out or known is out))
     # also what you have closed: it is shown anew
     opens = {"closed": False} if name is not None and not again else {}
-    if name is not None:
+    if name is not None and not you:
         _printed[where["id"]] = out or True
     if there and (
         name is not None
@@ -218,9 +219,8 @@ def beside(path: str, name: str | None = None) -> None:
         old = json.loads(p.read_text())
         value = _asked(old) if old.get("follows") == path else path  # the same chart of it
     if path.startswith("gs://") or _file(path) or _place(path) or _expected(path) and not p.exists():
-        _printed[id] = YOU
-        _show(value, name)
         _printed.pop(id, None)
+        _show(value, name, you=True)
     elif p.exists():  # a tile that you want back, not a file
         _resume(p)
     else:
@@ -240,7 +240,6 @@ def _for_agent(kind: str, fields: dict[str, Any]) -> str:
 
 
 _printed: dict[str, Any] = {}  # {id in the pane: the output that it was printed to, or True}
-YOU = "you"  # instead of that: the user asks for it, so it is not for the agent
 readers: dict[str, dict[str, Any]] = {}  # {id of the block: Entry}
 # what the tile that is made now has read of its files, see charts.filled()
 _so_far: ContextVar[dict[str, str] | None] = ContextVar("so_far", default=None)
