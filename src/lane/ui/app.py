@@ -2937,6 +2937,14 @@ class LaneApp(ground.Grounded):
                 await self.fold_turns([t], not t.folded)
             if t.children:
                 self.goto(t.children[0])
+                self.call_after_refresh(self.show_turn, t.key)
+
+    def show_turn(self, key: object) -> None:
+        """What has opened below its message may have had no room there."""
+        if t := next((t for t in self.log_view.query(Turn) if t.key == key and not t.folded), None):
+            t.scroll_visible(
+                animate=False, immediate=True, top=t.size.height > self.log_view.size.height, force=True
+            )
 
     @property
     def all_folded(self) -> bool:
@@ -2958,6 +2966,7 @@ class LaneApp(ground.Grounded):
                 if not n or b["kind"] == "user":
                     self.folds["turn", b["id"]] = to
             turn = next((t for t in turns if any(b["id"] == at for b in t.items)), None)
+            opens = here and turn and turn.folded and not to and turn.items[0]["id"] == at
             await self.fold_turns(turns, to)
             if turn and self.widget(at) is None:
                 at, line = turn.items[0]["id"], 0
@@ -2965,6 +2974,8 @@ class LaneApp(ground.Grounded):
                 self.widget(at).focus(scroll_visible=False)
             if reading:
                 self.back_to(at, line)
+            if opens:
+                self.call_after_refresh(self.show_turn, turn.key)
 
     async def fold_turns(self, turns: list[Turn], to: bool, at: str | None = None) -> None:
         """Fold or unfold them. If that would show too many blocks, only those around `at`, or where you are, stay loaded."""

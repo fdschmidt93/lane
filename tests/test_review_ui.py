@@ -353,7 +353,7 @@ async def test_a_long_turn_folded_and_open_again(ui):
         await settle(pilot)
 
     await pilot.press("tab")  # to a call that goes as you fold, while it works
-    for key, folded in ("Z", True), ("Z", False), ("z", True):
+    for key, folded in ("Z", True), ("Z", False), ("z", True), ("z", False), ("z", True):
         await pilot.press(key)
         await until(lambda f=folded: ("echo" in seen(app)) != f)
         await settle(pilot)
