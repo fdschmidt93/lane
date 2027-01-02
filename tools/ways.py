@@ -758,10 +758,10 @@ def editor(w: Way) -> None:
 
 
 def into_neovim(w: Way) -> None:
-    """It asks the terminal whether that has a clipboard, and who uses it before the answer is told for good that there is none."""
+    """It asks the terminal whether that has a clipboard, and who uses it before the answer is told for good that there is none. In tmux it asks tmux."""
     w.key("ctrl+g")
     w.see("~")
-    w.say(":lua vim.wait(3000, function() return (vim.g.termfeatures or {}).osc52 end)")
+    w.say(":lua vim.wait(3000, function() return vim.env.TMUX or (vim.g.termfeatures or {}).osc52 end)")
 
 
 def copying_in_the_editor(w: Way) -> None:
